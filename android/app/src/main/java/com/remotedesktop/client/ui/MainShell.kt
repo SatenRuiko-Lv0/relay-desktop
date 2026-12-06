@@ -95,6 +95,7 @@ import top.yukonga.miuix.kmp.basic.NavigationBarItem
 import top.yukonga.miuix.kmp.basic.TabRow
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.blur.Backdrop
+import top.yukonga.miuix.kmp.blur.LayerBackdrop
 import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import top.yukonga.miuix.kmp.theme.MiuixTheme
@@ -144,6 +145,7 @@ fun MainShell(
     val scope = rememberCoroutineScope()
     val pagerState = rememberPagerState(initialPage = 0) { RootTab.entries.size }
     val surfaceColor = MiuixTheme.colorScheme.surface
+    val enableBlur = LocalEnableBlur.current
     val enableFloatingBar = LocalEnableFloatingBottomBar.current
     val enableLiquidGlass = LocalEnableLiquidGlass.current
 
@@ -196,35 +198,33 @@ fun MainShell(
                 modifier = Modifier.fillMaxSize(),
             ) { page ->
                 when (page) {
-                    0 -> Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .layerBackdrop(hostsBackdrop),
-                    ) {
-                        HostsTabScreen(
-                            backdrop = hostsBackdrop,
-                            bottomBarClearance = bottomBarClearance,
-                            importedRelayConfig = importedRelayConfig,
-                            onlineHosts = onlineHosts,
-                            isDiscoveringHosts = isDiscoveringHosts,
-                            pairedHosts = pairedHosts,
-                            sessionState = sessionState,
-                            statusMessage = statusMessage,
-                            lastError = lastError,
-                            onOpenVpsConfig = { showVpsDialog = true },
-                            onPasteVpsKey = { uri -> onSaveRelayUri(uri) },
-                            onRefreshOnlineHosts = onRefreshOnlineHosts,
-                            onConnectOnlineHost = onConnectOnlineHost,
-                            onConnectPairedHost = onConnectPairedHost,
-                            onRemovePairedHost = onRemovePairedHost,
-                            onDismissError = onDismissError,
-                        )
-                    }
+                    0 -> HostsTabScreen(
+                        contentBackdrop = hostsBackdrop,
+                        captureBackdrop = enableLiquidGlass || enableBlur,
+                        bottomBarClearance = bottomBarClearance,
+                        importedRelayConfig = importedRelayConfig,
+                        onlineHosts = onlineHosts,
+                        isDiscoveringHosts = isDiscoveringHosts,
+                        pairedHosts = pairedHosts,
+                        sessionState = sessionState,
+                        statusMessage = statusMessage,
+                        lastError = lastError,
+                        onOpenVpsConfig = { showVpsDialog = true },
+                        onPasteVpsKey = { uri -> onSaveRelayUri(uri) },
+                        onRefreshOnlineHosts = onRefreshOnlineHosts,
+                        onConnectOnlineHost = onConnectOnlineHost,
+                        onConnectPairedHost = onConnectPairedHost,
+                        onRemovePairedHost = onRemovePairedHost,
+                        onDismissError = onDismissError,
+                    )
 
                     1 -> Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .layerBackdrop(recordsBackdrop),
+                            .then(
+                                if (enableLiquidGlass || enableBlur) Modifier.layerBackdrop(recordsBackdrop)
+                                else Modifier
+                            ),
                     ) {
                         RecordsTabScreen(
                             deviceId = deviceId,
@@ -242,7 +242,10 @@ fun MainShell(
                     else -> Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .layerBackdrop(settingsBackdrop),
+                            .then(
+                                if (enableLiquidGlass || enableBlur) Modifier.layerBackdrop(settingsBackdrop)
+                                else Modifier
+                            ),
                     ) {
                         SettingsTabScreen(
                             uiSettings = uiSettings,
@@ -332,7 +335,8 @@ fun MainShell(
 
 @Composable
 private fun HostsTabScreen(
-    backdrop: Backdrop?,
+    contentBackdrop: LayerBackdrop,
+    captureBackdrop: Boolean,
     bottomBarClearance: Dp,
     importedRelayConfig: FfiRelayConfig?,
     onlineHosts: List<FfiOnlineHost>,
@@ -361,88 +365,23 @@ private fun HostsTabScreen(
         pairedHosts.filterNot { it.roomId in onlineRoomIds }
     }
 
-    LazyColumn(
-        contentPadding = PaddingValues(
-            start = 16.dp,
-            end = 16.dp,
-            top = 12.dp,
-            bottom = bottomBarClearance + 24.dp,
-        ),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
-        modifier = Modifier
-            .fillMaxSize()
-            .statusBarsPadding(),
-    ) {
-        // Top Header with Liquid Glass circular action buttons
-        item {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 2.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Column {
-                    Text(
-                        text = "我的电脑",
-                        color = MiuixTheme.colorScheme.onBackground,
-                        fontSize = 28.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        text = if (importedRelayConfig != null) {
-                            "私有节点 · ${extractRelayHost(importedRelayConfig.wssUrl)}"
-                        } else {
-                            "Relay Desktop · 端到端加密远控"
-                        },
-                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                        fontSize = 12.5.sp,
-                    )
-                }
-
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (importedRelayConfig != null) {
-                        LiquidGlassIconButton(
-                            onClick = onRefreshOnlineHosts,
-                            backdrop = backdrop,
-                            contentDescription = "刷新在线电脑",
-                            size = 42.dp,
-                        ) {
-                            if (isDiscoveringHosts) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    strokeWidth = 2.dp,
-                                    color = accent,
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = Icons.Rounded.Refresh,
-                                    contentDescription = "刷新",
-                                    tint = MiuixTheme.colorScheme.onSurface,
-                                    modifier = Modifier.size(20.dp),
-                                )
-                            }
-                        }
-                    }
-
-                    LiquidGlassIconButton(
-                        onClick = onOpenVpsConfig,
-                        backdrop = backdrop,
-                        contentDescription = "配置 VPS 接入码",
-                        size = 42.dp,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.VpnKey,
-                            contentDescription = "VPS 接入码",
-                            tint = accent,
-                            modifier = Modifier.size(20.dp),
-                        )
-                    }
-                }
-            }
-        }
-
-        // Error Banner
+    // Sibling layering: LazyColumn records `contentBackdrop`; floating Liquid Glass top buttons
+    // sit ABOVE it as siblings so there is NEVER a RenderNode self-draw recursion cycle!
+    Box(modifier = Modifier.fillMaxSize()) {
+        LazyColumn(
+            contentPadding = PaddingValues(
+                start = 16.dp,
+                end = 16.dp,
+                top = 84.dp,
+                bottom = bottomBarClearance + 24.dp,
+            ),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .then(if (captureBackdrop) Modifier.layerBackdrop(contentBackdrop) else Modifier)
+                .statusBarsPadding(),
+        ) {
+            // Error Banner
         if (!lastError.isNullOrBlank()) {
             item {
                 val shape = ContinuousRoundedRectangle(18.dp)
@@ -770,6 +709,85 @@ private fun HostsTabScreen(
                     fontSize = 11.5.sp,
                     modifier = Modifier.padding(horizontal = 6.dp),
                 )
+            }
+        }
+        }
+
+        // Floating Top Header (sibling OUTSIDE contentBackdrop -> real refraction, zero recursion!)
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .background(
+                    Brush.verticalGradient(
+                        0f to MiuixTheme.colorScheme.surface.copy(alpha = 0.96f),
+                        0.75f to MiuixTheme.colorScheme.surface.copy(alpha = 0.80f),
+                        1f to Color.Transparent,
+                    )
+                )
+                .statusBarsPadding()
+                .padding(start = 18.dp, end = 16.dp, top = 12.dp, bottom = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "我的电脑",
+                    color = MiuixTheme.colorScheme.onBackground,
+                    fontSize = 28.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = if (importedRelayConfig != null) {
+                        "私有节点 · ${extractRelayHost(importedRelayConfig.wssUrl)}"
+                    } else {
+                        "Relay Desktop · 端到端加密远控"
+                    },
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    fontSize = 12.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (importedRelayConfig != null) {
+                    LiquidGlassIconButton(
+                        onClick = onRefreshOnlineHosts,
+                        backdrop = if (captureBackdrop) contentBackdrop else null,
+                        contentDescription = "刷新在线电脑",
+                        size = 42.dp,
+                    ) {
+                        if (isDiscoveringHosts) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = accent,
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "刷新",
+                                tint = MiuixTheme.colorScheme.onSurface,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+                }
+
+                LiquidGlassIconButton(
+                    onClick = onOpenVpsConfig,
+                    backdrop = if (captureBackdrop) contentBackdrop else null,
+                    contentDescription = "配置 VPS 接入码",
+                    size = 42.dp,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.VpnKey,
+                        contentDescription = "VPS 接入码",
+                        tint = accent,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
             }
         }
     }
