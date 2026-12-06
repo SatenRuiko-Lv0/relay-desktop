@@ -1,0 +1,42 @@
+//! Shared canonical protocol framing, relay handshake, E2EE cryptography,
+//! pairing/trust management, and active frame-dropping flow control.
+
+pub mod aead;
+pub mod crypto;
+pub mod error;
+pub mod flow;
+pub mod frame;
+pub mod pairing;
+pub mod relay;
+pub mod trust;
+
+pub use aead::{
+    decode_cleartext, decode_cleartext_for, decode_quic_record_prefix, decrypt_record,
+    encode_cleartext, encode_quic_record, encrypt_record, encrypt_record_with_nonce, make_aad,
+    make_nonce96, Direction, EnvelopeKind, NonceCounter, ReplayGuard, SessionKeys,
+    AEAD_MIN_RECORD_LEN, AEAD_TAG_LEN, CLEARTEXT_MIN_RECORD_LEN, MAX_WIRE_RECORD_LEN,
+};
+pub use crypto::{derive_device_id, verify_ed25519, ClientAuthHandshake, HostAuthHandshake, IdentityKeypair};
+pub use error::{AuthRejectCode, ProtoError};
+pub use flow::{FlowConfig, FlowController, FlowDecision, FlowInput, FlowTier};
+pub use frame::{
+    AudioCodec, AudioConfig, AudioFrame, AuthChallenge, AuthConfirm, AuthHello, AuthReject,
+    ClientCapabilities, ClipboardSync, CursorImage, CursorState, DisplayConfig, Frame, FrameHeader,
+    FramePayload, FrameType, IdrReason, KeyEvent, LanCandidates, LanProbe, LanProbeAck, MediaAck,
+    MouseButton, MouseButtonEvent, MouseMoveAbs, MouseMoveRel, MouseWheel, PairRequest,
+    PairResponse, PingPong, QualityConfig, RequestIdr, TouchEvent, TouchPhase, TouchPoint,
+    UnicodeText, VideoCodec, VideoConfig, VideoFrame, FLAG_PING_PONG_IS_PONG, FLAG_VIDEO_IDR,
+    FRAME_HEADER_LEN, MAX_FRAME_PAYLOAD_LEN,
+};
+pub use pairing::{
+    generate_pairing_code, validate_pairing_code, ClientPairingHandshake, PairingBundle,
+    PairingSession, RelayEndpointConfig, DEFAULT_PAIRING_TTL_MS, MAX_PAIRING_FAILED_ATTEMPTS,
+    PAIRING_BUNDLE_URI_PREFIX, RELAY_CONFIG_URI_PREFIX,
+};
+pub use relay::{
+    Channel, RelayRegisterPacket, RelayRegisterPayload, RelayReply, RelayReplyStatus, RelayStatus,
+    Role, MAX_RELAY_REGISTER_LEN, MAX_RELAY_REPLY_MSG_LEN, MAX_RELAY_TOKEN_LEN, MAX_ROOM_ID_LEN,
+    RELAY_REGISTER_HEADER_LEN, RELAY_REGISTER_MAGIC, RELAY_REPLY_HEADER_LEN, RELAY_REPLY_MAGIC,
+    RELAY_VERSION,
+};
+pub use trust::{TrustStore, TrustedDevice};

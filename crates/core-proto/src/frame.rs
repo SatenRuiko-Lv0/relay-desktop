@@ -1,0 +1,1199 @@
+use serde::de::{SeqAccess, Visitor};
+use serde::ser::SerializeTuple;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+pub use crate::error::AuthRejectCode;
+use crate::error::ProtoError;
+use crate::relay::Channel;
+
+/// Canonical fixed inner header length in bytes.
+pub const FRAME_HEADER_LEN: usize = 20;
+
+/// Maximum permitted inner frame payload length (16 MiB).
+pub const MAX_FRAME_PAYLOAD_LEN: usize = 16 * 1024 * 1024;
+
+/// Maximum permitted `VIDEO_CONFIG.extradata` length (64 KiB).
+pub const MAX_EXTRADATA_LEN: usize = 65_536;
+
+/// Maximum permitted `AUDIO_FRAME` payload length (64 KiB).
+pub const MAX_AUDIO_FRAME_LEN: usize = 65_536;
+
+/// Maximum permitted video/display width or height.
+pub const MAX_VIDEO_DIM: u16 = 16_384;
+
+/// Maximum permitted video/display frame rate.
+pub const MAX_VIDEO_FPS: u8 = 240;
+
+/// Maximum permitted `CURSOR_IMAGE` width or height.
+pub const MAX_CURSOR_DIM: u16 = 512;
+
+/// Maximum permitted `UNICODE_TEXT` length in bytes.
+pub const MAX_UNICODE_TEXT_LEN: usize = 4_096;
+
+/// Maximum permitted `CLIPBOARD_SYNC` length in bytes (1 MiB).
+pub const MAX_CLIPBOARD_LEN: usize = 1_048_576;
+
+/// Maximum permitted `TOUCH_EVENT` points per frame.
+pub const MAX_TOUCH_POINTS: usize = 10;
+
+/// Maximum permitted `LAN_CANDIDATES` socket address count.
+pub const MAX_LAN_ADDRS: usize = 16;
+
+/// Maximum permitted `LAN_CANDIDATES` address string length.
+pub const MAX_LAN_ADDR_LEN: usize = 64;
+
+/// Maximum permitted `AUTH_HELLO` / `PAIR_REQUEST` `client_device_id` length.
+pub const MAX_DEVICE_ID_LEN: usize = 64;
+
+/// Maximum permitted `PAIR_REQUEST.device_name` length.
+pub const MAX_DEVICE_NAME_LEN: usize = 128;
+
+/// Maximum permitted `AUTH_REJECT.reason` / `PAIR_RESPONSE.reject_reason` length.
+pub const MAX_REASON_LEN: usize = 512;
+
+/// Maximum permitted `ClientCapabilities.supported_codecs` count.
+pub const MAX_SUPPORTED_CODECS: usize = 8;
+
+/// Minimum permitted bitrate in `QUALITY_CONFIG` (kbps).
+pub const MIN_BITRATE_KBPS: u32 = 100;
+
+/// Maximum permitted bitrate in `QUALITY_CONFIG` (kbps).
+pub const MAX_BITRATE_KBPS: u32 = 200_000;
+
+/// `FrameHeader::flags` bit0 for `VIDEO_FRAME`: indicates an IDR keyframe.
+pub const FLAG_VIDEO_IDR: u8 = 0x01;
+
+/// `FrameHeader::flags` bit0 for `PING_PONG`: `0 = Ping`, `1 = Pong`.
+pub const FLAG_PING_PONG_IS_PONG: u8 = 0x01;
+
+/// Custom serde module for `[u8; 64]` Ed25519 signatures.
+pub mod serde_sig64 {
+    use super::*;
+
+    pub fn serialize<S>(bytes: &[u8; 64], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut tup = serializer.serialize_tuple(64)?;
+        for b in bytes {
+            tup.serialize_element(b)?;
+        }
+        tup.end()
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 64], D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct Sig64Visitor;
+
+        impl<'de> Visitor<'de> for Sig64Visitor {
+            type Value = [u8; 64];
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a 64-byte signature")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut out = [0u8; 64];
+                for (idx, slot) in out.iter_mut().enumerate() {
+                    *slot = seq
+                        .next_element()?
+                        .ok_or_else(|| serde::de::Error::invalid_length(idx, &self))?;
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_tuple(64, Sig64Visitor)
+    }
+}
+
+/// Canonical wire `FrameType` registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum FrameType {
+    VideoConfig = 0x01,
+    VideoFrame = 0x02,
+    AudioConfig = 0x03,
+    AudioFrame = 0x04,
+
+    AuthHello = 0x08,
+    AuthChallenge = 0x09,
+    AuthConfirm = 0x0A,
+    AuthReject = 0x0B,
+    PairRequest = 0x0C,
+    PairResponse = 0x0D,
+
+    PingPong = 0x10,
+    MediaAck = 0x11,
+    RequestIdr = 0x12,
+    LanCandidates = 0x13,
+    LanProbe = 0x14,
+    LanProbeAck = 0x15,
+
+    MouseMoveRel = 0x20,
+    MouseMoveAbs = 0x21,
+    MouseButton = 0x22,
+    MouseWheel = 0x23,
+    TouchEvent = 0x24,
+    KeyEvent = 0x25,
+    UnicodeText = 0x26,
+
+    CursorState = 0x30,
+    CursorImage = 0x31,
+    ClipboardSync = 0x32,
+
+    DisplayConfig = 0x40,
+    QualityConfig = 0x41,
+}
+
+impl FrameType {
+    /// Returns `true` if this frame type may ever appear in cleartext Mode A.
+    pub const fn is_cleartext_allowed(self) -> bool {
+        matches!(
+            self,
+            Self::AuthHello
+                | Self::AuthChallenge
+                | Self::AuthConfirm
+                | Self::AuthReject
+                | Self::PairRequest
+                | Self::PairResponse
+                | Self::LanProbe
+                | Self::LanProbeAck
+        )
+    }
+
+    /// Returns `true` if this frame type is allowed in Mode A on pre-auth `Channel::Control`.
+    pub const fn is_control_cleartext_allowed(self) -> bool {
+        matches!(
+            self,
+            Self::AuthHello
+                | Self::AuthChallenge
+                | Self::AuthConfirm
+                | Self::AuthReject
+                | Self::PairRequest
+                | Self::PairResponse
+        )
+    }
+
+    /// Returns `true` if this frame type is a LAN UDP probe (`0x14` / `0x15`).
+    pub const fn is_lan_udp_probe(self) -> bool {
+        matches!(self, Self::LanProbe | Self::LanProbeAck)
+    }
+
+    /// Returns the expected logical channel (`Control` or `Media`) for relay/session frames.
+    pub const fn expected_channel(self) -> Option<Channel> {
+        match self {
+            Self::VideoConfig | Self::VideoFrame | Self::AudioConfig | Self::AudioFrame => {
+                Some(Channel::Media)
+            }
+            Self::LanProbe | Self::LanProbeAck => None,
+            _ => Some(Channel::Control),
+        }
+    }
+}
+
+impl TryFrom<u8> for FrameType {
+    type Error = ProtoError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0x01 => Ok(Self::VideoConfig),
+            0x02 => Ok(Self::VideoFrame),
+            0x03 => Ok(Self::AudioConfig),
+            0x04 => Ok(Self::AudioFrame),
+            0x08 => Ok(Self::AuthHello),
+            0x09 => Ok(Self::AuthChallenge),
+            0x0A => Ok(Self::AuthConfirm),
+            0x0B => Ok(Self::AuthReject),
+            0x0C => Ok(Self::PairRequest),
+            0x0D => Ok(Self::PairResponse),
+            0x10 => Ok(Self::PingPong),
+            0x11 => Ok(Self::MediaAck),
+            0x12 => Ok(Self::RequestIdr),
+            0x13 => Ok(Self::LanCandidates),
+            0x14 => Ok(Self::LanProbe),
+            0x15 => Ok(Self::LanProbeAck),
+            0x20 => Ok(Self::MouseMoveRel),
+            0x21 => Ok(Self::MouseMoveAbs),
+            0x22 => Ok(Self::MouseButton),
+            0x23 => Ok(Self::MouseWheel),
+            0x24 => Ok(Self::TouchEvent),
+            0x25 => Ok(Self::KeyEvent),
+            0x26 => Ok(Self::UnicodeText),
+            0x30 => Ok(Self::CursorState),
+            0x31 => Ok(Self::CursorImage),
+            0x32 => Ok(Self::ClipboardSync),
+            0x40 => Ok(Self::DisplayConfig),
+            0x41 => Ok(Self::QualityConfig),
+            other => Err(ProtoError::InvalidFrameType(other)),
+        }
+    }
+}
+
+/// Canonical 20-byte Big-Endian inner frame header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameHeader {
+    pub frame_type: FrameType,
+    pub flags: u8,
+    pub reserved: u16,
+    pub seq_id: u32,
+    pub timestamp_us: u64,
+    pub payload_length: u32,
+}
+
+impl FrameHeader {
+    /// Serializes this header into a fixed 20-byte Big-Endian array.
+    pub fn to_bytes(&self) -> [u8; FRAME_HEADER_LEN] {
+        let mut out = [0u8; FRAME_HEADER_LEN];
+        out[0] = self.frame_type as u8;
+        out[1] = self.flags;
+        out[2..4].copy_from_slice(&self.reserved.to_be_bytes());
+        out[4..8].copy_from_slice(&self.seq_id.to_be_bytes());
+        out[8..16].copy_from_slice(&self.timestamp_us.to_be_bytes());
+        out[16..20].copy_from_slice(&self.payload_length.to_be_bytes());
+        out
+    }
+
+    /// Decodes a 20-byte Big-Endian header from the prefix of `buf`.
+    pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
+        if buf.len() < FRAME_HEADER_LEN {
+            return Err(ProtoError::Truncated {
+                expected: FRAME_HEADER_LEN,
+                actual: buf.len(),
+            });
+        }
+        let frame_type = FrameType::try_from(buf[0])?;
+        let flags = buf[1];
+        let reserved = u16::from_be_bytes([buf[2], buf[3]]);
+        let seq_id = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+        let timestamp_us = u64::from_be_bytes([
+            buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+        ]);
+        let payload_length = u32::from_be_bytes([buf[16], buf[17], buf[18], buf[19]]);
+        if payload_length as usize > MAX_FRAME_PAYLOAD_LEN {
+            return Err(ProtoError::OversizedPayload {
+                len: payload_length as usize,
+                max: MAX_FRAME_PAYLOAD_LEN,
+            });
+        }
+        Ok(Self {
+            frame_type,
+            flags,
+            reserved,
+            seq_id,
+            timestamp_us,
+            payload_length,
+        })
+    }
+}
+
+/// Supported video codecs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum VideoCodec {
+    H264 = 0,
+    Hevc = 1,
+    Av1 = 2,
+}
+
+impl TryFrom<u8> for VideoCodec {
+    type Error = ProtoError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::H264),
+            1 => Ok(Self::Hevc),
+            2 => Ok(Self::Av1),
+            other => Err(ProtoError::InvalidCodec(other)),
+        }
+    }
+}
+
+/// Supported audio codecs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum AudioCodec {
+    Opus = 0,
+}
+
+impl TryFrom<u8> for AudioCodec {
+    type Error = ProtoError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Opus),
+            other => Err(ProtoError::InvalidAudioCodec(other)),
+        }
+    }
+}
+
+/// `VIDEO_CONFIG` (`0x01`) payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoConfig {
+    pub codec: VideoCodec,
+    pub width: u16,
+    pub height: u16,
+    pub fps: u8,
+    pub extradata: Vec<u8>,
+}
+
+impl VideoConfig {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if !(1..=MAX_VIDEO_DIM).contains(&self.width) || !(1..=MAX_VIDEO_DIM).contains(&self.height) {
+            return Err(ProtoError::InvalidPayload(format!(
+                "video dimensions {}x{} out of range 1..={MAX_VIDEO_DIM}",
+                self.width, self.height
+            )));
+        }
+        if !(1..=MAX_VIDEO_FPS).contains(&self.fps) {
+            return Err(ProtoError::InvalidPayload(format!(
+                "video fps {} out of range 1..={MAX_VIDEO_FPS}",
+                self.fps
+            )));
+        }
+        if self.extradata.len() > MAX_EXTRADATA_LEN {
+            return Err(ProtoError::OversizedPayload {
+                len: self.extradata.len(),
+                max: MAX_EXTRADATA_LEN,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// `VIDEO_FRAME` (`0x02`) payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoFrame {
+    pub is_idr: bool,
+    pub data: Vec<u8>,
+}
+
+impl VideoFrame {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.data.is_empty() {
+            return Err(ProtoError::InvalidPayload(
+                "VIDEO_FRAME data must not be empty".into(),
+            ));
+        }
+        if self.data.len() > MAX_FRAME_PAYLOAD_LEN {
+            return Err(ProtoError::OversizedPayload {
+                len: self.data.len(),
+                max: MAX_FRAME_PAYLOAD_LEN,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// `AUDIO_CONFIG` (`0x03`) payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioConfig {
+    pub codec: AudioCodec,
+    pub sample_rate: u32,
+    pub channels: u8,
+}
+
+impl AudioConfig {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if !(8_000..=192_000).contains(&self.sample_rate) {
+            return Err(ProtoError::InvalidPayload(format!(
+                "audio sample_rate {} out of range 8000..=192000",
+                self.sample_rate
+            )));
+        }
+        if !(1..=8).contains(&self.channels) {
+            return Err(ProtoError::InvalidPayload(format!(
+                "audio channels {} out of range 1..=8",
+                self.channels
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// `AUDIO_FRAME` (`0x04`) payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioFrame {
+    pub data: Vec<u8>,
+}
+
+impl AudioFrame {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.data.is_empty() {
+            return Err(ProtoError::InvalidPayload(
+                "AUDIO_FRAME data must not be empty".into(),
+            ));
+        }
+        if self.data.len() > MAX_AUDIO_FRAME_LEN {
+            return Err(ProtoError::OversizedPayload {
+                len: self.data.len(),
+                max: MAX_AUDIO_FRAME_LEN,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Client display & decoder capabilities advertised in `AUTH_HELLO`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientCapabilities {
+    pub supported_codecs: Vec<VideoCodec>,
+    pub screen_width: u16,
+    pub screen_height: u16,
+    pub refresh_hz: u8,
+    pub dpi: u16,
+}
+
+impl ClientCapabilities {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.supported_codecs.len() > MAX_SUPPORTED_CODECS {
+            return Err(ProtoError::InvalidPayload(format!(
+                "supported_codecs len {} exceeds {MAX_SUPPORTED_CODECS}",
+                self.supported_codecs.len()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// `AUTH_HELLO` (`0x08`) payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthHello {
+    pub client_device_id: String,
+    pub client_id_pub: [u8; 32],
+    pub e_c_pub: [u8; 32],
+    pub nonce_c: [u8; 32],
+    pub capabilities: ClientCapabilities,
+    #[serde(with = "serde_sig64")]
+    pub sig_c: [u8; 64],
+}
+
+impl AuthHello {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.client_device_id.is_empty() || self.client_device_id.len() > MAX_DEVICE_ID_LEN {
+            return Err(ProtoError::InvalidPayload(format!(
+                "client_device_id len {} must be in 1..={MAX_DEVICE_ID_LEN}",
+                self.client_device_id.len()
+            )));
+        }
+        self.capabilities.validate()
+    }
+}
+
+/// `AUTH_CHALLENGE` (`0x09`) payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthChallenge {
+    pub e_h_pub: [u8; 32],
+    pub nonce_h: [u8; 32],
+    pub host_id_pub: [u8; 32],
+    pub mac_h: [u8; 32],
+}
+
+/// `AUTH_CONFIRM` (`0x0A`) payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthConfirm {
+    pub mac_c: [u8; 32],
+}
+
+/// `AUTH_REJECT` (`0x0B`) payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthReject {
+    pub code: AuthRejectCode,
+    pub reason: String,
+}
+
+impl AuthReject {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.reason.len() > MAX_REASON_LEN {
+            return Err(ProtoError::OversizedPayload {
+                len: self.reason.len(),
+                max: MAX_REASON_LEN,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// `PAIR_REQUEST` (`0x0C`) payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairRequest {
+    pub client_device_id: String,
+    pub client_id_pub: [u8; 32],
+    pub device_name: String,
+    pub e_c_pub: [u8; 32],
+    pub nonce_c: [u8; 32],
+    pub proof_c: [u8; 32],
+}
+
+impl PairRequest {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.client_device_id.is_empty() || self.client_device_id.len() > MAX_DEVICE_ID_LEN {
+            return Err(ProtoError::InvalidPayload(format!(
+                "client_device_id len {} must be in 1..={MAX_DEVICE_ID_LEN}",
+                self.client_device_id.len()
+            )));
+        }
+        if self.device_name.is_empty() || self.device_name.len() > MAX_DEVICE_NAME_LEN {
+            return Err(ProtoError::InvalidPayload(format!(
+                "device_name len {} must be in 1..={MAX_DEVICE_NAME_LEN}",
+                self.device_name.len()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// `PAIR_RESPONSE` (`0x0D`) payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairResponse {
+    pub accepted: bool,
+    pub host_id_pub: [u8; 32],
+    pub e_h_pub: [u8; 32],
+    pub nonce_h: [u8; 32],
+    pub proof_h: [u8; 32],
+    pub reject_reason: Option<String>,
+}
+
+impl PairResponse {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if let Some(reason) = &self.reject_reason {
+            if reason.len() > MAX_REASON_LEN {
+                return Err(ProtoError::OversizedPayload {
+                    len: reason.len(),
+                    max: MAX_REASON_LEN,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `PING_PONG` (`0x10`) logical payload (`is_pong` maps to `FrameHeader::flags bit0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PingPong {
+    pub is_pong: bool,
+    pub timestamp_us: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PingPongWire {
+    timestamp_us: u64,
+}
+
+/// `MEDIA_ACK` (`0x11`) payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaAck {
+    pub last_decoded_seq: u32,
+    pub decode_ms: u16,
+    pub recv_queue_depth: u16,
+}
+
+/// Reason codes for `REQUEST_IDR` (`0x12`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum IdrReason {
+    Initial = 0,
+    DecodeError = 1,
+    PacketLoss = 2,
+    SurfaceRecreated = 3,
+    Recovery = 4,
+}
+
+impl TryFrom<u8> for IdrReason {
+    type Error = ProtoError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Initial),
+            1 => Ok(Self::DecodeError),
+            2 => Ok(Self::PacketLoss),
+            3 => Ok(Self::SurfaceRecreated),
+            4 => Ok(Self::Recovery),
+            other => Err(ProtoError::InvalidIdrReason(other)),
+        }
+    }
+}
+
+/// `REQUEST_IDR` (`0x12`) payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestIdr {
+    pub reason: IdrReason,
+}
+
+/// `LAN_CANDIDATES` (`0x13`) payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanCandidates {
+    pub addrs: Vec<String>,
+    pub probe_token: [u8; 16],
+}
+
+impl LanCandidates {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.addrs.len() > MAX_LAN_ADDRS {
+            return Err(ProtoError::InvalidPayload(format!(
+                "LAN candidates count {} exceeds {MAX_LAN_ADDRS}",
+                self.addrs.len()
+            )));
+        }
+        for addr in &self.addrs {
+            if addr.is_empty() || addr.len() > MAX_LAN_ADDR_LEN {
+                return Err(ProtoError::InvalidPayload(format!(
+                    "LAN candidate addr len {} must be in 1..={MAX_LAN_ADDR_LEN}",
+                    addr.len()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `LAN_PROBE` (`0x14`) payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanProbe {
+    pub probe_nonce: u64,
+    pub probe_token: [u8; 16],
+}
+
+/// `LAN_PROBE_ACK` (`0x15`) payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanProbeAck {
+    pub probe_nonce: u64,
+    pub probe_token: [u8; 16],
+}
+
+/// `MOUSE_MOVE_REL` (`0x20`) payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MouseMoveRel {
+    pub dx: i32,
+    pub dy: i32,
+}
+
+/// `MOUSE_MOVE_ABS` (`0x21`) payload (normalized `0..=65535`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MouseMoveAbs {
+    pub x: u16,
+    pub y: u16,
+}
+
+/// Mouse button identifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum MouseButton {
+    Left = 0,
+    Right = 1,
+    Middle = 2,
+    X1 = 3,
+    X2 = 4,
+}
+
+impl TryFrom<u8> for MouseButton {
+    type Error = ProtoError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Left),
+            1 => Ok(Self::Right),
+            2 => Ok(Self::Middle),
+            3 => Ok(Self::X1),
+            4 => Ok(Self::X2),
+            other => Err(ProtoError::InvalidMouseButton(other)),
+        }
+    }
+}
+
+/// `MOUSE_BUTTON` (`0x22`) payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MouseButtonEvent {
+    pub button: MouseButton,
+    pub pressed: bool,
+}
+
+/// `MOUSE_WHEEL` (`0x23`) payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MouseWheel {
+    pub dx: i16,
+    pub dy: i16,
+}
+
+/// Multi-touch phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum TouchPhase {
+    Down = 0,
+    Move = 1,
+    Up = 2,
+    Cancel = 3,
+}
+
+impl TryFrom<u8> for TouchPhase {
+    type Error = ProtoError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Down),
+            1 => Ok(Self::Move),
+            2 => Ok(Self::Up),
+            3 => Ok(Self::Cancel),
+            other => Err(ProtoError::InvalidTouchPhase(other)),
+        }
+    }
+}
+
+/// Single pointer contact inside `TOUCH_EVENT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TouchPoint {
+    pub id: u32,
+    pub phase: TouchPhase,
+    pub x: u16,
+    pub y: u16,
+}
+
+/// `TOUCH_EVENT` (`0x24`) payload (`1..=10` points).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TouchEvent {
+    pub points: Vec<TouchPoint>,
+}
+
+impl TouchEvent {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.points.is_empty() || self.points.len() > MAX_TOUCH_POINTS {
+            return Err(ProtoError::InvalidPayload(format!(
+                "TOUCH_EVENT points count {} must be in 1..={MAX_TOUCH_POINTS}",
+                self.points.len()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// `KEY_EVENT` (`0x25`) payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyEvent {
+    pub scancode: u16,
+    pub vk: u16,
+    pub pressed: bool,
+    pub modifiers: u8,
+}
+
+/// `UNICODE_TEXT` (`0x26`) payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnicodeText {
+    pub text: String,
+}
+
+impl UnicodeText {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.text.is_empty() || self.text.len() > MAX_UNICODE_TEXT_LEN {
+            return Err(ProtoError::InvalidPayload(format!(
+                "UNICODE_TEXT len {} must be in 1..={MAX_UNICODE_TEXT_LEN}",
+                self.text.len()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// `CURSOR_STATE` (`0x30`) payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorState {
+    pub visible: bool,
+    pub x: u16,
+    pub y: u16,
+    pub cursor_hash: u64,
+}
+
+/// `CURSOR_IMAGE` (`0x31`) payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorImage {
+    pub cursor_hash: u64,
+    pub width: u16,
+    pub height: u16,
+    pub hotspot_x: u16,
+    pub hotspot_y: u16,
+    pub rgba: Vec<u8>,
+}
+
+impl CursorImage {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if !(1..=MAX_CURSOR_DIM).contains(&self.width)
+            || !(1..=MAX_CURSOR_DIM).contains(&self.height)
+        {
+            return Err(ProtoError::InvalidPayload(format!(
+                "CURSOR_IMAGE dimensions {}x{} out of range 1..={MAX_CURSOR_DIM}",
+                self.width, self.height
+            )));
+        }
+        if self.hotspot_x >= self.width || self.hotspot_y >= self.height {
+            return Err(ProtoError::InvalidPayload(format!(
+                "CURSOR_IMAGE hotspot ({}, {}) out of bounds for {}x{}",
+                self.hotspot_x, self.hotspot_y, self.width, self.height
+            )));
+        }
+        let expected_len = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| ProtoError::InvalidPayload("CURSOR_IMAGE size overflow".into()))?;
+        if self.rgba.len() != expected_len {
+            return Err(ProtoError::InvalidPayload(format!(
+                "CURSOR_IMAGE rgba len {} != expected {expected_len}",
+                self.rgba.len()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// `CLIPBOARD_SYNC` (`0x32`) payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardSync {
+    pub seq_hash: u64,
+    pub text: String,
+}
+
+impl ClipboardSync {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.text.len() > MAX_CLIPBOARD_LEN {
+            return Err(ProtoError::OversizedPayload {
+                len: self.text.len(),
+                max: MAX_CLIPBOARD_LEN,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// `DISPLAY_CONFIG` (`0x40`) payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayConfig {
+    pub target_width: u16,
+    pub target_height: u16,
+    pub fps: u8,
+    pub privacy_screen: bool,
+    pub virtual_display: bool,
+}
+
+impl DisplayConfig {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        let both_zero = self.target_width == 0 && self.target_height == 0;
+        let both_valid = (1..=MAX_VIDEO_DIM).contains(&self.target_width)
+            && (1..=MAX_VIDEO_DIM).contains(&self.target_height);
+        if !both_zero && !both_valid {
+            return Err(ProtoError::InvalidPayload(format!(
+                "DISPLAY_CONFIG dimensions {}x{} must both be 0 or in 1..={MAX_VIDEO_DIM}",
+                self.target_width, self.target_height
+            )));
+        }
+        if self.fps > MAX_VIDEO_FPS {
+            return Err(ProtoError::InvalidPayload(format!(
+                "DISPLAY_CONFIG fps {} exceeds {MAX_VIDEO_FPS}",
+                self.fps
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// `QUALITY_CONFIG` (`0x41`) payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QualityConfig {
+    pub max_bitrate_kbps: u32,
+    pub min_bitrate_kbps: u32,
+    pub prefer_codec: VideoCodec,
+}
+
+impl QualityConfig {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.min_bitrate_kbps < MIN_BITRATE_KBPS
+            || self.min_bitrate_kbps > self.max_bitrate_kbps
+            || self.max_bitrate_kbps > MAX_BITRATE_KBPS
+        {
+            return Err(ProtoError::InvalidPayload(format!(
+                "QUALITY_CONFIG bitrate range [{}..={}] must lie inside [{MIN_BITRATE_KBPS}..={MAX_BITRATE_KBPS}]",
+                self.min_bitrate_kbps, self.max_bitrate_kbps
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Typed enumeration of all canonical protocol payloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FramePayload {
+    VideoConfig(VideoConfig),
+    VideoFrame(VideoFrame),
+    AudioConfig(AudioConfig),
+    AudioFrame(AudioFrame),
+    AuthHello(AuthHello),
+    AuthChallenge(AuthChallenge),
+    AuthConfirm(AuthConfirm),
+    AuthReject(AuthReject),
+    PairRequest(PairRequest),
+    PairResponse(PairResponse),
+    PingPong(PingPong),
+    MediaAck(MediaAck),
+    RequestIdr(RequestIdr),
+    LanCandidates(LanCandidates),
+    LanProbe(LanProbe),
+    LanProbeAck(LanProbeAck),
+    MouseMoveRel(MouseMoveRel),
+    MouseMoveAbs(MouseMoveAbs),
+    MouseButton(MouseButtonEvent),
+    MouseWheel(MouseWheel),
+    TouchEvent(TouchEvent),
+    KeyEvent(KeyEvent),
+    UnicodeText(UnicodeText),
+    CursorState(CursorState),
+    CursorImage(CursorImage),
+    ClipboardSync(ClipboardSync),
+    DisplayConfig(DisplayConfig),
+    QualityConfig(QualityConfig),
+}
+
+impl FramePayload {
+    /// Returns the canonical `FrameType` for this payload.
+    pub const fn frame_type(&self) -> FrameType {
+        match self {
+            Self::VideoConfig(_) => FrameType::VideoConfig,
+            Self::VideoFrame(_) => FrameType::VideoFrame,
+            Self::AudioConfig(_) => FrameType::AudioConfig,
+            Self::AudioFrame(_) => FrameType::AudioFrame,
+            Self::AuthHello(_) => FrameType::AuthHello,
+            Self::AuthChallenge(_) => FrameType::AuthChallenge,
+            Self::AuthConfirm(_) => FrameType::AuthConfirm,
+            Self::AuthReject(_) => FrameType::AuthReject,
+            Self::PairRequest(_) => FrameType::PairRequest,
+            Self::PairResponse(_) => FrameType::PairResponse,
+            Self::PingPong(_) => FrameType::PingPong,
+            Self::MediaAck(_) => FrameType::MediaAck,
+            Self::RequestIdr(_) => FrameType::RequestIdr,
+            Self::LanCandidates(_) => FrameType::LanCandidates,
+            Self::LanProbe(_) => FrameType::LanProbe,
+            Self::LanProbeAck(_) => FrameType::LanProbeAck,
+            Self::MouseMoveRel(_) => FrameType::MouseMoveRel,
+            Self::MouseMoveAbs(_) => FrameType::MouseMoveAbs,
+            Self::MouseButton(_) => FrameType::MouseButton,
+            Self::MouseWheel(_) => FrameType::MouseWheel,
+            Self::TouchEvent(_) => FrameType::TouchEvent,
+            Self::KeyEvent(_) => FrameType::KeyEvent,
+            Self::UnicodeText(_) => FrameType::UnicodeText,
+            Self::CursorState(_) => FrameType::CursorState,
+            Self::CursorImage(_) => FrameType::CursorImage,
+            Self::ClipboardSync(_) => FrameType::ClipboardSync,
+            Self::DisplayConfig(_) => FrameType::DisplayConfig,
+            Self::QualityConfig(_) => FrameType::QualityConfig,
+        }
+    }
+
+    /// Returns the canonical `flags` byte derived from this payload.
+    pub const fn default_flags(&self) -> u8 {
+        match self {
+            Self::VideoFrame(v) if v.is_idr => FLAG_VIDEO_IDR,
+            Self::PingPong(p) if p.is_pong => FLAG_PING_PONG_IS_PONG,
+            _ => 0,
+        }
+    }
+
+    /// Validates all domain/bounds constraints for this payload.
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        match self {
+            Self::VideoConfig(v) => v.validate(),
+            Self::VideoFrame(v) => v.validate(),
+            Self::AudioConfig(v) => v.validate(),
+            Self::AudioFrame(v) => v.validate(),
+            Self::AuthHello(v) => v.validate(),
+            Self::AuthChallenge(_) | Self::AuthConfirm(_) => Ok(()),
+            Self::AuthReject(v) => v.validate(),
+            Self::PairRequest(v) => v.validate(),
+            Self::PairResponse(v) => v.validate(),
+            Self::PingPong(_)
+            | Self::MediaAck(_)
+            | Self::RequestIdr(_)
+            | Self::LanProbe(_)
+            | Self::LanProbeAck(_)
+            | Self::MouseMoveRel(_)
+            | Self::MouseMoveAbs(_)
+            | Self::MouseButton(_)
+            | Self::MouseWheel(_)
+            | Self::KeyEvent(_)
+            | Self::CursorState(_) => Ok(()),
+            Self::LanCandidates(v) => v.validate(),
+            Self::TouchEvent(v) => v.validate(),
+            Self::UnicodeText(v) => v.validate(),
+            Self::CursorImage(v) => v.validate(),
+            Self::ClipboardSync(v) => v.validate(),
+            Self::DisplayConfig(v) => v.validate(),
+            Self::QualityConfig(v) => v.validate(),
+        }
+    }
+
+    /// Encodes this payload to raw wire bytes (without the 20-byte `FrameHeader`).
+    pub fn encode_bytes(&self) -> Result<Vec<u8>, ProtoError> {
+        self.validate()?;
+        let bytes = match self {
+            Self::VideoConfig(v) => postcard::to_allocvec(v)?,
+            Self::VideoFrame(v) => v.data.clone(),
+            Self::AudioConfig(v) => postcard::to_allocvec(v)?,
+            Self::AudioFrame(v) => v.data.clone(),
+            Self::AuthHello(v) => postcard::to_allocvec(v)?,
+            Self::AuthChallenge(v) => postcard::to_allocvec(v)?,
+            Self::AuthConfirm(v) => postcard::to_allocvec(v)?,
+            Self::AuthReject(v) => postcard::to_allocvec(v)?,
+            Self::PairRequest(v) => postcard::to_allocvec(v)?,
+            Self::PairResponse(v) => postcard::to_allocvec(v)?,
+            Self::PingPong(v) => postcard::to_allocvec(&PingPongWire {
+                timestamp_us: v.timestamp_us,
+            })?,
+            Self::MediaAck(v) => postcard::to_allocvec(v)?,
+            Self::RequestIdr(v) => postcard::to_allocvec(v)?,
+            Self::LanCandidates(v) => postcard::to_allocvec(v)?,
+            Self::LanProbe(v) => postcard::to_allocvec(v)?,
+            Self::LanProbeAck(v) => postcard::to_allocvec(v)?,
+            Self::MouseMoveRel(v) => postcard::to_allocvec(v)?,
+            Self::MouseMoveAbs(v) => postcard::to_allocvec(v)?,
+            Self::MouseButton(v) => postcard::to_allocvec(v)?,
+            Self::MouseWheel(v) => postcard::to_allocvec(v)?,
+            Self::TouchEvent(v) => postcard::to_allocvec(v)?,
+            Self::KeyEvent(v) => postcard::to_allocvec(v)?,
+            Self::UnicodeText(v) => postcard::to_allocvec(v)?,
+            Self::CursorState(v) => postcard::to_allocvec(v)?,
+            Self::CursorImage(v) => postcard::to_allocvec(v)?,
+            Self::ClipboardSync(v) => postcard::to_allocvec(v)?,
+            Self::DisplayConfig(v) => postcard::to_allocvec(v)?,
+            Self::QualityConfig(v) => postcard::to_allocvec(v)?,
+        };
+        if bytes.len() > MAX_FRAME_PAYLOAD_LEN {
+            return Err(ProtoError::OversizedPayload {
+                len: bytes.len(),
+                max: MAX_FRAME_PAYLOAD_LEN,
+            });
+        }
+        Ok(bytes)
+    }
+
+    /// Decodes a payload given a parsed `FrameHeader` and exact payload slice.
+    pub fn decode_bytes(header: &FrameHeader, payload: &[u8]) -> Result<Self, ProtoError> {
+        let decoded = match header.frame_type {
+            FrameType::VideoConfig => Self::VideoConfig(decode_exact_postcard(payload)?),
+            FrameType::VideoFrame => Self::VideoFrame(VideoFrame {
+                is_idr: (header.flags & FLAG_VIDEO_IDR) != 0,
+                data: payload.to_vec(),
+            }),
+            FrameType::AudioConfig => Self::AudioConfig(decode_exact_postcard(payload)?),
+            FrameType::AudioFrame => Self::AudioFrame(AudioFrame {
+                data: payload.to_vec(),
+            }),
+            FrameType::AuthHello => Self::AuthHello(decode_exact_postcard(payload)?),
+            FrameType::AuthChallenge => Self::AuthChallenge(decode_exact_postcard(payload)?),
+            FrameType::AuthConfirm => Self::AuthConfirm(decode_exact_postcard(payload)?),
+            FrameType::AuthReject => Self::AuthReject(decode_exact_postcard(payload)?),
+            FrameType::PairRequest => Self::PairRequest(decode_exact_postcard(payload)?),
+            FrameType::PairResponse => Self::PairResponse(decode_exact_postcard(payload)?),
+            FrameType::PingPong => {
+                let wire: PingPongWire = decode_exact_postcard(payload)?;
+                Self::PingPong(PingPong {
+                    is_pong: (header.flags & FLAG_PING_PONG_IS_PONG) != 0,
+                    timestamp_us: wire.timestamp_us,
+                })
+            }
+            FrameType::MediaAck => Self::MediaAck(decode_exact_postcard(payload)?),
+            FrameType::RequestIdr => Self::RequestIdr(decode_exact_postcard(payload)?),
+            FrameType::LanCandidates => Self::LanCandidates(decode_exact_postcard(payload)?),
+            FrameType::LanProbe => Self::LanProbe(decode_exact_postcard(payload)?),
+            FrameType::LanProbeAck => Self::LanProbeAck(decode_exact_postcard(payload)?),
+            FrameType::MouseMoveRel => Self::MouseMoveRel(decode_exact_postcard(payload)?),
+            FrameType::MouseMoveAbs => Self::MouseMoveAbs(decode_exact_postcard(payload)?),
+            FrameType::MouseButton => Self::MouseButton(decode_exact_postcard(payload)?),
+            FrameType::MouseWheel => Self::MouseWheel(decode_exact_postcard(payload)?),
+            FrameType::TouchEvent => Self::TouchEvent(decode_exact_postcard(payload)?),
+            FrameType::KeyEvent => Self::KeyEvent(decode_exact_postcard(payload)?),
+            FrameType::UnicodeText => Self::UnicodeText(decode_exact_postcard(payload)?),
+            FrameType::CursorState => Self::CursorState(decode_exact_postcard(payload)?),
+            FrameType::CursorImage => Self::CursorImage(decode_exact_postcard(payload)?),
+            FrameType::ClipboardSync => Self::ClipboardSync(decode_exact_postcard(payload)?),
+            FrameType::DisplayConfig => Self::DisplayConfig(decode_exact_postcard(payload)?),
+            FrameType::QualityConfig => Self::QualityConfig(decode_exact_postcard(payload)?),
+        };
+        decoded.validate()?;
+        Ok(decoded)
+    }
+}
+
+fn decode_exact_postcard<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, ProtoError> {
+    let (val, rest) = postcard::take_from_bytes::<T>(bytes)?;
+    if !rest.is_empty() {
+        return Err(ProtoError::InvalidPayload(format!(
+            "{} trailing bytes inside Postcard frame payload",
+            rest.len()
+        )));
+    }
+    Ok(val)
+}
+
+/// Complete decoded inner protocol frame (`20B FrameHeader || Payload`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    pub header: FrameHeader,
+    pub payload: FramePayload,
+}
+
+impl Frame {
+    /// Constructs a `Frame` with canonical `frame_type`, `flags`, `reserved = 0`, and `payload_length`.
+    pub fn new(seq_id: u32, timestamp_us: u64, payload: FramePayload) -> Result<Self, ProtoError> {
+        let encoded = payload.encode_bytes()?;
+        let payload_length =
+            u32::try_from(encoded.len()).map_err(|_| ProtoError::OversizedPayload {
+                len: encoded.len(),
+                max: MAX_FRAME_PAYLOAD_LEN,
+            })?;
+        let header = FrameHeader {
+            frame_type: payload.frame_type(),
+            flags: payload.default_flags(),
+            reserved: 0,
+            seq_id,
+            timestamp_us,
+            payload_length,
+        };
+        Ok(Self { header, payload })
+    }
+
+    /// Encodes `[20B FrameHeader || Payload Bytes]`.
+    pub fn encode_plaintext(&self) -> Result<Vec<u8>, ProtoError> {
+        if self.header.frame_type != self.payload.frame_type() {
+            return Err(ProtoError::InvalidPayload(
+                "header frame_type does not match payload variant".into(),
+            ));
+        }
+        let payload_bytes = self.payload.encode_bytes()?;
+        let mut header = self.header;
+        header.flags = self.payload.default_flags();
+        header.payload_length =
+            u32::try_from(payload_bytes.len()).map_err(|_| ProtoError::OversizedPayload {
+                len: payload_bytes.len(),
+                max: MAX_FRAME_PAYLOAD_LEN,
+            })?;
+
+        let mut out = Vec::with_capacity(FRAME_HEADER_LEN + payload_bytes.len());
+        out.extend_from_slice(&header.to_bytes());
+        out.extend_from_slice(&payload_bytes);
+        Ok(out)
+    }
+
+    /// Decodes `[20B FrameHeader || Payload Bytes]` with strict length & bounds checks.
+    pub fn decode_plaintext(buf: &[u8]) -> Result<Self, ProtoError> {
+        let header = FrameHeader::decode(buf)?;
+        let actual = buf.len() - FRAME_HEADER_LEN;
+        if actual != header.payload_length as usize {
+            return Err(ProtoError::PayloadLengthMismatch {
+                header: header.payload_length,
+                actual,
+            });
+        }
+        let payload = FramePayload::decode_bytes(&header, &buf[FRAME_HEADER_LEN..])?;
+        Ok(Self { header, payload })
+    }
+}

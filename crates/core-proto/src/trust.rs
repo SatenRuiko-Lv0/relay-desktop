@@ -1,0 +1,87 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use crate::error::AuthRejectCode;
+
+/// Per-device trust record stored by the Host after pairing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct TrustedDevice {
+    #[zeroize(skip)]
+    pub device_id: String,
+    #[zeroize(skip)]
+    pub client_id_pub: [u8; 32],
+    pub trust_secret: [u8; 32],
+    #[zeroize(skip)]
+    pub device_name: String,
+    #[zeroize(skip)]
+    pub paired_at: u64,
+    #[zeroize(skip)]
+    pub revoked: bool,
+}
+
+/// Host-side registry of paired client devices and revocation state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustStore {
+    devices: BTreeMap<String, TrustedDevice>,
+}
+
+impl TrustStore {
+    /// Creates an empty trust store.
+    pub fn new() -> Self {
+        Self {
+            devices: BTreeMap::new(),
+        }
+    }
+
+    /// Inserts or replaces a trusted device record keyed by `device_id`.
+    pub fn upsert(&mut self, device: TrustedDevice) {
+        self.devices.insert(device.device_id.clone(), device);
+    }
+
+    /// Looks up an active (non-revoked) device matching both `device_id` and `client_id_pub`.
+    pub fn lookup_active(
+        &self,
+        device_id: &str,
+        client_id_pub: &[u8; 32],
+    ) -> Result<&TrustedDevice, AuthRejectCode> {
+        let record = self
+            .devices
+            .get(device_id)
+            .ok_or(AuthRejectCode::UnknownDevice)?;
+        if record.revoked {
+            return Err(AuthRejectCode::DeviceRevoked);
+        }
+        if !bool::from(record.client_id_pub.ct_eq(client_id_pub)) {
+            return Err(AuthRejectCode::InvalidSignature);
+        }
+        Ok(record)
+    }
+
+    /// Marks a device as revoked immediately. Returns `true` if the device existed.
+    pub fn revoke(&mut self, device_id: &str) -> bool {
+        if let Some(record) = self.devices.get_mut(device_id) {
+            record.revoked = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Removes a device record completely from the store.
+    pub fn remove(&mut self, device_id: &str) -> Option<TrustedDevice> {
+        self.devices.remove(device_id)
+    }
+
+    /// Retrieves a device record regardless of revocation status.
+    pub fn get(&self, device_id: &str) -> Option<&TrustedDevice> {
+        self.devices.get(device_id)
+    }
+
+    /// Lists all device records in deterministic `device_id` order.
+    pub fn list(&self) -> Vec<&TrustedDevice> {
+        self.devices.values().collect()
+    }
+}

@@ -1,0 +1,292 @@
+package com.remotedesktop.client.input
+
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+data class NormalizedPoint(
+    val normX: Float,
+    val normY: Float,
+    val u16X: UShort,
+    val u16Y: UShort,
+)
+
+data class RectFCompat(
+    val left: Float,
+    val top: Float,
+    val width: Float,
+    val height: Float,
+)
+
+data class SurfaceViewTransform(
+    val layoutWidthPx: Float,
+    val layoutHeightPx: Float,
+    val pivotX: Float,
+    val pivotY: Float,
+    val scaleX: Float,
+    val scaleY: Float,
+    val translationX: Float,
+    val translationY: Float,
+) {
+    /**
+     * Computes container screen coordinate for a point `(nx, ny)` in `[0, 1]` inside
+     * the top-left-anchored `SurfaceView` of size `(layoutWidthPx, layoutHeightPx)`.
+     */
+    fun localNormalizedToScreen(nx: Float, ny: Float): Pair<Float, Float> {
+        val localX = nx * layoutWidthPx
+        val localY = ny * layoutHeightPx
+        val sx = (localX - pivotX) * scaleX + pivotX + translationX
+        val sy = (localY - pivotY) * scaleY + pivotY + translationY
+        return sx to sy
+    }
+}
+
+/**
+ * Pure Kotlin viewport zoom/pan transform & inverse coordinate mapper.
+ *
+ * Maps Android screen coordinates `(screenX, screenY)` through the inverse of:
+ * 1) Viewport zoom & pan `(scale in [1.0f, 5.0f], panX, panY)` around viewport center
+ * 2) Aspect-fit video rectangle inside `(viewWidth, viewHeight)`
+ * BEFORE clamping normalized coordinates to `[0f, 1f]` and scaling to `0..=65535` (`UShort`).
+ */
+data class ViewportTransform(
+    val viewWidth: Float = 1080f,
+    val viewHeight: Float = 1920f,
+    val videoWidth: Float = 1920f,
+    val videoHeight: Float = 1080f,
+    val scale: Float = MIN_SCALE,
+    val panX: Float = 0f,
+    val panY: Float = 0f,
+) {
+    companion object {
+        const val MIN_SCALE = 1.0f
+        const val MAX_SCALE = 5.0f
+    }
+
+    fun aspectFitRect(): RectFCompat {
+        val vw = if (viewWidth.isFinite() && viewWidth > 0f) viewWidth else 1f
+        val vh = if (viewHeight.isFinite() && viewHeight > 0f) viewHeight else 1f
+        val rw = if (videoWidth.isFinite() && videoWidth > 0f) videoWidth else vw
+        val rh = if (videoHeight.isFinite() && videoHeight > 0f) videoHeight else vh
+
+        val viewAspect = vw / vh
+        val videoAspect = rw / rh
+
+        val fitW: Float
+        val fitH: Float
+        if (videoAspect > viewAspect) {
+            fitW = vw
+            fitH = vw / videoAspect
+        } else {
+            fitH = vh
+            fitW = vh * videoAspect
+        }
+        val left = (vw - fitW) * 0.5f
+        val top = (vh - fitH) * 0.5f
+        return RectFCompat(left = left, top = top, width = max(1f, fitW), height = max(1f, fitH))
+    }
+
+    fun clamped(): ViewportTransform {
+        val safeViewW = if (viewWidth.isFinite() && viewWidth > 0f) viewWidth else 1f
+        val safeViewH = if (viewHeight.isFinite() && viewHeight > 0f) viewHeight else 1f
+        val safeVidW = if (videoWidth.isFinite() && videoWidth > 0f) videoWidth else 1920f
+        val safeVidH = if (videoHeight.isFinite() && videoHeight > 0f) videoHeight else 1080f
+        val safeScale = if (scale.isFinite()) scale.coerceIn(MIN_SCALE, MAX_SCALE) else MIN_SCALE
+
+        val base = copy(
+            viewWidth = safeViewW,
+            viewHeight = safeViewH,
+            videoWidth = safeVidW,
+            videoHeight = safeVidH,
+            scale = safeScale,
+            panX = 0f,
+            panY = 0f,
+        ).aspectFitRect()
+
+        val maxPanX = max(0f, (base.width * safeScale - min(safeViewW, base.width)) * 0.5f)
+        val maxPanY = max(0f, (base.height * safeScale - min(safeViewH, base.height)) * 0.5f)
+
+        val safePanX = if (safeScale <= MIN_SCALE + 1e-4f || !panX.isFinite()) {
+            0f
+        } else {
+            panX.coerceIn(-maxPanX, maxPanX)
+        }
+        val safePanY = if (safeScale <= MIN_SCALE + 1e-4f || !panY.isFinite()) {
+            0f
+        } else {
+            panY.coerceIn(-maxPanY, maxPanY)
+        }
+
+        return copy(
+            viewWidth = safeViewW,
+            viewHeight = safeViewH,
+            videoWidth = safeVidW,
+            videoHeight = safeVidH,
+            scale = safeScale,
+            panX = safePanX,
+            panY = safePanY,
+        )
+    }
+
+    fun withViewportAndVideo(
+        viewWidth: Float,
+        viewHeight: Float,
+        videoWidth: Float,
+        videoHeight: Float,
+    ): ViewportTransform = copy(
+        viewWidth = viewWidth,
+        viewHeight = viewHeight,
+        videoWidth = videoWidth,
+        videoHeight = videoHeight,
+    ).clamped()
+
+    fun applyZoomAndPan(
+        focusX: Float,
+        focusY: Float,
+        zoomFactor: Float,
+        panDeltaX: Float,
+        panDeltaY: Float,
+    ): ViewportTransform {
+        val current = clamped()
+        if (!focusX.isFinite() || !focusY.isFinite() ||
+            !zoomFactor.isFinite() || zoomFactor <= 0f ||
+            !panDeltaX.isFinite() || !panDeltaY.isFinite()
+        ) {
+            return current
+        }
+
+        val newScale = (current.scale * zoomFactor).coerceIn(MIN_SCALE, MAX_SCALE)
+        if (newScale <= MIN_SCALE + 1e-4f) {
+            return current.copy(scale = MIN_SCALE, panX = 0f, panY = 0f)
+        }
+
+        val cx = current.viewWidth * 0.5f
+        val cy = current.viewHeight * 0.5f
+        val anchorOffsetX = (focusX - cx - current.panX) / current.scale
+        val anchorOffsetY = (focusY - cy - current.panY) / current.scale
+
+        val newPanX = (focusX + panDeltaX) - cx - anchorOffsetX * newScale
+        val newPanY = (focusY + panDeltaY) - cy - anchorOffsetY * newScale
+
+        return current.copy(
+            scale = newScale,
+            panX = newPanX,
+            panY = newPanY,
+        ).clamped()
+    }
+
+    fun resetZoom(): ViewportTransform = copy(scale = MIN_SCALE, panX = 0f, panY = 0f).clamped()
+
+    /**
+     * Pans the zoomed viewport by screen-space deltas `(dx, dy)` while respecting clamped bounds.
+     */
+    fun panBy(dx: Float, dy: Float): ViewportTransform {
+        val current = clamped()
+        if (current.scale <= MIN_SCALE + 1e-4f || !dx.isFinite() || !dy.isFinite()) {
+            return current
+        }
+        return current.copy(
+            panX = current.panX + dx,
+            panY = current.panY + dy,
+        ).clamped()
+    }
+
+    /**
+     * UU Remote-style cursor-follow auto-pan: when zoomed in (`scale > 1.05x`), if the cursor's
+     * normalized position `(normX, normY)` drifts outside the inner viewport safe-zone margin,
+     * smoothly shifts `panX/panY` just enough to keep the pointer comfortably in view.
+     */
+    fun ensureNormalizedPointVisible(
+        normX: Float,
+        normY: Float,
+        marginFraction: Float = 0.14f,
+    ): ViewportTransform {
+        val current = clamped()
+        if (current.scale <= MIN_SCALE + 0.05f || !normX.isFinite() || !normY.isFinite()) {
+            return current
+        }
+        val (sx, sy) = current.normalizedToScreen(normX, normY)
+        val marginX = (current.viewWidth * marginFraction.coerceIn(0.05f, 0.35f))
+        val marginY = (current.viewHeight * marginFraction.coerceIn(0.05f, 0.35f))
+        var shiftX = 0f
+        var shiftY = 0f
+        if (sx < marginX) {
+            shiftX = marginX - sx
+        } else if (sx > current.viewWidth - marginX) {
+            shiftX = (current.viewWidth - marginX) - sx
+        }
+        if (sy < marginY) {
+            shiftY = marginY - sy
+        } else if (sy > current.viewHeight - marginY) {
+            shiftY = (current.viewHeight - marginY) - sy
+        }
+        if (shiftX == 0f && shiftY == 0f) return current
+        return current.panBy(shiftX, shiftY)
+    }
+
+    /**
+     * Applies inverse viewport transform & aspect-fit mapping BEFORE clamping to `[0, 1]`
+     * and normalizing to `0..=65535` (`UShort`).
+     */
+    fun screenToNormalized(screenX: Float, screenY: Float): NormalizedPoint {
+        val current = clamped()
+        val rect = current.aspectFitRect()
+        val cx = current.viewWidth * 0.5f
+        val cy = current.viewHeight * 0.5f
+
+        val safeX = if (screenX.isFinite()) screenX else cx
+        val safeY = if (screenY.isFinite()) screenY else cy
+
+        val unscaledX = (safeX - cx - current.panX) / current.scale + cx
+        val unscaledY = (safeY - cy - current.panY) / current.scale + cy
+
+        // Inverse mapping happens BEFORE clamping
+        val rawNormX = (unscaledX - rect.left) / rect.width
+        val rawNormY = (unscaledY - rect.top) / rect.height
+
+        val clampedX = if (rawNormX.isFinite()) rawNormX.coerceIn(0f, 1f) else 0f
+        val clampedY = if (rawNormY.isFinite()) rawNormY.coerceIn(0f, 1f) else 0f
+
+        val u16X = (clampedX * 65535f).roundToInt().coerceIn(0, 65535).toUShort()
+        val u16Y = (clampedY * 65535f).roundToInt().coerceIn(0, 65535).toUShort()
+        return NormalizedPoint(clampedX, clampedY, u16X, u16Y)
+    }
+
+    fun normalizedToScreen(normX: Float, normY: Float): Pair<Float, Float> {
+        val current = clamped()
+        val rect = current.aspectFitRect()
+        val cx = current.viewWidth * 0.5f
+        val cy = current.viewHeight * 0.5f
+
+        val nx = if (normX.isFinite()) normX.coerceIn(0f, 1f) else 0.5f
+        val ny = if (normY.isFinite()) normY.coerceIn(0f, 1f) else 0.5f
+
+        val baseX = rect.left + nx * rect.width
+        val baseY = rect.top + ny * rect.height
+
+        val sx = (baseX - cx) * current.scale + cx + current.panX
+        val sy = (baseY - cy) * current.scale + cy + current.panY
+        return sx to sy
+    }
+
+    /**
+     * Computes exact `SurfaceView` layout dimensions (`layoutWidthPx x layoutHeightPx`)
+     * anchored at container `(0, 0)` plus `View` transform properties (`pivot = (0, 0)`)
+     * so every normalized video point `(nx, ny)` maps 1:1 to [normalizedToScreen].
+     */
+    fun surfaceViewTransform(): SurfaceViewTransform {
+        val current = clamped()
+        val rect = current.aspectFitRect()
+        val (originX, originY) = current.normalizedToScreen(0f, 0f)
+        return SurfaceViewTransform(
+            layoutWidthPx = rect.width,
+            layoutHeightPx = rect.height,
+            pivotX = 0f,
+            pivotY = 0f,
+            scaleX = current.scale,
+            scaleY = current.scale,
+            translationX = originX,
+            translationY = originY,
+        )
+    }
+}

@@ -1,0 +1,2195 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use core_proto::{
+    decode_quic_record_prefix, encode_quic_record, Channel, RelayEndpointConfig,
+    RelayRegisterPacket, RelayRegisterPayload, RelayReply, RelayStatus, Role,
+    RELAY_REPLY_HEADER_LEN,
+};
+use futures_util::{SinkExt, StreamExt};
+use relay_server::cert::load_tls_identity;
+use relay_server::cli::{
+    render_qr_unicode, run_init, run_rotate_token, start_relay_server, InitArgs, RotateTokenArgs,
+    RunningRelay,
+};
+use relay_server::config::RelayConfig;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, Error as RustlsError, SignatureScheme};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::WebSocketStream;
+
+#[derive(Debug)]
+struct PinnedSha256Verifier {
+    expected: [u8; 32],
+}
+
+impl ServerCertVerifier for PinnedSha256Verifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, RustlsError> {
+        let digest: [u8; 32] = Sha256::digest(end_entity.as_ref()).into();
+        if digest == self.expected {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(RustlsError::General("tls_sha256 mismatch".into()))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn build_tls_client_config(sha256: [u8; 32], alpn: Vec<Vec<u8>>) -> Arc<rustls::ClientConfig> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(PinnedSha256Verifier { expected: sha256 }))
+        .with_no_client_auth();
+    cfg.alpn_protocols = alpn;
+    Arc::new(cfg)
+}
+
+async fn spawn_test_relay(dir: &std::path::Path) -> (RelayConfig, RunningRelay, std::path::PathBuf) {
+    let cfg_path = dir.join("relay.toml");
+    let init_args = InitArgs {
+        out: cfg_path.clone(),
+        listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        quic_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+        admin_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+        public_host: Some("127.0.0.1".to_string()),
+        san: vec![],
+        allow_insecure_local: false,
+        force: true,
+    };
+    let mut cfg = run_init(&init_args).expect("run_init succeeds");
+    let running = start_relay_server(cfg.clone(), Some(cfg_path.clone()))
+        .await
+        .expect("start_relay_server succeeds");
+    cfg.wss_listen = running.wss_addr;
+    cfg.quic_listen = running.quic_addr;
+    cfg.admin_listen = running.admin_addr;
+    cfg.write_atomic(&cfg_path).unwrap();
+    (cfg, running, cfg_path)
+}
+
+type WssStream = WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>>;
+
+async fn connect_wss_path(addr: SocketAddr, sha256: [u8; 32], path: &str) -> Result<WssStream, String> {
+    let tcp = TcpStream::connect(addr)
+        .await
+        .map_err(|e| format!("tcp connect: {e}"))?;
+    let tls_cfg = build_tls_client_config(sha256, vec![]);
+    let connector = TlsConnector::from(tls_cfg);
+    let server_name = ServerName::try_from("localhost").unwrap();
+    let tls = connector
+        .connect(server_name, tcp)
+        .await
+        .map_err(|e| format!("tls connect: {e}"))?;
+    let uri = format!("wss://localhost:{}{}", addr.port(), path);
+    let (ws, _) = tokio_tungstenite::client_async(uri, tls)
+        .await
+        .map_err(|e| format!("ws handshake: {e}"))?;
+    Ok(ws)
+}
+
+async fn wss_register(
+    addr: SocketAddr,
+    sha256: [u8; 32],
+    role: Role,
+    channel: Channel,
+    room_id: &str,
+    relay_token: &str,
+    conn_id: u64,
+) -> (WssStream, RelayReply) {
+    let mut ws = connect_wss_path(addr, sha256, "/v1/connect")
+        .await
+        .expect("wss connect");
+    let pkt = RelayRegisterPacket {
+        role,
+        channel,
+        payload: RelayRegisterPayload {
+            room_id: room_id.to_string(),
+            relay_token: relay_token.to_string(),
+            conn_id,
+        },
+    };
+    ws.send(Message::Binary(pkt.encode().unwrap().into()))
+        .await
+        .expect("send RP");
+    let reply = read_wss_reply(&mut ws).await.expect("initial RR");
+    (ws, reply)
+}
+
+async fn read_wss_reply(ws: &mut WssStream) -> Option<RelayReply> {
+    while let Some(msg) = tokio::time::timeout(Duration::from_secs(3), ws.next())
+        .await
+        .ok()?
+    {
+        match msg {
+            Ok(Message::Binary(b)) => return Some(RelayReply::decode(&b).expect("valid RR")),
+            Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => continue,
+            _ => return None,
+        }
+    }
+    None
+}
+
+async fn read_wss_binary(ws: &mut WssStream) -> Vec<u8> {
+    while let Some(msg) = tokio::time::timeout(Duration::from_secs(3), ws.next())
+        .await
+        .expect("timeout")
+    {
+        match msg.expect("ws ok") {
+            Message::Binary(b) => return b.to_vec(),
+            Message::Ping(_) | Message::Pong(_) => continue,
+            other => panic!("unexpected ws message: {other:?}"),
+        }
+    }
+    panic!("unexpected ws EOF");
+}
+
+async fn connect_quic(
+    addr: SocketAddr,
+    sha256: [u8; 32],
+    alpn: &[u8],
+) -> Result<(quinn::Endpoint, quinn::Connection), String> {
+    let tls_cfg = build_tls_client_config(sha256, vec![alpn.to_vec()]);
+    let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_cfg)
+        .map_err(|e| format!("quic crypto: {e}"))?;
+    let client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
+    let mut endpoint =
+        quinn::Endpoint::client(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .map_err(|e| format!("endpoint bind: {e}"))?;
+    endpoint.set_default_client_config(client_cfg);
+    let conn = endpoint
+        .connect(addr, "localhost")
+        .map_err(|e| format!("connect start: {e}"))?
+        .await
+        .map_err(|e| format!("handshake: {e}"))?;
+    Ok((endpoint, conn))
+}
+
+async fn read_raw_rr(recv: &mut quinn::RecvStream) -> RelayReply {
+    let mut hdr = [0u8; RELAY_REPLY_HEADER_LEN];
+    recv.read_exact(&mut hdr).await.unwrap();
+    let msg_len = u16::from_be_bytes([hdr[4], hdr[5]]) as usize;
+    let mut full = Vec::with_capacity(RELAY_REPLY_HEADER_LEN + msg_len);
+    full.extend_from_slice(&hdr);
+    if msg_len > 0 {
+        let mut tail = vec![0u8; msg_len];
+        recv.read_exact(&mut tail).await.unwrap();
+        full.extend_from_slice(&tail);
+    }
+    RelayReply::decode(&full).unwrap()
+}
+
+async fn read_framed_quic_record(recv: &mut quinn::RecvStream) -> Vec<u8> {
+    let mut len_buf = [0u8; 4];
+    recv.read_exact(&mut len_buf).await.unwrap();
+    let len = u32::from_be_bytes(len_buf) as usize;
+    let mut buf = vec![0u8; len];
+    recv.read_exact(&mut buf).await.unwrap();
+    let mut combined = Vec::with_capacity(4 + len);
+    combined.extend_from_slice(&len_buf);
+    combined.extend_from_slice(&buf);
+    let (rec, _) = decode_quic_record_prefix(&combined).unwrap();
+    rec.to_vec()
+}
+
+async fn raw_http_request(addr: SocketAddr, req_str: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.write_all(req_str.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let status_line = text.lines().next().unwrap_or("");
+    let code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+    (code, body)
+}
+
+#[test]
+fn init_generates_valid_config_cert_fp_and_cfg_uri() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("relay.toml");
+    let args = InitArgs {
+        out: out.clone(),
+        listen: "127.0.0.1:9443".parse().unwrap(),
+        quic_listen: None,
+        admin_listen: None,
+        public_host: Some("relay.local.test".to_string()),
+        san: vec!["192.168.10.20".to_string()],
+        allow_insecure_local: false,
+        force: false,
+    };
+    let cfg = run_init(&args).unwrap();
+    assert_eq!(cfg.quic_listen, "127.0.0.1:9444".parse::<SocketAddr>().unwrap());
+    assert_eq!(cfg.admin_listen, "127.0.0.1:9445".parse::<SocketAddr>().unwrap());
+    assert_eq!(cfg.relay_token.len(), 64);
+    assert_eq!(cfg.admin_secret.len(), 64);
+    assert!(dir.path().join("relay.crt").exists());
+    assert!(dir.path().join("relay.key").exists());
+
+    // Without --force, second init fails
+    assert!(run_init(&args).is_err());
+
+    let (cert_p, key_p) = cfg.resolve_cert_paths(&out);
+    let (_, _, sha) = load_tls_identity(&cert_p, &key_p).unwrap();
+    assert_eq!(hex::encode(sha), cfg.tls_sha256_hex);
+
+    let uri = cfg.to_cfg_uri().unwrap();
+    let parsed = RelayEndpointConfig::from_uri(&uri).unwrap();
+    assert_eq!(parsed.wss_url, "wss://relay.local.test:9443/v1/connect");
+    assert_eq!(parsed.quic_addr.as_deref(), Some("relay.local.test:9444"));
+    assert_eq!(parsed.relay_token, cfg.relay_token);
+    assert_eq!(parsed.tls_sha256, Some(sha));
+
+    let qr = render_qr_unicode(&uri).unwrap();
+    assert!(!qr.trim().is_empty());
+}
+
+#[tokio::test]
+async fn wss_rejects_wrong_path_empty_token_and_bad_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, running, _) = spawn_test_relay(dir.path()).await;
+    let sha = cfg.tls_sha256_bytes().unwrap();
+
+    // Wrong HTTP path must fail before WS upgrade (404)
+    let err = connect_wss_path(running.wss_addr, sha, "/wrong/path")
+        .await
+        .unwrap_err();
+    assert!(err.contains("404") || err.contains("HTTP"), "unexpected err: {err}");
+
+    // WS Text frame rejected with AuthRejected + close
+    let mut ws_text = connect_wss_path(running.wss_addr, sha, "/v1/connect")
+        .await
+        .unwrap();
+    ws_text.send(Message::Text("bad".into())).await.unwrap();
+    let rep = read_wss_reply(&mut ws_text).await.unwrap();
+    assert_eq!(rep.status, RelayStatus::AuthRejected);
+
+    // Empty relay_token rejected immediately
+    let (mut ws_empty, rep_empty) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Control,
+        "room1",
+        "",
+        1,
+    )
+    .await;
+    assert_eq!(rep_empty.status, RelayStatus::AuthRejected);
+    let closed = ws_empty.next().await;
+    assert!(
+        matches!(closed, None | Some(Ok(Message::Close(_))) | Some(Err(_))),
+        "expected close after AuthRejected, got {closed:?}"
+    );
+
+    // Wrong relay_token rejected immediately
+    let (_, rep_wrong) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Control,
+        "room1",
+        "wrong-token",
+        2,
+    )
+    .await;
+    assert_eq!(rep_wrong.status, RelayStatus::AuthRejected);
+
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+}
+
+#[tokio::test]
+async fn wss_dual_channel_pair_and_opaque_forwarding() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, running, _) = spawn_test_relay(dir.path()).await;
+    let sha = cfg.tls_sha256_bytes().unwrap();
+
+    let (mut host_ctrl, h_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Host,
+        Channel::Control,
+        "room-wss",
+        &cfg.relay_token,
+        0,
+    )
+    .await;
+    assert_eq!(h_rep.status, RelayStatus::RegisteredWaiting);
+
+    let (mut client_ctrl, c_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Control,
+        "room-wss",
+        &cfg.relay_token,
+        10,
+    )
+    .await;
+    assert_eq!(c_rep.status, RelayStatus::PeerPaired);
+    assert_eq!(read_wss_reply(&mut host_ctrl).await.unwrap().status, RelayStatus::PeerPaired);
+
+    // Media binding
+    let (mut host_media, hm_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Host,
+        Channel::Media,
+        "room-wss",
+        &cfg.relay_token,
+        10,
+    )
+    .await;
+    assert_eq!(hm_rep.status, RelayStatus::RegisteredWaiting);
+
+    let (mut client_media, cm_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Media,
+        "room-wss",
+        &cfg.relay_token,
+        10,
+    )
+    .await;
+    assert_eq!(cm_rep.status, RelayStatus::MediaBound);
+
+    // Opaque forwarding on Control & Media (valid Mode B / Mode A ciphertext records; "RR" is reserved for relay notices)
+    let ctrl_msg = b"\x01\x00\x00\x00\x00\x00\x00\x01opaque-ctrl-payload".to_vec();
+    client_ctrl
+        .send(Message::Binary(ctrl_msg.clone().into()))
+        .await
+        .unwrap();
+    assert_eq!(read_wss_binary(&mut host_ctrl).await, ctrl_msg);
+
+    let media_msg = vec![0x01, 0x00, 0x00, 0x00, 0xde, 0xad, 0xbe, 0xef];
+    host_media
+        .send(Message::Binary(media_msg.clone().into()))
+        .await
+        .unwrap();
+    assert_eq!(read_wss_binary(&mut client_media).await, media_msg);
+
+    // Host drop notifies Client with PeerDisconnected
+    drop(host_ctrl);
+    let disc = read_wss_reply(&mut client_ctrl).await.unwrap();
+    assert_eq!(disc.status, RelayStatus::PeerDisconnected);
+
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+}
+
+#[tokio::test]
+async fn quic_dual_stream_pair_and_opaque_forwarding() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, running, _) = spawn_test_relay(dir.path()).await;
+    let sha = cfg.tls_sha256_bytes().unwrap();
+
+    // Wrong ALPN rejected
+    let bad_alpn = connect_quic(running.quic_addr, sha, b"h3").await;
+    assert!(bad_alpn.is_err(), "wrong ALPN must fail");
+
+    let (ep_h, conn_h) = connect_quic(running.quic_addr, sha, b"rp-quic-v1")
+        .await
+        .unwrap();
+    let (ep_c, conn_c) = connect_quic(running.quic_addr, sha, b"rp-quic-v1")
+        .await
+        .unwrap();
+
+    let (mut h_send, mut h_recv) = conn_h.open_bi().await.unwrap();
+    let rp_h = RelayRegisterPacket {
+        role: Role::Host,
+        channel: Channel::Control,
+        payload: RelayRegisterPayload {
+            room_id: "room-quic".into(),
+            relay_token: cfg.relay_token.clone(),
+            conn_id: 0,
+        },
+    };
+    h_send.write_all(&rp_h.encode().unwrap()).await.unwrap();
+    assert_eq!(read_raw_rr(&mut h_recv).await.status, RelayStatus::RegisteredWaiting);
+
+    let (mut c_send, mut c_recv) = conn_c.open_bi().await.unwrap();
+    let rp_c = RelayRegisterPacket {
+        role: Role::Client,
+        channel: Channel::Control,
+        payload: RelayRegisterPayload {
+            room_id: "room-quic".into(),
+            relay_token: cfg.relay_token.clone(),
+            conn_id: 20,
+        },
+    };
+    c_send.write_all(&rp_c.encode().unwrap()).await.unwrap();
+    assert_eq!(read_raw_rr(&mut c_recv).await.status, RelayStatus::PeerPaired);
+
+    let h_notice = RelayReply::decode(&read_framed_quic_record(&mut h_recv).await).unwrap();
+    assert_eq!(h_notice.status, RelayStatus::PeerPaired);
+
+    // Media streams
+    let (mut hm_send, mut hm_recv) = conn_h.open_bi().await.unwrap();
+    hm_send
+        .write_all(
+            &RelayRegisterPacket {
+                role: Role::Host,
+                channel: Channel::Media,
+                payload: RelayRegisterPayload {
+                    room_id: "room-quic".into(),
+                    relay_token: cfg.relay_token.clone(),
+                    conn_id: 20,
+                },
+            }
+            .encode()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_raw_rr(&mut hm_recv).await.status, RelayStatus::RegisteredWaiting);
+
+    let (mut cm_send, mut cm_recv) = conn_c.open_bi().await.unwrap();
+    cm_send
+        .write_all(
+            &RelayRegisterPacket {
+                role: Role::Client,
+                channel: Channel::Media,
+                payload: RelayRegisterPayload {
+                    room_id: "room-quic".into(),
+                    relay_token: cfg.relay_token.clone(),
+                    conn_id: 20,
+                },
+            }
+            .encode()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_raw_rr(&mut cm_recv).await.status, RelayStatus::MediaBound);
+
+    let opaque = vec![0x01, 0xaa, 0xbb, 0xcc, 0xdd];
+    hm_send
+        .write_all(&encode_quic_record(&opaque).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(read_framed_quic_record(&mut cm_recv).await, opaque);
+
+    conn_h.close(0u32.into(), b"bye");
+    let c_disc = RelayReply::decode(&read_framed_quic_record(&mut c_recv).await).unwrap();
+    assert_eq!(c_disc.status, RelayStatus::PeerDisconnected);
+
+    ep_h.wait_idle().await;
+    conn_c.close(0u32.into(), b"done");
+    ep_c.wait_idle().await;
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+}
+
+#[tokio::test]
+async fn cross_stack_wss_host_and_quic_client_interop() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, running, _) = spawn_test_relay(dir.path()).await;
+    let sha = cfg.tls_sha256_bytes().unwrap();
+
+    let (mut host_ctrl, h_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Host,
+        Channel::Control,
+        "room-cross",
+        &cfg.relay_token,
+        0,
+    )
+    .await;
+    assert_eq!(h_rep.status, RelayStatus::RegisteredWaiting);
+
+    let (ep_c, conn_c) = connect_quic(running.quic_addr, sha, b"rp-quic-v1")
+        .await
+        .unwrap();
+    let (mut c_send, mut c_recv) = conn_c.open_bi().await.unwrap();
+    c_send
+        .write_all(
+            &RelayRegisterPacket {
+                role: Role::Client,
+                channel: Channel::Control,
+                payload: RelayRegisterPayload {
+                    room_id: "room-cross".into(),
+                    relay_token: cfg.relay_token.clone(),
+                    conn_id: 77,
+                },
+            }
+            .encode()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_raw_rr(&mut c_recv).await.status, RelayStatus::PeerPaired);
+    assert_eq!(read_wss_reply(&mut host_ctrl).await.unwrap().status, RelayStatus::PeerPaired);
+
+    // Media cross-stack: QUIC Client -> WSS Host
+    let (mut host_media, _) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Host,
+        Channel::Media,
+        "room-cross",
+        &cfg.relay_token,
+        77,
+    )
+    .await;
+    let (mut cm_send, mut cm_recv) = conn_c.open_bi().await.unwrap();
+    cm_send
+        .write_all(
+            &RelayRegisterPacket {
+                role: Role::Client,
+                channel: Channel::Media,
+                payload: RelayRegisterPayload {
+                    room_id: "room-cross".into(),
+                    relay_token: cfg.relay_token.clone(),
+                    conn_id: 77,
+                },
+            }
+            .encode()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_raw_rr(&mut cm_recv).await.status, RelayStatus::MediaBound);
+
+    let ping = b"wss-to-quic-ctrl".to_vec();
+    host_ctrl
+        .send(Message::Binary(ping.clone().into()))
+        .await
+        .unwrap();
+    assert_eq!(read_framed_quic_record(&mut c_recv).await, ping);
+
+    let video = b"quic-to-wss-media".to_vec();
+    cm_send
+        .write_all(&encode_quic_record(&video).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(read_wss_binary(&mut host_media).await, video);
+
+    conn_c.close(0u32.into(), b"done");
+    ep_c.wait_idle().await;
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+}
+
+#[tokio::test]
+async fn safe_exclusive_session_protects_active_pair_and_rejects_orphan_media() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, running, _) = spawn_test_relay(dir.path()).await;
+    let sha = cfg.tls_sha256_bytes().unwrap();
+
+    // Orphan Media without Control context rejected immediately
+    let (_, orphan_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Media,
+        "nonexistent-room",
+        &cfg.relay_token,
+        999,
+    )
+    .await;
+    assert_eq!(orphan_rep.status, RelayStatus::AuthRejected);
+
+    let (mut host_ctrl, _) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Host,
+        Channel::Control,
+        "room-excl",
+        &cfg.relay_token,
+        0,
+    )
+    .await;
+    let (mut c1_ctrl, c1_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Control,
+        "room-excl",
+        &cfg.relay_token,
+        1,
+    )
+    .await;
+    assert_eq!(c1_rep.status, RelayStatus::PeerPaired);
+    assert_eq!(read_wss_reply(&mut host_ctrl).await.unwrap().status, RelayStatus::PeerPaired);
+
+    // Unverified Client #2 arrives on same room_id -> gets RegisteredWaiting, Client #1 NOT dropped!
+    let (mut c2_ctrl, c2_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Control,
+        "room-excl",
+        &cfg.relay_token,
+        2,
+    )
+    .await;
+    assert_eq!(c2_rep.status, RelayStatus::RegisteredWaiting);
+
+    // Verify Client #1 <-> Host still forwards cleanly
+    let msg1 = b"still-alive-c1".to_vec();
+    c1_ctrl
+        .send(Message::Binary(msg1.clone().into()))
+        .await
+        .unwrap();
+    assert_eq!(read_wss_binary(&mut host_ctrl).await, msg1);
+
+    // Client #1 disconnects -> Host receives PeerDisconnected, then Client #2 promotes!
+    drop(c1_ctrl);
+    assert_eq!(
+        read_wss_reply(&mut host_ctrl).await.unwrap().status,
+        RelayStatus::PeerDisconnected
+    );
+    assert_eq!(
+        read_wss_reply(&mut host_ctrl).await.unwrap().status,
+        RelayStatus::PeerPaired
+    );
+    assert_eq!(
+        read_wss_reply(&mut c2_ctrl).await.unwrap().status,
+        RelayStatus::PeerPaired
+    );
+
+    let msg2 = b"promoted-c2".to_vec();
+    c2_ctrl
+        .send(Message::Binary(msg2.clone().into()))
+        .await
+        .unwrap();
+    assert_eq!(read_wss_binary(&mut host_ctrl).await, msg2);
+
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+}
+
+#[tokio::test]
+async fn rotate_token_admin_auth_and_immediate_invalidation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, running, cfg_path) = spawn_test_relay(dir.path()).await;
+    let sha = cfg.tls_sha256_bytes().unwrap();
+
+    // /health is 200
+    let (code, _) = raw_http_request(
+        running.admin_addr,
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(code, 200);
+
+    // Unauthorized rotate-token returns 401
+    let (unauth_code, _) = raw_http_request(
+        running.admin_addr,
+        "POST /admin/rotate-token HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await;
+    assert_eq!(unauth_code, 401);
+
+    // Connect active session with old token
+    let (mut host_ctrl, _) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Host,
+        Channel::Control,
+        "room-rot",
+        &cfg.relay_token,
+        0,
+    )
+    .await;
+    let (mut client_ctrl, c_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Control,
+        "room-rot",
+        &cfg.relay_token,
+        1,
+    )
+    .await;
+    assert_eq!(c_rep.status, RelayStatus::PeerPaired);
+    assert_eq!(read_wss_reply(&mut host_ctrl).await.unwrap().status, RelayStatus::PeerPaired);
+
+    // Rotate token via CLI handler without kick_existing
+    let old_token = cfg.relay_token.clone();
+    let (new_cfg, _, kicked) = run_rotate_token(&RotateTokenArgs {
+        config: cfg_path.clone(),
+        token: None,
+        kick_existing: false,
+        admin_url: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(kicked, 0);
+    assert_ne!(new_cfg.relay_token, old_token);
+
+    // Old token immediately rejected on new connection
+    let (_, old_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Control,
+        "room-rot-2",
+        &old_token,
+        2,
+    )
+    .await;
+    assert_eq!(old_rep.status, RelayStatus::AuthRejected);
+
+    // New token succeeds
+    let (_, new_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Host,
+        Channel::Control,
+        "room-rot-2",
+        &new_cfg.relay_token,
+        0,
+    )
+    .await;
+    assert_eq!(new_rep.status, RelayStatus::RegisteredWaiting);
+
+    // Rotate with kick_existing=true kicks active sessions immediately
+    let (final_cfg, _, kicked2) = run_rotate_token(&RotateTokenArgs {
+        config: cfg_path,
+        token: None,
+        kick_existing: true,
+        admin_url: None,
+    })
+    .await
+    .unwrap();
+    assert!(kicked2 >= 2);
+    assert_ne!(final_cfg.relay_token, new_cfg.relay_token);
+
+    let kicked_notice = read_wss_reply(&mut client_ctrl).await.unwrap();
+    assert_eq!(kicked_notice.status, RelayStatus::ReplacedByNewSession);
+
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+}
+
+#[tokio::test]
+async fn pending_client_conn_id_collision_does_not_drop_active_media() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, running, _) = spawn_test_relay(dir.path()).await;
+    let sha = cfg.tls_sha256_bytes().unwrap();
+
+    let (mut host_ctrl, _) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Host,
+        Channel::Control,
+        "room-coll",
+        &cfg.relay_token,
+        0,
+    )
+    .await;
+    let (mut c1_ctrl, c1_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Control,
+        "room-coll",
+        &cfg.relay_token,
+        1,
+    )
+    .await;
+    assert_eq!(c1_rep.status, RelayStatus::PeerPaired);
+    assert_eq!(
+        read_wss_reply(&mut host_ctrl).await.unwrap().status,
+        RelayStatus::PeerPaired
+    );
+
+    let (mut host_media, hm_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Host,
+        Channel::Media,
+        "room-coll",
+        &cfg.relay_token,
+        1,
+    )
+    .await;
+    assert_eq!(hm_rep.status, RelayStatus::RegisteredWaiting);
+
+    let (mut c1_media, cm_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Media,
+        "room-coll",
+        &cfg.relay_token,
+        1,
+    )
+    .await;
+    assert_eq!(cm_rep.status, RelayStatus::MediaBound);
+
+    host_media
+        .send(Message::Binary(b"vid-pre".to_vec().into()))
+        .await
+        .unwrap();
+    assert_eq!(read_wss_binary(&mut c1_media).await, b"vid-pre");
+
+    // Client #2 connects Control with colliding conn_id=1 -> RegisteredWaiting, then disconnects
+    let (mut c2_ctrl, c2_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Control,
+        "room-coll",
+        &cfg.relay_token,
+        1,
+    )
+    .await;
+    assert_eq!(c2_rep.status, RelayStatus::RegisteredWaiting);
+    let _ = c2_ctrl.close(None).await;
+    drop(c2_ctrl);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Active Client #1 Media & Control MUST survive!
+    host_media
+        .send(Message::Binary(b"vid-1".to_vec().into()))
+        .await
+        .unwrap();
+    assert_eq!(read_wss_binary(&mut c1_media).await, b"vid-1");
+
+    c1_ctrl
+        .send(Message::Binary(b"ctrl-1".to_vec().into()))
+        .await
+        .unwrap();
+    assert_eq!(read_wss_binary(&mut host_ctrl).await, b"ctrl-1");
+
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+}
+
+#[tokio::test]
+async fn pending_client_cannot_hijack_host_media_via_wss_or_quic() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, running, _) = spawn_test_relay(dir.path()).await;
+    let sha = cfg.tls_sha256_bytes().unwrap();
+
+    // --- WSS hijack race test ---
+    let (mut host_ctrl, _) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Host,
+        Channel::Control,
+        "room-hijack-wss",
+        &cfg.relay_token,
+        10,
+    )
+    .await;
+    let (_c1_ctrl, c1_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Control,
+        "room-hijack-wss",
+        &cfg.relay_token,
+        10,
+    )
+    .await;
+    assert_eq!(c1_rep.status, RelayStatus::PeerPaired);
+    assert_eq!(
+        read_wss_reply(&mut host_ctrl).await.unwrap().status,
+        RelayStatus::PeerPaired
+    );
+
+    let (mut host_media, hm_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Host,
+        Channel::Media,
+        "room-hijack-wss",
+        &cfg.relay_token,
+        10,
+    )
+    .await;
+    assert_eq!(hm_rep.status, RelayStatus::RegisteredWaiting);
+
+    // Unpaired pending Client3 on distinct conn_id=20 cannot register Media
+    let (_c3_ctrl, c3_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Control,
+        "room-hijack-wss",
+        &cfg.relay_token,
+        20,
+    )
+    .await;
+    assert_eq!(c3_rep.status, RelayStatus::RegisteredWaiting);
+    let (_, c3_m_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Media,
+        "room-hijack-wss",
+        &cfg.relay_token,
+        20,
+    )
+    .await;
+    assert_eq!(c3_m_rep.status, RelayStatus::AuthRejected);
+
+    // Attacker Client2 connects Control(10) (colliding conn_id, queued in pending_clients)
+    // and STAYS connected. Legitimate Client1(Media, 10) over WSS MUST NOT be DoS'd by
+    // Client2 sitting in pending_clients!
+    let (_c2_ctrl, c2_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Control,
+        "room-hijack-wss",
+        &cfg.relay_token,
+        10,
+    )
+    .await;
+    assert_eq!(c2_rep.status, RelayStatus::RegisteredWaiting);
+
+    let (mut c1_media, c1_m_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Media,
+        "room-hijack-wss",
+        &cfg.relay_token,
+        10,
+    )
+    .await;
+    assert_eq!(c1_m_rep.status, RelayStatus::MediaBound);
+    host_media
+        .send(Message::Binary(b"secret-media-frame".to_vec().into()))
+        .await
+        .unwrap();
+    assert_eq!(read_wss_binary(&mut c1_media).await, b"secret-media-frame");
+
+    // Duplicate Media(10) from Client2 after Client1 bound is also rejected.
+    let (_, c2_m_dup_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Media,
+        "room-hijack-wss",
+        &cfg.relay_token,
+        10,
+    )
+    .await;
+    assert_eq!(c2_m_dup_rep.status, RelayStatus::AuthRejected);
+
+    // --- QUIC hijack race test (even while Client2 stays connected) ---
+    let (ep_h, conn_h) = connect_quic(running.quic_addr, sha, b"rp-quic-v1")
+        .await
+        .unwrap();
+    let (ep_c1, conn_c1) = connect_quic(running.quic_addr, sha, b"rp-quic-v1")
+        .await
+        .unwrap();
+    let (ep_c2, conn_c2) = connect_quic(running.quic_addr, sha, b"rp-quic-v1")
+        .await
+        .unwrap();
+
+    let (mut h_s, mut h_r) = conn_h.open_bi().await.unwrap();
+    h_s.write_all(
+        &RelayRegisterPacket {
+            role: Role::Host,
+            channel: Channel::Control,
+            payload: RelayRegisterPayload {
+                room_id: "room-hijack-quic".into(),
+                relay_token: cfg.relay_token.clone(),
+                conn_id: 10,
+            },
+        }
+        .encode()
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read_raw_rr(&mut h_r).await.status, RelayStatus::RegisteredWaiting);
+
+    let (mut c1_s, mut c1_r) = conn_c1.open_bi().await.unwrap();
+    c1_s.write_all(
+        &RelayRegisterPacket {
+            role: Role::Client,
+            channel: Channel::Control,
+            payload: RelayRegisterPayload {
+                room_id: "room-hijack-quic".into(),
+                relay_token: cfg.relay_token.clone(),
+                conn_id: 10,
+            },
+        }
+        .encode()
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read_raw_rr(&mut c1_r).await.status, RelayStatus::PeerPaired);
+
+    let (mut hm_s, mut hm_r) = conn_h.open_bi().await.unwrap();
+    hm_s.write_all(
+        &RelayRegisterPacket {
+            role: Role::Host,
+            channel: Channel::Media,
+            payload: RelayRegisterPayload {
+                room_id: "room-hijack-quic".into(),
+                relay_token: cfg.relay_token.clone(),
+                conn_id: 10,
+            },
+        }
+        .encode()
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read_raw_rr(&mut hm_r).await.status, RelayStatus::RegisteredWaiting);
+
+    let (mut c2_s, mut c2_r) = conn_c2.open_bi().await.unwrap();
+    c2_s.write_all(
+        &RelayRegisterPacket {
+            role: Role::Client,
+            channel: Channel::Control,
+            payload: RelayRegisterPayload {
+                room_id: "room-hijack-quic".into(),
+                relay_token: cfg.relay_token.clone(),
+                conn_id: 10,
+            },
+        }
+        .encode()
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read_raw_rr(&mut c2_r).await.status, RelayStatus::RegisteredWaiting);
+
+    let (mut c2m_s, mut c2m_r) = conn_c2.open_bi().await.unwrap();
+    c2m_s
+        .write_all(
+            &RelayRegisterPacket {
+                role: Role::Client,
+                channel: Channel::Media,
+                payload: RelayRegisterPayload {
+                    room_id: "room-hijack-quic".into(),
+                    relay_token: cfg.relay_token.clone(),
+                    conn_id: 10,
+                },
+            }
+            .encode()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_raw_rr(&mut c2m_r).await.status, RelayStatus::AuthRejected);
+
+    // Legitimate Client1 on conn_c1 opens Media(10) even while Client2 stays connected
+    let (mut c1m_s, mut c1m_r) = conn_c1.open_bi().await.unwrap();
+    c1m_s
+        .write_all(
+            &RelayRegisterPacket {
+                role: Role::Client,
+                channel: Channel::Media,
+                payload: RelayRegisterPayload {
+                    room_id: "room-hijack-quic".into(),
+                    relay_token: cfg.relay_token.clone(),
+                    conn_id: 10,
+                },
+            }
+            .encode()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_raw_rr(&mut c1m_r).await.status, RelayStatus::MediaBound);
+
+    hm_s.write_all(&encode_quic_record(b"quic-secret-media").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(read_framed_quic_record(&mut c1m_r).await, b"quic-secret-media");
+
+    conn_h.close(0u32.into(), b"done");
+    conn_c1.close(0u32.into(), b"done");
+    conn_c2.close(0u32.into(), b"done");
+    ep_h.wait_idle().await;
+    ep_c1.wait_idle().await;
+    ep_c2.wait_idle().await;
+
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+}
+
+#[test]
+fn relay_config_rejects_non_loopback_admin_and_init_port_65535_lazy() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("relay.toml");
+    let args = InitArgs {
+        out,
+        listen: "0.0.0.0:65535".parse().unwrap(),
+        quic_listen: Some("0.0.0.0:9444".parse().unwrap()),
+        admin_listen: Some("127.0.0.1:9445".parse().unwrap()),
+        public_host: Some("127.0.0.1".to_string()),
+        san: vec![],
+        allow_insecure_local: false,
+        force: true,
+    };
+    let mut cfg = run_init(&args).expect("explicit ports must not overflow on port 65535");
+    assert!(cfg.validate().is_ok());
+
+    cfg.admin_listen = "0.0.0.0:9445".parse().unwrap();
+    assert!(
+        cfg.validate().is_err(),
+        "non-loopback admin_listen must be rejected by default"
+    );
+
+    cfg.allow_non_loopback_admin = true;
+    assert!(cfg.validate().is_ok());
+}
+
+#[tokio::test]
+async fn t4_09_live_standby_pairing_allows_client2_auth_without_dropping_client1() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, running, _) = spawn_test_relay(dir.path()).await;
+    let sha = cfg.tls_sha256_bytes().unwrap();
+
+    // 1. Host registers standby Control(0), Client1 registers Control(1) -> PeerPaired.
+    let (mut h1_ctrl, h1_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Host,
+        Channel::Control,
+        "room-t4-09",
+        &cfg.relay_token,
+        0,
+    )
+    .await;
+    assert_eq!(h1_rep.status, RelayStatus::RegisteredWaiting);
+
+    let (mut c1_ctrl, c1_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Control,
+        "room-t4-09",
+        &cfg.relay_token,
+        1,
+    )
+    .await;
+    assert_eq!(c1_rep.status, RelayStatus::PeerPaired);
+    assert_eq!(
+        read_wss_reply(&mut h1_ctrl).await.unwrap().status,
+        RelayStatus::PeerPaired
+    );
+
+    // Bind Media for Client1 too so we verify its Media stream also survives undisturbed.
+    let (mut h1_media, hm1_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Host,
+        Channel::Media,
+        "room-t4-09",
+        &cfg.relay_token,
+        1,
+    )
+    .await;
+    assert_eq!(hm1_rep.status, RelayStatus::RegisteredWaiting);
+    let (mut c1_media, cm1_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Media,
+        "room-t4-09",
+        &cfg.relay_token,
+        1,
+    )
+    .await;
+    assert_eq!(cm1_rep.status, RelayStatus::MediaBound);
+
+    // 2. While Client1(1) is active, Host opens a fresh standby Control(0).
+    let (mut h2_standby, h2_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Host,
+        Channel::Control,
+        "room-t4-09",
+        &cfg.relay_token,
+        0,
+    )
+    .await;
+    assert_eq!(h2_rep.status, RelayStatus::RegisteredWaiting);
+
+    // 3. Client2 registers Control(2) -> immediately pairs with standby Host WITHOUT dropping Client1!
+    let (mut c2_ctrl, c2_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Control,
+        "room-t4-09",
+        &cfg.relay_token,
+        2,
+    )
+    .await;
+    assert_eq!(c2_rep.status, RelayStatus::PeerPaired);
+    assert_eq!(
+        read_wss_reply(&mut h2_standby).await.unwrap().status,
+        RelayStatus::PeerPaired
+    );
+
+    // Verify Client2 <-> standby Host can run AuthHello -> AuthChallenge while Client1 stays unaffected.
+    c2_ctrl
+        .send(Message::Binary(b"auth-hello-c2".to_vec().into()))
+        .await
+        .unwrap();
+    assert_eq!(read_wss_binary(&mut h2_standby).await, b"auth-hello-c2");
+
+    c1_ctrl
+        .send(Message::Binary(b"c1-ctrl-still-alive".to_vec().into()))
+        .await
+        .unwrap();
+    assert_eq!(read_wss_binary(&mut h1_ctrl).await, b"c1-ctrl-still-alive");
+    h1_media
+        .send(Message::Binary(b"c1-media-still-alive".to_vec().into()))
+        .await
+        .unwrap();
+    assert_eq!(read_wss_binary(&mut c1_media).await, b"c1-media-still-alive");
+
+    // 4. Simulate failed auth: Client2 drops -> standby Host sees PeerDisconnected and closes, Client1 unaffected.
+    let _ = c2_ctrl.close(None).await;
+    drop(c2_ctrl);
+    assert_eq!(
+        read_wss_reply(&mut h2_standby).await.unwrap().status,
+        RelayStatus::PeerDisconnected
+    );
+    let h2_eof = h2_standby.next().await;
+    assert!(
+        matches!(h2_eof, None | Some(Ok(Message::Close(_))) | Some(Err(_))),
+        "expected used standby h2_standby to close after PeerDisconnected, got {h2_eof:?}"
+    );
+
+    h1_ctrl
+        .send(Message::Binary(b"h1-after-c2-fail".to_vec().into()))
+        .await
+        .unwrap();
+    assert_eq!(read_wss_binary(&mut c1_ctrl).await, b"h1-after-c2-fail");
+    h1_media
+        .send(Message::Binary(b"h1-media-after-c2-fail".to_vec().into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        read_wss_binary(&mut c1_media).await,
+        b"h1-media-after-c2-fail"
+    );
+
+    // 5. Host opens fresh standby h2b_standby, Client2b(3) pairs & succeeds, Host closes Client1(1)'s Control.
+    let (mut h2b_standby, h2b_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Host,
+        Channel::Control,
+        "room-t4-09",
+        &cfg.relay_token,
+        0,
+    )
+    .await;
+    assert_eq!(h2b_rep.status, RelayStatus::RegisteredWaiting);
+
+    let (mut c2b_ctrl, c2b_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Control,
+        "room-t4-09",
+        &cfg.relay_token,
+        3,
+    )
+    .await;
+    assert_eq!(c2b_rep.status, RelayStatus::PeerPaired);
+    assert_eq!(
+        read_wss_reply(&mut h2b_standby).await.unwrap().status,
+        RelayStatus::PeerPaired
+    );
+
+    // Simulate AuthConfirm succeeding, then Host closes Client1(1)'s Control.
+    c2b_ctrl
+        .send(Message::Binary(b"auth-confirm-c2b".to_vec().into()))
+        .await
+        .unwrap();
+    assert_eq!(read_wss_binary(&mut h2b_standby).await, b"auth-confirm-c2b");
+
+    let _ = h1_ctrl.close(None).await;
+    drop(h1_ctrl);
+
+    let c1_close_notice = read_wss_reply(&mut c1_ctrl).await.unwrap();
+    assert!(
+        matches!(
+            c1_close_notice.status,
+            RelayStatus::ReplacedByNewSession | RelayStatus::PeerDisconnected
+        ),
+        "expected close notice on replaced Client1, got {c1_close_notice:?}"
+    );
+    let c1_eof = c1_ctrl.next().await;
+    assert!(
+        matches!(c1_eof, None | Some(Ok(Message::Close(_))) | Some(Err(_))),
+        "expected Client1 Control to close after notice, got {c1_eof:?}"
+    );
+
+    // Client2b(3) remains paired and operational on Control & Media!
+    let (mut h2b_media, hm2b_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Host,
+        Channel::Media,
+        "room-t4-09",
+        &cfg.relay_token,
+        0,
+    )
+    .await;
+    assert_eq!(hm2b_rep.status, RelayStatus::RegisteredWaiting);
+    let (mut c2b_media, cm2b_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Media,
+        "room-t4-09",
+        &cfg.relay_token,
+        3,
+    )
+    .await;
+    assert_eq!(cm2b_rep.status, RelayStatus::MediaBound);
+
+    c2b_ctrl
+        .send(Message::Binary(b"c2b-ctrl-active".to_vec().into()))
+        .await
+        .unwrap();
+    assert_eq!(read_wss_binary(&mut h2b_standby).await, b"c2b-ctrl-active");
+
+    h2b_media
+        .send(Message::Binary(b"c2b-media-active".to_vec().into()))
+        .await
+        .unwrap();
+    assert_eq!(read_wss_binary(&mut c2b_media).await, b"c2b-media-active");
+
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+}
+
+#[tokio::test]
+async fn paired_standby_disconnect_never_recycles_zombie_host_standby() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, running, _) = spawn_test_relay(dir.path()).await;
+    let sha = cfg.tls_sha256_bytes().unwrap();
+
+    // 1. Host registers standby h1 (conn_id=0) and pairs with Client1 (conn_id=1).
+    let (mut h1, h1_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Host,
+        Channel::Control,
+        "room-no-zombie",
+        &cfg.relay_token,
+        0,
+    )
+    .await;
+    assert_eq!(h1_rep.status, RelayStatus::RegisteredWaiting);
+
+    let (mut c1, c1_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Control,
+        "room-no-zombie",
+        &cfg.relay_token,
+        1,
+    )
+    .await;
+    assert_eq!(c1_rep.status, RelayStatus::PeerPaired);
+    assert_eq!(
+        read_wss_reply(&mut h1).await.unwrap().status,
+        RelayStatus::PeerPaired
+    );
+
+    // 2. Client1 disconnects BEFORE Host registers h2 (simulating asymmetric leg_a >= 120ms).
+    let _ = c1.close(None).await;
+    drop(c1);
+
+    assert_eq!(
+        read_wss_reply(&mut h1).await.unwrap().status,
+        RelayStatus::PeerDisconnected
+    );
+    let h1_eof = h1.next().await;
+    assert!(
+        matches!(h1_eof, None | Some(Ok(Message::Close(_))) | Some(Err(_))),
+        "expected dying standby h1 to close after PeerDisconnected, got {h1_eof:?}"
+    );
+
+    // 3. Fast Client2 arrives before h2 registers: MUST wait (RegisteredWaiting), NEVER pair with zombie h1!
+    let (mut c2, c2_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Control,
+        "room-no-zombie",
+        &cfg.relay_token,
+        2,
+    )
+    .await;
+    assert_eq!(c2_rep.status, RelayStatus::RegisteredWaiting);
+
+    // 4. Delayed Host standby h2 arrives -> immediately pairs with Client2 cleanly!
+    let (mut h2, h2_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Host,
+        Channel::Control,
+        "room-no-zombie",
+        &cfg.relay_token,
+        0,
+    )
+    .await;
+    assert_eq!(h2_rep.status, RelayStatus::PeerPaired);
+    assert_eq!(
+        read_wss_reply(&mut c2).await.unwrap().status,
+        RelayStatus::PeerPaired
+    );
+
+    c2.send(Message::Binary(b"hello-live-h2".to_vec().into()))
+        .await
+        .unwrap();
+    assert_eq!(read_wss_binary(&mut h2).await, b"hello-live-h2");
+
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+}
+
+#[tokio::test]
+async fn standby_disconnect_does_not_overwrite_newer_host_standby() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, running, _) = spawn_test_relay(dir.path()).await;
+    let sha = cfg.tls_sha256_bytes().unwrap();
+
+    // Part A: active_pair (from_standby = true) client disconnect must NOT overwrite newer host_standby.
+    let (mut h1, h1_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Host,
+        Channel::Control,
+        "room-no-overwrite",
+        &cfg.relay_token,
+        0,
+    )
+    .await;
+    assert_eq!(h1_rep.status, RelayStatus::RegisteredWaiting);
+
+    let (mut c1, c1_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Control,
+        "room-no-overwrite",
+        &cfg.relay_token,
+        1,
+    )
+    .await;
+    assert_eq!(c1_rep.status, RelayStatus::PeerPaired);
+    assert_eq!(
+        read_wss_reply(&mut h1).await.unwrap().status,
+        RelayStatus::PeerPaired
+    );
+
+    // Host opens a newer standby Control(0) BEFORE Client1 disconnects.
+    let (mut h2_newer, h2_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Host,
+        Channel::Control,
+        "room-no-overwrite",
+        &cfg.relay_token,
+        0,
+    )
+    .await;
+    assert_eq!(h2_rep.status, RelayStatus::RegisteredWaiting);
+
+    // Client1 disconnects -> h1 gets PeerDisconnected and closes, h2_newer stays intact!
+    let _ = c1.close(None).await;
+    drop(c1);
+
+    assert_eq!(
+        read_wss_reply(&mut h1).await.unwrap().status,
+        RelayStatus::PeerDisconnected
+    );
+    let h1_eof = h1.next().await;
+    assert!(
+        matches!(h1_eof, None | Some(Ok(Message::Close(_))) | Some(Err(_))),
+        "expected old host h1 to close after PeerDisconnected, got {h1_eof:?}"
+    );
+
+    // Newer standby h2_newer accepts Client2(2) cleanly.
+    let (mut c2, c2_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Control,
+        "room-no-overwrite",
+        &cfg.relay_token,
+        2,
+    )
+    .await;
+    assert_eq!(c2_rep.status, RelayStatus::PeerPaired);
+    assert_eq!(
+        read_wss_reply(&mut h2_newer).await.unwrap().status,
+        RelayStatus::PeerPaired
+    );
+
+    c2.send(Message::Binary(b"hello-newer-standby".to_vec().into()))
+        .await
+        .unwrap();
+    assert_eq!(read_wss_binary(&mut h2_newer).await, b"hello-newer-standby");
+
+    // Part B: extra_pairs (from_standby = true) client disconnect must ALSO NOT overwrite newer host_standby.
+    let (mut h3, h3_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Host,
+        Channel::Control,
+        "room-no-overwrite",
+        &cfg.relay_token,
+        0,
+    )
+    .await;
+    assert_eq!(h3_rep.status, RelayStatus::RegisteredWaiting);
+
+    let (mut c3, c3_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Control,
+        "room-no-overwrite",
+        &cfg.relay_token,
+        3,
+    )
+    .await;
+    assert_eq!(c3_rep.status, RelayStatus::PeerPaired);
+    assert_eq!(
+        read_wss_reply(&mut h3).await.unwrap().status,
+        RelayStatus::PeerPaired
+    );
+
+    // Host opens newer standby h4 while c2 (active_pair) and c3 (extra_pairs) are connected.
+    let (mut h4_newer, h4_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Host,
+        Channel::Control,
+        "room-no-overwrite",
+        &cfg.relay_token,
+        0,
+    )
+    .await;
+    assert_eq!(h4_rep.status, RelayStatus::RegisteredWaiting);
+
+    // Client3 disconnects -> h3 gets PeerDisconnected and closes, h4_newer stays intact, Client2 stays alive!
+    let _ = c3.close(None).await;
+    drop(c3);
+
+    assert_eq!(
+        read_wss_reply(&mut h3).await.unwrap().status,
+        RelayStatus::PeerDisconnected
+    );
+    let h3_eof = h3.next().await;
+    assert!(
+        matches!(h3_eof, None | Some(Ok(Message::Close(_))) | Some(Err(_))),
+        "expected old host h3 to close after PeerDisconnected, got {h3_eof:?}"
+    );
+
+    let (mut c4, c4_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Control,
+        "room-no-overwrite",
+        &cfg.relay_token,
+        4,
+    )
+    .await;
+    assert_eq!(c4_rep.status, RelayStatus::PeerPaired);
+    assert_eq!(
+        read_wss_reply(&mut h4_newer).await.unwrap().status,
+        RelayStatus::PeerPaired
+    );
+    c4.send(Message::Binary(b"hello-h4".to_vec().into()))
+        .await
+        .unwrap();
+    assert_eq!(read_wss_binary(&mut h4_newer).await, b"hello-h4");
+
+    // Client2(2) remained uninterrupted throughout!
+    c2.send(Message::Binary(b"c2-still-ok".to_vec().into()))
+        .await
+        .unwrap();
+    assert_eq!(read_wss_binary(&mut h2_newer).await, b"c2-still-ok");
+
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+}
+
+#[tokio::test]
+async fn standby_disconnect_with_media_false_allows_immediate_c2_open_media_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, running, _) = spawn_test_relay(dir.path()).await;
+    let sha = cfg.tls_sha256_bytes().unwrap();
+
+    // 1. Standby Host h1 pairs with Client1 (conn_id=101); Host opens Media(0) while Client1
+    //    NEVER opens Channel::Media (`with_media=False`). Host also registers standby h2(0).
+    let (mut h1, h1_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Host,
+        Channel::Control,
+        "room-media-alias",
+        &cfg.relay_token,
+        0,
+    )
+    .await;
+    assert_eq!(h1_rep.status, RelayStatus::RegisteredWaiting);
+
+    let (mut c1, c1_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Control,
+        "room-media-alias",
+        &cfg.relay_token,
+        101,
+    )
+    .await;
+    assert_eq!(c1_rep.status, RelayStatus::PeerPaired);
+    assert_eq!(
+        read_wss_reply(&mut h1).await.unwrap().status,
+        RelayStatus::PeerPaired
+    );
+
+    let (mut h1_media, h1m_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Host,
+        Channel::Media,
+        "room-media-alias",
+        &cfg.relay_token,
+        0,
+    )
+    .await;
+    assert_eq!(h1m_rep.status, RelayStatus::RegisteredWaiting);
+
+    let (mut h2, h2_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Host,
+        Channel::Control,
+        "room-media-alias",
+        &cfg.relay_token,
+        0,
+    )
+    .await;
+    assert_eq!(h2_rep.status, RelayStatus::RegisteredWaiting);
+
+    // 2. Client1 disconnects WITHOUT opening Media; deliberately keep `h1_media` TCP socket
+    //    referenced briefly (simulating asymmetric leg_a >= 120ms before Host sees PeerDisconnected).
+    let _ = c1.close(None).await;
+    drop(c1);
+
+    // 3. Client2(102) immediately connects Control -> pairs with h2, and h2 immediately calls
+    //    open_media(conn_id=0) BEFORE reading h1's PeerDisconnected/h1_media close!
+    let (mut c2, c2_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Control,
+        "room-media-alias",
+        &cfg.relay_token,
+        102,
+    )
+    .await;
+    assert_eq!(c2_rep.status, RelayStatus::PeerPaired);
+    assert_eq!(
+        read_wss_reply(&mut h2).await.unwrap().status,
+        RelayStatus::PeerPaired
+    );
+
+    let (mut h2_media, h2m_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Host,
+        Channel::Media,
+        "room-media-alias",
+        &cfg.relay_token,
+        0,
+    )
+    .await;
+    assert_eq!(h2m_rep.status, RelayStatus::RegisteredWaiting);
+
+    // Now verify evicted h1 & h1_media actually closed cleanly due to teardown_media_for_conn(101).
+    assert_eq!(
+        read_wss_reply(&mut h1).await.unwrap().status,
+        RelayStatus::PeerDisconnected
+    );
+    let h1m_eof = h1_media.next().await;
+    assert!(
+        matches!(h1m_eof, None | Some(Ok(Message::Close(_))) | Some(Err(_))),
+        "expected evicted h1_media to close, got {h1m_eof:?}"
+    );
+    drop(h1);
+    drop(h1_media);
+
+    // 4. Client2 opens Media(102) and exchanges Control + Media traffic cleanly with h2.
+    let (mut c2_media, c2m_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Media,
+        "room-media-alias",
+        &cfg.relay_token,
+        102,
+    )
+    .await;
+    assert_eq!(c2m_rep.status, RelayStatus::MediaBound);
+
+    c2.send(Message::Binary(b"c2-ctrl-ok".to_vec().into()))
+        .await
+        .unwrap();
+    assert_eq!(read_wss_binary(&mut h2).await, b"c2-ctrl-ok");
+
+    h2_media
+        .send(Message::Binary(b"h2-media-ok".to_vec().into()))
+        .await
+        .unwrap();
+    assert_eq!(read_wss_binary(&mut c2_media).await, b"h2-media-ok");
+
+    assert_eq!(running.hub.stats().rejected_auth, 0);
+
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+}
+
+#[tokio::test]
+async fn relay_blocks_forged_rr_notice_forwarding_over_wss_and_quic() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, running, _) = spawn_test_relay(dir.path()).await;
+    let sha = cfg.tls_sha256_bytes().unwrap();
+
+    let forged_rr = RelayReply {
+        status: RelayStatus::ReplacedByNewSession,
+        reason: "spoofed-replace".into(),
+    }
+    .encode()
+    .unwrap();
+
+    // --- Part A1: WSS Control forged RR blocked & sender disconnected ---
+    let (mut rogue_h, _) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Host,
+        Channel::Control,
+        "room-forged-wss-ctrl",
+        &cfg.relay_token,
+        0,
+    )
+    .await;
+    let (mut victim_c, c_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Control,
+        "room-forged-wss-ctrl",
+        &cfg.relay_token,
+        10,
+    )
+    .await;
+    assert_eq!(c_rep.status, RelayStatus::PeerPaired);
+    assert_eq!(
+        read_wss_reply(&mut rogue_h).await.unwrap().status,
+        RelayStatus::PeerPaired
+    );
+
+    let rej_before = running.hub.stats().rejected_auth;
+    rogue_h
+        .send(Message::Binary(forged_rr.clone().into()))
+        .await
+        .unwrap();
+
+    // Relay disconnects rogue_h immediately and victim only sees PeerDisconnected (never ReplacedByNewSession).
+    let rogue_eof = tokio::time::timeout(Duration::from_secs(2), rogue_h.next())
+        .await
+        .expect("rogue WSS peer must be disconnected promptly");
+    assert!(
+        matches!(rogue_eof, None | Some(Ok(Message::Close(_))) | Some(Err(_))),
+        "expected rogue_h disconnect, got {rogue_eof:?}"
+    );
+    let victim_notice = read_wss_reply(&mut victim_c).await.unwrap();
+    assert_eq!(victim_notice.status, RelayStatus::PeerDisconnected);
+    assert!(running.hub.stats().rejected_auth > rej_before);
+
+    // --- Part A2: WSS Media forged RR blocked & never forwarded ---
+    let (mut h2_ctrl, _) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Host,
+        Channel::Control,
+        "room-forged-wss-media",
+        &cfg.relay_token,
+        0,
+    )
+    .await;
+    let (_c2_ctrl, _) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Control,
+        "room-forged-wss-media",
+        &cfg.relay_token,
+        11,
+    )
+    .await;
+    assert_eq!(
+        read_wss_reply(&mut h2_ctrl).await.unwrap().status,
+        RelayStatus::PeerPaired
+    );
+    let (mut h2_media, _) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Host,
+        Channel::Media,
+        "room-forged-wss-media",
+        &cfg.relay_token,
+        0,
+    )
+    .await;
+    let (mut c2_media, cm2_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Media,
+        "room-forged-wss-media",
+        &cfg.relay_token,
+        11,
+    )
+    .await;
+    assert_eq!(cm2_rep.status, RelayStatus::MediaBound);
+
+    h2_media
+        .send(Message::Binary(forged_rr.clone().into()))
+        .await
+        .unwrap();
+    let media_eof = tokio::time::timeout(Duration::from_secs(2), c2_media.next())
+        .await
+        .expect("victim media should close on sender disconnect without receiving forged RR");
+    assert!(
+        !matches!(media_eof, Some(Ok(Message::Binary(ref b))) if b.starts_with(b"RR")),
+        "forged RR must never be forwarded on WSS Media: {media_eof:?}"
+    );
+
+    // --- Part B1: QUIC Control forged RR blocked & sender disconnected ---
+    let (ep_h, conn_h) = connect_quic(running.quic_addr, sha, b"rp-quic-v1")
+        .await
+        .unwrap();
+    let (ep_c, conn_c) = connect_quic(running.quic_addr, sha, b"rp-quic-v1")
+        .await
+        .unwrap();
+
+    let (mut hq_s, mut hq_r) = conn_h.open_bi().await.unwrap();
+    hq_s.write_all(
+        &RelayRegisterPacket {
+            role: Role::Host,
+            channel: Channel::Control,
+            payload: RelayRegisterPayload {
+                room_id: "room-forged-quic-ctrl".into(),
+                relay_token: cfg.relay_token.clone(),
+                conn_id: 0,
+            },
+        }
+        .encode()
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read_raw_rr(&mut hq_r).await.status, RelayStatus::RegisteredWaiting);
+
+    let (mut cq_s, mut cq_r) = conn_c.open_bi().await.unwrap();
+    cq_s.write_all(
+        &RelayRegisterPacket {
+            role: Role::Client,
+            channel: Channel::Control,
+            payload: RelayRegisterPayload {
+                room_id: "room-forged-quic-ctrl".into(),
+                relay_token: cfg.relay_token.clone(),
+                conn_id: 21,
+            },
+        }
+        .encode()
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read_raw_rr(&mut cq_r).await.status, RelayStatus::PeerPaired);
+    assert_eq!(
+        RelayReply::decode(&read_framed_quic_record(&mut hq_r).await)
+            .unwrap()
+            .status,
+        RelayStatus::PeerPaired
+    );
+
+    hq_s.write_all(&encode_quic_record(&forged_rr).unwrap())
+        .await
+        .unwrap();
+
+    let victim_q_notice = RelayReply::decode(&read_framed_quic_record(&mut cq_r).await).unwrap();
+    assert_eq!(
+        victim_q_notice.status,
+        RelayStatus::PeerDisconnected,
+        "victim QUIC client must see PeerDisconnected, never spoofed ReplacedByNewSession"
+    );
+
+    // --- Part B2: QUIC Media forged RR blocked ---
+    let (mut hq2_s, mut hq2_r) = conn_h.open_bi().await.unwrap();
+    hq2_s
+        .write_all(
+            &RelayRegisterPacket {
+                role: Role::Host,
+                channel: Channel::Control,
+                payload: RelayRegisterPayload {
+                    room_id: "room-forged-quic-media".into(),
+                    relay_token: cfg.relay_token.clone(),
+                    conn_id: 0,
+                },
+            }
+            .encode()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_raw_rr(&mut hq2_r).await.status, RelayStatus::RegisteredWaiting);
+
+    let (mut cq2_s, mut cq2_r) = conn_c.open_bi().await.unwrap();
+    cq2_s
+        .write_all(
+            &RelayRegisterPacket {
+                role: Role::Client,
+                channel: Channel::Control,
+                payload: RelayRegisterPayload {
+                    room_id: "room-forged-quic-media".into(),
+                    relay_token: cfg.relay_token.clone(),
+                    conn_id: 22,
+                },
+            }
+            .encode()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_raw_rr(&mut cq2_r).await.status, RelayStatus::PeerPaired);
+    assert_eq!(
+        RelayReply::decode(&read_framed_quic_record(&mut hq2_r).await)
+            .unwrap()
+            .status,
+        RelayStatus::PeerPaired
+    );
+
+    let (mut hqm_s, mut hqm_r) = conn_h.open_bi().await.unwrap();
+    hqm_s
+        .write_all(
+            &RelayRegisterPacket {
+                role: Role::Host,
+                channel: Channel::Media,
+                payload: RelayRegisterPayload {
+                    room_id: "room-forged-quic-media".into(),
+                    relay_token: cfg.relay_token.clone(),
+                    conn_id: 0,
+                },
+            }
+            .encode()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_raw_rr(&mut hqm_r).await.status, RelayStatus::RegisteredWaiting);
+
+    let (mut cqm_s, mut cqm_r) = conn_c.open_bi().await.unwrap();
+    cqm_s
+        .write_all(
+            &RelayRegisterPacket {
+                role: Role::Client,
+                channel: Channel::Media,
+                payload: RelayRegisterPayload {
+                    room_id: "room-forged-quic-media".into(),
+                    relay_token: cfg.relay_token.clone(),
+                    conn_id: 22,
+                },
+            }
+            .encode()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_raw_rr(&mut cqm_r).await.status, RelayStatus::MediaBound);
+
+    hqm_s
+        .write_all(&encode_quic_record(&forged_rr).unwrap())
+        .await
+        .unwrap();
+    let mut len_buf = [0u8; 4];
+    let read_media_res = tokio::time::timeout(Duration::from_secs(2), cqm_r.read_exact(&mut len_buf))
+        .await
+        .expect("victim QUIC Media must close promptly without receiving forged RR");
+    assert!(
+        read_media_res.is_err(),
+        "expected QUIC Media stream EOF after rogue sender disconnected"
+    );
+
+    conn_h.close(0u32.into(), b"done");
+    conn_c.close(0u32.into(), b"done");
+    ep_h.wait_idle().await;
+    ep_c.wait_idle().await;
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+}
+
+#[tokio::test]
+async fn relay_wss_upgrade_slowloris_drops_after_handshake_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, running, _) = spawn_test_relay(dir.path()).await;
+    let sha = cfg.tls_sha256_bytes().unwrap();
+
+    let tcp = TcpStream::connect(running.wss_addr).await.unwrap();
+    let tls_cfg = build_tls_client_config(sha, vec![]);
+    let connector = TlsConnector::from(tls_cfg);
+    let server_name = ServerName::try_from("localhost").unwrap();
+    let mut tls = connector.connect(server_name, tcp).await.unwrap();
+
+    // Send incomplete HTTP upgrade request (Slowloris) and hold the socket open.
+    tls.write_all(b"GET /v1/connect HTTP/1.1\r\nHost: localhost\r\n")
+        .await
+        .unwrap();
+    tls.flush().await.unwrap();
+
+    let mut buf = [0u8; 256];
+    let started = tokio::time::Instant::now();
+    let read_res = tokio::time::timeout(Duration::from_secs(7), tls.read(&mut buf))
+        .await
+        .expect("Slowloris WSS upgrade socket must be dropped by HANDSHAKE_TIMEOUT (5s)");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(7),
+        "expected drop around 5s HANDSHAKE_TIMEOUT, got {elapsed:?}"
+    );
+    assert!(
+        matches!(read_res, Ok(0) | Err(_)),
+        "expected EOF/error on dropped Slowloris socket, got {read_res:?}"
+    );
+
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+}
+
+#[tokio::test]
+async fn relay_hub_single_committed_host_registration_never_kicks_pending_client() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, running, _) = spawn_test_relay(dir.path()).await;
+    let sha = cfg.tls_sha256_bytes().unwrap();
+
+    // Waiting pending_client registers first.
+    let (mut pending_c, c_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Control,
+        "room-pending-stable",
+        &cfg.relay_token,
+        501,
+    )
+    .await;
+    assert_eq!(c_rep.status, RelayStatus::RegisteredWaiting);
+
+    // Host completes QUIC handshake & open_bi BEFORE sending RP (2-phase dial), then commits RP once.
+    let (ep_h, conn_h) = connect_quic(running.quic_addr, sha, b"rp-quic-v1")
+        .await
+        .unwrap();
+    let (mut h_s, mut h_r) = conn_h.open_bi().await.unwrap();
+    // Simulate 80ms delay between dial and RP commit.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    h_s.write_all(
+        &RelayRegisterPacket {
+            role: Role::Host,
+            channel: Channel::Control,
+            payload: RelayRegisterPayload {
+                room_id: "room-pending-stable".into(),
+                relay_token: cfg.relay_token.clone(),
+                conn_id: 0,
+            },
+        }
+        .encode()
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read_raw_rr(&mut h_r).await.status, RelayStatus::PeerPaired);
+    assert_eq!(
+        read_wss_reply(&mut pending_c).await.unwrap().status,
+        RelayStatus::PeerPaired
+    );
+
+    let payload = b"clean-paired-ctrl".to_vec();
+    h_s.write_all(&encode_quic_record(&payload).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(read_wss_binary(&mut pending_c).await, payload);
+
+    conn_h.close(0u32.into(), b"done");
+    ep_h.wait_idle().await;
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+}

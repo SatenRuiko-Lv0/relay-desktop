@@ -1,0 +1,1630 @@
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use core_client::{
+    pair_from_bundle_uri, ClientSession, CredentialStore, InMemoryCredentialStore, SessionConfig,
+    SessionEvent, SessionState,
+};
+use core_proto::{
+    AuthRejectCode, ClipboardSync, DisplayConfig, IdrReason, KeyEvent, MediaAck, MouseButton,
+    MouseButtonEvent, MouseMoveAbs, MouseMoveRel, MouseWheel, QualityConfig, RelayEndpointConfig,
+    TouchEvent, TouchPhase, TouchPoint, VideoCodec,
+};
+use core_transport::{DefaultTransportConnector, NetworkRouteCache, TransportMode};
+use host_windows::config::{CaptureMode, EncoderPreference, HostConfig, InputMode};
+use host_windows::HostRuntime;
+use relay_server::cert::{
+    build_quinn_server_config, build_rustls_server_config, generate_self_signed_cert,
+};
+use relay_server::hub::RelayHub;
+use relay_server::quic::run_quic_listener;
+use relay_server::wss::run_wss_listener;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use serde_json::{json, Value};
+use sim_net::config::{HopConfig, LegConfig, SimNetConfig};
+use sim_net::{start_sim_net, RunningSimNet};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+
+struct RunningTestRelay {
+    wss_addr: SocketAddr,
+    quic_addr: SocketAddr,
+    token: String,
+    tls_sha256: [u8; 32],
+    shutdown_tx: watch::Sender<bool>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl RunningTestRelay {
+    async fn start() -> Self {
+        let cert = generate_self_signed_cert(&[]).expect("cert");
+        let certs = vec![CertificateDer::from(cert.cert_der.clone())];
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_der.clone()));
+        let tls_cfg = build_rustls_server_config(certs.clone(), key.clone_key(), vec![])
+            .expect("rustls server cfg");
+        let quic_cfg =
+            build_quinn_server_config(certs, key).expect("quinn server cfg");
+
+        let token = "test-relay-token-0123456789abcdef".to_string();
+        let hub = RelayHub::new(token.clone());
+
+        let wss_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let wss_addr = wss_listener.local_addr().unwrap();
+        let quic_ep =
+            quinn::Endpoint::server(quic_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let quic_addr = quic_ep.local_addr().unwrap();
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let t1 = tokio::spawn({
+            let hub = Arc::clone(&hub);
+            let rx = shutdown_rx.clone();
+            async move {
+                let _ = run_wss_listener(
+                    wss_listener,
+                    tls_cfg,
+                    hub,
+                    "/v1/connect".into(),
+                    rx,
+                )
+                .await;
+            }
+        });
+        let t2 = tokio::spawn({
+            let hub = Arc::clone(&hub);
+            let rx = shutdown_rx;
+            async move {
+                let _ = run_quic_listener(quic_ep, hub, rx).await;
+            }
+        });
+
+        Self {
+            wss_addr,
+            quic_addr,
+            token,
+            tls_sha256: cert.tls_sha256,
+            shutdown_tx,
+            tasks: vec![t1, t2],
+        }
+    }
+
+    fn endpoint_config(&self) -> RelayEndpointConfig {
+        RelayEndpointConfig {
+            wss_url: format!("wss://{}/v1/connect", self.wss_addr),
+            quic_addr: Some(self.quic_addr.to_string()),
+            relay_token: self.token.clone(),
+            tls_sha256: Some(self.tls_sha256),
+            allow_insecure_local: false,
+        }
+    }
+
+    async fn shutdown(self) {
+        let _ = self.shutdown_tx.send(true);
+        for t in self.tasks {
+            t.abort();
+            let _ = t.await;
+        }
+    }
+}
+
+async fn http_req(addr: SocketAddr, method: &str, path: &str, body: Option<&[u8]>) -> (u16, String, Vec<u8>) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let req = if let Some(b) = body {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            b.len()
+        )
+    } else {
+        format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+    };
+    stream.write_all(req.as_bytes()).await.unwrap();
+    if let Some(b) = body {
+        stream.write_all(b).await.unwrap();
+    }
+    stream.flush().await.unwrap();
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let hdr_end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let mut hdrs = [httparse::EMPTY_HEADER; 32];
+    let mut resp = httparse::Response::new(&mut hdrs);
+    resp.parse(&raw[..hdr_end]).unwrap();
+    let code = resp.code.unwrap();
+    let ct = resp
+        .headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case("content-type"))
+        .map(|h| String::from_utf8_lossy(h.value).to_string())
+        .unwrap_or_default();
+    (code, ct, raw[hdr_end..].to_vec())
+}
+
+async fn http_json(addr: SocketAddr, method: &str, path: &str, val: Option<&Value>) -> (u16, Value) {
+    let bytes = val.map(|v| serde_json::to_vec(v).unwrap());
+    let (code, _, body) = http_req(addr, method, path, bytes.as_deref()).await;
+    let parsed = serde_json::from_slice(&body).unwrap_or(json!(null));
+    (code, parsed)
+}
+
+#[tokio::test]
+async fn ipc_routes_webui_400_404_and_duplicate_bind_guard() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = HostConfig {
+        ipc_listen: "127.0.0.1:0".parse().unwrap(),
+        relay_cfg: None,
+        data_dir: tmp.path().to_path_buf(),
+        mock_capture: true,
+        capture_mode: CaptureMode::Mock,
+        encoder_preference: EncoderPreference::Software,
+        input_mode: InputMode::DryRun,
+        width: 640,
+        height: 360,
+        fps: 30,
+        ..HostConfig::default()
+    };
+    let host = HostRuntime::start(cfg).await.unwrap();
+    let ipc = host.ipc_addr();
+
+    // Duplicate port bind must fail cleanly while existing host stays alive
+    let tmp2 = TempDir::new().unwrap();
+    let dup_cfg = HostConfig {
+        ipc_listen: ipc,
+        data_dir: tmp2.path().to_path_buf(),
+        mock_capture: true,
+        ..HostConfig::default()
+    };
+    assert!(HostRuntime::start(dup_cfg).await.is_err());
+
+    // GET / WebUI
+    let (code, ct, html) = http_req(ipc, "GET", "/", None).await;
+    assert_eq!(code, 200);
+    assert!(ct.contains("text/html"));
+    assert!(String::from_utf8_lossy(&html).contains("Windows Host Daemon"));
+
+    // GET /health
+    let (code, health) = http_json(ipc, "GET", "/health", None).await;
+    assert_eq!(code, 200);
+    assert_eq!(health["ok"], json!(true));
+
+    // GET /host/state exact schema
+    let (code, st) = http_json(ipc, "GET", "/host/state", None).await;
+    assert_eq!(code, 200);
+    assert_eq!(st["room_id"], json!(host.room_id()));
+    assert_eq!(st["ui_shell_alive"], json!(true));
+    assert_eq!(st["active_sessions"], json!(0));
+    assert_eq!(st["flow_state"], json!("Green"));
+    assert_eq!(st["display_config"]["target_width"], json!(640));
+    assert_eq!(st["quality_config"]["prefer_codec"], json!(0));
+
+    // Empty/unknown revoke -> 200 OK { revoked: false }
+    let (code, rev) = http_json(
+        ipc,
+        "POST",
+        "/host/devices/revoke",
+        Some(&json!({"device_id": ""})),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(rev["revoked"], json!(false));
+
+    // Malformed JSON -> 400
+    let (code, _, _) = http_req(ipc, "POST", "/host/display", Some(b"{bad_json")).await;
+    assert_eq!(code, 400);
+
+    // Unknown route -> 404
+    let (code, _) = http_json(ipc, "GET", "/host/does_not_exist", None).await;
+    assert_eq!(code, 404);
+
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_end_to_end_pairing_h264_input_privacy_ui_kill_and_revocation() {
+    let relay = RunningTestRelay::start().await;
+    let ep = relay.endpoint_config();
+    let tmp = TempDir::new().unwrap();
+
+    let host_cfg = HostConfig {
+        ipc_listen: "127.0.0.1:0".parse().unwrap(),
+        relay_cfg: Some(ep.to_uri().unwrap()),
+        data_dir: tmp.path().to_path_buf(),
+        mock_capture: true,
+        capture_mode: CaptureMode::Mock,
+        encoder_preference: EncoderPreference::Software,
+        input_mode: InputMode::DryRun,
+        transport_mode: TransportMode::ForceWss,
+        lan_probe: false,
+        width: 640,
+        height: 360,
+        fps: 30,
+        ..HostConfig::default()
+    };
+    let host = HostRuntime::start(host_cfg).await.unwrap();
+    let ipc = host.ipc_addr();
+
+    // 1. Create one-time pairing via HTTP IPC
+    let (code, pair_resp) = http_json(
+        ipc,
+        "POST",
+        "/host/pairing/create",
+        Some(&json!({ "ttl_s": 300.0 })),
+    )
+    .await;
+    assert_eq!(code, 200);
+    let pair_uri = pair_resp["pair_uri"].as_str().unwrap().to_string();
+    assert!(pair_uri.starts_with("rp-pair://v1/"));
+
+    // 2. Pair Client via core_client::pair_from_bundle_uri
+    let cred_store = Arc::new(InMemoryCredentialStore::new());
+    let client_id = cred_store.load_or_create_identity().unwrap();
+    let client_device_id = client_id.device_id();
+    let connector = Arc::new(DefaultTransportConnector::new(Arc::new(
+        NetworkRouteCache::default(),
+    )));
+    let client_sess_cfg = SessionConfig {
+        transport_mode: TransportMode::ForceWss,
+        enable_lan_probe: false,
+        ..SessionConfig::default()
+    };
+
+    let cred = pair_from_bundle_uri(
+        &pair_uri,
+        &client_id,
+        "IntegrationAndroid",
+        Arc::clone(&connector) as Arc<dyn core_transport::TransportConnector>,
+        cred_store.as_ref(),
+        &client_sess_cfg,
+    )
+    .await
+    .unwrap();
+    assert_eq!(cred.room_id, host.room_id());
+
+    // Verify paired device appears in /host/devices
+    let (_, devs_resp) = http_json(ipc, "GET", "/host/devices", None).await;
+    let devs = devs_resp["devices"].as_array().unwrap();
+    assert_eq!(devs.len(), 1);
+    assert_eq!(devs[0]["device_id"], json!(client_device_id));
+    assert_eq!(devs[0]["revoked"], json!(false));
+
+    // 3. Connect ClientSession -> verify VideoConfig (SPS+PPS) + IDR (00 00 00 01 65) + P-frame
+    let (client_handle, mut client_events, client_task) = ClientSession::connect(
+        cred.clone(),
+        client_id.clone(),
+        Arc::clone(&connector) as Arc<dyn core_transport::TransportConnector>,
+        client_sess_cfg.clone(),
+    )
+    .unwrap();
+
+    let mut got_vcfg = false;
+    let mut got_idr = false;
+    let mut got_pframe = false;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !(got_vcfg && got_idr && got_pframe) {
+            if let Some(ev) = client_events.recv().await {
+                match ev {
+                    SessionEvent::VideoConfig(vcfg) => {
+                        assert_eq!(vcfg.codec, VideoCodec::H264);
+                        assert!(vcfg.extradata.windows(5).any(|w| w == [0, 0, 0, 1, 0x67]));
+                        assert!(vcfg.extradata.windows(5).any(|w| w == [0, 0, 0, 1, 0x68]));
+                        got_vcfg = true;
+                    }
+                    SessionEvent::VideoFrame { seq_id, frame, .. } => {
+                        if frame.is_idr {
+                            assert!(frame.data.starts_with(&[0, 0, 0, 1, 0x65]));
+                            got_idr = true;
+                        } else if got_idr {
+                            assert!(frame.data.starts_with(&[0, 0, 0, 1]));
+                            got_pframe = true;
+                        }
+                        let _ = client_handle
+                            .send_media_ack(MediaAck {
+                                last_decoded_seq: seq_id,
+                                decode_ms: 2,
+                                recv_queue_depth: 0,
+                            })
+                            .await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for VideoConfig + IDR + P-frame");
+
+    // 4. Control inputs, CursorState feedback, Unicode, Clipboard anti-loop, Display + Privacy
+    client_handle
+        .send_mouse_move_rel(MouseMoveRel { dx: 12, dy: -8 })
+        .await
+        .unwrap();
+    client_handle
+        .send_mouse_move_abs(MouseMoveAbs { x: 16384, y: 32768 })
+        .await
+        .unwrap();
+    client_handle
+        .send_mouse_button(MouseButtonEvent {
+            button: MouseButton::Left,
+            pressed: true,
+        })
+        .await
+        .unwrap();
+    client_handle
+        .send_mouse_wheel(MouseWheel { dx: 0, dy: 120 })
+        .await
+        .unwrap();
+    client_handle
+        .send_touch_event(TouchEvent {
+            points: vec![TouchPoint {
+                id: 0,
+                phase: TouchPhase::Down,
+                x: 5000,
+                y: 6000,
+            }],
+        })
+        .await
+        .unwrap();
+    client_handle
+        .send_key_event(KeyEvent {
+            scancode: 0xE048,
+            vk: 0x26,
+            pressed: true,
+            modifiers: 0,
+        })
+        .await
+        .unwrap();
+    client_handle
+        .send_unicode_text("你好，远程桌面".into())
+        .await
+        .unwrap();
+    client_handle
+        .send_clipboard(ClipboardSync {
+            seq_hash: 0x1122,
+            text: "sync-clip".into(),
+        })
+        .await
+        .unwrap();
+    // Duplicate clipboard seq_hash must be suppressed
+    client_handle
+        .send_clipboard(ClipboardSync {
+            seq_hash: 0x1122,
+            text: "sync-clip".into(),
+        })
+        .await
+        .unwrap();
+    client_handle
+        .send_display_config(DisplayConfig {
+            target_width: 640,
+            target_height: 360,
+            fps: 30,
+            privacy_screen: true,
+            virtual_display: true,
+        })
+        .await
+        .unwrap();
+    client_handle
+        .send_quality_config(QualityConfig {
+            max_bitrate_kbps: 10_000,
+            min_bitrate_kbps: 1_500,
+            prefer_codec: VideoCodec::H264,
+        })
+        .await
+        .unwrap();
+    client_handle
+        .request_idr(IdrReason::Recovery)
+        .await
+        .unwrap();
+
+    // Wait for CursorState feedback and forced IDR
+    let mut got_abs_cursor = false;
+    let mut got_recovery_idr = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(got_abs_cursor && got_recovery_idr) {
+            if let Some(ev) = client_events.recv().await {
+                match ev {
+                    SessionEvent::CursorState(cs) if cs.x == 16384 && cs.y == 32768 => {
+                        got_abs_cursor = true;
+                    }
+                    SessionEvent::VideoFrame { frame, .. } if frame.is_idr => {
+                        got_recovery_idr = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for CursorState + recovery IDR");
+
+    // 5. Kill UI shell mid-stream -> ui_shell_alive=false while active stream continues!
+    let (code, kill_resp) = http_json(ipc, "POST", "/host/ui/kill", Some(&json!({}))).await;
+    assert_eq!(code, 200);
+    assert_eq!(kill_resp["ui_shell_alive"], json!(false));
+
+    // Verify telemetry & non-interrupted media after UI kill
+    let (_, st) = http_json(ipc, "GET", "/host/state", None).await;
+    assert_eq!(st["ui_shell_alive"], json!(false));
+    assert_eq!(st["active_sessions"], json!(1));
+    assert!(st["forced_idr_count"].as_u64().unwrap() >= 1);
+    assert_eq!(st["display_config"]["privacy_screen"], json!(true));
+    assert_eq!(st["quality_config"]["max_bitrate_kbps"], json!(10_000));
+    assert_eq!(st["clipboard_text"], json!("sync-clip"));
+    let inputs = st["received_inputs"].as_array().unwrap();
+    assert!(inputs.iter().any(|r| r["type"] == "unicode_text" && r["text"] == "你好，远程桌面"));
+    let clip_count = inputs.iter().filter(|r| r["type"] == "clipboard_sync").count();
+    assert_eq!(clip_count, 1, "duplicate seq_hash must be suppressed");
+
+    // Confirm media continues flowing after /host/ui/kill
+    let mut post_kill_frame = false;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !post_kill_frame {
+            if let Some(SessionEvent::VideoFrame { .. }) = client_events.recv().await {
+                post_kill_frame = true;
+            }
+        }
+    })
+    .await
+    .expect("stream stopped after ui/kill");
+
+    // 6. Disconnect while privacy_screen=true -> Host auto-restores privacy_screen=false
+    client_handle.disconnect().await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(3), client_task).await;
+
+    let mut restored = false;
+    for _ in 0..40 {
+        let (_, s) = http_json(ipc, "GET", "/host/state", None).await;
+        if s["active_sessions"] == 0 && s["display_config"]["privacy_screen"] == false {
+            restored = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(restored, "disconnect must auto-restore privacy_screen=false");
+
+    // 7. Reconnect -> succeeds, then Revoke mid-session -> immediate kick & future reject
+    let (client2, mut ev2, task2) = ClientSession::connect(
+        cred.clone(),
+        client_id.clone(),
+        Arc::clone(&connector) as Arc<dyn core_transport::TransportConnector>,
+        client_sess_cfg.clone(),
+    )
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while let Some(ev) = ev2.recv().await {
+            if matches!(ev, SessionEvent::StateChanged(SessionState::Connected { .. })) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("reconnect timed out");
+
+    let (code, rev_ok) = http_json(
+        ipc,
+        "POST",
+        "/host/devices/revoke",
+        Some(&json!({ "device_id": client_device_id })),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(rev_ok["revoked"], json!(true));
+
+    let mut kicked_revoked = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = ev2.recv().await {
+            if let SessionEvent::AuthRejected {
+                code: AuthRejectCode::DeviceRevoked,
+                ..
+            } = ev
+            {
+                kicked_revoked = true;
+                break;
+            }
+        }
+    })
+    .await
+    .expect("active client should receive DeviceRevoked");
+    assert!(kicked_revoked);
+    client2.disconnect().await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), task2).await;
+
+    // Future handshake with revoked device must be rejected immediately
+    let (client3, mut ev3, task3) = ClientSession::connect(
+        cred,
+        client_id,
+        connector,
+        client_sess_cfg,
+    )
+    .unwrap();
+    let mut rejected_reconnect = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = ev3.recv().await {
+            if let SessionEvent::AuthRejected {
+                code: AuthRejectCode::DeviceRevoked,
+                ..
+            } = ev
+            {
+                rejected_reconnect = true;
+                break;
+            }
+        }
+    })
+    .await
+    .expect("revoked device reconnect should receive DeviceRevoked");
+    assert!(rejected_reconnect);
+    client3.disconnect().await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), task3).await;
+
+    host.shutdown().await;
+    relay.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_sim_net_weak_network_streaming_and_flow_control() {
+    let relay = RunningTestRelay::start().await;
+    let mut legs = BTreeMap::new();
+    legs.insert(
+        "leg_a".to_string(),
+        LegConfig {
+            tcp_listen: "127.0.0.1:0".parse().unwrap(),
+            udp_listen: "127.0.0.1:0".parse().unwrap(),
+            tcp_upstream: relay.wss_addr,
+            udp_upstream: relay.quic_addr,
+            hops: vec![HopConfig {
+                name: "jp-a".into(),
+                rtt_ms: 35.0,
+                jitter_ms: 8.0,
+                ..HopConfig::default()
+            }],
+        },
+    );
+    legs.insert(
+        "leg_b".to_string(),
+        LegConfig {
+            tcp_listen: "127.0.0.1:0".parse().unwrap(),
+            udp_listen: "127.0.0.1:0".parse().unwrap(),
+            tcp_upstream: relay.wss_addr,
+            udp_upstream: relay.quic_addr,
+            hops: vec![HopConfig {
+                name: "jp-b".into(),
+                rtt_ms: 35.0,
+                jitter_ms: 8.0,
+                ..HopConfig::default()
+            }],
+        },
+    );
+    let sim: RunningSimNet = start_sim_net(SimNetConfig {
+        ctrl_listen: "127.0.0.1:0".parse().unwrap(),
+        legs,
+    })
+    .await
+    .unwrap();
+
+    let leg_a = sim.leg_addrs.get("leg_a").unwrap().clone();
+    let leg_b = sim.leg_addrs.get("leg_b").unwrap().clone();
+
+    let host_ep = RelayEndpointConfig {
+        wss_url: format!("wss://{}/v1/connect", leg_a.tcp_listen),
+        quic_addr: Some(leg_a.udp_listen.to_string()),
+        relay_token: relay.token.clone(),
+        tls_sha256: Some(relay.tls_sha256),
+        allow_insecure_local: false,
+    };
+    let client_ep = RelayEndpointConfig {
+        wss_url: format!("wss://{}/v1/connect", leg_b.tcp_listen),
+        quic_addr: Some(leg_b.udp_listen.to_string()),
+        relay_token: relay.token.clone(),
+        tls_sha256: Some(relay.tls_sha256),
+        allow_insecure_local: false,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let host = HostRuntime::start(HostConfig {
+        ipc_listen: "127.0.0.1:0".parse().unwrap(),
+        relay_cfg: Some(host_ep.to_uri().unwrap()),
+        data_dir: tmp.path().to_path_buf(),
+        mock_capture: true,
+        capture_mode: CaptureMode::Mock,
+        encoder_preference: EncoderPreference::Software,
+        input_mode: InputMode::DryRun,
+        transport_mode: TransportMode::Auto,
+        lan_probe: false,
+        width: 320,
+        height: 180,
+        fps: 30,
+        ..HostConfig::default()
+    })
+    .await
+    .unwrap();
+
+    let (_, pair_resp) = http_json(
+        host.ipc_addr(),
+        "POST",
+        "/host/pairing/create",
+        Some(&json!({})),
+    )
+    .await;
+    let mut bundle = core_proto::PairingBundle::from_uri(pair_resp["pair_uri"].as_str().unwrap()).unwrap();
+    bundle.relay_config = client_ep;
+    let client_pair_uri = bundle.to_uri().unwrap();
+
+    let cred_store = Arc::new(InMemoryCredentialStore::new());
+    let client_id = cred_store.load_or_create_identity().unwrap();
+    let connector = Arc::new(DefaultTransportConnector::new(Arc::new(
+        NetworkRouteCache::default(),
+    )));
+    let client_cfg = SessionConfig {
+        transport_mode: TransportMode::Auto,
+        enable_lan_probe: false,
+        ..SessionConfig::default()
+    };
+
+    let cred = pair_from_bundle_uri(
+        &client_pair_uri,
+        &client_id,
+        "SimNetClient",
+        Arc::clone(&connector) as Arc<dyn core_transport::TransportConnector>,
+        cred_store.as_ref(),
+        &client_cfg,
+    )
+    .await
+    .unwrap();
+
+    let (client_handle, mut ev, client_task) = ClientSession::connect(
+        cred,
+        client_id,
+        connector,
+        client_cfg,
+    )
+    .unwrap();
+
+    let mut video_frames = 0u32;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while video_frames < 5 {
+            if let Some(SessionEvent::VideoFrame { seq_id, .. }) = ev.recv().await {
+                video_frames += 1;
+                let _ = client_handle
+                    .send_media_ack(MediaAck {
+                        last_decoded_seq: seq_id,
+                        decode_ms: 4,
+                        recv_queue_depth: 0,
+                    })
+                    .await;
+            }
+        }
+    })
+    .await
+    .expect("expected >=5 video frames over sim-net JP hairpin");
+
+    // Dynamically switch sim-net to cellular_weak (2Mbps + 3% loss) and verify continued delivery
+    sim.state.apply_preset("cellular_weak").unwrap();
+    let mut weak_frames = 0u32;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while weak_frames < 3 {
+            if let Some(SessionEvent::VideoFrame { seq_id, .. }) = ev.recv().await {
+                weak_frames += 1;
+                let _ = client_handle
+                    .send_media_ack(MediaAck {
+                        last_decoded_seq: seq_id,
+                        decode_ms: 8,
+                        recv_queue_depth: 1,
+                    })
+                    .await;
+            }
+        }
+    })
+    .await
+    .expect("expected continued video frames under sim-net cellular_weak");
+
+    client_handle.disconnect().await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), client_task).await;
+
+    host.shutdown().await;
+    let _ = sim.shutdown_tx.send(true);
+    sim.join_handle.abort();
+    let _ = sim.join_handle.await;
+    relay.shutdown().await;
+}
+
+#[tokio::test]
+async fn pairing_ttl_s_enforces_short_expiration() {
+    let relay = RunningTestRelay::start().await;
+    let ep = relay.endpoint_config();
+    let tmp = TempDir::new().unwrap();
+
+    let host = HostRuntime::start(HostConfig {
+        ipc_listen: "127.0.0.1:0".parse().unwrap(),
+        relay_cfg: Some(ep.to_uri().unwrap()),
+        data_dir: tmp.path().to_path_buf(),
+        mock_capture: true,
+        capture_mode: CaptureMode::Mock,
+        encoder_preference: EncoderPreference::Software,
+        input_mode: InputMode::DryRun,
+        transport_mode: TransportMode::ForceWss,
+        lan_probe: false,
+        width: 320,
+        height: 180,
+        fps: 30,
+        ..HostConfig::default()
+    })
+    .await
+    .unwrap();
+    let ipc = host.ipc_addr();
+
+    // Short TTL (50ms) must reject pairing after 150ms
+    let (code, short_resp) = http_json(
+        ipc,
+        "POST",
+        "/host/pairing/create",
+        Some(&json!({ "ttl_s": 0.05 })),
+    )
+    .await;
+    assert_eq!(code, 200);
+    let short_uri = short_resp["pair_uri"].as_str().unwrap().to_string();
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let cred_store = Arc::new(InMemoryCredentialStore::new());
+    let client_id = cred_store.load_or_create_identity().unwrap();
+    let connector = Arc::new(DefaultTransportConnector::new(Arc::new(
+        NetworkRouteCache::default(),
+    )));
+    let client_cfg = SessionConfig {
+        transport_mode: TransportMode::ForceWss,
+        enable_lan_probe: false,
+        ..SessionConfig::default()
+    };
+
+    let expired_res = pair_from_bundle_uri(
+        &short_uri,
+        &client_id,
+        "ExpiredClient",
+        Arc::clone(&connector) as Arc<dyn core_transport::TransportConnector>,
+        cred_store.as_ref(),
+        &client_cfg,
+    )
+    .await;
+    assert!(
+        expired_res.is_err(),
+        "pairing with ttl_s=0.05 must expire after 150ms"
+    );
+
+    // Default / 300s TTL must succeed
+    let (code, ok_resp) = http_json(
+        ipc,
+        "POST",
+        "/host/pairing/create",
+        Some(&json!({ "ttl_s": 300.0 })),
+    )
+    .await;
+    assert_eq!(code, 200);
+    let ok_uri = ok_resp["pair_uri"].as_str().unwrap().to_string();
+    let ok_res = pair_from_bundle_uri(
+        &ok_uri,
+        &client_id,
+        "ValidClient",
+        connector,
+        cred_store.as_ref(),
+        &client_cfg,
+    )
+    .await;
+    assert!(ok_res.is_ok(), "pairing with ttl_s=300 must succeed");
+
+    host.shutdown().await;
+    relay.shutdown().await;
+}
+
+#[tokio::test]
+async fn display_config_resolution_and_fps_switch_emits_updated_video_config() {
+    let relay = RunningTestRelay::start().await;
+    let ep = relay.endpoint_config();
+    let tmp = TempDir::new().unwrap();
+
+    let host = HostRuntime::start(HostConfig {
+        ipc_listen: "127.0.0.1:0".parse().unwrap(),
+        relay_cfg: Some(ep.to_uri().unwrap()),
+        data_dir: tmp.path().to_path_buf(),
+        mock_capture: true,
+        capture_mode: CaptureMode::Mock,
+        encoder_preference: EncoderPreference::Software,
+        input_mode: InputMode::DryRun,
+        transport_mode: TransportMode::ForceWss,
+        lan_probe: false,
+        width: 640,
+        height: 360,
+        fps: 30,
+        ..HostConfig::default()
+    })
+    .await
+    .unwrap();
+
+    let (_, pair_resp) = http_json(
+        host.ipc_addr(),
+        "POST",
+        "/host/pairing/create",
+        Some(&json!({})),
+    )
+    .await;
+    let pair_uri = pair_resp["pair_uri"].as_str().unwrap().to_string();
+
+    let cred_store = Arc::new(InMemoryCredentialStore::new());
+    let client_id = cred_store.load_or_create_identity().unwrap();
+    let connector = Arc::new(DefaultTransportConnector::new(Arc::new(
+        NetworkRouteCache::default(),
+    )));
+    let client_cfg = SessionConfig {
+        transport_mode: TransportMode::ForceWss,
+        enable_lan_probe: false,
+        ..SessionConfig::default()
+    };
+    let cred = pair_from_bundle_uri(
+        &pair_uri,
+        &client_id,
+        "DisplaySwitchClient",
+        Arc::clone(&connector) as Arc<dyn core_transport::TransportConnector>,
+        cred_store.as_ref(),
+        &client_cfg,
+    )
+    .await
+    .unwrap();
+
+    let (client_handle, mut ev, client_task) =
+        ClientSession::connect(cred, client_id, connector, client_cfg).unwrap();
+
+    // 1. Wait for initial 640x360@30 VideoConfig + IDR
+    let mut got_init = false;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !got_init {
+            if let Some(e) = ev.recv().await {
+                match e {
+                    SessionEvent::VideoConfig(v) if v.width == 640 && v.height == 360 && v.fps == 30 => {
+                        got_init = true;
+                    }
+                    SessionEvent::VideoFrame { seq_id, .. } => {
+                        let _ = client_handle
+                            .send_media_ack(MediaAck {
+                                last_decoded_seq: seq_id,
+                                decode_ms: 2,
+                                recv_queue_depth: 0,
+                            })
+                            .await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for initial 640x360@30 VideoConfig");
+
+    // 2. Switch resolution 640x360 -> 320x180@30
+    client_handle
+        .send_display_config(DisplayConfig {
+            target_width: 320,
+            target_height: 180,
+            fps: 30,
+            privacy_screen: false,
+            virtual_display: false,
+        })
+        .await
+        .unwrap();
+
+    let mut got_320_cfg = false;
+    let mut got_320_idr = false;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !(got_320_cfg && got_320_idr) {
+            if let Some(e) = ev.recv().await {
+                match e {
+                    SessionEvent::VideoConfig(v) if v.width == 320 && v.height == 180 && v.fps == 30 => {
+                        assert!(v.extradata.windows(5).any(|w| w == [0, 0, 0, 1, 0x67]));
+                        assert!(v.extradata.windows(5).any(|w| w == [0, 0, 0, 1, 0x68]));
+                        got_320_cfg = true;
+                    }
+                    SessionEvent::VideoFrame { seq_id, frame, .. } => {
+                        if got_320_cfg && frame.is_idr {
+                            got_320_idr = true;
+                        }
+                        let _ = client_handle
+                            .send_media_ack(MediaAck {
+                                last_decoded_seq: seq_id,
+                                decode_ms: 2,
+                                recv_queue_depth: 0,
+                            })
+                            .await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for 320x180@30 VideoConfig + IDR");
+
+    // 3. FPS-only switch 320x180@30 -> 320x180@60
+    client_handle
+        .send_display_config(DisplayConfig {
+            target_width: 320,
+            target_height: 180,
+            fps: 60,
+            privacy_screen: false,
+            virtual_display: false,
+        })
+        .await
+        .unwrap();
+
+    let mut got_60_cfg = false;
+    let mut got_60_idr = false;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !(got_60_cfg && got_60_idr) {
+            if let Some(e) = ev.recv().await {
+                match e {
+                    SessionEvent::VideoConfig(v) if v.width == 320 && v.height == 180 && v.fps == 60 => {
+                        assert!(!v.extradata.is_empty());
+                        got_60_cfg = true;
+                    }
+                    SessionEvent::VideoFrame { seq_id, frame, .. } => {
+                        if got_60_cfg && frame.is_idr {
+                            got_60_idr = true;
+                        }
+                        let _ = client_handle
+                            .send_media_ack(MediaAck {
+                                last_decoded_seq: seq_id,
+                                decode_ms: 2,
+                                recv_queue_depth: 0,
+                            })
+                            .await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for FPS-only 320x180@60 VideoConfig + IDR");
+
+    client_handle.disconnect().await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), client_task).await;
+    host.shutdown().await;
+    relay.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_replaced_and_rapid_reconnect_emit_video_config_and_idr_first() {
+    let relay = RunningTestRelay::start().await;
+    let ep = relay.endpoint_config();
+    let tmp = TempDir::new().unwrap();
+
+    let host = HostRuntime::start(HostConfig {
+        ipc_listen: "127.0.0.1:0".parse().unwrap(),
+        relay_cfg: Some(ep.to_uri().unwrap()),
+        data_dir: tmp.path().to_path_buf(),
+        mock_capture: true,
+        capture_mode: CaptureMode::Mock,
+        encoder_preference: EncoderPreference::Software,
+        input_mode: InputMode::DryRun,
+        transport_mode: TransportMode::ForceWss,
+        lan_probe: false,
+        width: 320,
+        height: 180,
+        fps: 30,
+        ..HostConfig::default()
+    })
+    .await
+    .unwrap();
+    let ipc = host.ipc_addr();
+
+    let connector = Arc::new(DefaultTransportConnector::new(Arc::new(
+        NetworkRouteCache::default(),
+    )));
+    let client_cfg = SessionConfig {
+        transport_mode: TransportMode::ForceWss,
+        enable_lan_probe: false,
+        ..SessionConfig::default()
+    };
+
+    // Pair Client A
+    let (_, p1) = http_json(ipc, "POST", "/host/pairing/create", Some(&json!({}))).await;
+    let store_a = Arc::new(InMemoryCredentialStore::new());
+    let id_a = store_a.load_or_create_identity().unwrap();
+    let cred_a = pair_from_bundle_uri(
+        p1["pair_uri"].as_str().unwrap(),
+        &id_a,
+        "ClientA",
+        Arc::clone(&connector) as Arc<dyn core_transport::TransportConnector>,
+        store_a.as_ref(),
+        &client_cfg,
+    )
+    .await
+    .unwrap();
+
+    // Pair Client B
+    let (_, p2) = http_json(ipc, "POST", "/host/pairing/create", Some(&json!({}))).await;
+    let store_b = Arc::new(InMemoryCredentialStore::new());
+    let id_b = store_b.load_or_create_identity().unwrap();
+    let cred_b = pair_from_bundle_uri(
+        p2["pair_uri"].as_str().unwrap(),
+        &id_b,
+        "ClientB",
+        Arc::clone(&connector) as Arc<dyn core_transport::TransportConnector>,
+        store_b.as_ref(),
+        &client_cfg,
+    )
+    .await
+    .unwrap();
+
+    // Connect Client A and stream several P-frames
+    let (h_a, mut ev_a, task_a) = ClientSession::connect(
+        cred_a,
+        id_a,
+        Arc::clone(&connector) as Arc<dyn core_transport::TransportConnector>,
+        client_cfg.clone(),
+    )
+    .unwrap();
+
+    let mut pframes_a = 0u32;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while pframes_a < 4 {
+            if let Some(SessionEvent::VideoFrame { seq_id, frame, .. }) = ev_a.recv().await {
+                if !frame.is_idr {
+                    pframes_a += 1;
+                }
+                let _ = h_a
+                    .send_media_ack(MediaAck {
+                        last_decoded_seq: seq_id,
+                        decode_ms: 2,
+                        recv_queue_depth: 0,
+                    })
+                    .await;
+            }
+        }
+    })
+    .await
+    .expect("Client A should receive initial P-frames");
+
+    // Connect Client B while Client A is actively streaming -> triggers SessionReplaced
+    let (h_b, mut ev_b, task_b) = ClientSession::connect(
+        cred_b.clone(),
+        id_b.clone(),
+        Arc::clone(&connector) as Arc<dyn core_transport::TransportConnector>,
+        client_cfg.clone(),
+    )
+    .unwrap();
+
+    // Verify Client B's VERY FIRST media events are VideoConfig followed by IDR (zero stale P-frames)
+    let mut b_vcfg_first = false;
+    let mut b_idr_first = false;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !b_idr_first {
+            if let Some(ev) = ev_b.recv().await {
+                match ev {
+                    SessionEvent::VideoConfig(_) => {
+                        b_vcfg_first = true;
+                    }
+                    SessionEvent::VideoFrame { frame, .. } => {
+                        assert!(
+                            b_vcfg_first,
+                            "replaced client must receive VideoConfig before any VideoFrame"
+                        );
+                        assert!(
+                            frame.is_idr,
+                            "replaced client's first VideoFrame must be IDR (no stale P-frames)"
+                        );
+                        b_idr_first = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await
+    .expect("Client B must receive VideoConfig + IDR first after SessionReplaced");
+
+    let _ = h_a.disconnect().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), task_a).await;
+
+    // Rapid disconnect + reconnect Client B -> verify VideoConfig + IDR first again
+    h_b.disconnect().await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), task_b).await;
+
+    let (h_b2, mut ev_b2, task_b2) =
+        ClientSession::connect(cred_b, id_b, connector, client_cfg).unwrap();
+    let mut b2_vcfg_first = false;
+    let mut b2_idr_first = false;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !b2_idr_first {
+            if let Some(ev) = ev_b2.recv().await {
+                match ev {
+                    SessionEvent::VideoConfig(_) => {
+                        b2_vcfg_first = true;
+                    }
+                    SessionEvent::VideoFrame { frame, .. } => {
+                        assert!(
+                            b2_vcfg_first,
+                            "reconnected client must receive VideoConfig before any VideoFrame"
+                        );
+                        assert!(
+                            frame.is_idr,
+                            "reconnected client's first VideoFrame must be IDR"
+                        );
+                        b2_idr_first = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await
+    .expect("rapid reconnect must receive VideoConfig + IDR first");
+
+    h_b2.disconnect().await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), task_b2).await;
+    host.shutdown().await;
+    relay.shutdown().await;
+}
+
+#[tokio::test]
+async fn flow_red_recovers_to_yellow_and_idr_on_drain_timeout_without_media_acks() {
+    let relay = RunningTestRelay::start().await;
+    let ep = relay.endpoint_config();
+    let tmp = TempDir::new().unwrap();
+
+    let host = HostRuntime::start(HostConfig {
+        ipc_listen: "127.0.0.1:0".parse().unwrap(),
+        relay_cfg: Some(ep.to_uri().unwrap()),
+        data_dir: tmp.path().to_path_buf(),
+        mock_capture: true,
+        capture_mode: CaptureMode::Mock,
+        encoder_preference: EncoderPreference::Software,
+        input_mode: InputMode::DryRun,
+        transport_mode: TransportMode::ForceWss,
+        lan_probe: false,
+        width: 320,
+        height: 180,
+        fps: 30,
+        ..HostConfig::default()
+    })
+    .await
+    .unwrap();
+    let ipc = host.ipc_addr();
+
+    let (_, pair_resp) = http_json(ipc, "POST", "/host/pairing/create", Some(&json!({}))).await;
+    let cred_store = Arc::new(InMemoryCredentialStore::new());
+    let client_id = cred_store.load_or_create_identity().unwrap();
+    let connector = Arc::new(DefaultTransportConnector::new(Arc::new(
+        NetworkRouteCache::default(),
+    )));
+    let client_cfg = SessionConfig {
+        transport_mode: TransportMode::ForceWss,
+        enable_lan_probe: false,
+        ..SessionConfig::default()
+    };
+    let cred = pair_from_bundle_uri(
+        pair_resp["pair_uri"].as_str().unwrap(),
+        &client_id,
+        "NoAckClient",
+        Arc::clone(&connector) as Arc<dyn core_transport::TransportConnector>,
+        cred_store.as_ref(),
+        &client_cfg,
+    )
+    .await
+    .unwrap();
+
+    let (client_handle, mut ev, client_task) =
+        ClientSession::connect(cred, client_id, connector, client_cfg).unwrap();
+
+    // Withhold ALL MediaAcks until Host enters Red (in_flight >= 8)
+    let mut entered_red = false;
+    let mut initial_frames = 0u32;
+    let mut red_idr_count = 0u64;
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            while let Ok(e) = ev.try_recv() {
+                if matches!(e, SessionEvent::VideoFrame { .. }) {
+                    initial_frames += 1;
+                }
+            }
+            let (_, st) = http_json(ipc, "GET", "/host/state", None).await;
+            if st["flow_state"] == "Red" && initial_frames >= 8 {
+                entered_red = true;
+                red_idr_count = st["forced_idr_count"].as_u64().unwrap();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("Host should enter Red when MediaAcks are withheld");
+    assert!(entered_red);
+
+    // Drain any already-buffered frames on client before waiting for drain_timeout recovery
+    while ev.try_recv().is_ok() {}
+
+    // Without sending any MediaAck, Host must hit drain_timeout_ms (2000ms), transition
+    // out of Red -> Yellow, increment forced_idr_count, and emit a recovery IDR!
+    let mut recovered_idr = false;
+    let mut saw_yellow_or_idr_increment = false;
+    let recovery_deadline = tokio::time::Instant::now() + Duration::from_millis(3200);
+    while tokio::time::Instant::now() < recovery_deadline {
+        while let Ok(e) = ev.try_recv() {
+            if let SessionEvent::VideoFrame { frame, .. } = e {
+                if frame.is_idr {
+                    recovered_idr = true;
+                }
+            }
+        }
+        let (_, st) = http_json(ipc, "GET", "/host/state", None).await;
+        if st["flow_state"] == "Yellow" || st["forced_idr_count"].as_u64().unwrap() > red_idr_count
+        {
+            saw_yellow_or_idr_increment = true;
+        }
+        if recovered_idr && saw_yellow_or_idr_increment {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    assert!(
+        saw_yellow_or_idr_increment,
+        "Host must transition out of Red (Yellow + forced_idr_count increment) on drain_timeout_ms without MediaAcks"
+    );
+    assert!(
+        recovered_idr,
+        "ClientSession must receive recovery IDR after drain_timeout_ms without MediaAcks"
+    );
+
+    client_handle.disconnect().await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), client_task).await;
+    host.shutdown().await;
+    relay.shutdown().await;
+}
+
+async fn assert_video_config_then_idr_and_stream(
+    handle: &core_client::SessionHandle,
+    ev: &mut tokio::sync::mpsc::Receiver<SessionEvent>,
+    min_frames: u32,
+    label: &str,
+) {
+    let mut got_vcfg = false;
+    let mut got_first_frame = false;
+    let mut frames = 0u32;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while frames < min_frames {
+            let Some(e) = ev.recv().await else {
+                panic!("{label}: client event channel closed before receiving {min_frames} frames");
+            };
+            match e {
+                SessionEvent::VideoConfig(vcfg) => {
+                    assert_eq!(vcfg.codec, VideoCodec::H264, "{label}: unexpected codec");
+                    assert!(
+                        vcfg.extradata.windows(5).any(|w| w == [0, 0, 0, 1, 0x67]),
+                        "{label}: VideoConfig missing SPS (0x67)"
+                    );
+                    assert!(
+                        vcfg.extradata.windows(5).any(|w| w == [0, 0, 0, 1, 0x68]),
+                        "{label}: VideoConfig missing PPS (0x68)"
+                    );
+                    got_vcfg = true;
+                }
+                SessionEvent::VideoFrame { seq_id, frame, .. } => {
+                    assert!(
+                        got_vcfg,
+                        "{label}: received VideoFrame(seq={seq_id}, is_idr={}) BEFORE VideoConfig!",
+                        frame.is_idr
+                    );
+                    if !got_first_frame {
+                        assert!(
+                            frame.is_idr,
+                            "{label}: first VideoFrame(seq={seq_id}) had is_idr=false!"
+                        );
+                        got_first_frame = true;
+                    }
+                    frames += 1;
+                    let _ = handle
+                        .send_media_ack(MediaAck {
+                            last_decoded_seq: seq_id,
+                            decode_ms: 2,
+                            recv_queue_depth: 0,
+                        })
+                        .await;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{label}: timed out waiting for VideoConfig -> IDR -> {min_frames} frames"));
+}
+
+#[tokio::test]
+async fn high_fps_session_replaced_and_rapid_reconnect_stress_ordering() {
+    let relay = RunningTestRelay::start().await;
+    let ep = relay.endpoint_config();
+    let tmp = TempDir::new().unwrap();
+
+    let host = HostRuntime::start(HostConfig {
+        ipc_listen: "127.0.0.1:0".parse().unwrap(),
+        relay_cfg: Some(ep.to_uri().unwrap()),
+        data_dir: tmp.path().to_path_buf(),
+        mock_capture: true,
+        capture_mode: CaptureMode::Mock,
+        encoder_preference: EncoderPreference::Software,
+        input_mode: InputMode::DryRun,
+        transport_mode: TransportMode::ForceWss,
+        lan_probe: false,
+        width: 320,
+        height: 180,
+        fps: 120,
+        ..HostConfig::default()
+    })
+    .await
+    .unwrap();
+    let ipc = host.ipc_addr();
+
+    let connector = Arc::new(DefaultTransportConnector::new(Arc::new(
+        NetworkRouteCache::default(),
+    )));
+    let client_cfg = SessionConfig {
+        transport_mode: TransportMode::ForceWss,
+        enable_lan_probe: false,
+        ..SessionConfig::default()
+    };
+
+    // Pair Client A and Client B
+    let (_, p1) = http_json(ipc, "POST", "/host/pairing/create", Some(&json!({}))).await;
+    let store_a = Arc::new(InMemoryCredentialStore::new());
+    let id_a = store_a.load_or_create_identity().unwrap();
+    let cred_a = pair_from_bundle_uri(
+        p1["pair_uri"].as_str().unwrap(),
+        &id_a,
+        "StressClientA",
+        Arc::clone(&connector) as Arc<dyn core_transport::TransportConnector>,
+        store_a.as_ref(),
+        &client_cfg,
+    )
+    .await
+    .unwrap();
+
+    let (_, p2) = http_json(ipc, "POST", "/host/pairing/create", Some(&json!({}))).await;
+    let store_b = Arc::new(InMemoryCredentialStore::new());
+    let id_b = store_b.load_or_create_identity().unwrap();
+    let cred_b = pair_from_bundle_uri(
+        p2["pair_uri"].as_str().unwrap(),
+        &id_b,
+        "StressClientB",
+        Arc::clone(&connector) as Arc<dyn core_transport::TransportConnector>,
+        store_b.as_ref(),
+        &client_cfg,
+    )
+    .await
+    .unwrap();
+
+    // Part A: 22 rounds of 120Hz SessionReplaced (Client A <-> Client B)
+    let (mut cur_h, mut init_ev, mut cur_task) = ClientSession::connect(
+        cred_a.clone(),
+        id_a.clone(),
+        Arc::clone(&connector) as Arc<dyn core_transport::TransportConnector>,
+        client_cfg.clone(),
+    )
+    .unwrap();
+    assert_video_config_then_idr_and_stream(&cur_h, &mut init_ev, 3, "SessionReplaced-init-A").await;
+    drop(init_ev);
+
+    for round in 1..=22u32 {
+        let (cred, id) = if round % 2 == 1 {
+            (cred_b.clone(), id_b.clone())
+        } else {
+            (cred_a.clone(), id_a.clone())
+        };
+        let (next_h, mut next_ev, next_task) = ClientSession::connect(
+            cred,
+            id,
+            Arc::clone(&connector) as Arc<dyn core_transport::TransportConnector>,
+            client_cfg.clone(),
+        )
+        .unwrap();
+        let label = format!("120Hz-SessionReplaced-round-{round}");
+        assert_video_config_then_idr_and_stream(&next_h, &mut next_ev, 3, &label).await;
+
+        let _ = cur_h.disconnect().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), cur_task).await;
+        cur_h = next_h;
+        cur_task = next_task;
+    }
+
+    let _ = cur_h.disconnect().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), cur_task).await;
+
+    // Part B: 22 rounds of 120Hz rapid disconnect + reconnect
+    for round in 1..=22u32 {
+        let (h, mut ev, task) = ClientSession::connect(
+            cred_b.clone(),
+            id_b.clone(),
+            Arc::clone(&connector) as Arc<dyn core_transport::TransportConnector>,
+            client_cfg.clone(),
+        )
+        .unwrap();
+        let label = format!("120Hz-RapidReconnect-round-{round}");
+        assert_video_config_then_idr_and_stream(&h, &mut ev, 2, &label).await;
+        h.disconnect().await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    host.shutdown().await;
+    relay.shutdown().await;
+}
+
+#[tokio::test]
+async fn sim_net_50ms_rtt_session_replaced_emits_video_config_and_idr_first() {
+    let relay = RunningTestRelay::start().await;
+    let mut legs = BTreeMap::new();
+    legs.insert(
+        "leg_host".to_string(),
+        LegConfig {
+            tcp_listen: "127.0.0.1:0".parse().unwrap(),
+            udp_listen: "127.0.0.1:0".parse().unwrap(),
+            tcp_upstream: relay.wss_addr,
+            udp_upstream: relay.quic_addr,
+            hops: vec![HopConfig {
+                name: "host-hop".into(),
+                rtt_ms: 25.0,
+                jitter_ms: 2.0,
+                ..HopConfig::default()
+            }],
+        },
+    );
+    legs.insert(
+        "leg_client".to_string(),
+        LegConfig {
+            tcp_listen: "127.0.0.1:0".parse().unwrap(),
+            udp_listen: "127.0.0.1:0".parse().unwrap(),
+            tcp_upstream: relay.wss_addr,
+            udp_upstream: relay.quic_addr,
+            hops: vec![HopConfig {
+                name: "client-hop".into(),
+                rtt_ms: 25.0,
+                jitter_ms: 2.0,
+                ..HopConfig::default()
+            }],
+        },
+    );
+    let sim: RunningSimNet = start_sim_net(SimNetConfig {
+        ctrl_listen: "127.0.0.1:0".parse().unwrap(),
+        legs,
+    })
+    .await
+    .unwrap();
+
+    let leg_host = sim.leg_addrs.get("leg_host").unwrap().clone();
+    let leg_client = sim.leg_addrs.get("leg_client").unwrap().clone();
+    let host_ep = RelayEndpointConfig {
+        wss_url: format!("wss://{}/v1/connect", leg_host.tcp_listen),
+        quic_addr: Some(leg_host.udp_listen.to_string()),
+        relay_token: relay.token.clone(),
+        tls_sha256: Some(relay.tls_sha256),
+        allow_insecure_local: false,
+    };
+    let client_ep = RelayEndpointConfig {
+        wss_url: format!("wss://{}/v1/connect", leg_client.tcp_listen),
+        quic_addr: Some(leg_client.udp_listen.to_string()),
+        relay_token: relay.token.clone(),
+        tls_sha256: Some(relay.tls_sha256),
+        allow_insecure_local: false,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let host = HostRuntime::start(HostConfig {
+        ipc_listen: "127.0.0.1:0".parse().unwrap(),
+        relay_cfg: Some(host_ep.to_uri().unwrap()),
+        data_dir: tmp.path().to_path_buf(),
+        mock_capture: true,
+        capture_mode: CaptureMode::Mock,
+        encoder_preference: EncoderPreference::Software,
+        input_mode: InputMode::DryRun,
+        transport_mode: TransportMode::ForceWss,
+        lan_probe: false,
+        width: 320,
+        height: 180,
+        fps: 120,
+        ..HostConfig::default()
+    })
+    .await
+    .unwrap();
+    let ipc = host.ipc_addr();
+
+    let connector = Arc::new(DefaultTransportConnector::new(Arc::new(
+        NetworkRouteCache::default(),
+    )));
+    let client_cfg = SessionConfig {
+        transport_mode: TransportMode::ForceWss,
+        enable_lan_probe: false,
+        ..SessionConfig::default()
+    };
+
+    // Pair Client A and Client B over sim-net 50ms RTT
+    let (_, p1) = http_json(ipc, "POST", "/host/pairing/create", Some(&json!({}))).await;
+    let mut b1 = core_proto::PairingBundle::from_uri(p1["pair_uri"].as_str().unwrap()).unwrap();
+    b1.relay_config = client_ep.clone();
+    let store_a = Arc::new(InMemoryCredentialStore::new());
+    let id_a = store_a.load_or_create_identity().unwrap();
+    let cred_a = pair_from_bundle_uri(
+        &b1.to_uri().unwrap(),
+        &id_a,
+        "SimNetClientA",
+        Arc::clone(&connector) as Arc<dyn core_transport::TransportConnector>,
+        store_a.as_ref(),
+        &client_cfg,
+    )
+    .await
+    .unwrap();
+
+    let (_, p2) = http_json(ipc, "POST", "/host/pairing/create", Some(&json!({}))).await;
+    let mut b2 = core_proto::PairingBundle::from_uri(p2["pair_uri"].as_str().unwrap()).unwrap();
+    b2.relay_config = client_ep;
+    let store_b = Arc::new(InMemoryCredentialStore::new());
+    let id_b = store_b.load_or_create_identity().unwrap();
+    let cred_b = pair_from_bundle_uri(
+        &b2.to_uri().unwrap(),
+        &id_b,
+        "SimNetClientB",
+        Arc::clone(&connector) as Arc<dyn core_transport::TransportConnector>,
+        store_b.as_ref(),
+        &client_cfg,
+    )
+    .await
+    .unwrap();
+
+    let (h_a, mut ev_a, task_a) = ClientSession::connect(
+        cred_a,
+        id_a,
+        Arc::clone(&connector) as Arc<dyn core_transport::TransportConnector>,
+        client_cfg.clone(),
+    )
+    .unwrap();
+    assert_video_config_then_idr_and_stream(&h_a, &mut ev_a, 4, "sim-net-50ms-ClientA").await;
+
+    // Trigger SessionReplaced over 50ms-RTT sim-net while 120Hz media is actively streaming
+    let (h_b, mut ev_b, task_b) = ClientSession::connect(
+        cred_b.clone(),
+        id_b.clone(),
+        Arc::clone(&connector) as Arc<dyn core_transport::TransportConnector>,
+        client_cfg.clone(),
+    )
+    .unwrap();
+    assert_video_config_then_idr_and_stream(
+        &h_b,
+        &mut ev_b,
+        4,
+        "sim-net-50ms-SessionReplaced-ClientB",
+    )
+    .await;
+
+    let _ = h_a.disconnect().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), task_a).await;
+
+    // Also verify rapid reconnect over 50ms-RTT sim-net
+    h_b.disconnect().await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), task_b).await;
+
+    let (h_b2, mut ev_b2, task_b2) =
+        ClientSession::connect(cred_b, id_b, connector, client_cfg).unwrap();
+    assert_video_config_then_idr_and_stream(
+        &h_b2,
+        &mut ev_b2,
+        4,
+        "sim-net-50ms-Reconnect-ClientB2",
+    )
+    .await;
+
+    h_b2.disconnect().await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), task_b2).await;
+    host.shutdown().await;
+    let _ = sim.shutdown_tx.send(true);
+    sim.join_handle.abort();
+    let _ = sim.join_handle.await;
+    relay.shutdown().await;
+}

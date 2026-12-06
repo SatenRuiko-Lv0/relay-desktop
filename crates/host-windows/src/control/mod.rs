@@ -1,0 +1,316 @@
+pub mod audio;
+pub mod clipboard;
+pub mod cursor;
+pub mod mouse_key;
+pub mod touch;
+pub mod unicode;
+
+use std::collections::VecDeque;
+use std::sync::Mutex;
+
+use core_client::InputEvent;
+use core_proto::{ClipboardSync, CursorState};
+use serde::{Deserialize, Serialize};
+
+use crate::error::HostError;
+
+pub use audio::{AudioCapturer, NullAudioCapturer};
+pub use clipboard::ClipboardHandler;
+pub use cursor::{CapturedCursor, CursorShapeWatcher};
+pub use mouse_key::MouseKeyHandler;
+pub use touch::TouchHandler;
+pub use unicode::UnicodeImeHandler;
+
+pub const MAX_RECORDED_INPUTS: usize = 256;
+
+/// JSON-serializable input telemetry record exposed via `/host/state` (`received_inputs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum InputRecord {
+    MouseMoveRel {
+        dx: i32,
+        dy: i32,
+    },
+    MouseMoveAbs {
+        x: u16,
+        y: u16,
+    },
+    MouseButton {
+        button: u8,
+        pressed: bool,
+    },
+    MouseWheel {
+        dx: i16,
+        dy: i16,
+    },
+    TouchEvent {
+        count: usize,
+    },
+    KeyEvent {
+        scancode: u16,
+        vk: u16,
+        pressed: bool,
+        modifiers: u8,
+    },
+    UnicodeText {
+        text: String,
+    },
+    ClipboardSync {
+        seq_hash: u64,
+        text: String,
+    },
+}
+
+/// Dispatches decoded remote input & clipboard events to Windows OS injectors
+/// (or safe dry-run mode) and maintains the bounded `received_inputs` ring buffer
+/// plus virtual cursor coordinates for `CURSOR_STATE` feedback.
+pub struct ControlDispatcher {
+    dry_run: bool,
+    mouse_key: MouseKeyHandler,
+    touch: Mutex<TouchHandler>,
+    unicode: UnicodeImeHandler,
+    clipboard: Mutex<ClipboardHandler>,
+    cursor: Mutex<CursorShapeWatcher>,
+    virtual_cursor: Mutex<(u16, u16, u64)>,
+    recorded_inputs: Mutex<VecDeque<InputRecord>>,
+}
+
+impl ControlDispatcher {
+    pub fn new(dry_run: bool) -> Self {
+        Self {
+            dry_run,
+            mouse_key: MouseKeyHandler::new(dry_run),
+            touch: Mutex::new(TouchHandler::new(dry_run)),
+            unicode: UnicodeImeHandler::new(dry_run),
+            clipboard: Mutex::new(ClipboardHandler::new(dry_run)),
+            cursor: Mutex::new(CursorShapeWatcher::new(dry_run)),
+            virtual_cursor: Mutex::new((32768, 32768, 1)),
+            recorded_inputs: Mutex::new(VecDeque::with_capacity(MAX_RECORDED_INPUTS)),
+        }
+    }
+
+    pub fn is_dry_run(&self) -> bool {
+        self.dry_run
+    }
+
+    fn push_record(&self, rec: InputRecord) {
+        let mut q = self.recorded_inputs.lock().unwrap();
+        if q.len() >= MAX_RECORDED_INPUTS {
+            q.pop_front();
+        }
+        q.push_back(rec);
+    }
+
+    pub fn received_inputs(&self) -> Vec<InputRecord> {
+        self.recorded_inputs
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    pub fn clipboard_text(&self) -> String {
+        self.clipboard.lock().unwrap().current_text().to_owned()
+    }
+
+    pub fn dispatch_input(&self, ev: &InputEvent) -> Result<Option<CursorState>, HostError> {
+        match ev {
+            InputEvent::MouseMoveRel(m) => {
+                self.mouse_key.handle_mouse_move_rel(*m)?;
+                self.push_record(InputRecord::MouseMoveRel { dx: m.dx, dy: m.dy });
+                let mut cur = self.virtual_cursor.lock().unwrap();
+                cur.0 = (cur.0 as i32).saturating_add(m.dx).clamp(0, 65535) as u16;
+                cur.1 = (cur.1 as i32).saturating_add(m.dy).clamp(0, 65535) as u16;
+                Ok(Some(CursorState {
+                    visible: true,
+                    x: cur.0,
+                    y: cur.1,
+                    cursor_hash: cur.2,
+                }))
+            }
+            InputEvent::MouseMoveAbs(m) => {
+                self.mouse_key.handle_mouse_move_abs(*m)?;
+                self.push_record(InputRecord::MouseMoveAbs { x: m.x, y: m.y });
+                let mut cur = self.virtual_cursor.lock().unwrap();
+                cur.0 = m.x;
+                cur.1 = m.y;
+                Ok(Some(CursorState {
+                    visible: true,
+                    x: cur.0,
+                    y: cur.1,
+                    cursor_hash: cur.2,
+                }))
+            }
+            InputEvent::MouseButton(b) => {
+                self.mouse_key.handle_mouse_button(*b)?;
+                self.push_record(InputRecord::MouseButton {
+                    button: b.button as u8,
+                    pressed: b.pressed,
+                });
+                Ok(None)
+            }
+            InputEvent::MouseWheel(w) => {
+                self.mouse_key.handle_mouse_wheel(*w)?;
+                self.push_record(InputRecord::MouseWheel { dx: w.dx, dy: w.dy });
+                Ok(None)
+            }
+            InputEvent::TouchEvent(t) => {
+                self.touch.lock().unwrap().handle_touch_event(t)?;
+                self.push_record(InputRecord::TouchEvent {
+                    count: t.points.len(),
+                });
+                Ok(None)
+            }
+            InputEvent::KeyEvent(k) => {
+                self.mouse_key.handle_key_event(*k)?;
+                self.push_record(InputRecord::KeyEvent {
+                    scancode: k.scancode,
+                    vk: k.vk,
+                    pressed: k.pressed,
+                    modifiers: k.modifiers,
+                });
+                Ok(None)
+            }
+            InputEvent::UnicodeText(u) => {
+                self.unicode.handle_unicode_text(&u.text)?;
+                if !u.text.is_empty() {
+                    self.push_record(InputRecord::UnicodeText {
+                        text: u.text.clone(),
+                    });
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    pub fn dispatch_remote_clipboard(&self, sync: &ClipboardSync) -> Result<bool, HostError> {
+        let applied = self.clipboard.lock().unwrap().apply_remote(sync)?;
+        if applied {
+            self.push_record(InputRecord::ClipboardSync {
+                seq_hash: sync.seq_hash,
+                text: sync.text.clone(),
+            });
+        }
+        Ok(applied)
+    }
+
+    pub fn poll_local_clipboard(&self) -> Result<Option<ClipboardSync>, HostError> {
+        self.clipboard.lock().unwrap().poll_local_change()
+    }
+
+    pub fn poll_cursor_shape(&self) -> Option<CapturedCursor> {
+        let res = self.cursor.lock().unwrap().poll_if_changed();
+        if let Some(ref c) = res {
+            self.virtual_cursor.lock().unwrap().2 = c.image.cursor_hash;
+        }
+        res
+    }
+
+    pub fn reset_session_caches(&self) {
+        self.cursor.lock().unwrap().reset_session_cache();
+        let mut cur = self.virtual_cursor.lock().unwrap();
+        cur.0 = 32768;
+        cur.1 = 32768;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core_proto::{
+        KeyEvent, MouseButton, MouseButtonEvent, MouseMoveAbs, MouseMoveRel, TouchEvent,
+        TouchPhase, TouchPoint, UnicodeText,
+    };
+
+    use super::*;
+
+    #[test]
+    fn dispatcher_dry_run_records_inputs_and_returns_cursor_state() {
+        let d = ControlDispatcher::new(true);
+
+        let cs1 = d
+            .dispatch_input(&InputEvent::MouseMoveRel(MouseMoveRel { dx: 10, dy: -5 }))
+            .unwrap()
+            .expect("MouseMoveRel must emit CursorState");
+        assert_eq!(cs1.x, 32778);
+        assert_eq!(cs1.y, 32763);
+
+        let cs2 = d
+            .dispatch_input(&InputEvent::MouseMoveAbs(MouseMoveAbs { x: 16384, y: 32768 }))
+            .unwrap()
+            .expect("MouseMoveAbs must emit CursorState");
+        assert_eq!(cs2.x, 16384);
+        assert_eq!(cs2.y, 32768);
+
+        d.dispatch_input(&InputEvent::MouseButton(MouseButtonEvent {
+            button: MouseButton::Left,
+            pressed: true,
+        }))
+        .unwrap();
+        d.dispatch_input(&InputEvent::KeyEvent(KeyEvent {
+            scancode: 0xE048,
+            vk: 0x26,
+            pressed: true,
+            modifiers: 0,
+        }))
+        .unwrap();
+        d.dispatch_input(&InputEvent::TouchEvent(TouchEvent {
+            points: vec![TouchPoint {
+                id: 0,
+                phase: TouchPhase::Down,
+                x: 1000,
+                y: 2000,
+            }],
+        }))
+        .unwrap();
+        d.dispatch_input(&InputEvent::UnicodeText(UnicodeText {
+            text: "你好，远程桌面".into(),
+        }))
+        .unwrap();
+
+        let recs = d.received_inputs();
+        assert_eq!(recs.len(), 6);
+        assert_eq!(
+            recs[3],
+            InputRecord::KeyEvent {
+                scancode: 0xE048,
+                vk: 0x26,
+                pressed: true,
+                modifiers: 0
+            }
+        );
+        assert_eq!(
+            recs[5],
+            InputRecord::UnicodeText {
+                text: "你好，远程桌面".into()
+            }
+        );
+    }
+
+    #[test]
+    fn dispatcher_clipboard_suppresses_echo_loops() {
+        let d = ControlDispatcher::new(true);
+        let sync = ClipboardSync {
+            seq_hash: 0x1122,
+            text: "hello".into(),
+        };
+        assert!(d.dispatch_remote_clipboard(&sync).unwrap());
+        assert!(!d.dispatch_remote_clipboard(&sync).unwrap());
+        assert_eq!(d.clipboard_text(), "hello");
+        assert_eq!(d.received_inputs().len(), 1);
+    }
+
+    #[test]
+    fn dispatcher_mouse_move_rel_saturates_without_overflow() {
+        let d = ControlDispatcher::new(true);
+        let cs_max = d
+            .dispatch_input(&InputEvent::MouseMoveRel(MouseMoveRel {
+                dx: i32::MAX,
+                dy: i32::MIN,
+            }))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cs_max.x, 65535);
+        assert_eq!(cs_max.y, 0);
+    }
+}

@@ -1,0 +1,172 @@
+package com.remotedesktop.client.cursor
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
+import android.os.Looper
+import android.util.LruCache
+import android.view.Choreographer
+import android.view.MotionEvent
+import android.view.View
+import com.remotedesktop.client.input.ViewportTransform
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * 120Hz Choreographer-paced local cursor overlay rendered cleanly above `RemoteSurfaceView`.
+ *
+ * - Converts cached ARGB pixels into LRU-64 Android [Bitmap] instances keyed by `cursorHash`.
+ * - Draws fallback vector pointer on cache miss.
+ * - Hides cursor completely when `visible == false`.
+ * - Applies hotspot subtraction and aligns with current [ViewportTransform].
+ */
+class LocalCursorOverlayView(
+    context: Context,
+    private val model: CursorStateModel,
+    private val viewportTransformProvider: () -> ViewportTransform,
+) : View(context) {
+
+    init {
+        contentDescription = "LocalCursorOverlay"
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
+        isClickable = false
+        isFocusable = false
+        setWillNotDraw(false)
+    }
+
+    private val bitmapCache = object : LruCache<ULong, Bitmap>(CursorLruCache.MAX_CACHE_ENTRIES) {
+        override fun entryRemoved(evicted: Boolean, key: ULong, oldValue: Bitmap, newValue: Bitmap?) {
+            if (evicted && oldValue !== newValue && !oldValue.isRecycled) {
+                oldValue.recycle()
+            }
+        }
+    }
+
+    private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
+    private val fallbackFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.FILL
+    }
+    private val fallbackStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.BLACK
+        style = Paint.Style.STROKE
+        strokeWidth = 2.5f
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val fallbackPath = Path()
+
+    private val dirty = AtomicBoolean(true)
+    private val frameScheduled = AtomicBoolean(false)
+
+    @Volatile
+    private var attached = false
+
+    @Volatile
+    private var uiChoreographer: Choreographer? = null
+
+    private val frameCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            frameScheduled.set(false)
+            if (!attached) return
+            if (dirty.compareAndSet(true, false)) {
+                invalidate()
+            }
+            if (dirty.get()) {
+                scheduleNextFrame()
+            }
+        }
+    }
+
+    private fun scheduleNextFrame() {
+        if (!attached) return
+        val choreo = uiChoreographer ?: return
+        if (frameScheduled.compareAndSet(false, true)) {
+            if (Looper.myLooper() === Looper.getMainLooper()) {
+                choreo.postFrameCallback(frameCallback)
+            } else {
+                post {
+                    if (attached && frameScheduled.get()) {
+                        choreo.postFrameCallback(frameCallback)
+                    } else {
+                        frameScheduled.set(false)
+                    }
+                }
+            }
+        }
+    }
+
+    fun requestCursorRedraw() {
+        dirty.set(true)
+        scheduleNextFrame()
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        attached = true
+        uiChoreographer = Choreographer.getInstance()
+        dirty.set(true)
+        model.setInvalidateListener { requestCursorRedraw() }
+        scheduleNextFrame()
+    }
+
+    override fun onDetachedFromWindow() {
+        attached = false
+        frameScheduled.set(false)
+        model.setInvalidateListener(null)
+        uiChoreographer?.removeFrameCallback(frameCallback)
+        uiChoreographer = null
+        bitmapCache.evictAll()
+        super.onDetachedFromWindow()
+    }
+
+    override fun onTouchEvent(event: MotionEvent?): Boolean {
+        // Never intercept touch events intended for TouchEngine
+        return false
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val snap = model.snapshot()
+        if (!snap.visible) return
+
+        val vp = viewportTransformProvider()
+        val (sx, sy) = vp.normalizedToScreen(snap.normX, snap.normY)
+        if (!sx.isFinite() || !sy.isFinite()) return
+
+        val cached = snap.cachedCursor
+        if (cached != null) {
+            var bmp = bitmapCache.get(cached.cursorHash)
+            if (bmp == null || bmp.isRecycled || bmp.width != cached.width || bmp.height != cached.height) {
+                bmp = Bitmap.createBitmap(
+                    cached.argbPixels,
+                    cached.width,
+                    cached.height,
+                    Bitmap.Config.ARGB_8888,
+                )
+                bitmapCache.put(cached.cursorHash, bmp)
+            }
+            val drawX = sx - cached.hotspotX.toFloat()
+            val drawY = sy - cached.hotspotY.toFloat()
+            canvas.drawBitmap(bmp, drawX, drawY, bitmapPaint)
+        } else {
+            drawFallbackCursor(canvas, sx, sy)
+        }
+    }
+
+    private fun drawFallbackCursor(canvas: Canvas, x: Float, y: Float) {
+        val scale = resources.displayMetrics.density.coerceIn(1f, 3f) * 0.7f
+        fallbackPath.reset()
+        fallbackPath.moveTo(x, y)
+        fallbackPath.lineTo(x, y + 20f * scale)
+        fallbackPath.lineTo(x + 5.5f * scale, y + 15f * scale)
+        fallbackPath.lineTo(x + 9.5f * scale, y + 23f * scale)
+        fallbackPath.lineTo(x + 12.5f * scale, y + 21.5f * scale)
+        fallbackPath.lineTo(x + 8.5f * scale, y + 13.5f * scale)
+        fallbackPath.lineTo(x + 15f * scale, y + 13.5f * scale)
+        fallbackPath.close()
+        canvas.drawPath(fallbackPath, fallbackFillPaint)
+        canvas.drawPath(fallbackPath, fallbackStrokePaint)
+    }
+}

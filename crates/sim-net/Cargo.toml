@@ -1,0 +1,20 @@
+[package]
+name = "sim-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native Windows/Linux multi-node weak-network L4 TCP/WSS and UDP/QUIC simulator"
+
+[dependencies]
+anyhow = { workspace = true }
+bytes = { workspace = true }
+clap = { version = "4.5", features = ["derive"] }
+httparse = "1.10"
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = "1.0"
+thiserror = { workspace = true }
+tokio = { workspace = true }
+toml = "0.8"
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }

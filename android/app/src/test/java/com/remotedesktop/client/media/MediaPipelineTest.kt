@@ -1,0 +1,260 @@
+package com.remotedesktop.client.media
+
+import android.media.MediaCodec
+import android.view.Surface
+import android.view.SurfaceHolder
+import io.mockk.every
+import io.mockk.mockk
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import uniffi.core_client_ffi.FfiIdrReason
+import uniffi.core_client_ffi.FfiVideoCodec
+import uniffi.core_client_ffi.FfiVideoConfig
+import uniffi.core_client_ffi.FfiVideoFrame
+import java.nio.ByteBuffer
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+
+class MediaPipelineTest {
+
+    private class RecordingFeedback : MediaFeedbackListener {
+        val idrRequests = CopyOnWriteArrayList<FfiIdrReason>()
+        val acks = CopyOnWriteArrayList<Triple<UInt, UShort, UShort>>()
+
+        override fun requestIdr(reason: FfiIdrReason) {
+            idrRequests.add(reason)
+        }
+
+        override fun sendMediaAck(lastDecodedSeq: UInt, decodeMs: UShort, recvQueueDepth: UShort) {
+            acks.add(Triple(lastDecodedSeq, decodeMs, recvQueueDepth))
+        }
+    }
+
+    private class FakeCodecAdapter(
+        val config: FfiVideoConfig,
+        private val dequeueInputBehavior: (callIndex: Int) -> Int = { 0 },
+        private val onQueueInput: ((flags: Int, size: Int) -> Unit)? = null,
+    ) : VideoCodecAdapter {
+        private val inputBuf = ByteBuffer.allocate(4096)
+        private val dequeueCalls = AtomicInteger(0)
+        val queuedFrames = CopyOnWriteArrayList<Pair<Int, Int>>() // (flags, size)
+        @Volatile
+        var released = false
+
+        override fun dequeueInputBuffer(timeoutUs: Long): Int =
+            dequeueInputBehavior(dequeueCalls.getAndIncrement())
+
+        override fun getInputBuffer(index: Int): ByteBuffer? =
+            if (index >= 0) inputBuf else null
+
+        override fun queueInputBuffer(
+            index: Int,
+            offset: Int,
+            size: Int,
+            presentationTimeUs: Long,
+            flags: Int,
+        ) {
+            onQueueInput?.invoke(flags, size)
+            queuedFrames.add(flags to size)
+        }
+
+        override fun dequeueOutputBuffer(timeoutUs: Long): OutputPollResult =
+            OutputPollResult.TryAgain
+
+        override fun releaseOutputBuffer(index: Int, render: Boolean) = Unit
+
+        override fun stopAndRelease() {
+            released = true
+        }
+    }
+
+    private fun mockHolderWithSurface(): Pair<SurfaceHolder, Surface> {
+        val surface = mockk<Surface>(relaxed = true)
+        val holder = mockk<SurfaceHolder>(relaxed = true)
+        every { holder.surface } returns surface
+        return holder to surface
+    }
+
+    private fun waitUntil(timeoutMs: Long = 2_000L, condition: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (condition()) return
+            Thread.sleep(10)
+        }
+        assertTrue("Condition timed out after ${timeoutMs}ms", condition())
+    }
+
+    @Test
+    fun `surfaceDestroyed preserves queued VideoConfig for surface recreation`() {
+        val feedback = RecordingFeedback()
+        val configuredConfigs = CopyOnWriteArrayList<FfiVideoConfig>()
+        val adapters = CopyOnWriteArrayList<FakeCodecAdapter>()
+        val firstAdapterCreated = CountDownLatch(1)
+
+        val pipeline = MediaPipeline(
+            feedback = feedback,
+            codecFactory = VideoCodecFactory { cfg, _ ->
+                configuredConfigs.add(cfg)
+                FakeCodecAdapter(cfg).also {
+                    adapters.add(it)
+                    firstAdapterCreated.countDown()
+                }
+            },
+            surfaceValidator = { true },
+        )
+
+        try {
+            val (holder1, _) = mockHolderWithSurface()
+            val (holder2, _) = mockHolderWithSurface()
+
+            // Initial surface + 640x480 config
+            pipeline.surfaceCreated(holder1)
+            pipeline.onVideoConfig(FfiVideoConfig(FfiVideoCodec.H264, 640u, 480u, 30u, ByteArray(0)))
+            assertTrue(firstAdapterCreated.await(2, TimeUnit.SECONDS))
+
+            // Queue new 1920x1080 config right before surfaceDestroyed -> must NOT be dropped!
+            val newCfg = FfiVideoConfig(FfiVideoCodec.H264, 1920u, 1080u, 60u, ByteArray(0))
+            pipeline.onVideoConfig(newCfg)
+            pipeline.surfaceDestroyed(holder1)
+            pipeline.surfaceCreated(holder2)
+
+            waitUntil { configuredConfigs.lastOrNull()?.width == 1920u.toUShort() }
+            assertEquals(1920u.toUShort(), configuredConfigs.last().width)
+            assertEquals(1080u.toUShort(), configuredConfigs.last().height)
+        } finally {
+            pipeline.stop()
+        }
+    }
+
+    @Test
+    fun `awaitingIdrAfterReset drops P-frames after surface recreation, resolution change, and decode error until IDR is queued`() {
+        var nowMs = 1_000L
+        val feedback = RecordingFeedback()
+        val adapters = CopyOnWriteArrayList<FakeCodecAdapter>()
+        val codecCreated = AtomicInteger(0)
+        var throwOnNextQueue = false
+
+        val pipeline = MediaPipeline(
+            feedback = feedback,
+            codecFactory = VideoCodecFactory { cfg, _ ->
+                codecCreated.incrementAndGet()
+                FakeCodecAdapter(
+                    config = cfg,
+                    onQueueInput = { _, _ ->
+                        if (throwOnNextQueue) {
+                            throw IllegalStateException("simulated decode failure")
+                        }
+                    },
+                ).also { adapters.add(it) }
+            },
+            surfaceValidator = { true },
+            clockMs = { nowMs },
+        )
+
+        try {
+            val (holder1, _) = mockHolderWithSurface()
+            val (holder2, _) = mockHolderWithSurface()
+            val cfg1080 = FfiVideoConfig(FfiVideoCodec.H264, 1920u, 1080u, 60u, ByteArray(0))
+            val idrPayload = byteArrayOf(0, 0, 0, 1, 0x65, 1, 2, 3)
+            val pPayload = byteArrayOf(0, 0, 0, 1, 0x41, 4, 5, 6)
+
+            pipeline.surfaceCreated(holder1)
+            pipeline.onVideoConfig(cfg1080)
+            waitUntil { adapters.size == 1 }
+
+            // 1. Fresh codec must drop P-frame (seq 1) and wait for IDR (seq 2)
+            pipeline.onVideoFrame(FfiVideoFrame(1u, 100uL, false, pPayload))
+            pipeline.onVideoFrame(FfiVideoFrame(2u, 200uL, true, idrPayload))
+            waitUntil { feedback.acks.any { it.first == 2u } }
+            assertFalse("P-frame before first IDR must not be acked", feedback.acks.any { it.first == 1u })
+            assertEquals(1, adapters[0].queuedFrames.size)
+            assertEquals(MediaCodec.BUFFER_FLAG_KEY_FRAME, adapters[0].queuedFrames[0].first)
+
+            // 2. Mid-stream resolution change must reset awaitingIdrAfterReset and drop stale P-frames
+            val cfg720 = FfiVideoConfig(FfiVideoCodec.H264, 1280u, 720u, 60u, ByteArray(0))
+            pipeline.onVideoConfig(cfg720)
+            waitUntil { adapters.size == 2 }
+            pipeline.onVideoFrame(FfiVideoFrame(3u, 300uL, false, pPayload))
+            pipeline.onVideoFrame(FfiVideoFrame(4u, 400uL, true, idrPayload))
+            waitUntil { feedback.acks.any { it.first == 4u } }
+            assertFalse("Stale P-frame after config change must not be acked", feedback.acks.any { it.first == 3u })
+
+            // 3. Surface recreation must drop P-frames until new IDR arrives
+            pipeline.surfaceDestroyed(holder1)
+            pipeline.surfaceCreated(holder2)
+            waitUntil { adapters.size == 3 }
+            pipeline.onVideoFrame(FfiVideoFrame(5u, 500uL, false, pPayload))
+            pipeline.onVideoFrame(FfiVideoFrame(6u, 600uL, true, idrPayload))
+            waitUntil { feedback.acks.any { it.first == 6u } }
+            assertFalse("P-frame after surface recreation must not be acked", feedback.acks.any { it.first == 5u })
+
+            // 4. Decode error followed by surfaceChanged must still await IDR
+            throwOnNextQueue = true
+            nowMs += 1_000L
+            pipeline.onVideoFrame(FfiVideoFrame(7u, 700uL, false, pPayload))
+            waitUntil { adapters[2].released }
+            throwOnNextQueue = false
+
+            pipeline.surfaceChanged(holder2, 0, 1280, 720)
+            waitUntil { adapters.size == 4 }
+            pipeline.onVideoFrame(FfiVideoFrame(8u, 800uL, false, pPayload))
+            pipeline.onVideoFrame(FfiVideoFrame(9u, 900uL, true, idrPayload))
+            waitUntil { feedback.acks.any { it.first == 9u } }
+            assertFalse("P-frame after decode error + surfaceChanged must not be acked", feedback.acks.any { it.first == 8u })
+        } finally {
+            pipeline.stop()
+        }
+    }
+
+    @Test
+    fun `dropped input buffer never emits sendMediaAck and missing IDR triggers DECODE_ERROR IDR request`() {
+        var nowMs = 1_000L
+        val feedback = RecordingFeedback()
+        val adapters = CopyOnWriteArrayList<FakeCodecAdapter>()
+        var failDequeue = true
+
+        val pipeline = MediaPipeline(
+            feedback = feedback,
+            codecFactory = VideoCodecFactory { cfg, _ ->
+                FakeCodecAdapter(
+                    config = cfg,
+                    dequeueInputBehavior = { if (failDequeue) -1 else 0 },
+                ).also { adapters.add(it) }
+            },
+            surfaceValidator = { true },
+            clockMs = { nowMs },
+        )
+
+        try {
+            val (holder, _) = mockHolderWithSurface()
+            val cfg = FfiVideoConfig(FfiVideoCodec.H264, 1920u, 1080u, 60u, ByteArray(0))
+            val idrPayload = byteArrayOf(0, 0, 0, 1, 0x65, 1, 2, 3)
+            val pPayload = byteArrayOf(0, 0, 0, 1, 0x41, 4, 5, 6)
+
+            pipeline.surfaceCreated(holder)
+            pipeline.onVideoConfig(cfg)
+            waitUntil { adapters.size == 1 }
+
+            // IDR arrives while MediaCodec input buffers are exhausted (-1)
+            nowMs += 1_000L
+            pipeline.onVideoFrame(FfiVideoFrame(99u, 990uL, true, idrPayload))
+            waitUntil { feedback.idrRequests.contains(FfiIdrReason.DECODE_ERROR) }
+            assertTrue("Dropped IDR must NEVER emit sendMediaAck", feedback.acks.isEmpty())
+            assertEquals(0, adapters[0].queuedFrames.size)
+
+            // Even if dequeue recovers, P-frame (seq 100) must be dropped because IDR 99 was missed
+            failDequeue = false
+            pipeline.onVideoFrame(FfiVideoFrame(100u, 1000uL, false, pPayload))
+            pipeline.onVideoFrame(FfiVideoFrame(101u, 1010uL, true, idrPayload))
+            waitUntil { feedback.acks.any { it.first == 101u } }
+            assertFalse("P-frame after missed IDR must not be acked", feedback.acks.any { it.first == 100u })
+            assertEquals(listOf(101u), feedback.acks.map { it.first })
+        } finally {
+            pipeline.stop()
+        }
+    }
+}

@@ -1,0 +1,31 @@
+//! Pluggable dual-channel (`Control` + `Media`) transport layer:
+//! `WssTransport`, `QuicTransport`, `LanProber` / `LanTransport`, `AutoTransport`,
+//! TLS certificate pinning, and `send_stall_ms` telemetry.
+
+pub mod auto;
+pub mod error;
+pub mod lan;
+pub mod quic;
+pub mod tls;
+pub mod traits;
+pub mod wss;
+
+pub use auto::{AutoTransport, DefaultTransportConnector, NetworkRouteCache, RouteCacheKey};
+pub use error::TransportError;
+pub use lan::{
+    enumerate_lan_candidates, LanDirectCert, LanDirectListener, LanMediaOverlay, LanProbeHit,
+    LanProber, LanResponderHandle, LanTransport, LanUpgradeConfig, QuicDirectMedia,
+};
+pub use quic::QuicTransport;
+pub use tls::{
+    build_rustls_client_config, is_local_host_str, is_local_ip, is_local_server_name,
+    leaf_cert_sha256, PinnedOrLocalVerifier,
+};
+pub use traits::{
+    SendMetrics, StallMetrics, StallTracker, Transport, TransportConnectConfig, TransportConnector,
+    TransportKind, TransportMessage, TransportMode, DEFAULT_LAN_PROBE_TIMEOUT_MS,
+    DEFAULT_LAN_RTT_THRESHOLD_MS, DEFAULT_QUIC_FALLBACK_BUDGET_MS, DEFAULT_QUIC_HARD_CUTOFF_MS,
+    DEFAULT_QUIC_HEDGE_DELAY_MS, DEFAULT_ROUTE_CACHE_TTL_SECS, DEFAULT_WSS_CONNECT_TIMEOUT_MS,
+    DEFAULT_WSS_PATH, RP_QUIC_ALPN,
+};
+pub use wss::{normalize_and_validate_ws_url, WssTransport};

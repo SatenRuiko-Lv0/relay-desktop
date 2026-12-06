@@ -1,0 +1,787 @@
+package com.remotedesktop.client.bridge
+
+import android.os.Build
+import android.util.Log
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import uniffi.core_client_ffi.FfiAudioConfig
+import uniffi.core_client_ffi.FfiAudioFrame
+import uniffi.core_client_ffi.FfiClientCapabilities
+import uniffi.core_client_ffi.FfiCursorImage
+import uniffi.core_client_ffi.FfiCursorState
+import uniffi.core_client_ffi.FfiDisplayConfig
+import uniffi.core_client_ffi.FfiException
+import uniffi.core_client_ffi.FfiIdrReason
+import uniffi.core_client_ffi.FfiMouseButton
+import uniffi.core_client_ffi.FfiPairedHost
+import uniffi.core_client_ffi.FfiPairingBundle
+import uniffi.core_client_ffi.FfiQualityConfig
+import uniffi.core_client_ffi.FfiRelayConfig
+import uniffi.core_client_ffi.FfiSessionState
+import uniffi.core_client_ffi.FfiSessionStats
+import uniffi.core_client_ffi.FfiTouchPoint
+import uniffi.core_client_ffi.FfiTransportMode
+import uniffi.core_client_ffi.FfiVideoCodec
+import uniffi.core_client_ffi.FfiVideoConfig
+import uniffi.core_client_ffi.FfiVideoFrame
+import uniffi.core_client_ffi.SessionController
+import uniffi.core_client_ffi.SessionControllerInterface
+import uniffi.core_client_ffi.SessionListener
+import uniffi.core_client_ffi.parsePairingBundle as ffiParsePairingBundle
+import uniffi.core_client_ffi.parseRelayConfig as ffiParseRelayConfig
+import uniffi.core_client_ffi.parseTransportMode as ffiParseTransportMode
+import java.util.concurrent.Executor
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+
+fun interface SessionControllerFactory {
+    fun create(storageDir: String, listener: SessionListener): SessionControllerInterface
+}
+
+interface UriParser {
+    @Throws(FfiException::class)
+    fun parseRelayConfig(uri: String): FfiRelayConfig
+
+    @Throws(FfiException::class)
+    fun parsePairingBundle(uri: String): FfiPairingBundle
+
+    @Throws(FfiException::class)
+    fun parseTransportMode(raw: Int): FfiTransportMode
+}
+
+object DefaultUriParser : UriParser {
+    override fun parseRelayConfig(uri: String): FfiRelayConfig = ffiParseRelayConfig(uri)
+    override fun parsePairingBundle(uri: String): FfiPairingBundle = ffiParsePairingBundle(uri)
+    override fun parseTransportMode(raw: Int): FfiTransportMode = ffiParseTransportMode(raw)
+}
+
+interface VideoEventSink {
+    fun onVideoConfig(config: FfiVideoConfig)
+    fun onVideoFrame(frame: FfiVideoFrame)
+}
+
+interface CursorEventSink {
+    fun onCursorState(state: FfiCursorState)
+    fun onCursorImage(image: FfiCursorImage)
+}
+
+data class ClipboardEvent(
+    val seqHash: ULong,
+    val text: String,
+)
+
+/**
+ * Single bridge between Android UI/Media/Input components and the Rust core (`uniffi.core_client_ffi`).
+ *
+ * Enforces R1 single-core rules:
+ * - Zero custom protocol framing, crypto, or URI parsing in Kotlin.
+ * - All blocking FFI calls are dispatched off the Android Main/UI thread onto [ioDispatcher].
+ * - All [SessionListener] callbacks are guarded with try/catch so exceptions never unwind into `rp-ffi-cb`.
+ */
+class RustBridge internal constructor(
+    private val controllerFactory: SessionControllerFactory,
+    private val uriParser: UriParser,
+    private val ioDispatcher: CoroutineDispatcher,
+    private val cleanupExecutor: Executor,
+) : AutoCloseable {
+
+    constructor(
+        controllerFactory: SessionControllerFactory = SessionControllerFactory { dir, listener ->
+            SessionController(dir, listener)
+        },
+        uriParser: UriParser = DefaultUriParser,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    ) : this(
+        controllerFactory = controllerFactory,
+        uriParser = uriParser,
+        ioDispatcher = ioDispatcher,
+        cleanupExecutor = defaultCleanupExecutor(ioDispatcher),
+    )
+
+    companion object {
+        private const val TAG = "RustBridge"
+        private const val INPUT_QUEUE_CAPACITY = 512
+        private const val ACK_QUEUE_CAPACITY = 16
+        private const val DEEP_LINK_MAX_ATTEMPTS = 3
+        private const val DEEP_LINK_RETRY_DELAY_MS = 400L
+
+        private val sharedCleanupExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "RustBridge-Cleanup").apply { isDaemon = true }
+        }
+
+        private fun defaultCleanupExecutor(ioDispatcher: CoroutineDispatcher): Executor =
+            if (ioDispatcher === Dispatchers.IO) {
+                sharedCleanupExecutor
+            } else {
+                Executor { task -> CoroutineScope(ioDispatcher).launch { task.run() } }
+            }
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
+    private val lifecycleMutex = Mutex()
+    private val deepLinkMutex = Mutex()
+
+    private val controllerRef = AtomicReference<SessionControllerInterface?>(null)
+    private val controller: SessionControllerInterface?
+        get() = controllerRef.get()
+
+    private val closed = AtomicBoolean(false)
+
+    @Volatile
+    private var videoSink: VideoEventSink? = null
+
+    @Volatile
+    private var cursorSink: CursorEventSink? = null
+
+    private val inputChannel = Channel<() -> Unit>(
+        capacity = INPUT_QUEUE_CAPACITY,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+
+    private val ackChannel = Channel<() -> Unit>(
+        capacity = ACK_QUEUE_CAPACITY,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+
+    private val _sessionState = MutableStateFlow<FfiSessionState>(FfiSessionState.Disconnected)
+    val sessionState: StateFlow<FfiSessionState> = _sessionState.asStateFlow()
+
+    private val _stats = MutableStateFlow(
+        FfiSessionStats(
+            ewmaRttMs = 0.0,
+            lastRttMs = 0u,
+            minRttMs = 0u,
+            activeTransport = null,
+            rxBitrateKbps = 0u,
+            rxFps = 0.0,
+            rxVideoFrames = 0u,
+            rxBytes = 0u,
+            txBytes = 0u,
+            reconnectCount = 0u,
+        )
+    )
+    val stats: StateFlow<FfiSessionStats> = _stats.asStateFlow()
+
+    private val _pairedHosts = MutableStateFlow<List<FfiPairedHost>>(emptyList())
+    val pairedHosts: StateFlow<List<FfiPairedHost>> = _pairedHosts.asStateFlow()
+
+    private val _deviceId = MutableStateFlow("")
+    val deviceId: StateFlow<String> = _deviceId.asStateFlow()
+
+    private val _transportMode = MutableStateFlow(FfiTransportMode.AUTO)
+    val transportMode: StateFlow<FfiTransportMode> = _transportMode.asStateFlow()
+
+    private val _videoConfig = MutableStateFlow<FfiVideoConfig?>(null)
+    val videoConfig: StateFlow<FfiVideoConfig?> = _videoConfig.asStateFlow()
+
+    private val _audioConfig = MutableStateFlow<FfiAudioConfig?>(null)
+    val audioConfig: StateFlow<FfiAudioConfig?> = _audioConfig.asStateFlow()
+
+    private val _importedRelayConfig = MutableStateFlow<FfiRelayConfig?>(null)
+    val importedRelayConfig: StateFlow<FfiRelayConfig?> = _importedRelayConfig.asStateFlow()
+
+    private val _statusMessage = MutableStateFlow<String?>(null)
+    val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
+
+    private val _lastError = MutableStateFlow<String?>(null)
+    val lastError: StateFlow<String?> = _lastError.asStateFlow()
+
+    private val _activeRoomId = MutableStateFlow<String?>(null)
+    val activeRoomId: StateFlow<String?> = _activeRoomId.asStateFlow()
+
+    private val _inboundClipboard = MutableSharedFlow<ClipboardEvent>(
+        extraBufferCapacity = 16,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    val inboundClipboard: SharedFlow<ClipboardEvent> = _inboundClipboard.asSharedFlow()
+
+    private var pendingDeepLinkUri: String? = null
+    private var pendingDeepLinkDeviceName: String? = null
+    private var defaultDeviceName: String = "Android-${Build.MODEL ?: "Client"}"
+
+    val listener: SessionListener = object : SessionListener {
+        override fun onStateChanged(state: FfiSessionState) {
+            safeCallback("onStateChanged") {
+                _sessionState.value = state
+                if (state is FfiSessionState.Failed) {
+                    _lastError.value = state.reason
+                } else if (state is FfiSessionState.AuthRejected) {
+                    _lastError.value = "Auth rejected (${state.code}): ${state.reason}"
+                } else if (state is FfiSessionState.Connected) {
+                    _lastError.value = null
+                }
+            }
+        }
+
+        override fun onVideoConfig(config: FfiVideoConfig) {
+            safeCallback("onVideoConfig") {
+                _videoConfig.value = config
+                videoSink?.onVideoConfig(config)
+            }
+        }
+
+        override fun onVideoFrame(frame: FfiVideoFrame) {
+            safeCallback("onVideoFrame") {
+                videoSink?.onVideoFrame(frame)
+            }
+        }
+
+        override fun onAudioConfig(config: FfiAudioConfig) {
+            safeCallback("onAudioConfig") {
+                _audioConfig.value = config
+            }
+        }
+
+        override fun onAudioFrame(frame: FfiAudioFrame) {
+            safeCallback("onAudioFrame") {
+                // Audio pipeline extension point (R4/Architecture §1)
+            }
+        }
+
+        override fun onCursorState(state: FfiCursorState) {
+            safeCallback("onCursorState") {
+                cursorSink?.onCursorState(state)
+            }
+        }
+
+        override fun onCursorImage(image: FfiCursorImage) {
+            safeCallback("onCursorImage") {
+                cursorSink?.onCursorImage(image)
+            }
+        }
+
+        override fun onClipboard(seqHash: ULong, text: String) {
+            safeCallback("onClipboard") {
+                _inboundClipboard.tryEmit(ClipboardEvent(seqHash = seqHash, text = text))
+            }
+        }
+
+        override fun onStats(stats: FfiSessionStats) {
+            safeCallback("onStats") {
+                _stats.value = stats
+            }
+        }
+
+        override fun onError(error: FfiException) {
+            safeCallback("onError") {
+                _lastError.value = error.message ?: error::class.simpleName
+            }
+        }
+    }
+
+    init {
+        scope.launch {
+            for (task in inputChannel) {
+                if (closed.get()) break
+                try {
+                    task()
+                } catch (t: Throwable) {
+                    if (t !is FfiException.NotConnected) {
+                        Log.w(TAG, "Input/control dispatch error: ${t.message}")
+                    }
+                }
+            }
+        }
+        scope.launch {
+            for (task in ackChannel) {
+                if (closed.get()) break
+                try {
+                    task()
+                } catch (t: Throwable) {
+                    if (t !is FfiException.NotConnected) {
+                        Log.d(TAG, "MediaAck dispatch error: ${t.message}")
+                    }
+                }
+            }
+        }
+    }
+
+    fun attachVideoSink(sink: VideoEventSink?) {
+        videoSink = sink
+        val cfg = _videoConfig.value
+        if (sink != null && cfg != null) {
+            safeCallback("attachVideoSink") {
+                sink.onVideoConfig(cfg)
+            }
+        }
+    }
+
+    fun attachCursorSink(sink: CursorEventSink?) {
+        cursorSink = sink
+    }
+
+    fun initialize(
+        storageDir: String,
+        capabilities: FfiClientCapabilities = defaultCapabilities(),
+        deviceName: String = defaultDeviceName,
+    ) {
+        defaultDeviceName = deviceName
+        if (closed.get()) return
+        scope.launch {
+            var pendingDeviceName: String? = null
+            val deepLinkToRun: String? = lifecycleMutex.withLock {
+                if (closed.get()) return@withLock null
+                if (controllerRef.get() == null) {
+                    try {
+                        val created = controllerFactory.create(storageDir, listener)
+                        if (closed.get() || !controllerRef.compareAndSet(null, created)) {
+                            cleanupControllerAsync(created)
+                            return@withLock null
+                        }
+                        if (closed.get()) {
+                            val detached = controllerRef.getAndSet(null)
+                            if (detached != null) {
+                                cleanupControllerAsync(detached)
+                            }
+                            return@withLock null
+                        }
+                        created.setCapabilities(capabilities)
+                        _deviceId.value = created.deviceId()
+                        _pairedHosts.value = created.listPairedHosts()
+                        _transportMode.value = created.transportMode()
+                        _sessionState.value = created.state()
+                    } catch (t: Throwable) {
+                        if (!closed.get()) {
+                            Log.e(TAG, "Failed to initialize SessionController", t)
+                            _lastError.value = t.message ?: "Failed to initialize core"
+                        }
+                        return@withLock null
+                    }
+                }
+                if (closed.get()) return@withLock null
+                val uri = pendingDeepLinkUri
+                pendingDeviceName = pendingDeepLinkDeviceName
+                pendingDeepLinkUri = null
+                pendingDeepLinkDeviceName = null
+                uri
+            }
+            if (!deepLinkToRun.isNullOrBlank() && !closed.get()) {
+                processDeepLinkOnIo(deepLinkToRun, pendingDeviceName ?: deviceName)
+            }
+        }
+    }
+
+    fun handleDeepLink(uriString: String?, deviceName: String = defaultDeviceName) {
+        val trimmed = uriString?.trim().orEmpty()
+        if (trimmed.isEmpty() || closed.get()) return
+        scope.launch {
+            val ready = lifecycleMutex.withLock {
+                if (closed.get()) return@withLock false
+                if (controllerRef.get() == null) {
+                    pendingDeepLinkUri = trimmed
+                    pendingDeepLinkDeviceName = deviceName
+                    false
+                } else {
+                    true
+                }
+            }
+            if (ready && !closed.get()) {
+                processDeepLinkOnIo(trimmed, deviceName)
+            }
+        }
+    }
+
+    private fun isTransientDeepLinkError(t: Throwable): Boolean =
+        t is FfiException.Timeout ||
+            t is FfiException.PeerDisconnected ||
+            t is FfiException.Transport
+
+    private suspend fun <T> runWithTransientRetry(
+        actionLabel: String,
+        block: () -> T,
+    ): T {
+        var attempt = 1
+        while (true) {
+            if (closed.get()) throw CancellationException("RustBridge closed")
+            try {
+                return block()
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                if (!isTransientDeepLinkError(t) || attempt >= DEEP_LINK_MAX_ATTEMPTS || closed.get()) {
+                    throw t
+                }
+                Log.w(
+                    TAG,
+                    "Transient $actionLabel error on attempt $attempt/$DEEP_LINK_MAX_ATTEMPTS: ${t.message}",
+                )
+                _statusMessage.value = "Retrying $actionLabel ($attempt/$DEEP_LINK_MAX_ATTEMPTS)..."
+                attempt += 1
+                delay(DEEP_LINK_RETRY_DELAY_MS)
+            }
+        }
+    }
+
+    private suspend fun processDeepLinkOnIo(uri: String, deviceName: String) {
+        deepLinkMutex.withLock {
+            if (closed.get()) return
+            val ctrl = controller ?: return
+            try {
+                when {
+                    uri.startsWith("rp-pair://") -> {
+                        _statusMessage.value = "Pairing via deep link..."
+                        _lastError.value = null
+                        // Validate bundle via Rust core first
+                        uriParser.parsePairingBundle(uri)
+                        val host = runWithTransientRetry("pairing") {
+                            ctrl.pairWithBundle(uri, deviceName)
+                        }
+                        _importedRelayConfig.value = host.relayConfig
+                        _pairedHosts.value = ctrl.listPairedHosts()
+                        _activeRoomId.value = host.roomId
+                        _statusMessage.value = "Paired ${host.roomId}, connecting..."
+                        runWithTransientRetry("connect") {
+                            ctrl.connect(host.roomId)
+                        }
+                    }
+
+                    uri.startsWith("rp-cfg://") -> {
+                        val relayCfg = uriParser.parseRelayConfig(uri)
+                        _importedRelayConfig.value = relayCfg
+                        _statusMessage.value = "Imported relay config: ${relayCfg.wssUrl}"
+                        _lastError.value = null
+                    }
+
+                    else -> {
+                        _lastError.value = "Unsupported URI scheme: $uri"
+                    }
+                }
+            } catch (t: CancellationException) {
+                throw t
+            } catch (t: Throwable) {
+                Log.e(TAG, "Deep link handling failed", t)
+                _lastError.value = t.message ?: "Deep link failed"
+            }
+        }
+    }
+
+    fun importUri(uri: String, deviceName: String = defaultDeviceName, autoConnectOnPair: Boolean = true) {
+        val trimmed = uri.trim()
+        if (trimmed.isEmpty()) {
+            _lastError.value = "URI cannot be empty"
+            return
+        }
+        scope.launch {
+            val ctrl = controller
+            if (ctrl == null) {
+                _lastError.value = "Controller not initialized"
+                return@launch
+            }
+            try {
+                when {
+                    trimmed.startsWith("rp-pair://") -> {
+                        uriParser.parsePairingBundle(trimmed)
+                        val host = ctrl.pairWithBundle(trimmed, deviceName)
+                        _importedRelayConfig.value = host.relayConfig
+                        _pairedHosts.value = ctrl.listPairedHosts()
+                        _statusMessage.value = "Paired host ${host.roomId}"
+                        _lastError.value = null
+                        if (autoConnectOnPair) {
+                            _activeRoomId.value = host.roomId
+                            ctrl.connect(host.roomId)
+                        }
+                    }
+
+                    trimmed.startsWith("rp-cfg://") -> {
+                        val relayCfg = uriParser.parseRelayConfig(trimmed)
+                        _importedRelayConfig.value = relayCfg
+                        _statusMessage.value = "Imported relay config (${relayCfg.wssUrl})"
+                        _lastError.value = null
+                    }
+
+                    else -> {
+                        _lastError.value = "Expected rp-cfg:// or rp-pair:// URI"
+                    }
+                }
+            } catch (t: Throwable) {
+                _lastError.value = t.message ?: "Failed to import URI"
+            }
+        }
+    }
+
+    fun pairWithCodeAndConnect(
+        relayConfig: FfiRelayConfig,
+        roomId: String,
+        pairingCode: String,
+        deviceName: String = defaultDeviceName,
+        hostIdPub: ByteArray? = null,
+    ) {
+        scope.launch {
+            val ctrl = controller
+            if (ctrl == null) {
+                _lastError.value = "Controller not initialized"
+                return@launch
+            }
+            try {
+                _lastError.value = null
+                _statusMessage.value = "Pairing with room $roomId..."
+                val host = ctrl.pairWithCode(
+                    relayConfig = relayConfig,
+                    roomId = roomId.trim(),
+                    pairingCode = pairingCode.trim(),
+                    hostIdPub = hostIdPub,
+                    deviceName = deviceName,
+                )
+                _pairedHosts.value = ctrl.listPairedHosts()
+                _activeRoomId.value = host.roomId
+                _statusMessage.value = "Paired ${host.roomId}, connecting..."
+                ctrl.connect(host.roomId)
+            } catch (t: Throwable) {
+                _lastError.value = t.message ?: "Pairing failed"
+            }
+        }
+    }
+
+    fun connect(roomId: String, overrideRelayConfig: FfiRelayConfig? = null) {
+        scope.launch {
+            val ctrl = controller
+            if (ctrl == null) {
+                _lastError.value = "Controller not initialized"
+                return@launch
+            }
+            try {
+                _lastError.value = null
+                _activeRoomId.value = roomId
+                _statusMessage.value = "Connecting to $roomId..."
+                if (overrideRelayConfig != null) {
+                    ctrl.connectWithRelayConfig(roomId, overrideRelayConfig)
+                    _pairedHosts.value = ctrl.listPairedHosts()
+                } else {
+                    ctrl.connect(roomId)
+                }
+            } catch (t: Throwable) {
+                _lastError.value = t.message ?: "Connect failed"
+            }
+        }
+    }
+
+    fun reconnect() {
+        scope.launch {
+            val ctrl = controller ?: return@launch
+            try {
+                _lastError.value = null
+                ctrl.reconnect()
+            } catch (t: Throwable) {
+                _lastError.value = t.message ?: "Reconnect failed"
+            }
+        }
+    }
+
+    fun disconnect() {
+        scope.launch {
+            try {
+                controller?.disconnect()
+                _statusMessage.value = "Disconnected"
+            } catch (t: Throwable) {
+                Log.w(TAG, "Disconnect error: ${t.message}")
+            }
+        }
+    }
+
+    fun removePairedHost(roomId: String) {
+        scope.launch {
+            val ctrl = controller ?: return@launch
+            try {
+                ctrl.removePairedHost(roomId)
+                _pairedHosts.value = ctrl.listPairedHosts()
+            } catch (t: Throwable) {
+                _lastError.value = t.message ?: "Failed to remove host"
+            }
+        }
+    }
+
+    fun setTransportMode(mode: FfiTransportMode) {
+        scope.launch {
+            val ctrl = controller ?: return@launch
+            try {
+                ctrl.setTransportMode(mode)
+                _transportMode.value = ctrl.transportMode()
+                _lastError.value = null
+            } catch (t: Throwable) {
+                _lastError.value = t.message ?: "Failed to set transport mode"
+            }
+        }
+    }
+
+    fun setTransportModeRaw(raw: Int) {
+        scope.launch {
+            val ctrl = controller ?: return@launch
+            try {
+                val parsed = uriParser.parseTransportMode(raw)
+                ctrl.setTransportMode(parsed)
+                _transportMode.value = ctrl.transportMode()
+                _lastError.value = null
+            } catch (t: Throwable) {
+                _lastError.value = t.message ?: "Invalid transport mode"
+            }
+        }
+    }
+
+    fun setAllowInsecureLocal(allow: Boolean) {
+        scope.launch {
+            try {
+                controller?.setAllowInsecureLocal(allow)
+            } catch (t: Throwable) {
+                _lastError.value = t.message
+            }
+        }
+    }
+
+    fun updateCapabilities(caps: FfiClientCapabilities) {
+        scope.launch {
+            try {
+                controller?.setCapabilities(caps)
+            } catch (t: Throwable) {
+                Log.w(TAG, "setCapabilities failed: ${t.message}")
+            }
+        }
+    }
+
+    fun requestIdr(reason: FfiIdrReason) {
+        inputChannel.trySend {
+            controller?.requestIdr(reason)
+        }
+    }
+
+    fun sendMediaAck(lastDecodedSeq: UInt, decodeMs: UShort, recvQueueDepth: UShort) {
+        ackChannel.trySend {
+            controller?.sendMediaAck(lastDecodedSeq, decodeMs, recvQueueDepth)
+        }
+    }
+
+    fun sendMouseMoveRel(dx: Int, dy: Int) {
+        if (dx == 0 && dy == 0) return
+        inputChannel.trySend {
+            controller?.sendMouseMoveRel(dx, dy)
+        }
+    }
+
+    fun sendMouseMoveAbs(x: UShort, y: UShort) {
+        inputChannel.trySend {
+            controller?.sendMouseMoveAbs(x, y)
+        }
+    }
+
+    fun sendMouseButton(button: FfiMouseButton, pressed: Boolean) {
+        inputChannel.trySend {
+            controller?.sendMouseButton(button, pressed)
+        }
+    }
+
+    fun sendMouseWheel(dx: Short, dy: Short) {
+        if (dx.toInt() == 0 && dy.toInt() == 0) return
+        inputChannel.trySend {
+            controller?.sendMouseWheel(dx, dy)
+        }
+    }
+
+    fun sendTouchEvent(points: List<FfiTouchPoint>) {
+        if (points.isEmpty()) return
+        val capped = if (points.size > 10) points.take(10) else points
+        inputChannel.trySend {
+            controller?.sendTouchEvent(capped)
+        }
+    }
+
+    fun sendKeyEvent(scancode: UShort, vk: UShort, pressed: Boolean, modifiers: UByte) {
+        inputChannel.trySend {
+            controller?.sendKeyEvent(scancode, vk, pressed, modifiers)
+        }
+    }
+
+    fun sendUnicodeText(text: String) {
+        if (text.isEmpty()) return
+        inputChannel.trySend {
+            controller?.sendUnicodeText(text)
+        }
+    }
+
+    fun sendClipboard(seqHash: ULong, text: String) {
+        inputChannel.trySend {
+            controller?.sendClipboard(seqHash, text)
+        }
+    }
+
+    fun sendDisplayConfig(config: FfiDisplayConfig) {
+        inputChannel.trySend {
+            controller?.sendDisplayConfig(config)
+        }
+    }
+
+    fun sendQualityConfig(config: FfiQualityConfig) {
+        inputChannel.trySend {
+            controller?.sendQualityConfig(config)
+        }
+    }
+
+    fun clearError() {
+        _lastError.value = null
+    }
+
+    override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        val ctrl = controllerRef.getAndSet(null)
+        inputChannel.close()
+        ackChannel.close()
+        scope.cancel()
+        if (ctrl != null) {
+            cleanupControllerAsync(ctrl)
+        }
+    }
+
+    private fun cleanupControllerAsync(ctrl: SessionControllerInterface) {
+        cleanupExecutor.execute {
+            try {
+                ctrl.disconnect()
+            } catch (_: Throwable) {
+            }
+            try {
+                if (ctrl is AutoCloseable) {
+                    ctrl.close()
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Error closing SessionController: ${t.message}")
+            }
+        }
+    }
+
+    private inline fun safeCallback(name: String, block: () -> Unit) {
+        try {
+            block()
+        } catch (t: Throwable) {
+            Log.e(TAG, "Exception inside SessionListener.$name suppressed", t)
+        }
+    }
+
+    fun defaultCapabilities(
+        width: Int = 1920,
+        height: Int = 1080,
+        refreshHz: Int = 60,
+        dpi: Int = 320,
+    ): FfiClientCapabilities {
+        return FfiClientCapabilities(
+            supportedCodecs = listOf(FfiVideoCodec.H264),
+            screenWidth = width.coerceIn(1, 65535).toUShort(),
+            screenHeight = height.coerceIn(1, 65535).toUShort(),
+            refreshHz = refreshHz.coerceIn(1, 255).toUByte(),
+            dpi = dpi.coerceIn(1, 65535).toUShort(),
+        )
+    }
+}

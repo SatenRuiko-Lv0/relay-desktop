@@ -1,0 +1,31 @@
+[package]
+name = "core-client-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi_bindgen.rs"
+
+[dependencies]
+core-proto.workspace = true
+core-transport.workspace = true
+core-client.workspace = true
+rand.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uniffi = "0.33"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+uniffi = { version = "0.33", features = ["cli"] }
+
+[dev-dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+rcgen.workspace = true
+sha2.workspace = true

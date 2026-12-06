@@ -1,0 +1,865 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use quinn::crypto::rustls::QuicClientConfig;
+use tokio::sync::{watch, Mutex};
+use tokio::task::JoinSet;
+use tokio::time::Instant;
+use url::Url;
+
+use core_proto::{
+    encode_quic_record, Channel, RelayRegisterPacket, RelayRegisterPayload, RelayReply,
+    RelayStatus, MAX_RELAY_REPLY_MSG_LEN, MAX_WIRE_RECORD_LEN, RELAY_REPLY_HEADER_LEN,
+    RELAY_REPLY_MAGIC, RELAY_VERSION,
+};
+
+use crate::error::TransportError;
+use crate::tls::{build_rustls_client_config, is_local_host_str, is_local_ip};
+use crate::traits::{
+    SendMetrics, StallMetrics, StallTracker, Transport, TransportConnectConfig, TransportKind,
+    TransportMessage, RP_QUIC_ALPN,
+};
+
+const QUIC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const QUIC_ADDR_STAGGER: Duration = Duration::from_millis(120);
+
+fn extract_host_from_addr_str(addr_str: &str) -> &str {
+    let trimmed = addr_str.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((host, _)) = rest.split_once(']') {
+            return host;
+        }
+    }
+    trimmed.rsplit_once(':').map(|(h, _)| h).unwrap_or(trimmed)
+}
+
+async fn resolve_quic_addrs(addr_str: &str) -> Result<Vec<SocketAddr>, TransportError> {
+    let trimmed = addr_str.trim();
+    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+        return Ok(vec![sock]);
+    }
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host(trimmed)
+        .await
+        .map_err(|e| {
+            TransportError::InvalidConfig(format!("cannot resolve quic_addr '{addr_str}': {e}"))
+        })?
+        .collect();
+    if resolved.is_empty() {
+        return Err(TransportError::InvalidConfig(format!(
+            "quic_addr '{addr_str}' resolved to no addresses"
+        )));
+    }
+    Ok(resolved)
+}
+
+fn resolve_quic_server_name(config: &TransportConnectConfig, remote: SocketAddr) -> String {
+    if let Some(explicit) = &config.quic_server_name {
+        if !explicit.trim().is_empty() {
+            return explicit.trim().to_owned();
+        }
+    }
+    if let Ok(parsed) = Url::parse(&config.endpoint.wss_url) {
+        if let Some(host) = parsed.host_str() {
+            return host.trim_matches(['[', ']']).to_owned();
+        }
+    }
+    remote.ip().to_string()
+}
+
+pub(crate) fn build_quic_endpoint(
+    remote: SocketAddr,
+    tls_sha256: Option<[u8; 32]>,
+    allow_insecure_local: bool,
+) -> Result<quinn::Endpoint, TransportError> {
+    let rustls_cfg =
+        build_rustls_client_config(tls_sha256, allow_insecure_local, Some(RP_QUIC_ALPN))?;
+    let quic_crypto = QuicClientConfig::try_from(rustls_cfg)
+        .map_err(|e| TransportError::TlsVerification(format!("QUIC TLS config error: {e}")))?;
+
+    let mut transport_cfg = quinn::TransportConfig::default();
+    transport_cfg.keep_alive_interval(Some(Duration::from_secs(5)));
+    transport_cfg.max_idle_timeout(Some(
+        Duration::from_secs(20)
+            .try_into()
+            .map_err(|e| TransportError::Quic(format!("invalid idle timeout: {e}")))?,
+    ));
+
+    let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
+    client_cfg.transport_config(Arc::new(transport_cfg));
+
+    let bind_addr: SocketAddr = if remote.is_ipv6() {
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+    } else {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+    };
+    let mut endpoint = quinn::Endpoint::client(bind_addr)?;
+    endpoint.set_default_client_config(client_cfg);
+    Ok(endpoint)
+}
+
+async fn read_raw_relay_reply(recv: &mut quinn::RecvStream) -> Result<RelayReply, TransportError> {
+    let mut hdr = [0u8; RELAY_REPLY_HEADER_LEN];
+    recv.read_exact(&mut hdr).await.map_err(|e| match e {
+        quinn::ReadExactError::FinishedEarly(_) => TransportError::Closed,
+        quinn::ReadExactError::ReadError(err) => TransportError::Quic(err.to_string()),
+    })?;
+
+    if hdr[0..2] != RELAY_REPLY_MAGIC {
+        return Err(core_proto::ProtoError::InvalidMagic.into());
+    }
+    if hdr[2] != RELAY_VERSION {
+        return Err(core_proto::ProtoError::UnsupportedVersion(hdr[2]).into());
+    }
+
+    let msg_len = u16::from_be_bytes([hdr[4], hdr[5]]) as usize;
+    if msg_len > MAX_RELAY_REPLY_MSG_LEN {
+        return Err(core_proto::ProtoError::OversizedPayload {
+            len: msg_len,
+            max: MAX_RELAY_REPLY_MSG_LEN,
+        }
+        .into());
+    }
+
+    let mut full = Vec::with_capacity(RELAY_REPLY_HEADER_LEN + msg_len);
+    full.extend_from_slice(&hdr);
+    if msg_len > 0 {
+        let mut tail = vec![0u8; msg_len];
+        recv.read_exact(&mut tail).await.map_err(|e| match e {
+            quinn::ReadExactError::FinishedEarly(_) => TransportError::Closed,
+            quinn::ReadExactError::ReadError(err) => TransportError::Quic(err.to_string()),
+        })?;
+        full.extend_from_slice(&tail);
+    }
+
+    Ok(RelayReply::decode(&full)?)
+}
+
+/// Cancellation-safe incremental reader for `[u32 BE len][bytes]` QUIC stream records.
+///
+/// Preserves partially received header/body bytes across `tokio::select!` cancellations so
+/// interrupting `recv()` (e.g. for heartbeat ticks or LAN upgrade notification) never corrupts
+/// stream framing.
+pub(crate) struct QuicRecvState {
+    stream: quinn::RecvStream,
+    len_buf: [u8; 4],
+    len_pos: usize,
+    target_len: Option<usize>,
+    body_buf: Vec<u8>,
+    body_pos: usize,
+}
+
+impl QuicRecvState {
+    pub(crate) fn new(stream: quinn::RecvStream) -> Self {
+        Self {
+            stream,
+            len_buf: [0u8; 4],
+            len_pos: 0,
+            target_len: None,
+            body_buf: Vec::new(),
+            body_pos: 0,
+        }
+    }
+
+    pub(crate) async fn read_record(&mut self) -> Result<Vec<u8>, TransportError> {
+        if self.target_len.is_none() {
+            while self.len_pos < 4 {
+                match self.stream.read(&mut self.len_buf[self.len_pos..]).await {
+                    Ok(Some(n)) => self.len_pos += n,
+                    Ok(None) => return Err(TransportError::Closed),
+                    Err(e) => return Err(TransportError::Quic(e.to_string())),
+                }
+            }
+            let len = u32::from_be_bytes(self.len_buf) as usize;
+            if len > MAX_WIRE_RECORD_LEN {
+                self.len_pos = 0;
+                return Err(core_proto::ProtoError::OversizedPayload {
+                    len,
+                    max: MAX_WIRE_RECORD_LEN,
+                }
+                .into());
+            }
+            self.target_len = Some(len);
+            self.body_buf = if len > 0 { vec![0u8; len] } else { Vec::new() };
+            self.body_pos = 0;
+        }
+
+        let len = self.target_len.unwrap_or(0);
+        while self.body_pos < len {
+            match self.stream.read(&mut self.body_buf[self.body_pos..len]).await {
+                Ok(Some(n)) => self.body_pos += n,
+                Ok(None) => return Err(TransportError::Closed),
+                Err(e) => return Err(TransportError::Quic(e.to_string())),
+            }
+        }
+
+        let out = std::mem::take(&mut self.body_buf);
+        self.len_pos = 0;
+        self.target_len = None;
+        self.body_pos = 0;
+        Ok(out)
+    }
+
+    pub(crate) fn stop(&mut self, code: quinn::VarInt) {
+        let _ = self.stream.stop(code);
+    }
+}
+
+/// Single-connection QUIC transport (`quinn` + `ring`, ALPN `b"rp-quic-v1"`)
+/// multiplexing `Channel::Control` and `Channel::Media` over two bidirectional streams.
+pub struct QuicTransport {
+    endpoint: quinn::Endpoint,
+    connection: quinn::Connection,
+    config: TransportConnectConfig,
+    initial_control_status: RelayStatus,
+    ctrl_tx: Mutex<Option<quinn::SendStream>>,
+    ctrl_rx: Mutex<Option<QuicRecvState>>,
+    media_tx: Mutex<Option<quinn::SendStream>>,
+    media_rx: Mutex<Option<QuicRecvState>>,
+    media_init_lock: Mutex<()>,
+    media_open: AtomicBool,
+    media_epoch: AtomicU64,
+    media_cancel_tx: watch::Sender<u64>,
+    _media_cancel_rx: watch::Receiver<u64>,
+    ctrl_closed_tx: watch::Sender<bool>,
+    _ctrl_closed_rx: watch::Receiver<bool>,
+    media_closed_tx: watch::Sender<bool>,
+    _media_closed_rx: watch::Receiver<bool>,
+    ctrl_stall: Arc<StallTracker>,
+    media_stall: Arc<StallTracker>,
+}
+
+pub(crate) struct DialedQuicControl {
+    config: TransportConnectConfig,
+    endpoint: quinn::Endpoint,
+    pub(crate) connection: quinn::Connection,
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+}
+
+async fn wait_ctrl_closed(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn wait_epoch_changed(rx: &mut watch::Receiver<u64>, start_epoch: u64) {
+    loop {
+        if *rx.borrow() != start_epoch {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn connect_single_quic_addr(
+    remote: SocketAddr,
+    server_name: String,
+    tls_sha256: Option<[u8; 32]>,
+    allow_insecure_local: bool,
+) -> Result<(quinn::Endpoint, quinn::Connection), TransportError> {
+    let endpoint = build_quic_endpoint(remote, tls_sha256, allow_insecure_local)?;
+    let connecting = endpoint
+        .connect(remote, &server_name)
+        .map_err(|e| TransportError::Quic(e.to_string()))?;
+    let connection = tokio::time::timeout(QUIC_HANDSHAKE_TIMEOUT, connecting)
+        .await
+        .map_err(|_| TransportError::Timeout {
+            stage: "quic_connect",
+            timeout_ms: QUIC_HANDSHAKE_TIMEOUT.as_millis() as u64,
+        })?
+        .map_err(|e| TransportError::Quic(e.to_string()))?;
+
+    if tls_sha256.is_none()
+        && allow_insecure_local
+        && !is_local_ip(connection.remote_address().ip())
+    {
+        connection.close(0u32.into(), b"insecure_non_local_rejected");
+        return Err(TransportError::InsecureNonLocalRejected(
+            connection.remote_address().ip().to_string(),
+        ));
+    }
+
+    Ok((endpoint, connection))
+}
+
+async fn connect_across_addrs(
+    addrs: &[SocketAddr],
+    config: &TransportConnectConfig,
+) -> Result<(quinn::Endpoint, quinn::Connection), TransportError> {
+    if addrs.len() == 1 {
+        let remote = addrs[0];
+        let server_name = resolve_quic_server_name(config, remote);
+        return connect_single_quic_addr(
+            remote,
+            server_name,
+            config.endpoint.tls_sha256,
+            config.endpoint.allow_insecure_local,
+        )
+        .await;
+    }
+
+    let mut join_set: JoinSet<Result<(quinn::Endpoint, quinn::Connection), TransportError>> =
+        JoinSet::new();
+    let mut last_err: Option<TransportError> = None;
+
+    for (idx, &remote) in addrs.iter().enumerate() {
+        let server_name = resolve_quic_server_name(config, remote);
+        let tls_sha256 = config.endpoint.tls_sha256;
+        let allow_insecure = config.endpoint.allow_insecure_local;
+        join_set.spawn(async move {
+            connect_single_quic_addr(remote, server_name, tls_sha256, allow_insecure).await
+        });
+
+        if idx + 1 < addrs.len() {
+            let stagger = tokio::time::sleep(QUIC_ADDR_STAGGER);
+            tokio::pin!(stagger);
+            tokio::select! {
+                biased;
+                joined = join_set.join_next() => {
+                    match joined {
+                        Some(Ok(Ok(pair))) => {
+                            join_set.abort_all();
+                            return Ok(pair);
+                        }
+                        Some(Ok(Err(e @ TransportError::InsecureNonLocalRejected(_)))) => {
+                            join_set.abort_all();
+                            return Err(e);
+                        }
+                        Some(Ok(Err(e))) => {
+                            last_err = Some(e);
+                        }
+                        Some(Err(e)) => {
+                            last_err = Some(TransportError::Quic(e.to_string()));
+                        }
+                        None => {}
+                    }
+                }
+                _ = &mut stagger => {}
+            }
+        }
+    }
+
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(Ok(pair)) => {
+                join_set.abort_all();
+                return Ok(pair);
+            }
+            Ok(Err(e @ TransportError::InsecureNonLocalRejected(_))) => {
+                join_set.abort_all();
+                return Err(e);
+            }
+            Ok(Err(e)) => last_err = Some(e),
+            Err(e) => last_err = Some(TransportError::Quic(e.to_string())),
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| TransportError::Quic("no QUIC addresses succeeded".into())))
+}
+
+impl QuicTransport {
+    /// Phase A: resolves `quic_addr`, completes QUIC handshake across candidate addresses, and
+    /// opens the Control bi-stream without sending `"RP"`.
+    pub(crate) async fn dial_control(
+        config: TransportConnectConfig,
+    ) -> Result<DialedQuicControl, TransportError> {
+        config.endpoint.validate()?;
+        let quic_addr = config
+            .endpoint
+            .quic_addr
+            .as_deref()
+            .ok_or_else(|| TransportError::InvalidConfig("quic_addr is required for QUIC".into()))?;
+        let addrs = resolve_quic_addrs(quic_addr).await?;
+        Self::dial_control_with_addrs(config, addrs).await
+    }
+
+    pub(crate) async fn dial_control_with_addrs(
+        config: TransportConnectConfig,
+        addrs: Vec<SocketAddr>,
+    ) -> Result<DialedQuicControl, TransportError> {
+        config.endpoint.validate()?;
+        if addrs.is_empty() {
+            return Err(TransportError::InvalidConfig(
+                "quic addrs list must not be empty".into(),
+            ));
+        }
+
+        if config.endpoint.tls_sha256.is_none() && config.endpoint.allow_insecure_local {
+            for &addr in &addrs {
+                let server_name = resolve_quic_server_name(&config, addr);
+                if !is_local_host_str(&server_name) {
+                    return Err(TransportError::InsecureNonLocalRejected(server_name));
+                }
+            }
+            if let Some(quic_addr) = config.endpoint.quic_addr.as_deref() {
+                let raw_host = extract_host_from_addr_str(quic_addr);
+                if !is_local_host_str(raw_host) {
+                    return Err(TransportError::InsecureNonLocalRejected(
+                        raw_host.to_owned(),
+                    ));
+                }
+            }
+            for addr in &addrs {
+                if !is_local_ip(addr.ip()) {
+                    return Err(TransportError::InsecureNonLocalRejected(
+                        addr.ip().to_string(),
+                    ));
+                }
+            }
+        }
+
+        let (endpoint, connection) = connect_across_addrs(&addrs, &config).await?;
+
+        let (send, recv) = tokio::time::timeout(QUIC_HANDSHAKE_TIMEOUT, connection.open_bi())
+            .await
+            .map_err(|_| {
+                connection.close(0u32.into(), b"quic_open_bi_timeout");
+                TransportError::Timeout {
+                    stage: "quic_open_bi",
+                    timeout_ms: QUIC_HANDSHAKE_TIMEOUT.as_millis() as u64,
+                }
+            })?
+            .map_err(|e| TransportError::Quic(e.to_string()))?;
+
+        Ok(DialedQuicControl {
+            config,
+            endpoint,
+            connection,
+            send,
+            recv,
+        })
+    }
+
+    /// Phase B: sends `"RP"` and reads initial `"RR"` on an already-connected QUIC Control stream.
+    pub(crate) async fn finish_control_registration(
+        dialed: DialedQuicControl,
+    ) -> Result<Self, TransportError> {
+        let DialedQuicControl {
+            config,
+            endpoint,
+            connection,
+            mut send,
+            mut recv,
+        } = dialed;
+
+        let reg = RelayRegisterPacket {
+            role: config.role,
+            channel: Channel::Control,
+            payload: RelayRegisterPayload {
+                room_id: config.room_id.clone(),
+                relay_token: config.endpoint.relay_token.clone(),
+                conn_id: config.conn_id,
+            },
+        };
+        let reg_bytes = reg.encode()?;
+
+        let reply = tokio::time::timeout(QUIC_HANDSHAKE_TIMEOUT, async {
+            send.write_all(&reg_bytes)
+                .await
+                .map_err(|e| TransportError::Quic(e.to_string()))?;
+            read_raw_relay_reply(&mut recv).await
+        })
+        .await
+        .map_err(|_| {
+            connection.close(0u32.into(), b"quic_register_timeout");
+            TransportError::Timeout {
+                stage: "quic_register_reply",
+                timeout_ms: QUIC_HANDSHAKE_TIMEOUT.as_millis() as u64,
+            }
+        })??;
+
+        match reply.status {
+            RelayStatus::AuthRejected => {
+                connection.close(0u32.into(), b"relay_auth_rejected");
+                return Err(TransportError::RelayAuthRejected {
+                    reason: reply.reason,
+                });
+            }
+            RelayStatus::PeerPaired | RelayStatus::RegisteredWaiting => {}
+            other => {
+                connection.close(0u32.into(), b"unexpected_relay_status");
+                return Err(TransportError::UnexpectedRelayStatus {
+                    status: other,
+                    reason: reply.reason,
+                });
+            }
+        };
+
+        let (ctrl_closed_tx, _ctrl_closed_rx) = watch::channel(false);
+        let (media_closed_tx, _media_closed_rx) = watch::channel(true);
+        let (media_cancel_tx, _media_cancel_rx) = watch::channel(0u64);
+
+        Ok(Self {
+            endpoint,
+            connection,
+            config,
+            initial_control_status: reply.status,
+            ctrl_tx: Mutex::new(Some(send)),
+            ctrl_rx: Mutex::new(Some(QuicRecvState::new(recv))),
+            media_tx: Mutex::new(None),
+            media_rx: Mutex::new(None),
+            media_init_lock: Mutex::new(()),
+            media_open: AtomicBool::new(false),
+            media_epoch: AtomicU64::new(0),
+            media_cancel_tx,
+            _media_cancel_rx,
+            ctrl_closed_tx,
+            _ctrl_closed_rx,
+            media_closed_tx,
+            _media_closed_rx,
+            ctrl_stall: Arc::new(StallTracker::new()),
+            media_stall: Arc::new(StallTracker::new()),
+        })
+    }
+
+    /// Connects a QUIC session and opens `Channel::Control` (`"RP"`/`"RR"` raw stream preamble).
+    /// After the single initial raw `"RR"` `RelayReply`, ALL subsequent Control records
+    /// (including `PeerPaired` and post-handshake notices) use `[u32 BE len][bytes]` framing.
+    pub async fn connect_control(config: TransportConnectConfig) -> Result<Self, TransportError> {
+        let dialed = Self::dial_control(config).await?;
+        Self::finish_control_registration(dialed).await
+    }
+
+    /// Connects `Channel::Control` using an explicit ordered list of resolved candidate addresses.
+    pub async fn connect_control_with_addrs(
+        config: TransportConnectConfig,
+        addrs: Vec<SocketAddr>,
+    ) -> Result<Self, TransportError> {
+        let dialed = Self::dial_control_with_addrs(config, addrs).await?;
+        Self::finish_control_registration(dialed).await
+    }
+
+    /// Returns the underlying `quinn::Connection`.
+    pub fn connection(&self) -> &quinn::Connection {
+        &self.connection
+    }
+
+    /// Returns the `TransportConnectConfig` used to open this QUIC session.
+    pub fn connect_config(&self) -> &TransportConnectConfig {
+        &self.config
+    }
+}
+
+#[async_trait]
+impl Transport for QuicTransport {
+    fn kind(&self) -> TransportKind {
+        TransportKind::Quic
+    }
+
+    fn conn_id(&self) -> u64 {
+        self.config.conn_id
+    }
+
+    fn initial_control_status(&self) -> RelayStatus {
+        self.initial_control_status
+    }
+
+    fn is_media_open(&self) -> bool {
+        self.media_open.load(Ordering::Acquire)
+    }
+
+    async fn send(&self, channel: Channel, record: &[u8]) -> Result<SendMetrics, TransportError> {
+        let framed = encode_quic_record(record)?;
+
+        let closed_err = || match channel {
+            Channel::Control => TransportError::Closed,
+            Channel::Media => TransportError::MediaNotOpen,
+        };
+        let (tx_lock, tracker, mut closed_rx) = match channel {
+            Channel::Control => (
+                &self.ctrl_tx,
+                &self.ctrl_stall,
+                self.ctrl_closed_tx.subscribe(),
+            ),
+            Channel::Media => {
+                if !self.is_media_open() {
+                    return Err(TransportError::MediaNotOpen);
+                }
+                (
+                    &self.media_tx,
+                    &self.media_stall,
+                    self.media_closed_tx.subscribe(),
+                )
+            }
+        };
+
+        if *closed_rx.borrow() {
+            return Err(closed_err());
+        }
+
+        let mut guard = loop {
+            tokio::select! {
+                biased;
+                res = closed_rx.changed() => {
+                    if res.is_err() || *closed_rx.borrow() {
+                        return Err(closed_err());
+                    }
+                    continue;
+                }
+                g = tx_lock.lock() => break g,
+            }
+        };
+        if *closed_rx.borrow() {
+            return Err(closed_err());
+        }
+        let send = guard.as_mut().ok_or_else(closed_err)?;
+
+        let started = Instant::now();
+        tokio::select! {
+            biased;
+            res = closed_rx.changed() => {
+                if res.is_err() || *closed_rx.borrow() {
+                    return Err(closed_err());
+                }
+                return Err(closed_err());
+            }
+            write_res = send.write_all(&framed) => {
+                write_res.map_err(|e| TransportError::Quic(e.to_string()))?;
+            }
+        }
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        tracker.record(elapsed_ms);
+
+        Ok(SendMetrics {
+            send_stall_ms: elapsed_ms,
+        })
+    }
+
+    async fn recv(&self, channel: Channel) -> Result<TransportMessage, TransportError> {
+        let (rx_lock, mut closed_rx) = match channel {
+            Channel::Control => (&self.ctrl_rx, self.ctrl_closed_tx.subscribe()),
+            Channel::Media => {
+                if !self.is_media_open() {
+                    return Err(TransportError::MediaNotOpen);
+                }
+                (&self.media_rx, self.media_closed_tx.subscribe())
+            }
+        };
+
+        if *closed_rx.borrow() {
+            return Err(match channel {
+                Channel::Control => TransportError::Closed,
+                Channel::Media => TransportError::MediaNotOpen,
+            });
+        }
+
+        let mut guard = rx_lock.lock().await;
+        let recv = guard.as_mut().ok_or(match channel {
+            Channel::Control => TransportError::Closed,
+            Channel::Media => TransportError::MediaNotOpen,
+        })?;
+
+        let buf = loop {
+            tokio::select! {
+                biased;
+                res = closed_rx.changed() => {
+                    if res.is_err() || *closed_rx.borrow() {
+                        return Err(match channel {
+                            Channel::Control => TransportError::Closed,
+                            Channel::Media => TransportError::MediaNotOpen,
+                        });
+                    }
+                    continue;
+                }
+                r = recv.read_record() => break r?,
+            }
+        };
+
+        if buf.starts_with(&RELAY_REPLY_MAGIC) {
+            if channel != Channel::Control {
+                return Err(core_proto::ProtoError::InvalidMagic.into());
+            }
+            let reply = RelayReply::decode(&buf)?;
+            return Ok(TransportMessage::RelayNotice(reply));
+        }
+
+        Ok(TransportMessage::WireRecord(Bytes::from(buf)))
+    }
+
+    async fn open_media(&self) -> Result<(), TransportError> {
+        let mut ctrl_closed_rx = self.ctrl_closed_tx.subscribe();
+        let mut media_cancel_rx = self.media_cancel_tx.subscribe();
+        let start_epoch = *media_cancel_rx.borrow();
+
+        if *ctrl_closed_rx.borrow() {
+            return Err(TransportError::Closed);
+        }
+        if self.media_epoch.load(Ordering::Acquire) != start_epoch {
+            return Err(TransportError::MediaNotOpen);
+        }
+
+        let _init_guard = tokio::select! {
+            biased;
+            _ = wait_ctrl_closed(&mut ctrl_closed_rx) => return Err(TransportError::Closed),
+            _ = wait_epoch_changed(&mut media_cancel_rx, start_epoch) => {
+                return Err(TransportError::MediaNotOpen);
+            }
+            g = self.media_init_lock.lock() => g,
+        };
+
+        if *ctrl_closed_rx.borrow() {
+            return Err(TransportError::Closed);
+        }
+        if *media_cancel_rx.borrow() != start_epoch
+            || self.media_epoch.load(Ordering::Acquire) != start_epoch
+        {
+            return Err(TransportError::MediaNotOpen);
+        }
+        if self.is_media_open() {
+            return Err(TransportError::MediaAlreadyOpen);
+        }
+
+        let reg = RelayRegisterPacket {
+            role: self.config.role,
+            channel: Channel::Media,
+            payload: RelayRegisterPayload {
+                room_id: self.config.room_id.clone(),
+                relay_token: self.config.endpoint.relay_token.clone(),
+                conn_id: self.config.conn_id,
+            },
+        };
+        let reg_bytes = reg.encode()?;
+
+        let (mut send, mut recv, reply) = tokio::select! {
+            biased;
+            _ = wait_ctrl_closed(&mut ctrl_closed_rx) => return Err(TransportError::Closed),
+            _ = wait_epoch_changed(&mut media_cancel_rx, start_epoch) => {
+                return Err(TransportError::MediaNotOpen);
+            }
+            res = tokio::time::timeout(QUIC_HANDSHAKE_TIMEOUT, async {
+                let (mut send, mut recv) = self
+                    .connection
+                    .open_bi()
+                    .await
+                    .map_err(|e| TransportError::Quic(e.to_string()))?;
+                send.write_all(&reg_bytes)
+                    .await
+                    .map_err(|e| TransportError::Quic(e.to_string()))?;
+                let reply = read_raw_relay_reply(&mut recv).await?;
+                Ok::<_, TransportError>((send, recv, reply))
+            }) => {
+                res.map_err(|_| TransportError::Timeout {
+                    stage: "quic_media_reply",
+                    timeout_ms: QUIC_HANDSHAKE_TIMEOUT.as_millis() as u64,
+                })??
+            }
+        };
+
+        if *ctrl_closed_rx.borrow() {
+            let _ = send.reset(0u32.into());
+            let _ = recv.stop(0u32.into());
+            return Err(TransportError::Closed);
+        }
+        if *media_cancel_rx.borrow() != start_epoch
+            || self.media_epoch.load(Ordering::Acquire) != start_epoch
+        {
+            let _ = send.reset(0u32.into());
+            let _ = recv.stop(0u32.into());
+            return Err(TransportError::MediaNotOpen);
+        }
+
+        match reply.status {
+            RelayStatus::MediaBound | RelayStatus::RegisteredWaiting => {}
+            RelayStatus::AuthRejected => {
+                let _ = send.finish();
+                return Err(TransportError::RelayAuthRejected {
+                    reason: reply.reason,
+                });
+            }
+            other => {
+                let _ = send.finish();
+                return Err(TransportError::UnexpectedRelayStatus {
+                    status: other,
+                    reason: reply.reason,
+                });
+            }
+        }
+
+        let _ = self.media_closed_tx.send(false);
+        *self.media_tx.lock().await = Some(send);
+        *self.media_rx.lock().await = Some(QuicRecvState::new(recv));
+        self.media_open.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    async fn close_media(&self) -> Result<(), TransportError> {
+        self.media_open.store(false, Ordering::Release);
+        let _ = self.media_closed_tx.send(true);
+        let next_epoch = self.media_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let _ = self.media_cancel_tx.send(next_epoch);
+        let contended = self.media_tx.try_lock().is_err();
+        let _init_guard =
+            tokio::time::timeout(Duration::from_millis(100), self.media_init_lock.lock()).await;
+        self.media_open.store(false, Ordering::Release);
+        let _ = self.media_closed_tx.send(true);
+        if let Ok(mut guard) =
+            tokio::time::timeout(Duration::from_millis(100), self.media_tx.lock()).await
+        {
+            if let Some(mut send) = guard.take() {
+                if contended {
+                    let _ = send.reset(0u32.into());
+                } else {
+                    let _ = send.finish();
+                }
+            }
+        }
+        if let Ok(mut guard) =
+            tokio::time::timeout(Duration::from_millis(50), self.media_rx.lock()).await
+        {
+            if let Some(mut recv) = guard.take() {
+                recv.stop(0u32.into());
+            }
+        }
+        Ok(())
+    }
+
+    fn stall_metrics(&self, channel: Channel) -> StallMetrics {
+        match channel {
+            Channel::Control => self.ctrl_stall.snapshot(),
+            Channel::Media => self.media_stall.snapshot(),
+        }
+    }
+
+    fn take_media_peak_stall_ms(&self) -> u64 {
+        self.media_stall.take_peak_ms()
+    }
+
+    async fn close(&self) -> Result<(), TransportError> {
+        let _ = self.ctrl_closed_tx.send(true);
+        let _ = self.close_media().await;
+        let contended = self.ctrl_tx.try_lock().is_err();
+        if let Ok(mut guard) =
+            tokio::time::timeout(Duration::from_millis(100), self.ctrl_tx.lock()).await
+        {
+            if let Some(mut send) = guard.take() {
+                if contended {
+                    let _ = send.reset(0u32.into());
+                } else {
+                    let _ = send.finish();
+                    let _ = tokio::time::timeout(Duration::from_millis(400), send.stopped()).await;
+                }
+            }
+        }
+        if let Ok(mut guard) =
+            tokio::time::timeout(Duration::from_millis(50), self.ctrl_rx.lock()).await
+        {
+            if let Some(mut recv) = guard.take() {
+                recv.stop(0u32.into());
+            }
+        }
+        self.connection.close(0u32.into(), b"transport_closed");
+        let _ = tokio::time::timeout(Duration::from_millis(50), self.endpoint.wait_idle()).await;
+        Ok(())
+    }
+}

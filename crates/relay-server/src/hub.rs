@@ -1,0 +1,1143 @@
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+use bytes::Bytes;
+use core_proto::{Channel, RelayRegisterPacket, RelayReply, RelayStatus, Role, RELAY_REPLY_MAGIC};
+use serde::Serialize;
+use subtle::ConstantTimeEq;
+use tokio::sync::mpsc;
+
+const CONTROL_OUTBOUND_CAP: usize = 128;
+const MEDIA_OUTBOUND_CAP: usize = 256;
+const MAX_PENDING_CLIENTS_PER_ROOM: usize = 16;
+const MAX_EARLY_HOST_MEDIA_FRAMES: usize = 32;
+const MAX_EARLY_HOST_MEDIA_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug)]
+pub enum RouteTarget {
+    Unlinked,
+    BufferingHostMedia {
+        frames: VecDeque<Bytes>,
+        total_bytes: usize,
+    },
+    Linked(mpsc::Sender<RelayOutbound>),
+}
+
+#[derive(Debug, Clone)]
+pub enum RelayOutbound {
+    /// Initial handshake reply (raw on QUIC, Binary WS message on WSS).
+    InitialReply(RelayReply),
+    /// Post-handshake notice on Control (length-prefixed on QUIC, Binary WS message on WSS).
+    NoticeReply(RelayReply),
+    /// Opaque forwarded record bytes.
+    Data(Bytes),
+    /// Close the peer stream/socket cleanly (optionally delivering one final Control reply first).
+    Close(Option<RelayReply>),
+}
+
+#[derive(Clone)]
+struct PeerHandle {
+    peer_id: u64,
+    role: Role,
+    channel: Channel,
+    conn_id: u64,
+    quic_conn_id: Option<u64>,
+    tx: mpsc::Sender<RelayOutbound>,
+    target_slot: Arc<Mutex<RouteTarget>>,
+}
+
+impl PeerHandle {
+    fn link_side(
+        slot: &Arc<Mutex<RouteTarget>>,
+        peer_tx: &mpsc::Sender<RelayOutbound>,
+        bytes_relayed: &AtomicU64,
+    ) {
+        let mut guard = slot.lock().unwrap();
+        let prev = std::mem::replace(&mut *guard, RouteTarget::Linked(peer_tx.clone()));
+        if let RouteTarget::BufferingHostMedia { mut frames, .. } = prev {
+            while let Some(frame) = frames.pop_front() {
+                let len = frame.len() as u64;
+                if peer_tx.try_send(RelayOutbound::Data(frame)).is_ok() {
+                    bytes_relayed.fetch_add(len, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    fn link_with(&self, other: &PeerHandle, bytes_relayed: &AtomicU64) {
+        Self::link_side(&self.target_slot, &other.tx, bytes_relayed);
+        Self::link_side(&other.target_slot, &self.tx, bytes_relayed);
+    }
+
+    fn unlink(&self) {
+        *self.target_slot.lock().unwrap() = RouteTarget::Unlinked;
+    }
+
+    fn send_notice(&self, status: RelayStatus, reason: &str) {
+        if self.channel == Channel::Control {
+            let _ = self.tx.try_send(RelayOutbound::NoticeReply(RelayReply {
+                status,
+                reason: reason.to_string(),
+            }));
+        }
+    }
+
+    fn send_close(&self, final_reply: Option<(RelayStatus, &str)>) {
+        self.unlink();
+        let reply = if self.channel == Channel::Control {
+            final_reply.map(|(status, reason)| RelayReply {
+                status,
+                reason: reason.to_string(),
+            })
+        } else {
+            None
+        };
+        let _ = self.tx.try_send(RelayOutbound::Close(reply));
+    }
+}
+
+struct ControlPair {
+    host: PeerHandle,
+    client: PeerHandle,
+    conn_id: u64,
+    from_standby: bool,
+}
+
+#[derive(Default)]
+struct RoomState {
+    host_standby: Option<PeerHandle>,
+    host_by_conn: HashMap<u64, PeerHandle>,
+    active_pair: Option<ControlPair>,
+    extra_pairs: HashMap<u64, ControlPair>,
+    pending_clients: VecDeque<PeerHandle>,
+    waiting_host_media: HashMap<u64, PeerHandle>,
+    waiting_client_media: HashMap<u64, PeerHandle>,
+    media_pairs: HashMap<u64, (PeerHandle, PeerHandle)>,
+}
+
+impl RoomState {
+    fn is_empty(&self) -> bool {
+        self.host_standby.is_none()
+            && self.host_by_conn.is_empty()
+            && self.active_pair.is_none()
+            && self.extra_pairs.is_empty()
+            && self.pending_clients.is_empty()
+            && self.waiting_host_media.is_empty()
+            && self.waiting_client_media.is_empty()
+            && self.media_pairs.is_empty()
+    }
+
+    fn has_control_context(&self, role: Role, conn_id: u64) -> bool {
+        match role {
+            Role::Client => self.owns_paired_conn(conn_id),
+            Role::Host => {
+                if conn_id == 0 {
+                    self.active_pair.as_ref().is_some_and(|p| p.from_standby)
+                        || self.extra_pairs.values().any(|p| p.from_standby)
+                } else {
+                    self.active_pair
+                        .as_ref()
+                        .is_some_and(|p| p.conn_id == conn_id)
+                        || self.extra_pairs.contains_key(&conn_id)
+                        || self.host_by_conn.contains_key(&conn_id)
+                }
+            }
+        }
+    }
+
+    fn owns_paired_conn(&self, conn_id: u64) -> bool {
+        self.active_pair
+            .as_ref()
+            .is_some_and(|p| p.conn_id == conn_id)
+            || self.extra_pairs.contains_key(&conn_id)
+    }
+
+    fn pop_non_colliding_pending_client(&mut self) -> Option<PeerHandle> {
+        let pos = self
+            .pending_clients
+            .iter()
+            .position(|c| !self.owns_paired_conn(c.conn_id))?;
+        self.pending_clients.remove(pos)
+    }
+
+    fn paired_client_handle(&self, conn_id: u64) -> Option<&PeerHandle> {
+        if let Some(ref p) = self.active_pair {
+            if p.conn_id == conn_id {
+                return Some(&p.client);
+            }
+        }
+        self.extra_pairs.get(&conn_id).map(|p| &p.client)
+    }
+
+    fn teardown_media_for_conn(&mut self, conn_id: u64) {
+        if let Some((h, c)) = self.media_pairs.remove(&conn_id) {
+            h.send_close(None);
+            c.send_close(None);
+        }
+        if let Some(h) = self.waiting_host_media.remove(&conn_id) {
+            h.send_close(None);
+        }
+        if let Some(c) = self.waiting_client_media.remove(&conn_id) {
+            c.send_close(None);
+        }
+    }
+}
+
+pub struct RegisteredPeer {
+    pub peer_id: u64,
+    pub initial_reply: RelayReply,
+    pub rx: mpsc::Receiver<RelayOutbound>,
+    pub target_slot: Arc<Mutex<RouteTarget>>,
+    pub accepted: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HubStats {
+    pub active_rooms: usize,
+    pub active_control_pairs: usize,
+    pub active_media_pairs: usize,
+    pub pending_clients: usize,
+    pub total_registrations: u64,
+    pub rejected_auth: u64,
+    pub bytes_relayed: u64,
+}
+
+#[derive(Default)]
+struct HubInner {
+    rooms: HashMap<String, RoomState>,
+    peer_room: HashMap<u64, String>,
+    all_peers: HashMap<u64, PeerHandle>,
+}
+
+pub struct RelayHub {
+    active_token: RwLock<String>,
+    inner: Mutex<HubInner>,
+    quic_conns: Mutex<HashMap<u64, quinn::Connection>>,
+    next_peer_id: AtomicU64,
+    next_quic_id: AtomicU64,
+    total_registrations: AtomicU64,
+    rejected_auth: AtomicU64,
+    bytes_relayed: AtomicU64,
+}
+
+impl RelayHub {
+    pub fn new(initial_token: String) -> Arc<Self> {
+        Arc::new(Self {
+            active_token: RwLock::new(initial_token),
+            inner: Mutex::new(HubInner::default()),
+            quic_conns: Mutex::new(HashMap::new()),
+            next_peer_id: AtomicU64::new(1),
+            next_quic_id: AtomicU64::new(1),
+            total_registrations: AtomicU64::new(0),
+            rejected_auth: AtomicU64::new(0),
+            bytes_relayed: AtomicU64::new(0),
+        })
+    }
+
+    pub fn token_matches(&self, provided: &str) -> bool {
+        if provided.is_empty() {
+            return false;
+        }
+        let guard = self.active_token.read().unwrap();
+        if guard.is_empty() {
+            return false;
+        }
+        bool::from(guard.as_bytes().ct_eq(provided.as_bytes()))
+    }
+
+    pub fn current_token(&self) -> String {
+        self.active_token.read().unwrap().clone()
+    }
+
+    pub fn set_token(&self, new_token: String) {
+        *self.active_token.write().unwrap() = new_token;
+    }
+
+    pub fn record_bytes_relayed(&self, len: usize) {
+        self.bytes_relayed
+            .fetch_add(len as u64, Ordering::Relaxed);
+    }
+
+    pub fn take_forward_target(
+        &self,
+        target_slot: &Arc<Mutex<RouteTarget>>,
+        bytes: &Bytes,
+    ) -> Option<mpsc::Sender<RelayOutbound>> {
+        if bytes.starts_with(&RELAY_REPLY_MAGIC) {
+            return None;
+        }
+        let mut guard = target_slot.lock().unwrap();
+        match &mut *guard {
+            RouteTarget::Linked(tx) => Some(tx.clone()),
+            RouteTarget::BufferingHostMedia {
+                frames,
+                total_bytes,
+            } => {
+                if frames.len() < MAX_EARLY_HOST_MEDIA_FRAMES
+                    && total_bytes.saturating_add(bytes.len()) <= MAX_EARLY_HOST_MEDIA_BYTES
+                {
+                    *total_bytes += bytes.len();
+                    frames.push_back(bytes.clone());
+                }
+                None
+            }
+            RouteTarget::Unlinked => None,
+        }
+    }
+
+    pub fn record_rejected_auth(&self) {
+        self.rejected_auth.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn register_quic_connection(&self, conn: quinn::Connection) -> u64 {
+        let id = self.next_quic_id.fetch_add(1, Ordering::Relaxed);
+        self.quic_conns.lock().unwrap().insert(id, conn);
+        id
+    }
+
+    pub fn unregister_quic_connection(&self, id: u64) {
+        self.quic_conns.lock().unwrap().remove(&id);
+    }
+
+    pub fn stats(&self) -> HubStats {
+        let inner = self.inner.lock().unwrap();
+        let mut active_control_pairs = 0usize;
+        let mut active_media_pairs = 0usize;
+        let mut pending_clients = 0usize;
+        for room in inner.rooms.values() {
+            if room.active_pair.is_some() {
+                active_control_pairs += 1;
+            }
+            active_control_pairs += room.extra_pairs.len();
+            active_media_pairs += room.media_pairs.len();
+            pending_clients += room.pending_clients.len();
+        }
+        HubStats {
+            active_rooms: inner.rooms.len(),
+            active_control_pairs,
+            active_media_pairs,
+            pending_clients,
+            total_registrations: self.total_registrations.load(Ordering::Relaxed),
+            rejected_auth: self.rejected_auth.load(Ordering::Relaxed),
+            bytes_relayed: self.bytes_relayed.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Kicks all active peers (used by `rotate-token --kick-existing`), returning the number of peers closed.
+    pub fn kick_all(&self) -> usize {
+        let drained_peers: Vec<PeerHandle> = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.rooms.clear();
+            inner.peer_room.clear();
+            inner.all_peers.drain().map(|(_, p)| p).collect()
+        };
+        let count = drained_peers.len();
+        for peer in drained_peers {
+            peer.send_close(Some((
+                RelayStatus::ReplacedByNewSession,
+                "kicked due to relay_token rotation",
+            )));
+        }
+        let quic_list: Vec<quinn::Connection> = {
+            let mut q = self.quic_conns.lock().unwrap();
+            q.drain().map(|(_, c)| c).collect()
+        };
+        for conn in quic_list {
+            conn.close(0u32.into(), b"token_rotated");
+        }
+        count
+    }
+
+    /// Registers a peer into `RelayHub` after decoding its `"RP"` packet.
+    pub fn register(&self, pkt: &RelayRegisterPacket) -> RegisteredPeer {
+        self.register_with_transport(pkt, None)
+    }
+
+    /// Registers a peer into `RelayHub` with optional parent QUIC connection ID.
+    pub fn register_with_transport(
+        &self,
+        pkt: &RelayRegisterPacket,
+        quic_conn_id: Option<u64>,
+    ) -> RegisteredPeer {
+        self.total_registrations.fetch_add(1, Ordering::Relaxed);
+        let initial_target = if pkt.role == Role::Host && pkt.channel == Channel::Media {
+            RouteTarget::BufferingHostMedia {
+                frames: VecDeque::new(),
+                total_bytes: 0,
+            }
+        } else {
+            RouteTarget::Unlinked
+        };
+        let target_slot = Arc::new(Mutex::new(initial_target));
+
+        if !self.token_matches(&pkt.payload.relay_token) {
+            self.rejected_auth.fetch_add(1, Ordering::Relaxed);
+            let (_tx, rx) = mpsc::channel(1);
+            return RegisteredPeer {
+                peer_id: 0,
+                initial_reply: RelayReply {
+                    status: RelayStatus::AuthRejected,
+                    reason: "invalid or empty relay_token".to_string(),
+                },
+                rx,
+                target_slot: Arc::new(Mutex::new(RouteTarget::Unlinked)),
+                accepted: false,
+            };
+        }
+
+        let cap = match pkt.channel {
+            Channel::Control => CONTROL_OUTBOUND_CAP,
+            Channel::Media => MEDIA_OUTBOUND_CAP,
+        };
+        let (tx, rx) = mpsc::channel(cap);
+        let peer_id = self.next_peer_id.fetch_add(1, Ordering::Relaxed);
+        let handle = PeerHandle {
+            peer_id,
+            role: pkt.role,
+            channel: pkt.channel,
+            conn_id: pkt.payload.conn_id,
+            quic_conn_id,
+            tx,
+            target_slot: Arc::clone(&target_slot),
+        };
+
+        let mut inner = self.inner.lock().unwrap();
+        let initial_reply = {
+            let room = inner.rooms.entry(pkt.payload.room_id.clone()).or_default();
+            match pkt.channel {
+                Channel::Control => Self::register_control(room, handle.clone(), &self.bytes_relayed),
+                Channel::Media => Self::register_media(room, handle.clone(), &self.bytes_relayed),
+            }
+        };
+
+        if initial_reply.status == RelayStatus::AuthRejected {
+            self.rejected_auth.fetch_add(1, Ordering::Relaxed);
+            if inner
+                .rooms
+                .get(&pkt.payload.room_id)
+                .is_some_and(RoomState::is_empty)
+            {
+                inner.rooms.remove(&pkt.payload.room_id);
+            }
+            return RegisteredPeer {
+                peer_id: 0,
+                initial_reply,
+                rx,
+                target_slot,
+                accepted: false,
+            };
+        }
+
+        inner
+            .peer_room
+            .insert(peer_id, pkt.payload.room_id.clone());
+        inner.all_peers.insert(peer_id, handle);
+
+        RegisteredPeer {
+            peer_id,
+            initial_reply,
+            rx,
+            target_slot,
+            accepted: true,
+        }
+    }
+
+    fn register_control(
+        room: &mut RoomState,
+        handle: PeerHandle,
+        bytes_relayed: &AtomicU64,
+    ) -> RelayReply {
+        match handle.role {
+            Role::Host => {
+                if handle.conn_id == 0 {
+                    if let Some(client) = room.pop_non_colliding_pending_client() {
+                        handle.link_with(&client, bytes_relayed);
+                        client.send_notice(RelayStatus::PeerPaired, "peer paired");
+                        let conn_id = client.conn_id;
+                        let pair = ControlPair {
+                            host: handle,
+                            client,
+                            conn_id,
+                            from_standby: true,
+                        };
+                        if room.active_pair.is_none() {
+                            room.active_pair = Some(pair);
+                        } else {
+                            room.extra_pairs.insert(conn_id, pair);
+                        }
+                        return RelayReply {
+                            status: RelayStatus::PeerPaired,
+                            reason: "peer paired".to_string(),
+                        };
+                    }
+                    if let Some(old) = room.host_standby.replace(handle) {
+                        old.send_close(Some((
+                            RelayStatus::ReplacedByNewSession,
+                            "replaced by newer host standby",
+                        )));
+                    }
+                    RelayReply {
+                        status: RelayStatus::RegisteredWaiting,
+                        reason: "host standby registered".to_string(),
+                    }
+                } else {
+                    if room
+                        .active_pair
+                        .as_ref()
+                        .is_none_or(|p| p.conn_id != handle.conn_id)
+                    {
+                        if let Some(pos) = room
+                            .pending_clients
+                            .iter()
+                            .position(|c| c.conn_id == handle.conn_id)
+                        {
+                            let client = room.pending_clients.remove(pos).expect("position valid");
+                            handle.link_with(&client, bytes_relayed);
+                            client.send_notice(RelayStatus::PeerPaired, "peer paired");
+                            let conn_id = handle.conn_id;
+                            let pair = ControlPair {
+                                host: handle,
+                                client,
+                                conn_id,
+                                from_standby: false,
+                            };
+                            if room.active_pair.is_none() {
+                                room.active_pair = Some(pair);
+                            } else {
+                                if let Some(old_pair) = room.extra_pairs.remove(&conn_id) {
+                                    old_pair.host.send_close(Some((
+                                        RelayStatus::ReplacedByNewSession,
+                                        "replaced by new session",
+                                    )));
+                                    old_pair.client.send_close(Some((
+                                        RelayStatus::ReplacedByNewSession,
+                                        "replaced by new session",
+                                    )));
+                                }
+                                room.extra_pairs.insert(conn_id, pair);
+                            }
+                            return RelayReply {
+                                status: RelayStatus::PeerPaired,
+                                reason: "peer paired".to_string(),
+                            };
+                        }
+                    }
+                    if let Some(old) = room.host_by_conn.insert(handle.conn_id, handle) {
+                        old.send_close(Some((
+                            RelayStatus::ReplacedByNewSession,
+                            "replaced by newer host control",
+                        )));
+                    }
+                    RelayReply {
+                        status: RelayStatus::RegisteredWaiting,
+                        reason: "host control registered".to_string(),
+                    }
+                }
+            }
+            Role::Client => {
+                if !room
+                    .active_pair
+                    .as_ref()
+                    .is_some_and(|p| p.conn_id == handle.conn_id)
+                {
+                    if let Some(host) = room.host_by_conn.remove(&handle.conn_id) {
+                        handle.link_with(&host, bytes_relayed);
+                        host.send_notice(RelayStatus::PeerPaired, "peer paired");
+                        let conn_id = handle.conn_id;
+                        let pair = ControlPair {
+                            host,
+                            client: handle,
+                            conn_id,
+                            from_standby: false,
+                        };
+                        if room.active_pair.is_none() {
+                            room.active_pair = Some(pair);
+                        } else {
+                            if let Some(old_pair) = room.extra_pairs.remove(&conn_id) {
+                                old_pair.host.send_close(Some((
+                                    RelayStatus::ReplacedByNewSession,
+                                    "replaced by new session",
+                                )));
+                                old_pair.client.send_close(Some((
+                                    RelayStatus::ReplacedByNewSession,
+                                    "replaced by new session",
+                                )));
+                            }
+                            room.extra_pairs.insert(conn_id, pair);
+                        }
+                        return RelayReply {
+                            status: RelayStatus::PeerPaired,
+                            reason: "peer paired".to_string(),
+                        };
+                    }
+                }
+
+                // T4-09 Live Standby Pairing: even if `active_pair` is occupied, pair an incoming
+                // non-colliding Client with `host_standby` into `extra_pairs` so Host can run
+                // `AuthHello -> AuthConfirm` without interrupting `Client1` in `active_pair`.
+                if !room.owns_paired_conn(handle.conn_id) {
+                    if let Some(host) = room.host_standby.take() {
+                        handle.link_with(&host, bytes_relayed);
+                        host.send_notice(RelayStatus::PeerPaired, "peer paired");
+                        let conn_id = handle.conn_id;
+                        let pair = ControlPair {
+                            host,
+                            client: handle,
+                            conn_id,
+                            from_standby: true,
+                        };
+                        if room.active_pair.is_none() {
+                            room.active_pair = Some(pair);
+                        } else {
+                            room.extra_pairs.insert(conn_id, pair);
+                        }
+                        return RelayReply {
+                            status: RelayStatus::PeerPaired,
+                            reason: "peer paired".to_string(),
+                        };
+                    }
+                }
+
+                // Safe Exclusive Session: never drop an active pair for an incoming client.
+                if let Some(pos) = room
+                    .pending_clients
+                    .iter()
+                    .position(|c| c.conn_id == handle.conn_id)
+                {
+                    if let Some(old_pending) = room.pending_clients.remove(pos) {
+                        old_pending.send_close(Some((
+                            RelayStatus::ReplacedByNewSession,
+                            "replaced pending client",
+                        )));
+                    }
+                } else if room.pending_clients.len() >= MAX_PENDING_CLIENTS_PER_ROOM {
+                    return RelayReply {
+                        status: RelayStatus::AuthRejected,
+                        reason: "room pending client queue full".to_string(),
+                    };
+                }
+                room.pending_clients.push_back(handle);
+                RelayReply {
+                    status: RelayStatus::RegisteredWaiting,
+                    reason: "waiting for host session".to_string(),
+                }
+            }
+        }
+    }
+
+    fn register_media(
+        room: &mut RoomState,
+        handle: PeerHandle,
+        bytes_relayed: &AtomicU64,
+    ) -> RelayReply {
+        if !room.has_control_context(handle.role, handle.conn_id) {
+            return RelayReply {
+                status: RelayStatus::AuthRejected,
+                reason: "unpaired conn_id for media channel".to_string(),
+            };
+        }
+
+        match handle.role {
+            Role::Client => {
+                let Some(paired_client) = room.paired_client_handle(handle.conn_id) else {
+                    return RelayReply {
+                        status: RelayStatus::AuthRejected,
+                        reason: "unpaired conn_id for media channel".to_string(),
+                    };
+                };
+                // On QUIC, `paired_client.quic_conn_id != handle.quic_conn_id` binds Media strictly
+                // to the same QUIC connection (and blocks cross-transport WSS <-> QUIC Client Media
+                // hijacking). On WSS (`quic_conn_id == None`), `RelayRegisterPayload` only carries
+                // `conn_id: u64` without a separate WSS media secret, so security against WSS
+                // `Media` racing relies on high-entropy random 64-bit `conn_id`s inside TLS +
+                // E2EE `k_h2c_media`. We intentionally do NOT reject WSS `Media` when an unrelated
+                // `pending_clients` entry shares `conn_id`, as that would let a pending attacker
+                // DoS the legitimate paired WSS client.
+                if paired_client.quic_conn_id != handle.quic_conn_id {
+                    return RelayReply {
+                        status: RelayStatus::AuthRejected,
+                        reason: "media channel transport connection mismatch".to_string(),
+                    };
+                }
+                if room.waiting_client_media.contains_key(&handle.conn_id)
+                    || room.media_pairs.contains_key(&handle.conn_id)
+                {
+                    return RelayReply {
+                        status: RelayStatus::AuthRejected,
+                        reason: "media channel already bound for client conn_id".to_string(),
+                    };
+                }
+                if let Some(host_m) = room.waiting_host_media.remove(&handle.conn_id) {
+                    handle.link_with(&host_m, bytes_relayed);
+                    room.media_pairs.insert(handle.conn_id, (host_m, handle));
+                    RelayReply {
+                        status: RelayStatus::MediaBound,
+                        reason: "media bound".to_string(),
+                    }
+                } else {
+                    room.waiting_client_media.insert(handle.conn_id, handle);
+                    RelayReply {
+                        status: RelayStatus::RegisteredWaiting,
+                        reason: "media registered waiting".to_string(),
+                    }
+                }
+            }
+            Role::Host => {
+                let eff_conn_id = if handle.conn_id != 0 {
+                    if room.waiting_host_media.contains_key(&handle.conn_id)
+                        || room.media_pairs.contains_key(&handle.conn_id)
+                    {
+                        return RelayReply {
+                            status: RelayStatus::AuthRejected,
+                            reason: "media channel already bound for host conn_id".to_string(),
+                        };
+                    }
+                    handle.conn_id
+                } else {
+                    // Bind standby Host Media (`conn_id == 0`) to a specific unbound
+                    // `from_standby` `ControlPair` (matching `quic_conn_id`) and store it under
+                    // that pair's `conn_id` so pair teardown evicts it cleanly and concurrent or
+                    // sequential `from_standby` sessions never alias on key `0`.
+                    let mut candidates: Vec<u64> = Vec::new();
+                    if let Some(p) = room.active_pair.as_ref() {
+                        if p.from_standby
+                            && p.host.quic_conn_id == handle.quic_conn_id
+                            && !room.media_pairs.contains_key(&p.conn_id)
+                            && !room.waiting_host_media.contains_key(&p.conn_id)
+                        {
+                            candidates.push(p.conn_id);
+                        }
+                    }
+                    let mut extra_cids: Vec<(u64, u64)> = room
+                        .extra_pairs
+                        .values()
+                        .filter(|p| {
+                            p.from_standby
+                                && p.host.quic_conn_id == handle.quic_conn_id
+                                && !room.media_pairs.contains_key(&p.conn_id)
+                                && !room.waiting_host_media.contains_key(&p.conn_id)
+                        })
+                        .map(|p| (p.host.peer_id, p.conn_id))
+                        .collect();
+                    extra_cids.sort_by_key(|(peer_id, _)| *peer_id);
+                    for (_, cid) in extra_cids {
+                        if !candidates.contains(&cid) {
+                            candidates.push(cid);
+                        }
+                    }
+
+                    let resolved = candidates
+                        .iter()
+                        .copied()
+                        .find(|cid| room.waiting_client_media.contains_key(cid))
+                        .or_else(|| candidates.first().copied());
+
+                    let Some(cid) = resolved else {
+                        return RelayReply {
+                            status: RelayStatus::AuthRejected,
+                            reason: "media channel already bound for host conn_id".to_string(),
+                        };
+                    };
+                    cid
+                };
+
+                if let Some(client_m) = room.waiting_client_media.remove(&eff_conn_id) {
+                    handle.link_with(&client_m, bytes_relayed);
+                    room.media_pairs.insert(eff_conn_id, (handle, client_m));
+                    RelayReply {
+                        status: RelayStatus::MediaBound,
+                        reason: "media bound".to_string(),
+                    }
+                } else {
+                    room.waiting_host_media.insert(eff_conn_id, handle);
+                    RelayReply {
+                        status: RelayStatus::RegisteredWaiting,
+                        reason: "media registered waiting".to_string(),
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_paired_client_disconnect(
+        room: &mut RoomState,
+        pair: ControlPair,
+        bytes_relayed: &AtomicU64,
+    ) {
+        pair.host.unlink();
+        if pair.from_standby {
+            if let Some(next_client) = room.pop_non_colliding_pending_client() {
+                pair.host
+                    .send_notice(RelayStatus::PeerDisconnected, "client disconnected");
+                let next_conn_id = next_client.conn_id;
+                pair.host.link_with(&next_client, bytes_relayed);
+                pair.host
+                    .send_notice(RelayStatus::PeerPaired, "peer paired");
+                next_client
+                    .send_notice(RelayStatus::PeerPaired, "peer paired");
+                let new_pair = ControlPair {
+                    host: pair.host,
+                    client: next_client,
+                    conn_id: next_conn_id,
+                    from_standby: true,
+                };
+                if room.active_pair.is_none() {
+                    room.active_pair = Some(new_pair);
+                } else {
+                    room.extra_pairs.insert(next_conn_id, new_pair);
+                }
+            } else {
+                // Never recycle a previously paired standby Host socket back into
+                // `room.host_standby` once `PeerDisconnected` is sent: real hosts close
+                // `pair.host` on `PeerDisconnected` and open a fresh `conn_id = 0` standby,
+                // so re-inserting `pair.host` creates a zombie standby race under
+                // asymmetric link delays.
+                pair.host.send_close(Some((
+                    RelayStatus::PeerDisconnected,
+                    "client disconnected",
+                )));
+            }
+        } else {
+            pair.host
+                .send_notice(RelayStatus::PeerDisconnected, "client disconnected");
+            if let Some(pos) = room
+                .pending_clients
+                .iter()
+                .position(|c| c.conn_id == pair.conn_id)
+            {
+                let next_client = room.pending_clients.remove(pos).unwrap();
+                pair.host.link_with(&next_client, bytes_relayed);
+                pair.host
+                    .send_notice(RelayStatus::PeerPaired, "peer paired");
+                next_client
+                    .send_notice(RelayStatus::PeerPaired, "peer paired");
+                let new_pair = ControlPair {
+                    host: pair.host,
+                    client: next_client,
+                    conn_id: pair.conn_id,
+                    from_standby: false,
+                };
+                if room.active_pair.is_none() {
+                    room.active_pair = Some(new_pair);
+                } else {
+                    room.extra_pairs.insert(pair.conn_id, new_pair);
+                }
+            } else {
+                room.host_by_conn.insert(pair.conn_id, pair.host);
+            }
+        }
+    }
+
+    /// Unregisters a disconnected peer, notifying its counterpart and promoting any queued client.
+    pub fn unregister(&self, peer_id: u64) {
+        if peer_id == 0 {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let Some(handle) = inner.all_peers.remove(&peer_id) else {
+            return;
+        };
+        handle.unlink();
+        let Some(room_id) = inner.peer_room.remove(&peer_id) else {
+            return;
+        };
+        let Some(room) = inner.rooms.get_mut(&room_id) else {
+            return;
+        };
+
+        match handle.channel {
+            Channel::Control => {
+                if room
+                    .host_standby
+                    .as_ref()
+                    .is_some_and(|h| h.peer_id == peer_id)
+                {
+                    room.host_standby = None;
+                } else if room
+                    .host_by_conn
+                    .get(&handle.conn_id)
+                    .is_some_and(|h| h.peer_id == peer_id)
+                {
+                    room.host_by_conn.remove(&handle.conn_id);
+                } else if let Some(pos) = room
+                    .pending_clients
+                    .iter()
+                    .position(|c| c.peer_id == peer_id)
+                {
+                    room.pending_clients.remove(pos);
+                    if !room.owns_paired_conn(handle.conn_id) {
+                        if let Some(c) = room.waiting_client_media.remove(&handle.conn_id) {
+                            c.send_close(None);
+                        }
+                    }
+                } else if room
+                    .active_pair
+                    .as_ref()
+                    .is_some_and(|p| p.host.peer_id == peer_id || p.client.peer_id == peer_id)
+                {
+                    let pair = room.active_pair.take().unwrap();
+                    room.teardown_media_for_conn(pair.conn_id);
+                    if pair.host.peer_id == peer_id {
+                        // Host dropped: close active client with ReplacedByNewSession if another pair is already active, else PeerDisconnected.
+                        if !room.extra_pairs.is_empty() {
+                            pair.client.send_close(Some((
+                                RelayStatus::ReplacedByNewSession,
+                                "session replaced by newer host session",
+                            )));
+                            if let Some(next_cid) = room.extra_pairs.keys().min().copied() {
+                                if let Some(promoted) = room.extra_pairs.remove(&next_cid) {
+                                    room.active_pair = Some(promoted);
+                                }
+                            }
+                        } else {
+                            pair.client.send_close(Some((
+                                RelayStatus::PeerDisconnected,
+                                "host disconnected",
+                            )));
+                        }
+                    } else {
+                        Self::handle_paired_client_disconnect(room, pair, &self.bytes_relayed);
+                    }
+                } else {
+                    let matched_conn = room.extra_pairs.iter().find_map(|(&cid, p)| {
+                        if p.host.peer_id == peer_id || p.client.peer_id == peer_id {
+                            Some(cid)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(cid) = matched_conn {
+                        let pair = room.extra_pairs.remove(&cid).unwrap();
+                        room.teardown_media_for_conn(cid);
+                        if pair.host.peer_id == peer_id {
+                            pair.client.send_close(Some((
+                                RelayStatus::PeerDisconnected,
+                                "host disconnected",
+                            )));
+                        } else {
+                            Self::handle_paired_client_disconnect(room, pair, &self.bytes_relayed);
+                        }
+                    }
+                }
+            }
+            Channel::Media => {
+                let matched_waiting_host = room.waiting_host_media.iter().find_map(|(&cid, h)| {
+                    if h.peer_id == peer_id {
+                        Some(cid)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(cid) = matched_waiting_host {
+                    room.waiting_host_media.remove(&cid);
+                } else if room
+                    .waiting_client_media
+                    .get(&handle.conn_id)
+                    .is_some_and(|c| c.peer_id == peer_id)
+                {
+                    room.waiting_client_media.remove(&handle.conn_id);
+                } else {
+                    let matched = room.media_pairs.iter().find_map(|(&cid, (h, c))| {
+                        if h.peer_id == peer_id || c.peer_id == peer_id {
+                            Some(cid)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(cid) = matched {
+                        let (h, c) = room.media_pairs.remove(&cid).unwrap();
+                        if h.peer_id == peer_id {
+                            c.send_close(None);
+                        } else {
+                            h.send_close(None);
+                        }
+                    }
+                }
+            }
+        }
+
+        if room.is_empty() {
+            inner.rooms.remove(&room_id);
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_proto::RelayRegisterPayload;
+
+    fn reg_pkt(role: Role, channel: Channel, room: &str, token: &str, conn_id: u64) -> RelayRegisterPacket {
+        RelayRegisterPacket {
+            role,
+            channel,
+            payload: RelayRegisterPayload {
+                room_id: room.to_string(),
+                relay_token: token.to_string(),
+                conn_id,
+            },
+        }
+    }
+
+    #[test]
+    fn token_constant_time_and_empty_rejection() {
+        let hub = RelayHub::new("secret-abc".to_string());
+        let bad_empty = hub.register(&reg_pkt(Role::Client, Channel::Control, "r1", "", 1));
+        assert!(!bad_empty.accepted);
+        assert_eq!(bad_empty.initial_reply.status, RelayStatus::AuthRejected);
+
+        let bad_wrong = hub.register(&reg_pkt(Role::Client, Channel::Control, "r1", "secret-ab", 1));
+        assert!(!bad_wrong.accepted);
+        assert_eq!(bad_wrong.initial_reply.status, RelayStatus::AuthRejected);
+
+        let ok = hub.register(&reg_pkt(Role::Host, Channel::Control, "r1", "secret-abc", 0));
+        assert!(ok.accepted);
+        assert_eq!(ok.initial_reply.status, RelayStatus::RegisteredWaiting);
+    }
+
+    #[test]
+    fn extra_pairs_and_host_replacement_notice() {
+        let hub = RelayHub::new("tok".to_string());
+        let mut h1 = hub.register(&reg_pkt(Role::Host, Channel::Control, "r1", "tok", 0));
+        let c1 = hub.register(&reg_pkt(Role::Client, Channel::Control, "r1", "tok", 1));
+        assert_eq!(c1.initial_reply.status, RelayStatus::PeerPaired);
+        let mut c1_rx = c1.rx;
+        assert!(matches!(h1.rx.try_recv(), Ok(RelayOutbound::NoticeReply(r)) if r.status == RelayStatus::PeerPaired));
+
+        // Host opens a parallel Control slot for conn_id=2 and pairs Client #2 without dropping Client #1
+        let mut h2 = hub.register(&reg_pkt(Role::Host, Channel::Control, "r1", "tok", 2));
+        assert_eq!(h2.initial_reply.status, RelayStatus::RegisteredWaiting);
+        let c2 = hub.register(&reg_pkt(Role::Client, Channel::Control, "r1", "tok", 2));
+        assert_eq!(c2.initial_reply.status, RelayStatus::PeerPaired);
+        assert!(matches!(h2.rx.try_recv(), Ok(RelayOutbound::NoticeReply(r)) if r.status == RelayStatus::PeerPaired));
+
+        // Client #1 is still alive; Host drops h1 to replace Client #1 -> Client #1 gets ReplacedByNewSession
+        hub.unregister(h1.peer_id);
+        match c1_rx.try_recv() {
+            Ok(RelayOutbound::Close(Some(rr))) => {
+                assert_eq!(rr.status, RelayStatus::ReplacedByNewSession);
+            }
+            other => panic!("expected ReplacedByNewSession close, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn media_standby_fallback_and_duplicate_rejection() {
+        let hub = RelayHub::new("tok".to_string());
+        let _h = hub.register(&reg_pkt(Role::Host, Channel::Control, "r1", "tok", 0));
+        let _c = hub.register(&reg_pkt(Role::Client, Channel::Control, "r1", "tok", 42));
+
+        // Host opens Media with standby conn_id=0
+        let hm = hub.register(&reg_pkt(Role::Host, Channel::Media, "r1", "tok", 0));
+        assert!(hm.accepted);
+        assert_eq!(hm.initial_reply.status, RelayStatus::RegisteredWaiting);
+
+        // Duplicate Host Media rejected
+        let hm_dup = hub.register(&reg_pkt(Role::Host, Channel::Media, "r1", "tok", 0));
+        assert!(!hm_dup.accepted);
+        assert_eq!(hm_dup.initial_reply.status, RelayStatus::AuthRejected);
+
+        // Client opens Media with conn_id=42 -> matches Host standby Media!
+        let cm = hub.register(&reg_pkt(Role::Client, Channel::Media, "r1", "tok", 42));
+        assert!(cm.accepted);
+        assert_eq!(cm.initial_reply.status, RelayStatus::MediaBound);
+    }
+
+    #[test]
+    fn pending_client_queue_bounded_and_kick_all() {
+        let hub = RelayHub::new("tok".to_string());
+        let _h = hub.register(&reg_pkt(Role::Host, Channel::Control, "r1", "tok", 0));
+        let _c1 = hub.register(&reg_pkt(Role::Client, Channel::Control, "r1", "tok", 1));
+
+        for cid in 2..=(MAX_PENDING_CLIENTS_PER_ROOM as u64 + 1) {
+            let p = hub.register(&reg_pkt(Role::Client, Channel::Control, "r1", "tok", cid));
+            assert!(p.accepted);
+            assert_eq!(p.initial_reply.status, RelayStatus::RegisteredWaiting);
+        }
+
+        // Next distinct client exceeds queue cap -> rejected cleanly without hurting active pair
+        let overflow = hub.register(&reg_pkt(Role::Client, Channel::Control, "r1", "tok", 999));
+        assert!(!overflow.accepted);
+        assert_eq!(overflow.initial_reply.status, RelayStatus::AuthRejected);
+
+        let kicked = hub.kick_all();
+        assert!(kicked >= 2);
+        assert_eq!(hub.stats().active_rooms, 0);
+    }
+
+    #[test]
+    fn standby_client_disconnect_without_media_evicts_waiting_host_media() {
+        let hub = RelayHub::new("tok".to_string());
+        let h1 = hub.register(&reg_pkt(Role::Host, Channel::Control, "r1", "tok", 0));
+        let c1 = hub.register(&reg_pkt(Role::Client, Channel::Control, "r1", "tok", 101));
+        assert_eq!(c1.initial_reply.status, RelayStatus::PeerPaired);
+
+        // Host opens standby Media(0) while Client1 has NOT opened Media yet.
+        let mut h1_media = hub.register(&reg_pkt(Role::Host, Channel::Media, "r1", "tok", 0));
+        assert!(h1_media.accepted);
+        assert_eq!(h1_media.initial_reply.status, RelayStatus::RegisteredWaiting);
+
+        // Fresh standby Host h2 registers before c1 disconnects.
+        let mut h2 = hub.register(&reg_pkt(Role::Host, Channel::Control, "r1", "tok", 0));
+        assert_eq!(h2.initial_reply.status, RelayStatus::RegisteredWaiting);
+
+        // Client1 disconnects BEFORE opening Media (and BEFORE h1_media's socket finishes closing!).
+        hub.unregister(c1.peer_id);
+        assert!(matches!(
+            h1_media.rx.try_recv(),
+            Ok(RelayOutbound::Close(None))
+        ));
+
+        // Client2 immediately connects Control(102) -> pairs with h2.
+        let c2 = hub.register(&reg_pkt(Role::Client, Channel::Control, "r1", "tok", 102));
+        assert_eq!(c2.initial_reply.status, RelayStatus::PeerPaired);
+        assert!(matches!(
+            h2.rx.try_recv(),
+            Ok(RelayOutbound::NoticeReply(r)) if r.status == RelayStatus::PeerPaired
+        ));
+
+        // h2 opens Media(0) BEFORE h1_media.peer_id unregisters -> MUST succeed (no aliasing!).
+        let h2_media = hub.register(&reg_pkt(Role::Host, Channel::Media, "r1", "tok", 0));
+        assert!(h2_media.accepted);
+        assert_eq!(h2_media.initial_reply.status, RelayStatus::RegisteredWaiting);
+
+        // Late unregister of evicted h1_media and h1 MUST NOT disturb h2_media!
+        hub.unregister(h1_media.peer_id);
+        hub.unregister(h1.peer_id);
+
+        let c2_media = hub.register(&reg_pkt(Role::Client, Channel::Media, "r1", "tok", 102));
+        assert!(c2_media.accepted);
+        assert_eq!(c2_media.initial_reply.status, RelayStatus::MediaBound);
+        assert_eq!(hub.stats().rejected_auth, 0);
+    }
+
+    #[test]
+    fn early_host_media_frames_buffered_fifo_until_client_binds() {
+        let hub = RelayHub::new("tok".to_string());
+        let _h = hub.register(&reg_pkt(Role::Host, Channel::Control, "r1", "tok", 0));
+        let _c = hub.register(&reg_pkt(Role::Client, Channel::Control, "r1", "tok", 77));
+
+        let hm = hub.register(&reg_pkt(Role::Host, Channel::Media, "r1", "tok", 0));
+        assert!(hm.accepted);
+        assert_eq!(hm.initial_reply.status, RelayStatus::RegisteredWaiting);
+
+        let f0 = Bytes::from_static(b"video-config-nonce-0");
+        let f1 = Bytes::from_static(b"idr-frame-nonce-1");
+        assert!(hub.take_forward_target(&hm.target_slot, &f0).is_none());
+        assert!(hub.take_forward_target(&hm.target_slot, &f1).is_none());
+        assert_eq!(hub.stats().bytes_relayed, 0);
+
+        let mut cm = hub.register(&reg_pkt(Role::Client, Channel::Media, "r1", "tok", 77));
+        assert!(cm.accepted);
+        assert_eq!(cm.initial_reply.status, RelayStatus::MediaBound);
+        assert_eq!(
+            hub.stats().bytes_relayed,
+            (f0.len() + f1.len()) as u64
+        );
+        assert!(matches!(cm.rx.try_recv(), Ok(RelayOutbound::Data(b)) if b == f0));
+        assert!(matches!(cm.rx.try_recv(), Ok(RelayOutbound::Data(b)) if b == f1));
+        assert!(hub.take_forward_target(&hm.target_slot, &Bytes::from_static(b"p")).is_some());
+    }
+}

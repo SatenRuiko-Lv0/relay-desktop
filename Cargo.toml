@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core-proto",
+    "crates/core-transport",
+    "crates/core-client",
+    "crates/relay-server",
+    "crates/sim-net",
+    "crates/host-windows",
+    "crates/core-client-ffi",
+]
+exclude = [
+    "tests/e2e/probe-rs",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+core-proto = { path = "crates/core-proto" }
+core-transport = { path = "crates/core-transport" }
+core-client = { path = "crates/core-client" }
+
+# M1 pure-Rust framing & crypto dependencies (aligned on rand_core 0.6 & digest 0.10)
+serde = { version = "1.0", features = ["derive"] }
+postcard = { version = "1.2", default-features = false, features = ["use-std"] }
+thiserror = "2.0"
+bytes = "1.11"
+rand = "0.8"
+base64 = "0.22"
+hex = "0.4"
+x25519-dalek = { version = "2.0", features = ["static_secrets", "reusable_secrets", "zeroize", "getrandom"] }
+ed25519-dalek = { version = "2.2", features = ["rand_core", "zeroize"] }
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
+hmac = "0.12"
+sha2 = "0.10"
+zeroize = { version = "1.8", features = ["derive"] }
+subtle = "2.6"
+
+# M2-M5 workspace dependencies (using ring + rustls-ring; NEVER aws-lc-rs)
+ring = "0.17"
+tokio = { version = "1.44", features = ["full"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+tokio-tungstenite = { version = "0.30", features = ["__rustls-tls"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+webpki-roots = "0.26"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+url = "2.5"
+async-trait = "0.1"
+tracing = "0.1"
+anyhow = "1.0"

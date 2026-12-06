@@ -1,0 +1,537 @@
+use core_client::{ClientCredential, SessionState, SessionStats};
+use core_proto::{
+    AudioCodec, AudioConfig, ClientCapabilities, CursorImage, CursorState, DisplayConfig,
+    IdrReason, MouseButton, PairingBundle, QualityConfig, RelayEndpointConfig, TouchPhase,
+    TouchPoint, VideoCodec, VideoConfig,
+};
+use core_transport::{TransportKind, TransportMode};
+
+use crate::error::{FfiAuthRejectCode, FfiError};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, uniffi::Enum)]
+pub enum FfiTransportMode {
+    #[default]
+    Auto,
+    ForceWss,
+    ForceQuic,
+}
+
+impl From<TransportMode> for FfiTransportMode {
+    fn from(value: TransportMode) -> Self {
+        match value {
+            TransportMode::Auto => Self::Auto,
+            TransportMode::ForceWss => Self::ForceWss,
+            TransportMode::ForceQuic => Self::ForceQuic,
+        }
+    }
+}
+
+impl From<FfiTransportMode> for TransportMode {
+    fn from(value: FfiTransportMode) -> Self {
+        match value {
+            FfiTransportMode::Auto => Self::Auto,
+            FfiTransportMode::ForceWss => Self::ForceWss,
+            FfiTransportMode::ForceQuic => Self::ForceQuic,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum FfiTransportKind {
+    Wss,
+    Quic,
+    WssLanDirect,
+    QuicLanDirect,
+    Mock,
+}
+
+impl From<TransportKind> for FfiTransportKind {
+    fn from(value: TransportKind) -> Self {
+        match value {
+            TransportKind::Wss => Self::Wss,
+            TransportKind::Quic => Self::Quic,
+            TransportKind::WssLanDirect => Self::WssLanDirect,
+            TransportKind::QuicLanDirect => Self::QuicLanDirect,
+            TransportKind::Mock => Self::Mock,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum FfiVideoCodec {
+    H264,
+    Hevc,
+    Av1,
+}
+
+impl From<VideoCodec> for FfiVideoCodec {
+    fn from(value: VideoCodec) -> Self {
+        match value {
+            VideoCodec::H264 => Self::H264,
+            VideoCodec::Hevc => Self::Hevc,
+            VideoCodec::Av1 => Self::Av1,
+        }
+    }
+}
+
+impl From<FfiVideoCodec> for VideoCodec {
+    fn from(value: FfiVideoCodec) -> Self {
+        match value {
+            FfiVideoCodec::H264 => Self::H264,
+            FfiVideoCodec::Hevc => Self::Hevc,
+            FfiVideoCodec::Av1 => Self::Av1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum FfiAudioCodec {
+    Opus,
+}
+
+impl From<AudioCodec> for FfiAudioCodec {
+    fn from(value: AudioCodec) -> Self {
+        match value {
+            AudioCodec::Opus => Self::Opus,
+        }
+    }
+}
+
+impl From<FfiAudioCodec> for AudioCodec {
+    fn from(value: FfiAudioCodec) -> Self {
+        match value {
+            FfiAudioCodec::Opus => Self::Opus,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum FfiIdrReason {
+    Initial,
+    DecodeError,
+    PacketLoss,
+    SurfaceRecreated,
+    Recovery,
+}
+
+impl From<IdrReason> for FfiIdrReason {
+    fn from(value: IdrReason) -> Self {
+        match value {
+            IdrReason::Initial => Self::Initial,
+            IdrReason::DecodeError => Self::DecodeError,
+            IdrReason::PacketLoss => Self::PacketLoss,
+            IdrReason::SurfaceRecreated => Self::SurfaceRecreated,
+            IdrReason::Recovery => Self::Recovery,
+        }
+    }
+}
+
+impl From<FfiIdrReason> for IdrReason {
+    fn from(value: FfiIdrReason) -> Self {
+        match value {
+            FfiIdrReason::Initial => Self::Initial,
+            FfiIdrReason::DecodeError => Self::DecodeError,
+            FfiIdrReason::PacketLoss => Self::PacketLoss,
+            FfiIdrReason::SurfaceRecreated => Self::SurfaceRecreated,
+            FfiIdrReason::Recovery => Self::Recovery,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum FfiMouseButton {
+    Left,
+    Right,
+    Middle,
+    X1,
+    X2,
+}
+
+impl From<FfiMouseButton> for MouseButton {
+    fn from(value: FfiMouseButton) -> Self {
+        match value {
+            FfiMouseButton::Left => Self::Left,
+            FfiMouseButton::Right => Self::Right,
+            FfiMouseButton::Middle => Self::Middle,
+            FfiMouseButton::X1 => Self::X1,
+            FfiMouseButton::X2 => Self::X2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum FfiTouchPhase {
+    Down,
+    Move,
+    Up,
+    Cancel,
+}
+
+impl From<FfiTouchPhase> for TouchPhase {
+    fn from(value: FfiTouchPhase) -> Self {
+        match value {
+            FfiTouchPhase::Down => Self::Down,
+            FfiTouchPhase::Move => Self::Move,
+            FfiTouchPhase::Up => Self::Up,
+            FfiTouchPhase::Cancel => Self::Cancel,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiSessionState {
+    Disconnected,
+    Connecting,
+    WaitingForPeer,
+    Authenticating,
+    Pairing,
+    Connected { transport: FfiTransportKind },
+    Reconnecting { attempt: u32, next_retry_ms: u64 },
+    AuthRejected { code: FfiAuthRejectCode, reason: String },
+    Replaced,
+    Failed { reason: String },
+}
+
+impl From<SessionState> for FfiSessionState {
+    fn from(value: SessionState) -> Self {
+        match value {
+            SessionState::Disconnected => Self::Disconnected,
+            SessionState::Connecting => Self::Connecting,
+            SessionState::WaitingForPeer => Self::WaitingForPeer,
+            SessionState::Authenticating => Self::Authenticating,
+            SessionState::Pairing => Self::Pairing,
+            SessionState::Connected { transport } => Self::Connected {
+                transport: transport.into(),
+            },
+            SessionState::Reconnecting {
+                attempt,
+                next_retry_ms,
+            } => Self::Reconnecting {
+                attempt,
+                next_retry_ms,
+            },
+            SessionState::AuthRejected { code, reason } => Self::AuthRejected {
+                code: code.into(),
+                reason,
+            },
+            SessionState::Replaced => Self::Replaced,
+            SessionState::Failed { reason } => Self::Failed { reason },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiRelayConfig {
+    pub wss_url: String,
+    pub quic_addr: Option<String>,
+    pub relay_token: String,
+    pub tls_sha256: Option<Vec<u8>>,
+    pub allow_insecure_local: bool,
+}
+
+impl From<RelayEndpointConfig> for FfiRelayConfig {
+    fn from(value: RelayEndpointConfig) -> Self {
+        Self {
+            wss_url: value.wss_url,
+            quic_addr: value.quic_addr,
+            relay_token: value.relay_token,
+            tls_sha256: value.tls_sha256.map(|sha| sha.to_vec()),
+            allow_insecure_local: value.allow_insecure_local,
+        }
+    }
+}
+
+impl TryFrom<FfiRelayConfig> for RelayEndpointConfig {
+    type Error = FfiError;
+
+    fn try_from(value: FfiRelayConfig) -> Result<Self, Self::Error> {
+        let tls_sha256 = match value.tls_sha256 {
+            Some(bytes) => {
+                if bytes.len() != 32 {
+                    return Err(FfiError::InvalidInput {
+                        reason: format!("tls_sha256 must be 32 bytes, got {}", bytes.len()),
+                    });
+                }
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&bytes);
+                Some(arr)
+            }
+            None => None,
+        };
+        let cfg = RelayEndpointConfig {
+            wss_url: value.wss_url,
+            quic_addr: value.quic_addr,
+            relay_token: value.relay_token,
+            tls_sha256,
+            allow_insecure_local: value.allow_insecure_local,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiPairingBundle {
+    pub room_id: String,
+    pub pairing_code: String,
+    pub host_id_pub: Vec<u8>,
+    pub relay_config: FfiRelayConfig,
+}
+
+impl From<PairingBundle> for FfiPairingBundle {
+    fn from(value: PairingBundle) -> Self {
+        Self {
+            room_id: value.room_id,
+            pairing_code: value.pairing_code,
+            host_id_pub: value.host_id_pub.to_vec(),
+            relay_config: value.relay_config.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiPairedHost {
+    pub room_id: String,
+    pub host_id_pub: Vec<u8>,
+    pub relay_config: FfiRelayConfig,
+    pub paired_at_sec: u64,
+}
+
+impl From<ClientCredential> for FfiPairedHost {
+    fn from(value: ClientCredential) -> Self {
+        Self {
+            room_id: value.room_id.clone(),
+            host_id_pub: value.host_id_pub.to_vec(),
+            relay_config: value.relay_config.clone().into(),
+            paired_at_sec: value.paired_at_sec,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiClientCapabilities {
+    pub supported_codecs: Vec<FfiVideoCodec>,
+    pub screen_width: u16,
+    pub screen_height: u16,
+    pub refresh_hz: u8,
+    pub dpi: u16,
+}
+
+impl TryFrom<FfiClientCapabilities> for ClientCapabilities {
+    type Error = FfiError;
+
+    fn try_from(value: FfiClientCapabilities) -> Result<Self, Self::Error> {
+        let caps = Self {
+            supported_codecs: value.supported_codecs.into_iter().map(Into::into).collect(),
+            screen_width: value.screen_width,
+            screen_height: value.screen_height,
+            refresh_hz: value.refresh_hz,
+            dpi: value.dpi,
+        };
+        caps.validate()?;
+        Ok(caps)
+    }
+}
+
+impl From<ClientCapabilities> for FfiClientCapabilities {
+    fn from(value: ClientCapabilities) -> Self {
+        Self {
+            supported_codecs: value.supported_codecs.into_iter().map(Into::into).collect(),
+            screen_width: value.screen_width,
+            screen_height: value.screen_height,
+            refresh_hz: value.refresh_hz,
+            dpi: value.dpi,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiVideoConfig {
+    pub codec: FfiVideoCodec,
+    pub width: u16,
+    pub height: u16,
+    pub fps: u8,
+    pub extradata: Vec<u8>,
+}
+
+impl From<VideoConfig> for FfiVideoConfig {
+    fn from(value: VideoConfig) -> Self {
+        Self {
+            codec: value.codec.into(),
+            width: value.width,
+            height: value.height,
+            fps: value.fps,
+            extradata: value.extradata,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiVideoFrame {
+    pub seq_id: u32,
+    pub timestamp_us: u64,
+    pub is_idr: bool,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAudioConfig {
+    pub codec: FfiAudioCodec,
+    pub sample_rate: u32,
+    pub channels: u8,
+}
+
+impl From<AudioConfig> for FfiAudioConfig {
+    fn from(value: AudioConfig) -> Self {
+        Self {
+            codec: value.codec.into(),
+            sample_rate: value.sample_rate,
+            channels: value.channels,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAudioFrame {
+    pub seq_id: u32,
+    pub timestamp_us: u64,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiCursorState {
+    pub visible: bool,
+    pub x: u16,
+    pub y: u16,
+    pub cursor_hash: u64,
+}
+
+impl From<CursorState> for FfiCursorState {
+    fn from(value: CursorState) -> Self {
+        Self {
+            visible: value.visible,
+            x: value.x,
+            y: value.y,
+            cursor_hash: value.cursor_hash,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiCursorImage {
+    pub cursor_hash: u64,
+    pub width: u16,
+    pub height: u16,
+    pub hotspot_x: u16,
+    pub hotspot_y: u16,
+    pub rgba: Vec<u8>,
+}
+
+impl From<CursorImage> for FfiCursorImage {
+    fn from(value: CursorImage) -> Self {
+        Self {
+            cursor_hash: value.cursor_hash,
+            width: value.width,
+            height: value.height,
+            hotspot_x: value.hotspot_x,
+            hotspot_y: value.hotspot_y,
+            rgba: value.rgba,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiTouchPoint {
+    pub id: u32,
+    pub phase: FfiTouchPhase,
+    pub x: u16,
+    pub y: u16,
+}
+
+impl From<FfiTouchPoint> for TouchPoint {
+    fn from(value: FfiTouchPoint) -> Self {
+        Self {
+            id: value.id,
+            phase: value.phase.into(),
+            x: value.x,
+            y: value.y,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiDisplayConfig {
+    pub target_width: u16,
+    pub target_height: u16,
+    pub fps: u8,
+    pub privacy_screen: bool,
+    pub virtual_display: bool,
+}
+
+impl TryFrom<FfiDisplayConfig> for DisplayConfig {
+    type Error = FfiError;
+
+    fn try_from(value: FfiDisplayConfig) -> Result<Self, Self::Error> {
+        let cfg = Self {
+            target_width: value.target_width,
+            target_height: value.target_height,
+            fps: value.fps,
+            privacy_screen: value.privacy_screen,
+            virtual_display: value.virtual_display,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiQualityConfig {
+    pub max_bitrate_kbps: u32,
+    pub min_bitrate_kbps: u32,
+    pub prefer_codec: FfiVideoCodec,
+}
+
+impl TryFrom<FfiQualityConfig> for QualityConfig {
+    type Error = FfiError;
+
+    fn try_from(value: FfiQualityConfig) -> Result<Self, Self::Error> {
+        let cfg = Self {
+            max_bitrate_kbps: value.max_bitrate_kbps,
+            min_bitrate_kbps: value.min_bitrate_kbps,
+            prefer_codec: value.prefer_codec.into(),
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default, uniffi::Record)]
+pub struct FfiSessionStats {
+    pub ewma_rtt_ms: f64,
+    pub last_rtt_ms: u64,
+    pub min_rtt_ms: u64,
+    pub active_transport: Option<FfiTransportKind>,
+    pub rx_bitrate_kbps: u32,
+    pub rx_fps: f64,
+    pub rx_video_frames: u64,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub reconnect_count: u32,
+}
+
+impl FfiSessionStats {
+    pub fn from_raw(raw: &SessionStats, rx_bitrate_kbps: u32, rx_fps: f64) -> Self {
+        Self {
+            ewma_rtt_ms: raw.ewma_rtt_ms,
+            last_rtt_ms: raw.last_rtt_ms,
+            min_rtt_ms: raw.min_rtt_ms,
+            active_transport: raw.active_transport.map(Into::into),
+            rx_bitrate_kbps,
+            rx_fps,
+            rx_video_frames: raw.rx_video_frames,
+            rx_bytes: raw.rx_bytes,
+            tx_bytes: raw.tx_bytes,
+            reconnect_count: raw.reconnect_count,
+        }
+    }
+}

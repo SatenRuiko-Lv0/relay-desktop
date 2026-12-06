@@ -1,0 +1,27 @@
+[package]
+name = "core-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+core-proto.workspace = true
+core-transport.workspace = true
+postcard.workspace = true
+rand.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+quinn.workspace = true
+rcgen.workspace = true
+relay-server = { path = "../relay-server" }
+rustls.workspace = true
+sha2.workspace = true
+tokio-rustls.workspace = true

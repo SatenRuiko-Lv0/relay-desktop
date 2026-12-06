@@ -1,0 +1,5 @@
+[bindings.kotlin]
+package_name = "uniffi.core_client_ffi"
+cdylib_name = "core_client_ffi"
+android = true
+android_cleaner = true

@@ -1,0 +1,185 @@
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
+
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::WebPkiServerVerifier;
+use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, Error as RustlsError, RootCertStore, SignatureScheme};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+
+use crate::error::TransportError;
+
+/// Computes the canonical `tls_sha256` fingerprint: `Sha256(end_entity_cert_der)`.
+pub fn leaf_cert_sha256(end_entity_der: &[u8]) -> [u8; 32] {
+    Sha256::digest(end_entity_der).into()
+}
+
+/// Returns `true` iff `ip` is strictly a permitted local/emulator address:
+/// `127.0.0.0/8`, `::1`, Android emulator host loopback `10.0.2.2`,
+/// or their IPv4-mapped IPv6 equivalents (`::ffff:127.0.0.0/8`, `::ffff:10.0.2.2`).
+pub fn is_local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4 == Ipv4Addr::new(10, 0, 2, 2),
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                return true;
+            }
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.is_loopback() || v4 == Ipv4Addr::new(10, 0, 2, 2);
+            }
+            false
+        }
+    }
+}
+
+/// Returns `true` iff `host` is strictly `localhost`, `127.0.0.0/8`, `::1`, or `10.0.2.2`.
+pub fn is_local_host_str(host: &str) -> bool {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if unbracketed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        return is_local_ip(ip);
+    }
+    false
+}
+
+/// Returns `true` iff `server_name` is strictly `localhost`, `127.0.0.0/8`, `::1`, or `10.0.2.2`.
+pub fn is_local_server_name(server_name: &ServerName<'_>) -> bool {
+    match server_name {
+        ServerName::DnsName(dns) => dns.as_ref().eq_ignore_ascii_case("localhost"),
+        ServerName::IpAddress(ip) => is_local_ip(IpAddr::from(*ip)),
+        _ => false,
+    }
+}
+
+/// Custom `rustls` certificate verifier enforcing:
+/// 1. Explicit `tls_sha256` leaf DER SHA-256 pinning when `Some(digest)` (no fallback on mismatch).
+/// 2. Local-only insecure bypass when `tls_sha256 == None && allow_insecure_local == true`
+///    and `server_name` is strictly local (`127.0.0.0/8`, `::1`, `localhost`, `10.0.2.2`).
+/// 3. Standard WebPKI (`webpki-roots`) verification otherwise.
+///
+/// Always delegates TLS 1.2 / 1.3 handshake signature verification to `ring` so proof-of-possession
+/// of the leaf certificate private key is strictly enforced in all modes.
+#[derive(Debug)]
+pub struct PinnedOrLocalVerifier {
+    tls_sha256: Option<[u8; 32]>,
+    allow_insecure_local: bool,
+    webpki_verifier: Arc<WebPkiServerVerifier>,
+    sig_algs: WebPkiSupportedAlgorithms,
+}
+
+impl PinnedOrLocalVerifier {
+    /// Constructs a `PinnedOrLocalVerifier` backed by `rustls::crypto::ring`.
+    pub fn new(
+        tls_sha256: Option<[u8; 32]>,
+        allow_insecure_local: bool,
+    ) -> Result<Self, TransportError> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let sig_algs = provider.signature_verification_algorithms;
+        let mut roots = RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let webpki_verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+            .build()
+            .map_err(|e| TransportError::TlsVerification(e.to_string()))?;
+
+        Ok(Self {
+            tls_sha256,
+            allow_insecure_local,
+            webpki_verifier,
+            sig_algs,
+        })
+    }
+}
+
+impl ServerCertVerifier for PinnedOrLocalVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, RustlsError> {
+        if let Some(expected) = self.tls_sha256 {
+            let actual = leaf_cert_sha256(end_entity.as_ref());
+            if bool::from(actual.ct_eq(&expected)) {
+                return Ok(ServerCertVerified::assertion());
+            }
+            return Err(RustlsError::General(
+                "tls_sha256 certificate pin mismatch".into(),
+            ));
+        }
+
+        if self.allow_insecure_local {
+            if is_local_server_name(server_name) {
+                return Ok(ServerCertVerified::assertion());
+            }
+            return Err(RustlsError::General(
+                "allow_insecure_local rejected for non-local server_name".into(),
+            ));
+        }
+
+        self.webpki_verifier.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        )
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        verify_tls12_signature(message, cert, dss, &self.sig_algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        verify_tls13_signature(message, cert, dss, &self.sig_algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.sig_algs.supported_schemes()
+    }
+}
+
+/// Builds a `ring`-backed `rustls::ClientConfig` using `PinnedOrLocalVerifier` and optional ALPN.
+pub fn build_rustls_client_config(
+    tls_sha256: Option<[u8; 32]>,
+    allow_insecure_local: bool,
+    alpn: Option<&[u8]>,
+) -> Result<Arc<rustls::ClientConfig>, TransportError> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = Arc::new(PinnedOrLocalVerifier::new(
+        tls_sha256,
+        allow_insecure_local,
+    )?);
+
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| TransportError::TlsVerification(e.to_string()))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+
+    if let Some(proto) = alpn {
+        cfg.alpn_protocols = vec![proto.to_vec()];
+    }
+
+    Ok(Arc::new(cfg))
+}

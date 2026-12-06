@@ -1,0 +1,256 @@
+use core_proto::{KeyEvent, MouseButton, MouseButtonEvent, MouseMoveAbs, MouseMoveRel, MouseWheel};
+
+use crate::error::HostError;
+
+pub struct MouseKeyHandler {
+    dry_run: bool,
+}
+
+impl MouseKeyHandler {
+    pub fn new(dry_run: bool) -> Self {
+        Self { dry_run }
+    }
+
+    pub fn handle_mouse_move_rel(&self, ev: MouseMoveRel) -> Result<(), HostError> {
+        if self.dry_run {
+            return Ok(());
+        }
+        #[cfg(windows)]
+        {
+            win_impl::send_mouse_rel(ev.dx, ev.dy)?;
+        }
+        #[cfg(not(windows))]
+        let _ = ev;
+        Ok(())
+    }
+
+    pub fn handle_mouse_move_abs(&self, ev: MouseMoveAbs) -> Result<(), HostError> {
+        if self.dry_run {
+            return Ok(());
+        }
+        #[cfg(windows)]
+        {
+            win_impl::send_mouse_abs(ev.x, ev.y)?;
+        }
+        #[cfg(not(windows))]
+        let _ = ev;
+        Ok(())
+    }
+
+    pub fn handle_mouse_button(&self, ev: MouseButtonEvent) -> Result<(), HostError> {
+        if self.dry_run {
+            return Ok(());
+        }
+        #[cfg(windows)]
+        {
+            win_impl::send_mouse_button(ev.button, ev.pressed)?;
+        }
+        #[cfg(not(windows))]
+        let _ = ev;
+        Ok(())
+    }
+
+    pub fn handle_mouse_wheel(&self, ev: MouseWheel) -> Result<(), HostError> {
+        if self.dry_run {
+            return Ok(());
+        }
+        #[cfg(windows)]
+        {
+            win_impl::send_mouse_wheel(ev.dx, ev.dy)?;
+        }
+        #[cfg(not(windows))]
+        let _ = ev;
+        Ok(())
+    }
+
+    pub fn handle_key_event(&self, ev: KeyEvent) -> Result<(), HostError> {
+        if self.dry_run {
+            return Ok(());
+        }
+        #[cfg(windows)]
+        {
+            win_impl::send_key(ev)?;
+        }
+        #[cfg(not(windows))]
+        let _ = ev;
+        Ok(())
+    }
+}
+
+/// Computes `(make_code, is_extended)` from a wire scancode (`0xE0xx` / `0xE1xx` prefix).
+pub fn split_extended_scancode(scancode: u16) -> (u16, bool) {
+    let hi = scancode & 0xFF00;
+    let is_ext = hi == 0xE000 || hi == 0xE100;
+    (scancode & 0x00FF, is_ext)
+}
+
+#[cfg(windows)]
+mod win_impl {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE,
+        MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+        MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+        MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP,
+        MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
+    };
+
+    use super::*;
+
+    const XBUTTON1: u32 = 0x0001;
+    const XBUTTON2: u32 = 0x0002;
+
+    fn send_inputs(inputs: &[INPUT]) -> Result<(), HostError> {
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+        if sent == 0 {
+            let err = std::io::Error::last_os_error();
+            tracing::debug!(%err, "SendInput returned 0 (UIPI or background session)");
+        }
+        Ok(())
+    }
+
+    pub fn send_mouse_rel(dx: i32, dy: i32) -> Result<(), HostError> {
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx,
+                    dy,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_MOVE,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        send_inputs(&[input])
+    }
+
+    pub fn send_mouse_abs(x: u16, y: u16) -> Result<(), HostError> {
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: x as i32,
+                    dy: y as i32,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        send_inputs(&[input])
+    }
+
+    pub fn send_mouse_button(button: MouseButton, pressed: bool) -> Result<(), HostError> {
+        let (flags, data): (MOUSE_EVENT_FLAGS, u32) = match (button, pressed) {
+            (MouseButton::Left, true) => (MOUSEEVENTF_LEFTDOWN, 0),
+            (MouseButton::Left, false) => (MOUSEEVENTF_LEFTUP, 0),
+            (MouseButton::Right, true) => (MOUSEEVENTF_RIGHTDOWN, 0),
+            (MouseButton::Right, false) => (MOUSEEVENTF_RIGHTUP, 0),
+            (MouseButton::Middle, true) => (MOUSEEVENTF_MIDDLEDOWN, 0),
+            (MouseButton::Middle, false) => (MOUSEEVENTF_MIDDLEUP, 0),
+            (MouseButton::X1, true) => (MOUSEEVENTF_XDOWN, XBUTTON1),
+            (MouseButton::X1, false) => (MOUSEEVENTF_XUP, XBUTTON1),
+            (MouseButton::X2, true) => (MOUSEEVENTF_XDOWN, XBUTTON2),
+            (MouseButton::X2, false) => (MOUSEEVENTF_XUP, XBUTTON2),
+        };
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: data,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        send_inputs(&[input])
+    }
+
+    pub fn send_mouse_wheel(dx: i16, dy: i16) -> Result<(), HostError> {
+        let mut inputs = Vec::with_capacity(2);
+        if dy != 0 {
+            inputs.push(INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: 0,
+                        dy: 0,
+                        mouseData: (dy as i32) as u32,
+                        dwFlags: MOUSEEVENTF_WHEEL,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            });
+        }
+        if dx != 0 {
+            inputs.push(INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: 0,
+                        dy: 0,
+                        mouseData: (dx as i32) as u32,
+                        dwFlags: MOUSEEVENTF_HWHEEL,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            });
+        }
+        send_inputs(&inputs)
+    }
+
+    pub fn send_key(ev: KeyEvent) -> Result<(), HostError> {
+        let (scan, is_ext) = split_extended_scancode(ev.scancode);
+        let mut flags: KEYBD_EVENT_FLAGS = if scan != 0 {
+            KEYEVENTF_SCANCODE
+        } else {
+            KEYBD_EVENT_FLAGS(0)
+        };
+        if is_ext {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        if !ev.pressed {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        let input = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: if scan != 0 {
+                        VIRTUAL_KEY(0)
+                    } else {
+                        VIRTUAL_KEY(ev.vk)
+                    },
+                    wScan: scan,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        send_inputs(&[input])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scancode_extended_bit_splits_e0_and_e1_prefixes() {
+        assert_eq!(split_extended_scancode(0xE048), (0x48, true));
+        assert_eq!(split_extended_scancode(0xE11D), (0x1D, true));
+        assert_eq!(split_extended_scancode(0x001E), (0x1E, false));
+    }
+}

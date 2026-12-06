@@ -1,0 +1,381 @@
+use std::collections::HashMap;
+use std::fs;
+use std::io::Write;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use core_proto::{ClientCapabilities, IdentityKeypair, RelayEndpointConfig, TrustStore, VideoCodec};
+use core_transport::{normalize_and_validate_ws_url, TransportMode};
+
+use crate::error::ClientError;
+use crate::heartbeat::{DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_HEARTBEAT_TIMEOUT};
+use crate::reconnect::ReconnectConfig;
+
+/// Persistent client-side pairing credential for a single host `room_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct ClientCredential {
+    #[zeroize(skip)]
+    pub room_id: String,
+    #[zeroize(skip)]
+    pub host_id_pub: [u8; 32],
+    pub trust_secret: [u8; 32],
+    #[zeroize(skip)]
+    pub relay_config: RelayEndpointConfig,
+    #[zeroize(skip)]
+    pub paired_at_sec: u64,
+}
+
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+struct PersistedCredentialState {
+    identity_secret: Option<[u8; 32]>,
+    credentials: Vec<ClientCredential>,
+}
+
+/// Persistent client storage interface for Ed25519 identity and paired host credentials.
+pub trait CredentialStore: Send + Sync {
+    fn load_identity(&self) -> Result<Option<IdentityKeypair>, ClientError>;
+    fn save_identity(&self, id: &IdentityKeypair) -> Result<(), ClientError>;
+    fn load_credential(&self, room_id: &str) -> Result<Option<ClientCredential>, ClientError>;
+    fn save_credential(&self, cred: &ClientCredential) -> Result<(), ClientError>;
+    fn remove_credential(&self, room_id: &str) -> Result<bool, ClientError>;
+    fn list_credentials(&self) -> Result<Vec<ClientCredential>, ClientError>;
+
+    /// Loads an existing identity keypair or generates and persists a new one.
+    fn load_or_create_identity(&self) -> Result<IdentityKeypair, ClientError> {
+        if let Some(id) = self.load_identity()? {
+            return Ok(id);
+        }
+        let id = IdentityKeypair::generate();
+        self.save_identity(&id)?;
+        Ok(id)
+    }
+}
+
+/// Persistent host-side `TrustStore` repository interface.
+pub trait TrustStoreRepository: Send + Sync {
+    fn load_trust_store(&self) -> Result<TrustStore, ClientError>;
+    fn save_trust_store(&self, store: &TrustStore) -> Result<(), ClientError>;
+}
+
+/// In-memory `CredentialStore` suitable for unit/integration tests and ephemeral sessions.
+#[derive(Default)]
+pub struct InMemoryCredentialStore {
+    identity: RwLock<Option<[u8; 32]>>,
+    credentials: RwLock<HashMap<String, ClientCredential>>,
+}
+
+impl InMemoryCredentialStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl CredentialStore for InMemoryCredentialStore {
+    fn load_identity(&self) -> Result<Option<IdentityKeypair>, ClientError> {
+        let guard = self.identity.read().unwrap();
+        Ok(guard.map(IdentityKeypair::from_secret_bytes))
+    }
+
+    fn save_identity(&self, id: &IdentityKeypair) -> Result<(), ClientError> {
+        *self.identity.write().unwrap() = Some(id.secret_bytes());
+        Ok(())
+    }
+
+    fn load_credential(&self, room_id: &str) -> Result<Option<ClientCredential>, ClientError> {
+        Ok(self.credentials.read().unwrap().get(room_id).cloned())
+    }
+
+    fn save_credential(&self, cred: &ClientCredential) -> Result<(), ClientError> {
+        self.credentials
+            .write()
+            .unwrap()
+            .insert(cred.room_id.clone(), cred.clone());
+        Ok(())
+    }
+
+    fn remove_credential(&self, room_id: &str) -> Result<bool, ClientError> {
+        Ok(self.credentials.write().unwrap().remove(room_id).is_some())
+    }
+
+    fn list_credentials(&self) -> Result<Vec<ClientCredential>, ClientError> {
+        Ok(self.credentials.read().unwrap().values().cloned().collect())
+    }
+}
+
+/// Atomic Postcard-encoded file-backed [`CredentialStore`].
+pub struct FileCredentialStore {
+    path: PathBuf,
+    io_lock: RwLock<()>,
+}
+
+impl FileCredentialStore {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            io_lock: RwLock::new(()),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn read_state(&self) -> Result<PersistedCredentialState, ClientError> {
+        if !self.path.exists() {
+            return Ok(PersistedCredentialState {
+                identity_secret: None,
+                credentials: Vec::new(),
+            });
+        }
+        let bytes = fs::read(&self.path)
+            .map_err(|e| ClientError::Storage(format!("failed to read {}: {e}", self.path.display())))?;
+        let (state, rest) = postcard::take_from_bytes::<PersistedCredentialState>(&bytes)
+            .map_err(|e| ClientError::Storage(format!("corrupt credential store: {e}")))?;
+        if !rest.is_empty() {
+            return Err(ClientError::Storage(
+                "trailing bytes in credential store".into(),
+            ));
+        }
+        Ok(state)
+    }
+
+    fn write_state(&self, state: &PersistedCredentialState) -> Result<(), ClientError> {
+        let bytes = postcard::to_allocvec(state)
+            .map_err(|e| ClientError::Storage(format!("postcard encode error: {e}")))?;
+        atomic_write_file(&self.path, &bytes)
+    }
+}
+
+impl CredentialStore for FileCredentialStore {
+    fn load_identity(&self) -> Result<Option<IdentityKeypair>, ClientError> {
+        let _guard = self.io_lock.read().unwrap();
+        let state = self.read_state()?;
+        Ok(state.identity_secret.map(IdentityKeypair::from_secret_bytes))
+    }
+
+    fn save_identity(&self, id: &IdentityKeypair) -> Result<(), ClientError> {
+        let _guard = self.io_lock.write().unwrap();
+        let mut state = self.read_state()?;
+        state.identity_secret = Some(id.secret_bytes());
+        self.write_state(&state)
+    }
+
+    fn load_credential(&self, room_id: &str) -> Result<Option<ClientCredential>, ClientError> {
+        let _guard = self.io_lock.read().unwrap();
+        let state = self.read_state()?;
+        Ok(state
+            .credentials
+            .iter()
+            .find(|c| c.room_id == room_id)
+            .cloned())
+    }
+
+    fn save_credential(&self, cred: &ClientCredential) -> Result<(), ClientError> {
+        let _guard = self.io_lock.write().unwrap();
+        let mut state = self.read_state()?;
+        if let Some(existing) = state
+            .credentials
+            .iter_mut()
+            .find(|c| c.room_id == cred.room_id)
+        {
+            *existing = cred.clone();
+        } else {
+            state.credentials.push(cred.clone());
+        }
+        self.write_state(&state)
+    }
+
+    fn remove_credential(&self, room_id: &str) -> Result<bool, ClientError> {
+        let _guard = self.io_lock.write().unwrap();
+        let mut state = self.read_state()?;
+        let before = state.credentials.len();
+        state.credentials.retain(|c| c.room_id != room_id);
+        let removed = state.credentials.len() != before;
+        if removed {
+            self.write_state(&state)?;
+        }
+        Ok(removed)
+    }
+
+    fn list_credentials(&self) -> Result<Vec<ClientCredential>, ClientError> {
+        let _guard = self.io_lock.read().unwrap();
+        Ok(self.read_state()?.credentials.clone())
+    }
+}
+
+/// In-memory [`TrustStoreRepository`].
+#[derive(Default)]
+pub struct InMemoryTrustStoreRepo {
+    store: RwLock<TrustStore>,
+}
+
+impl InMemoryTrustStoreRepo {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_store(store: TrustStore) -> Self {
+        Self {
+            store: RwLock::new(store),
+        }
+    }
+}
+
+impl TrustStoreRepository for InMemoryTrustStoreRepo {
+    fn load_trust_store(&self) -> Result<TrustStore, ClientError> {
+        Ok(self.store.read().unwrap().clone())
+    }
+
+    fn save_trust_store(&self, store: &TrustStore) -> Result<(), ClientError> {
+        *self.store.write().unwrap() = store.clone();
+        Ok(())
+    }
+}
+
+/// Atomic Postcard-encoded file-backed [`TrustStoreRepository`].
+pub struct FileTrustStoreRepo {
+    path: PathBuf,
+    io_lock: RwLock<()>,
+}
+
+impl FileTrustStoreRepo {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            io_lock: RwLock::new(()),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl TrustStoreRepository for FileTrustStoreRepo {
+    fn load_trust_store(&self) -> Result<TrustStore, ClientError> {
+        let _guard = self.io_lock.read().unwrap();
+        if !self.path.exists() {
+            return Ok(TrustStore::new());
+        }
+        let bytes = fs::read(&self.path)
+            .map_err(|e| ClientError::Storage(format!("failed to read {}: {e}", self.path.display())))?;
+        let (store, rest) = postcard::take_from_bytes::<TrustStore>(&bytes)
+            .map_err(|e| ClientError::Storage(format!("corrupt trust store: {e}")))?;
+        if !rest.is_empty() {
+            return Err(ClientError::Storage("trailing bytes in trust store".into()));
+        }
+        Ok(store)
+    }
+
+    fn save_trust_store(&self, store: &TrustStore) -> Result<(), ClientError> {
+        let _guard = self.io_lock.write().unwrap();
+        let bytes = postcard::to_allocvec(store)
+            .map_err(|e| ClientError::Storage(format!("postcard encode error: {e}")))?;
+        atomic_write_file(&self.path, &bytes)
+    }
+}
+
+fn atomic_write_file(path: &Path, data: &[u8]) -> Result<(), ClientError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                ClientError::Storage(format!(
+                    "failed to create directory {}: {e}",
+                    parent.display()
+                ))
+            })?;
+        }
+    }
+    let tmp_name = format!(
+        "{}.tmp.{}.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("store"),
+        std::process::id(),
+        rand::random::<u32>()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    {
+        let mut file = fs::File::create(&tmp_path).map_err(|e| {
+            ClientError::Storage(format!("failed to create {}: {e}", tmp_path.display()))
+        })?;
+        file.write_all(data).map_err(|e| {
+            ClientError::Storage(format!("failed to write {}: {e}", tmp_path.display()))
+        })?;
+        file.sync_all().map_err(|e| {
+            ClientError::Storage(format!("failed to sync {}: {e}", tmp_path.display()))
+        })?;
+    }
+    fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        ClientError::Storage(format!(
+            "failed to rename {} -> {}: {e}",
+            tmp_path.display(),
+            path.display()
+        ))
+    })?;
+    Ok(())
+}
+
+/// Validates a [`RelayEndpointConfig`] for session use (rejecting empty `relay_token` by default).
+pub fn validate_endpoint_config(
+    cfg: &RelayEndpointConfig,
+    allow_empty_token_for_test: bool,
+) -> Result<(), ClientError> {
+    normalize_and_validate_ws_url(cfg)?;
+    if !allow_empty_token_for_test && cfg.relay_token.trim().is_empty() {
+        return Err(ClientError::InvalidConfig(
+            "relay_token must not be empty".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Session configuration for both client and host session engines.
+#[derive(Debug, Clone)]
+pub struct SessionConfig {
+    pub transport_mode: TransportMode,
+    pub heartbeat_interval: Duration,
+    pub heartbeat_timeout: Duration,
+    pub handshake_timeout: Duration,
+    pub peer_wait_timeout: Duration,
+    pub capabilities: ClientCapabilities,
+    pub reconnect: ReconnectConfig,
+    pub enable_lan_probe: bool,
+    pub lan_listen_addr: Option<SocketAddr>,
+    pub lan_include_loopback: bool,
+    pub lan_direct_tls_sha256: Option<[u8; 32]>,
+    pub lan_direct_server_name: Option<String>,
+    pub allow_empty_token_for_test: bool,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            transport_mode: TransportMode::Auto,
+            heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
+            heartbeat_timeout: DEFAULT_HEARTBEAT_TIMEOUT,
+            handshake_timeout: Duration::from_secs(5),
+            peer_wait_timeout: Duration::from_secs(15),
+            capabilities: ClientCapabilities {
+                supported_codecs: vec![VideoCodec::H264],
+                screen_width: 1920,
+                screen_height: 1080,
+                refresh_hz: 60,
+                dpi: 160,
+            },
+            reconnect: ReconnectConfig::default(),
+            enable_lan_probe: true,
+            lan_listen_addr: None,
+            lan_include_loopback: false,
+            lan_direct_tls_sha256: None,
+            lan_direct_server_name: None,
+            allow_empty_token_for_test: false,
+        }
+    }
+}

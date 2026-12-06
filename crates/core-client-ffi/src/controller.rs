@@ -1,0 +1,654 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use tokio::task::JoinHandle;
+
+use core_client::{
+    ClientCredential, ClientError, ClientSession, CredentialStore, FileCredentialStore,
+    InMemoryCredentialStore, SessionConfig, SessionHandle, SessionState,
+};
+use core_proto::frame::MAX_UNICODE_TEXT_LEN;
+use core_proto::{
+    ClipboardSync, DisplayConfig, KeyEvent, MediaAck, MouseButtonEvent, MouseMoveAbs,
+    MouseMoveRel, MouseWheel, QualityConfig, TouchEvent,
+};
+use core_transport::{DefaultTransportConnector, NetworkRouteCache, SendMetrics, TransportConnector};
+
+use crate::bridge::{
+    self, forward_session_events, CallbackDispatcher, CallbackItem, RateTracker, SessionListener,
+};
+use crate::error::FfiError;
+use crate::pairing::{
+    execute_pair_with_bundle, execute_pair_with_code, parse_transport_mode,
+    validate_ffi_relay_config,
+};
+use crate::types::{
+    FfiClientCapabilities, FfiDisplayConfig, FfiIdrReason, FfiMouseButton, FfiPairedHost,
+    FfiQualityConfig, FfiRelayConfig, FfiSessionState, FfiSessionStats, FfiTouchPoint,
+    FfiTransportMode,
+};
+
+const SEND_TIMEOUT: Duration = Duration::from_secs(5);
+const DISCONNECT_WAIT_TIMEOUT: Duration = Duration::from_millis(300);
+
+struct ActiveSession {
+    handle: SessionHandle,
+    session_task: JoinHandle<()>,
+    forwarder_task: JoinHandle<()>,
+}
+
+fn shutdown_active_session(mut active: ActiveSession) {
+    let _ = bridge::block_on(async {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(100),
+            active.handle.disconnect(),
+        )
+        .await;
+        if tokio::time::timeout(DISCONNECT_WAIT_TIMEOUT, &mut active.session_task)
+            .await
+            .is_err()
+        {
+            active.session_task.abort();
+        }
+        if tokio::time::timeout(Duration::from_millis(150), &mut active.forwarder_task)
+            .await
+            .is_err()
+        {
+            active.forwarder_task.abort();
+        }
+    });
+}
+
+fn abort_or_close_session(handle: SessionHandle, mut session_task: JoinHandle<()>) {
+    let _ = bridge::block_on(async {
+        let _ = tokio::time::timeout(Duration::from_millis(100), handle.disconnect()).await;
+        if tokio::time::timeout(DISCONNECT_WAIT_TIMEOUT, &mut session_task)
+            .await
+            .is_err()
+        {
+            session_task.abort();
+        }
+    });
+}
+
+/// UniFFI-exported stateful controller managing client identity, pairing credentials,
+/// transport selection, session lifecycle, event callbacks, and input/control senders.
+#[derive(uniffi::Object)]
+pub struct SessionController {
+    store: Arc<dyn CredentialStore>,
+    connector: Arc<dyn TransportConnector>,
+    dispatcher: Arc<CallbackDispatcher>,
+    config: RwLock<SessionConfig>,
+    active: Mutex<Option<ActiveSession>>,
+    lifecycle_gen: Arc<AtomicU64>,
+    last_state: Arc<RwLock<FfiSessionState>>,
+    last_room_id: RwLock<Option<String>>,
+    rate_tracker: Arc<Mutex<RateTracker>>,
+}
+
+impl SessionController {
+    /// Rust-only constructor allowing tests to inject a custom `CredentialStore`,
+    /// `TransportConnector`, and `SessionConfig`.
+    pub fn new_with_connector(
+        store: Arc<dyn CredentialStore>,
+        connector: Arc<dyn TransportConnector>,
+        config: SessionConfig,
+        listener: Box<dyn SessionListener>,
+    ) -> Result<Arc<Self>, FfiError> {
+        let _ = store.load_or_create_identity()?;
+        let dispatcher = Arc::new(CallbackDispatcher::spawn(Arc::from(listener))?);
+        Ok(Arc::new(Self {
+            store,
+            connector,
+            dispatcher,
+            config: RwLock::new(config),
+            active: Mutex::new(None),
+            lifecycle_gen: Arc::new(AtomicU64::new(0)),
+            last_state: Arc::new(RwLock::new(FfiSessionState::Disconnected)),
+            last_room_id: RwLock::new(None),
+            rate_tracker: Arc::new(Mutex::new(RateTracker::new())),
+        }))
+    }
+
+    fn connect_with_credential(
+        &self,
+        cred: ClientCredential,
+        identity: core_proto::IdentityKeypair,
+    ) -> Result<(), FfiError> {
+        let my_gen = self.lifecycle_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(prev_active) = self.active.lock().unwrap().take() {
+            shutdown_active_session(prev_active);
+        }
+
+        if self.lifecycle_gen.load(Ordering::SeqCst) != my_gen {
+            return Err(FfiError::Transport {
+                reason: "connect superseded by concurrent lifecycle operation".into(),
+            });
+        }
+
+        *self.last_room_id.write().unwrap() = Some(cred.room_id.clone());
+        self.rate_tracker.lock().unwrap().reset();
+
+        let cfg = self.config.read().unwrap().clone();
+        let rt = bridge::runtime()?;
+
+        let connect_res = {
+            let _guard = rt.enter();
+            ClientSession::connect(cred, identity, Arc::clone(&self.connector), cfg)
+        };
+        let (handle, event_rx, session_task) = match connect_res {
+            Ok(parts) => parts,
+            Err(e) => {
+                let should_emit = {
+                    let mut state_guard = self.last_state.write().unwrap();
+                    if self.lifecycle_gen.load(Ordering::SeqCst) == my_gen
+                        && *state_guard != FfiSessionState::Disconnected
+                    {
+                        *state_guard = FfiSessionState::Disconnected;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_emit {
+                    self.dispatcher
+                        .push(CallbackItem::StateChanged(FfiSessionState::Disconnected));
+                }
+                return Err(e.into());
+            }
+        };
+
+        let mut active_guard = self.active.lock().unwrap();
+        if self.lifecycle_gen.load(Ordering::SeqCst) != my_gen {
+            drop(active_guard);
+            abort_or_close_session(handle, session_task);
+            return Err(FfiError::Transport {
+                reason: "connect superseded by concurrent lifecycle operation".into(),
+            });
+        }
+
+        let forwarder_task = rt.spawn(forward_session_events(
+            event_rx,
+            Arc::clone(&self.dispatcher),
+            Arc::clone(&self.last_state),
+            Arc::clone(&self.rate_tracker),
+            Arc::clone(&self.lifecycle_gen),
+            my_gen,
+        ));
+
+        *active_guard = Some(ActiveSession {
+            handle,
+            session_task,
+            forwarder_task,
+        });
+        Ok(())
+    }
+
+    fn require_connected_handle(&self) -> Result<SessionHandle, FfiError> {
+        let guard = self.active.lock().unwrap();
+        let Some(active) = guard.as_ref() else {
+            return Err(FfiError::NotConnected);
+        };
+        if !matches!(active.handle.state(), SessionState::Connected { .. }) {
+            return Err(FfiError::NotConnected);
+        }
+        Ok(active.handle.clone())
+    }
+
+    fn send_with_timeout<F>(&self, fut: F) -> Result<(), FfiError>
+    where
+        F: std::future::Future<Output = Result<SendMetrics, ClientError>> + Send,
+    {
+        let res = bridge::block_on(async move { tokio::time::timeout(SEND_TIMEOUT, fut).await })?;
+        match res {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(e.into()),
+            Err(_) => Err(FfiError::Timeout {
+                reason: "session send timed out".into(),
+            }),
+        }
+    }
+
+    fn begin_pairing_state(&self) -> Option<u64> {
+        let active_guard = self.active.lock().unwrap();
+        if active_guard.is_some() {
+            return None;
+        }
+        let gen = self.lifecycle_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        drop(active_guard);
+
+        let should_emit = {
+            let mut state_guard = self.last_state.write().unwrap();
+            if self.lifecycle_gen.load(Ordering::SeqCst) == gen {
+                let changed = *state_guard != FfiSessionState::Pairing;
+                *state_guard = FfiSessionState::Pairing;
+                changed
+            } else {
+                false
+            }
+        };
+        if should_emit {
+            self.dispatcher
+                .push(CallbackItem::StateChanged(FfiSessionState::Pairing));
+        }
+        Some(gen)
+    }
+
+    fn finish_pairing_state(&self, pair_gen: Option<u64>) {
+        let Some(gen) = pair_gen else {
+            return;
+        };
+        if self.active.lock().unwrap().is_some() {
+            return;
+        }
+        let should_emit = {
+            let mut state_guard = self.last_state.write().unwrap();
+            if self.lifecycle_gen.load(Ordering::SeqCst) == gen
+                && *state_guard != FfiSessionState::Disconnected
+            {
+                *state_guard = FfiSessionState::Disconnected;
+                true
+            } else {
+                false
+            }
+        };
+        if should_emit {
+            self.dispatcher
+                .push(CallbackItem::StateChanged(FfiSessionState::Disconnected));
+        }
+    }
+}
+
+impl Drop for SessionController {
+    fn drop(&mut self) {
+        if let Some(active) = self.active.lock().unwrap().take() {
+            active.session_task.abort();
+            active.forwarder_task.abort();
+        }
+    }
+}
+
+#[uniffi::export]
+impl SessionController {
+    /// Creates a persistent `SessionController` storing Ed25519 identity and paired credentials
+    /// under `<storage_dir>/credentials.postcard`.
+    #[uniffi::constructor]
+    pub fn new(
+        storage_dir: String,
+        listener: Box<dyn SessionListener>,
+    ) -> Result<Arc<Self>, FfiError> {
+        if storage_dir.trim().is_empty() {
+            return Err(FfiError::Storage {
+                reason: "storage_dir must not be empty".into(),
+            });
+        }
+        let dir = PathBuf::from(&storage_dir);
+        std::fs::create_dir_all(&dir).map_err(|e| FfiError::Storage {
+            reason: format!("failed to create storage_dir '{}': {e}", dir.display()),
+        })?;
+        let store: Arc<dyn CredentialStore> =
+            Arc::new(FileCredentialStore::new(dir.join("credentials.postcard")));
+        let connector: Arc<dyn TransportConnector> =
+            Arc::new(DefaultTransportConnector::new(Arc::new(NetworkRouteCache::default())));
+        Self::new_with_connector(store, connector, SessionConfig::default(), listener)
+    }
+
+    /// Creates an ephemeral in-memory `SessionController` (useful for tests or transient sessions).
+    #[uniffi::constructor]
+    pub fn new_in_memory(listener: Box<dyn SessionListener>) -> Arc<Self> {
+        let store: Arc<dyn CredentialStore> = Arc::new(InMemoryCredentialStore::new());
+        let connector: Arc<dyn TransportConnector> =
+            Arc::new(DefaultTransportConnector::new(Arc::new(NetworkRouteCache::default())));
+        Self::new_with_connector(store, connector, SessionConfig::default(), listener)
+            .expect("in-memory SessionController initialization cannot fail")
+    }
+
+    /// Returns this client's stable 16-char hex `device_id` derived from its Ed25519 public key.
+    pub fn device_id(&self) -> Result<String, FfiError> {
+        let identity = self.store.load_or_create_identity()?;
+        Ok(identity.device_id())
+    }
+
+    /// Lists all paired hosts stored in the credential store.
+    pub fn list_paired_hosts(&self) -> Result<Vec<FfiPairedHost>, FfiError> {
+        let creds = self.store.list_credentials()?;
+        Ok(creds.into_iter().map(FfiPairedHost::from).collect())
+    }
+
+    /// Removes a paired host credential by `room_id`. Returns `true` if one existed.
+    pub fn remove_paired_host(&self, room_id: String) -> Result<bool, FfiError> {
+        Ok(self.store.remove_credential(&room_id)?)
+    }
+
+    /// Updates the preferred transport mode (`Auto`, `ForceWss`, `ForceQuic`) and switches any
+    /// active session immediately.
+    pub fn set_transport_mode(&self, mode: FfiTransportMode) -> Result<(), FfiError> {
+        let transport_mode: core_transport::TransportMode = mode.into();
+        self.config.write().unwrap().transport_mode = transport_mode;
+
+        let active_handle = self
+            .active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|a| a.handle.clone());
+
+        if let Some(handle) = active_handle {
+            let _ = bridge::block_on(async move {
+                let _ = tokio::time::timeout(
+                    SEND_TIMEOUT,
+                    handle.switch_transport_mode(transport_mode),
+                )
+                .await;
+            });
+        }
+        Ok(())
+    }
+
+    /// Parses and applies a raw integer transport mode (`0 = Auto`, `1 = ForceWss`, `2 = ForceQuic`).
+    pub fn set_transport_mode_raw(&self, raw: i32) -> Result<(), FfiError> {
+        let mode = parse_transport_mode(raw)?;
+        self.set_transport_mode(mode)
+    }
+
+    /// Returns the currently configured transport mode.
+    pub fn transport_mode(&self) -> FfiTransportMode {
+        self.config.read().unwrap().transport_mode.into()
+    }
+
+    /// Updates advertised client display/codec capabilities.
+    pub fn set_capabilities(&self, caps: FfiClientCapabilities) -> Result<(), FfiError> {
+        let validated = core_proto::ClientCapabilities::try_from(caps)?;
+        self.config.write().unwrap().capabilities = validated;
+        Ok(())
+    }
+
+    /// Enables or disables local test relaxations (`allow_empty_token_for_test` and loopback LAN).
+    pub fn set_allow_insecure_local(&self, allow: bool) {
+        let mut cfg = self.config.write().unwrap();
+        cfg.allow_empty_token_for_test = allow;
+        cfg.lan_include_loopback = allow;
+    }
+
+    /// Performs first-time pairing using an `rp-pair://v1/...` bundle URI and persists credentials.
+    pub fn pair_with_bundle(
+        &self,
+        bundle_uri: String,
+        device_name: String,
+    ) -> Result<FfiPairedHost, FfiError> {
+        let cfg = self.config.read().unwrap().clone();
+        let connector = Arc::clone(&self.connector);
+        let store = Arc::clone(&self.store);
+
+        let pair_gen = self.begin_pairing_state();
+
+        let res = bridge::block_on(async move {
+            execute_pair_with_bundle(&bundle_uri, &device_name, connector, store.as_ref(), &cfg)
+                .await
+        });
+
+        self.finish_pairing_state(pair_gen);
+
+        let cred = res??;
+        Ok(FfiPairedHost::from(cred))
+    }
+
+    /// Performs first-time pairing using a relay config, `room_id`, `[A-Z0-9]{6,8}` `pairing_code`,
+    /// and optional pinned `host_id_pub`.
+    pub fn pair_with_code(
+        &self,
+        relay_config: FfiRelayConfig,
+        room_id: String,
+        pairing_code: String,
+        host_id_pub: Option<Vec<u8>>,
+        device_name: String,
+    ) -> Result<FfiPairedHost, FfiError> {
+        let cfg = self.config.read().unwrap().clone();
+        let connector = Arc::clone(&self.connector);
+        let store = Arc::clone(&self.store);
+
+        let pair_gen = self.begin_pairing_state();
+
+        let res = bridge::block_on(async move {
+            execute_pair_with_code(
+                relay_config,
+                room_id,
+                pairing_code,
+                host_id_pub,
+                device_name,
+                connector,
+                store.as_ref(),
+                &cfg,
+            )
+            .await
+        });
+
+        self.finish_pairing_state(pair_gen);
+
+        let cred = res??;
+        Ok(FfiPairedHost::from(cred))
+    }
+
+    /// Connects to a previously paired `room_id` using its stored relay configuration.
+    pub fn connect(&self, room_id: String) -> Result<(), FfiError> {
+        if room_id.trim().is_empty() {
+            return Err(FfiError::InvalidInput {
+                reason: "room_id must not be empty".into(),
+            });
+        }
+        let cred = self
+            .store
+            .load_credential(&room_id)?
+            .ok_or_else(|| FfiError::PairingFailed {
+                reason: format!("no paired credential stored for room '{room_id}'"),
+            })?;
+        let identity = self.store.load_or_create_identity()?;
+        self.connect_with_credential(cred, identity)
+    }
+
+    /// Updates the stored relay endpoint for a paired `room_id` and connects.
+    pub fn connect_with_relay_config(
+        &self,
+        room_id: String,
+        relay_config: FfiRelayConfig,
+    ) -> Result<(), FfiError> {
+        if room_id.trim().is_empty() {
+            return Err(FfiError::InvalidInput {
+                reason: "room_id must not be empty".into(),
+            });
+        }
+        let allow_empty = self.config.read().unwrap().allow_empty_token_for_test;
+        let endpoint = validate_ffi_relay_config(relay_config, allow_empty)?;
+
+        let mut cred = self
+            .store
+            .load_credential(&room_id)?
+            .ok_or_else(|| FfiError::PairingFailed {
+                reason: format!("no paired credential stored for room '{room_id}'"),
+            })?;
+        cred.relay_config = endpoint;
+        self.store.save_credential(&cred)?;
+        let identity = self.store.load_or_create_identity()?;
+        self.connect_with_credential(cred, identity)
+    }
+
+    /// Reconnects to the most recently connected `room_id`.
+    pub fn reconnect(&self) -> Result<(), FfiError> {
+        let room_id = self
+            .last_room_id
+            .read()
+            .unwrap()
+            .clone()
+            .ok_or(FfiError::NotConnected)?;
+        self.connect(room_id)
+    }
+
+    /// Disconnects any active session cleanly without deadlocking if invoked from a callback.
+    pub fn disconnect(&self) {
+        let my_gen = self.lifecycle_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let taken = self.active.lock().unwrap().take();
+        if let Some(active) = taken {
+            shutdown_active_session(active);
+        }
+
+        let needs_emit = {
+            let mut state_guard = self.last_state.write().unwrap();
+            if self.lifecycle_gen.load(Ordering::SeqCst) == my_gen {
+                let changed = *state_guard != FfiSessionState::Disconnected;
+                *state_guard = FfiSessionState::Disconnected;
+                changed
+            } else {
+                false
+            }
+        };
+        if needs_emit {
+            self.dispatcher
+                .push(CallbackItem::StateChanged(FfiSessionState::Disconnected));
+        }
+    }
+
+    /// Returns the current session state.
+    pub fn state(&self) -> FfiSessionState {
+        let active_state = self
+            .active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|a| FfiSessionState::from(a.handle.state()));
+        match active_state {
+            Some(s) => s,
+            None => self.last_state.read().unwrap().clone(),
+        }
+    }
+
+    /// Returns the latest session statistics including computed `rx_bitrate_kbps` and `rx_fps`.
+    pub fn stats(&self) -> FfiSessionStats {
+        let handle = self
+            .active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|a| a.handle.clone());
+        match handle {
+            Some(h) => {
+                let raw = h.stats();
+                self.rate_tracker.lock().unwrap().compute(&raw)
+            }
+            None => FfiSessionStats::default(),
+        }
+    }
+
+    pub fn send_mouse_move_rel(&self, dx: i32, dy: i32) -> Result<(), FfiError> {
+        let handle = self.require_connected_handle()?;
+        self.send_with_timeout(async move {
+            handle.send_mouse_move_rel(MouseMoveRel { dx, dy }).await
+        })
+    }
+
+    pub fn send_mouse_move_abs(&self, x: u16, y: u16) -> Result<(), FfiError> {
+        let handle = self.require_connected_handle()?;
+        self.send_with_timeout(async move {
+            handle.send_mouse_move_abs(MouseMoveAbs { x, y }).await
+        })
+    }
+
+    pub fn send_mouse_button(&self, button: FfiMouseButton, pressed: bool) -> Result<(), FfiError> {
+        let handle = self.require_connected_handle()?;
+        let ev = MouseButtonEvent {
+            button: button.into(),
+            pressed,
+        };
+        self.send_with_timeout(async move { handle.send_mouse_button(ev).await })
+    }
+
+    pub fn send_mouse_wheel(&self, dx: i16, dy: i16) -> Result<(), FfiError> {
+        let handle = self.require_connected_handle()?;
+        self.send_with_timeout(async move {
+            handle.send_mouse_wheel(MouseWheel { dx, dy }).await
+        })
+    }
+
+    pub fn send_touch_event(&self, points: Vec<FfiTouchPoint>) -> Result<(), FfiError> {
+        let handle = self.require_connected_handle()?;
+        let ev = TouchEvent {
+            points: points.into_iter().map(Into::into).collect(),
+        };
+        ev.validate()?;
+        self.send_with_timeout(async move { handle.send_touch_event(ev).await })
+    }
+
+    pub fn send_key_event(
+        &self,
+        scancode: u16,
+        vk: u16,
+        pressed: bool,
+        modifiers: u8,
+    ) -> Result<(), FfiError> {
+        let handle = self.require_connected_handle()?;
+        let ev = KeyEvent {
+            scancode,
+            vk,
+            pressed,
+            modifiers,
+        };
+        self.send_with_timeout(async move { handle.send_key_event(ev).await })
+    }
+
+    pub fn send_unicode_text(&self, text: String) -> Result<(), FfiError> {
+        let handle = self.require_connected_handle()?;
+        if text.is_empty() {
+            return Ok(());
+        }
+        if text.len() > MAX_UNICODE_TEXT_LEN {
+            return Err(FfiError::InvalidInput {
+                reason: format!(
+                    "unicode text length {} exceeds maximum {MAX_UNICODE_TEXT_LEN}",
+                    text.len()
+                ),
+            });
+        }
+        self.send_with_timeout(async move { handle.send_unicode_text(text).await })
+    }
+
+    pub fn send_clipboard(&self, seq_hash: u64, text: String) -> Result<(), FfiError> {
+        let handle = self.require_connected_handle()?;
+        let sync = ClipboardSync { seq_hash, text };
+        sync.validate()?;
+        self.send_with_timeout(async move { handle.send_clipboard(sync).await })
+    }
+
+    pub fn send_display_config(&self, config: FfiDisplayConfig) -> Result<(), FfiError> {
+        let handle = self.require_connected_handle()?;
+        let cfg = DisplayConfig::try_from(config)?;
+        self.send_with_timeout(async move { handle.send_display_config(cfg).await })
+    }
+
+    pub fn send_quality_config(&self, config: FfiQualityConfig) -> Result<(), FfiError> {
+        let handle = self.require_connected_handle()?;
+        let cfg = QualityConfig::try_from(config)?;
+        self.send_with_timeout(async move { handle.send_quality_config(cfg).await })
+    }
+
+    pub fn send_media_ack(
+        &self,
+        last_decoded_seq: u32,
+        decode_ms: u16,
+        recv_queue_depth: u16,
+    ) -> Result<(), FfiError> {
+        let handle = self.require_connected_handle()?;
+        let ack = MediaAck {
+            last_decoded_seq,
+            decode_ms,
+            recv_queue_depth,
+        };
+        self.send_with_timeout(async move { handle.send_media_ack(ack).await })
+    }
+
+    pub fn request_idr(&self, reason: FfiIdrReason) -> Result<(), FfiError> {
+        let handle = self.require_connected_handle()?;
+        let idr_reason: core_proto::IdrReason = reason.into();
+        self.send_with_timeout(async move { handle.request_idr(idr_reason).await })
+    }
+}

@@ -1,0 +1,1434 @@
+use core_proto::*;
+
+fn sample_relay_cfg(allow_insecure_local: bool, wss_url: &str) -> RelayEndpointConfig {
+    RelayEndpointConfig {
+        wss_url: wss_url.to_owned(),
+        quic_addr: Some("127.0.0.1:9444".to_owned()),
+        relay_token: "tok_0123456789abcdef".to_owned(),
+        tls_sha256: Some([0xAB; 32]),
+        allow_insecure_local,
+    }
+}
+
+fn sample_caps() -> ClientCapabilities {
+    ClientCapabilities {
+        supported_codecs: vec![VideoCodec::H264, VideoCodec::Hevc],
+        screen_width: 2560,
+        screen_height: 1440,
+        refresh_hz: 120,
+        dpi: 480,
+    }
+}
+
+#[test]
+fn relay_register_roundtrip_and_prefix_vs_exact() {
+    let pkt = RelayRegisterPacket {
+        role: Role::Client,
+        channel: Channel::Control,
+        payload: RelayRegisterPayload {
+            room_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            relay_token: "secret-token-xyz".to_owned(),
+            conn_id: 0x1122_3344_5566_7788,
+        },
+    };
+    let encoded = pkt.encode().expect("encode relay register");
+    assert_eq!(&encoded[0..2], b"RP");
+    assert_eq!(encoded[2], 0x01);
+    assert_eq!(encoded[3], 0x01);
+    assert_eq!(encoded[4], 0x00);
+    let declared_len = u16::from_be_bytes([encoded[5], encoded[6]]) as usize;
+    assert_eq!(encoded.len(), 7 + declared_len);
+
+    assert_eq!(RelayRegisterPacket::decode(&encoded).unwrap(), pkt);
+
+    let mut stream = encoded.clone();
+    stream.extend_from_slice(b"extra");
+    assert_eq!(
+        RelayRegisterPacket::decode(&stream),
+        Err(ProtoError::TrailingBytes)
+    );
+    let (decoded_prefix, consumed) = RelayRegisterPacket::decode_prefix(&stream).unwrap();
+    assert_eq!(decoded_prefix, pkt);
+    assert_eq!(consumed, encoded.len());
+}
+
+#[test]
+fn relay_register_rejects_malformed_inputs() {
+    assert!(matches!(
+        RelayRegisterPacket::decode(&[b'R', b'P', 1, 0, 0, 0]),
+        Err(ProtoError::Truncated { .. })
+    ));
+
+    let pkt = RelayRegisterPacket {
+        role: Role::Host,
+        channel: Channel::Media,
+        payload: RelayRegisterPayload {
+            room_id: "room1".to_owned(),
+            relay_token: String::new(),
+            conn_id: 42,
+        },
+    };
+    let valid = pkt.encode().unwrap();
+
+    let mut bad_magic = valid.clone();
+    bad_magic[0] = b'X';
+    assert_eq!(
+        RelayRegisterPacket::decode(&bad_magic),
+        Err(ProtoError::InvalidMagic)
+    );
+
+    let mut bad_ver = valid.clone();
+    bad_ver[2] = 0x02;
+    assert_eq!(
+        RelayRegisterPacket::decode(&bad_ver),
+        Err(ProtoError::UnsupportedVersion(0x02))
+    );
+
+    let mut bad_role = valid.clone();
+    bad_role[3] = 0x02;
+    assert_eq!(
+        RelayRegisterPacket::decode(&bad_role),
+        Err(ProtoError::InvalidRole(0x02))
+    );
+
+    let mut bad_chan = valid.clone();
+    bad_chan[4] = 0x02;
+    assert_eq!(
+        RelayRegisterPacket::decode(&bad_chan),
+        Err(ProtoError::InvalidChannel(0x02))
+    );
+
+    let mut oversized_hdr = [b'R', b'P', 1, 0, 0, 0, 0];
+    oversized_hdr[5..7].copy_from_slice(&4097u16.to_be_bytes());
+    assert!(matches!(
+        RelayRegisterPacket::decode(&oversized_hdr),
+        Err(ProtoError::OversizedPayload { len: 4097, .. })
+    ));
+
+    let mut truncated_body = valid.clone();
+    truncated_body.pop();
+    assert!(matches!(
+        RelayRegisterPacket::decode(&truncated_body),
+        Err(ProtoError::Truncated { .. })
+    ));
+
+    // Trailing garbage inside declared PayloadLen must be rejected
+    let mut inner_trailing = valid.clone();
+    let new_len = (inner_trailing.len() - 7 + 1) as u16;
+    inner_trailing[5..7].copy_from_slice(&new_len.to_be_bytes());
+    inner_trailing.push(0xAA);
+    assert!(matches!(
+        RelayRegisterPacket::decode(&inner_trailing),
+        Err(ProtoError::InvalidPayload(_))
+    ));
+
+    // Bounds validation on room_id and relay_token
+    let empty_room = RelayRegisterPacket {
+        role: Role::Host,
+        channel: Channel::Control,
+        payload: RelayRegisterPayload {
+            room_id: String::new(),
+            relay_token: "tok".to_owned(),
+            conn_id: 1,
+        },
+    };
+    assert!(matches!(empty_room.encode(), Err(ProtoError::InvalidPayload(_))));
+
+    let long_token = RelayRegisterPacket {
+        role: Role::Host,
+        channel: Channel::Control,
+        payload: RelayRegisterPayload {
+            room_id: "room".to_owned(),
+            relay_token: "a".repeat(MAX_RELAY_TOKEN_LEN + 1),
+            conn_id: 1,
+        },
+    };
+    assert!(matches!(long_token.encode(), Err(ProtoError::InvalidPayload(_))));
+}
+
+#[test]
+fn relay_reply_roundtrip_and_errors() {
+    let statuses = [
+        RelayStatus::RegisteredWaiting,
+        RelayStatus::PeerPaired,
+        RelayStatus::AuthRejected,
+        RelayStatus::MediaBound,
+        RelayStatus::PeerDisconnected,
+        RelayStatus::ReplacedByNewSession,
+    ];
+    for status in statuses {
+        let reply = RelayReply {
+            status,
+            reason: format!("status={status:?}"),
+        };
+        let encoded = reply.encode().unwrap();
+        assert_eq!(&encoded[0..2], b"RR");
+        assert_eq!(encoded[2], 0x01);
+        assert_eq!(encoded[3], status as u8);
+        assert_eq!(RelayReply::decode(&encoded).unwrap(), reply);
+
+        let mut with_extra = encoded.clone();
+        with_extra.push(0x99);
+        assert_eq!(RelayReply::decode(&with_extra), Err(ProtoError::TrailingBytes));
+        let (pref, n) = RelayReply::decode_prefix(&with_extra).unwrap();
+        assert_eq!(pref, reply);
+        assert_eq!(n, encoded.len());
+    }
+
+    assert_eq!(
+        RelayReply::decode(&[b'R', b'R', 1, 0x06, 0, 0]),
+        Err(ProtoError::InvalidRelayStatus(0x06))
+    );
+    assert_eq!(
+        RelayReply::decode(&[b'R', b'R', 1, 0x00, 0, 2, 0xFF, 0xFE]),
+        Err(ProtoError::InvalidUtf8)
+    );
+}
+
+#[test]
+fn all_frame_types_roundtrip_and_header_layout() {
+    let payloads = vec![
+        FramePayload::VideoConfig(VideoConfig {
+            codec: VideoCodec::H264,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            extradata: vec![0, 0, 0, 1, 0x67, 0x42],
+        }),
+        FramePayload::VideoFrame(VideoFrame {
+            is_idr: true,
+            data: vec![0, 0, 0, 1, 0x65, 0x88, 0x84],
+        }),
+        FramePayload::VideoFrame(VideoFrame {
+            is_idr: false,
+            data: vec![0, 0, 0, 1, 0x41, 0x9A],
+        }),
+        FramePayload::AudioConfig(AudioConfig {
+            codec: AudioCodec::Opus,
+            sample_rate: 48_000,
+            channels: 2,
+        }),
+        FramePayload::AudioFrame(AudioFrame {
+            data: vec![0xFC, 0x01, 0x02, 0x03],
+        }),
+        FramePayload::AuthHello(AuthHello {
+            client_device_id: "0123456789abcdef".to_owned(),
+            client_id_pub: [1u8; 32],
+            e_c_pub: [2u8; 32],
+            nonce_c: [3u8; 32],
+            capabilities: sample_caps(),
+            sig_c: [4u8; 64],
+        }),
+        FramePayload::AuthChallenge(AuthChallenge {
+            e_h_pub: [5u8; 32],
+            nonce_h: [6u8; 32],
+            host_id_pub: [7u8; 32],
+            mac_h: [8u8; 32],
+        }),
+        FramePayload::AuthConfirm(AuthConfirm { mac_c: [9u8; 32] }),
+        FramePayload::AuthReject(AuthReject {
+            code: AuthRejectCode::DeviceRevoked,
+            reason: "revoked by host".to_owned(),
+        }),
+        FramePayload::PairRequest(PairRequest {
+            client_device_id: "0123456789abcdef".to_owned(),
+            client_id_pub: [10u8; 32],
+            device_name: "Pixel 9 Pro".to_owned(),
+            e_c_pub: [11u8; 32],
+            nonce_c: [12u8; 32],
+            proof_c: [13u8; 32],
+        }),
+        FramePayload::PairResponse(PairResponse {
+            accepted: true,
+            host_id_pub: [14u8; 32],
+            e_h_pub: [15u8; 32],
+            nonce_h: [16u8; 32],
+            proof_h: [17u8; 32],
+            reject_reason: None,
+        }),
+        FramePayload::PingPong(PingPong {
+            is_pong: false,
+            timestamp_us: 123_456_789,
+        }),
+        FramePayload::PingPong(PingPong {
+            is_pong: true,
+            timestamp_us: 987_654_321,
+        }),
+        FramePayload::MediaAck(MediaAck {
+            last_decoded_seq: 42,
+            decode_ms: 4,
+            recv_queue_depth: 1,
+        }),
+        FramePayload::RequestIdr(RequestIdr {
+            reason: IdrReason::PacketLoss,
+        }),
+        FramePayload::LanCandidates(LanCandidates {
+            addrs: vec!["192.168.1.10:50000".to_owned(), "10.0.0.5:50000".to_owned()],
+            probe_token: [0x55; 16],
+        }),
+        FramePayload::LanProbe(LanProbe {
+            probe_nonce: 777,
+            probe_token: [0x55; 16],
+        }),
+        FramePayload::LanProbeAck(LanProbeAck {
+            probe_nonce: 777,
+            probe_token: [0x55; 16],
+        }),
+        FramePayload::MouseMoveRel(MouseMoveRel { dx: -120, dy: 450 }),
+        FramePayload::MouseMoveAbs(MouseMoveAbs { x: 32768, y: 65535 }),
+        FramePayload::MouseButton(MouseButtonEvent {
+            button: MouseButton::X1,
+            pressed: true,
+        }),
+        FramePayload::MouseWheel(MouseWheel { dx: -15, dy: 120 }),
+        FramePayload::TouchEvent(TouchEvent {
+            points: vec![
+                TouchPoint {
+                    id: 1,
+                    phase: TouchPhase::Down,
+                    x: 1000,
+                    y: 2000,
+                },
+                TouchPoint {
+                    id: 2,
+                    phase: TouchPhase::Move,
+                    x: 3000,
+                    y: 4000,
+                },
+            ],
+        }),
+        FramePayload::KeyEvent(KeyEvent {
+            scancode: 0xE048,
+            vk: 0x26,
+            pressed: true,
+            modifiers: 0b0000_0011,
+        }),
+        FramePayload::UnicodeText(UnicodeText {
+            text: "你好世界🚀".to_owned(),
+        }),
+        FramePayload::CursorState(CursorState {
+            visible: true,
+            x: 500,
+            y: 600,
+            cursor_hash: 0xDEAD_BEEF_CAFE_BABE,
+        }),
+        FramePayload::CursorImage(CursorImage {
+            cursor_hash: 0x1234_5678,
+            width: 2,
+            height: 2,
+            hotspot_x: 1,
+            hotspot_y: 0,
+            rgba: vec![255; 2 * 2 * 4],
+        }),
+        FramePayload::ClipboardSync(ClipboardSync {
+            seq_hash: 99,
+            text: "clipboard hello".to_owned(),
+        }),
+        FramePayload::DisplayConfig(DisplayConfig {
+            target_width: 2560,
+            target_height: 1440,
+            fps: 120,
+            privacy_screen: true,
+            virtual_display: true,
+        }),
+        FramePayload::QualityConfig(QualityConfig {
+            max_bitrate_kbps: 25_000,
+            min_bitrate_kbps: 1_500,
+            prefer_codec: VideoCodec::Hevc,
+        }),
+    ];
+
+    for (idx, payload) in payloads.into_iter().enumerate() {
+        let frame = Frame::new(idx as u32 + 1, 1_000_000 + idx as u64, payload).unwrap();
+        let bytes = frame.encode_plaintext().unwrap();
+        assert!(bytes.len() >= FRAME_HEADER_LEN);
+        assert_eq!(bytes[0], frame.header.frame_type as u8);
+        assert_eq!(bytes[1], frame.header.flags);
+        assert_eq!(&bytes[2..4], &[0, 0]);
+        assert_eq!(
+            u32::from_be_bytes(bytes[4..8].try_into().unwrap()),
+            frame.header.seq_id
+        );
+        assert_eq!(
+            u64::from_be_bytes(bytes[8..16].try_into().unwrap()),
+            frame.header.timestamp_us
+        );
+        assert_eq!(
+            u32::from_be_bytes(bytes[16..20].try_into().unwrap()) as usize,
+            bytes.len() - FRAME_HEADER_LEN
+        );
+        let decoded = Frame::decode_plaintext(&bytes).unwrap();
+        assert_eq!(decoded, frame);
+    }
+}
+
+#[test]
+fn frame_payload_bounds_and_overflow_checks() {
+    // VIDEO_CONFIG bounds
+    assert!(VideoConfig {
+        codec: VideoCodec::H264,
+        width: 0,
+        height: 1080,
+        fps: 60,
+        extradata: vec![],
+    }
+    .validate()
+    .is_err());
+    assert!(VideoConfig {
+        codec: VideoCodec::H264,
+        width: 16385,
+        height: 1080,
+        fps: 60,
+        extradata: vec![],
+    }
+    .validate()
+    .is_err());
+    assert!(VideoConfig {
+        codec: VideoCodec::H264,
+        width: 1920,
+        height: 1080,
+        fps: 241,
+        extradata: vec![],
+    }
+    .validate()
+    .is_err());
+
+    // VIDEO_FRAME empty
+    assert!(VideoFrame {
+        is_idr: false,
+        data: vec![]
+    }
+    .validate()
+    .is_err());
+
+    // AUDIO_CONFIG bounds
+    assert!(AudioConfig {
+        codec: AudioCodec::Opus,
+        sample_rate: 7999,
+        channels: 2
+    }
+    .validate()
+    .is_err());
+    assert!(AudioConfig {
+        codec: AudioCodec::Opus,
+        sample_rate: 48_000,
+        channels: 9
+    }
+    .validate()
+    .is_err());
+
+    // TOUCH_EVENT bounds (0 and 11 rejected, 10 accepted)
+    assert!(TouchEvent { points: vec![] }.validate().is_err());
+    let pts11 = (0..11)
+        .map(|id| TouchPoint {
+            id,
+            phase: TouchPhase::Move,
+            x: 100,
+            y: 100,
+        })
+        .collect::<Vec<_>>();
+    assert!(TouchEvent { points: pts11 }.validate().is_err());
+    let pts10 = (0..10)
+        .map(|id| TouchPoint {
+            id,
+            phase: TouchPhase::Move,
+            x: 100,
+            y: 100,
+        })
+        .collect::<Vec<_>>();
+    assert!(TouchEvent { points: pts10 }.validate().is_ok());
+
+    // CURSOR_IMAGE overflow & bounds
+    assert!(CursorImage {
+        cursor_hash: 1,
+        width: 65535,
+        height: 65535,
+        hotspot_x: 0,
+        hotspot_y: 0,
+        rgba: vec![0; 4],
+    }
+    .validate()
+    .is_err());
+    assert!(CursorImage {
+        cursor_hash: 1,
+        width: 32,
+        height: 32,
+        hotspot_x: 32,
+        hotspot_y: 0,
+        rgba: vec![0; 32 * 32 * 4],
+    }
+    .validate()
+    .is_err());
+    assert!(CursorImage {
+        cursor_hash: 1,
+        width: 512,
+        height: 512,
+        hotspot_x: 511,
+        hotspot_y: 511,
+        rgba: vec![0; 512 * 512 * 4],
+    }
+    .validate()
+    .is_ok());
+    assert!(CursorImage {
+        cursor_hash: 1,
+        width: 513,
+        height: 1,
+        hotspot_x: 0,
+        hotspot_y: 0,
+        rgba: vec![0; 513 * 4],
+    }
+    .validate()
+    .is_err());
+
+    // DISPLAY_CONFIG bounds
+    assert!(DisplayConfig {
+        target_width: 0,
+        target_height: 1080,
+        fps: 60,
+        privacy_screen: false,
+        virtual_display: false,
+    }
+    .validate()
+    .is_err());
+    assert!(DisplayConfig {
+        target_width: 0,
+        target_height: 0,
+        fps: 0,
+        privacy_screen: true,
+        virtual_display: false,
+    }
+    .validate()
+    .is_ok());
+
+    // QUALITY_CONFIG bounds
+    assert!(QualityConfig {
+        min_bitrate_kbps: 99,
+        max_bitrate_kbps: 1000,
+        prefer_codec: VideoCodec::H264,
+    }
+    .validate()
+    .is_err());
+    assert!(QualityConfig {
+        min_bitrate_kbps: 5000,
+        max_bitrate_kbps: 4000,
+        prefer_codec: VideoCodec::H264,
+    }
+    .validate()
+    .is_err());
+
+    // Inner 20B length mismatch
+    let ping = Frame::new(
+        1,
+        2,
+        FramePayload::PingPong(PingPong {
+            is_pong: false,
+            timestamp_us: 99,
+        }),
+    )
+    .unwrap();
+    let mut raw = ping.encode_plaintext().unwrap();
+    raw.push(0x00);
+    assert!(matches!(
+        Frame::decode_plaintext(&raw),
+        Err(ProtoError::PayloadLengthMismatch { .. })
+    ));
+
+    // Unknown frame type
+    let mut bad_ft = ping.encode_plaintext().unwrap();
+    bad_ft[0] = 0xFE;
+    assert_eq!(
+        Frame::decode_plaintext(&bad_ft),
+        Err(ProtoError::InvalidFrameType(0xFE))
+    );
+}
+
+#[test]
+fn mode_a_cleartext_whitelist_and_context_rules() {
+    let auth_confirm = Frame::new(1, 0, FramePayload::AuthConfirm(AuthConfirm { mac_c: [1; 32] })).unwrap();
+    let rec = encode_cleartext(&auth_confirm).unwrap();
+    assert_eq!(rec[0], 0x00);
+    assert_eq!(decode_cleartext(&rec).unwrap(), auth_confirm);
+    assert_eq!(
+        decode_cleartext_for(&rec, Channel::Control, false, false).unwrap(),
+        auth_confirm
+    );
+    assert_eq!(
+        decode_cleartext_for(&rec, Channel::Media, false, false),
+        Err(ProtoError::CleartextForbiddenOnChannel)
+    );
+    assert!(matches!(
+        decode_cleartext_for(&rec, Channel::Control, false, true),
+        Err(ProtoError::CleartextFrameForbidden(0x0A))
+    ));
+    assert!(matches!(
+        decode_cleartext_for(&rec, Channel::Control, true, false),
+        Err(ProtoError::CleartextFrameForbidden(0x0A))
+    ));
+
+    let probe = Frame::new(
+        1,
+        0,
+        FramePayload::LanProbe(LanProbe {
+            probe_nonce: 42,
+            probe_token: [9; 16],
+        }),
+    )
+    .unwrap();
+    let probe_rec = encode_cleartext(&probe).unwrap();
+    assert_eq!(
+        decode_cleartext_for(&probe_rec, Channel::Control, true, true).unwrap(),
+        probe
+    );
+    assert!(matches!(
+        decode_cleartext_for(&probe_rec, Channel::Control, false, false),
+        Err(ProtoError::CleartextFrameForbidden(0x14))
+    ));
+
+    // Mode A must reject non-whitelisted frame types even if manually crafted
+    for forbidden_frame in [
+        Frame::new(
+            1,
+            0,
+            FramePayload::VideoFrame(VideoFrame {
+                is_idr: true,
+                data: vec![1, 2, 3],
+            }),
+        )
+        .unwrap(),
+        Frame::new(
+            2,
+            0,
+            FramePayload::MouseMoveAbs(MouseMoveAbs { x: 10, y: 20 }),
+        )
+        .unwrap(),
+        Frame::new(
+            3,
+            0,
+            FramePayload::PingPong(PingPong {
+                is_pong: false,
+                timestamp_us: 100,
+            }),
+        )
+        .unwrap(),
+    ] {
+        assert!(matches!(
+            encode_cleartext(&forbidden_frame),
+            Err(ProtoError::CleartextFrameForbidden(_))
+        ));
+        let mut forged = vec![0x00u8];
+        forged.extend_from_slice(&forbidden_frame.encode_plaintext().unwrap());
+        assert!(matches!(
+            decode_cleartext(&forged),
+            Err(ProtoError::CleartextFrameForbidden(_))
+        ));
+    }
+}
+
+#[test]
+fn mode_b_aead_replay_anti_poisoning_aad_and_nonce_overflow() {
+    let key = [0x42u8; 32];
+    let mut tx_nonce = NonceCounter::new();
+    let mut rx_guard = ReplayGuard::new();
+
+    let frame0 = Frame::new(
+        10,
+        555,
+        FramePayload::MouseMoveRel(MouseMoveRel { dx: 12, dy: -34 }),
+    )
+    .unwrap();
+    let rec0 = encrypt_record(
+        &key,
+        Channel::Control,
+        Direction::ClientToHost,
+        &mut tx_nonce,
+        &frame0,
+    )
+    .unwrap();
+    assert_eq!(rec0[0], 0x01);
+    assert_eq!(&rec0[1..9], &0u64.to_be_bytes());
+    assert!(rec0.len() >= AEAD_MIN_RECORD_LEN);
+
+    let dec0 = decrypt_record(
+        &key,
+        Channel::Control,
+        Direction::ClientToHost,
+        &mut rx_guard,
+        &rec0,
+    )
+    .unwrap();
+    assert_eq!(dec0, frame0);
+    assert_eq!(rx_guard.last_seen_nonce(), Some(0));
+
+    // Replay nonce 0 -> rejected
+    assert_eq!(
+        decrypt_record(
+            &key,
+            Channel::Control,
+            Direction::ClientToHost,
+            &mut rx_guard,
+            &rec0,
+        ),
+        Err(ProtoError::ReplayNonce { nonce: 0, last: 0 })
+    );
+
+    // Prepare valid nonce 1
+    let frame1 = Frame::new(
+        11,
+        556,
+        FramePayload::PingPong(PingPong {
+            is_pong: true,
+            timestamp_us: 556,
+        }),
+    )
+    .unwrap();
+    let rec1 = encrypt_record(
+        &key,
+        Channel::Control,
+        Direction::ClientToHost,
+        &mut tx_nonce,
+        &frame1,
+    )
+    .unwrap();
+
+    // Attacker sends forged packet with nonce = 99999 and invalid tag -> MUST NOT poison rx_guard
+    let mut forged = rec1.clone();
+    forged[1..9].copy_from_slice(&99_999u64.to_be_bytes());
+    assert_eq!(
+        decrypt_record(
+            &key,
+            Channel::Control,
+            Direction::ClientToHost,
+            &mut rx_guard,
+            &forged,
+        ),
+        Err(ProtoError::AeadError)
+    );
+    assert_eq!(rx_guard.last_seen_nonce(), Some(0));
+
+    // Valid nonce 1 must still succeed
+    let dec1 = decrypt_record(
+        &key,
+        Channel::Control,
+        Direction::ClientToHost,
+        &mut rx_guard,
+        &rec1,
+    )
+    .unwrap();
+    assert_eq!(dec1, frame1);
+    assert_eq!(rx_guard.last_seen_nonce(), Some(1));
+
+    // Authenticated unknown FrameType (0x7E) MUST advance rx_guard so immediate replay fails,
+    // whereas tampered/unauthenticated 0x7E ciphertext MUST NOT advance rx_guard.
+    let mut unk_plain = [0u8; FRAME_HEADER_LEN + 2];
+    unk_plain[0] = 0x7E;
+    unk_plain[4..8].copy_from_slice(&12u32.to_be_bytes());
+    unk_plain[16..20].copy_from_slice(&2u32.to_be_bytes());
+    unk_plain[FRAME_HEADER_LEN..].copy_from_slice(&[0xCA, 0xFE]);
+    let unk_rec = encrypt_record_with_nonce(
+        &key,
+        Channel::Control,
+        Direction::ClientToHost,
+        2,
+        &unk_plain,
+    )
+    .unwrap();
+    let mut tampered_unk = encrypt_record_with_nonce(
+        &key,
+        Channel::Control,
+        Direction::ClientToHost,
+        99,
+        &unk_plain,
+    )
+    .unwrap();
+    let last_idx = tampered_unk.len() - 1;
+    tampered_unk[last_idx] ^= 0x01;
+    assert_eq!(
+        decrypt_record(
+            &key,
+            Channel::Control,
+            Direction::ClientToHost,
+            &mut rx_guard,
+            &tampered_unk,
+        ),
+        Err(ProtoError::AeadError)
+    );
+    assert_eq!(rx_guard.last_seen_nonce(), Some(1));
+
+    assert_eq!(
+        decrypt_record(
+            &key,
+            Channel::Control,
+            Direction::ClientToHost,
+            &mut rx_guard,
+            &unk_rec,
+        ),
+        Err(ProtoError::InvalidFrameType(0x7E))
+    );
+    assert_eq!(rx_guard.last_seen_nonce(), Some(2));
+    assert_eq!(
+        decrypt_record(
+            &key,
+            Channel::Control,
+            Direction::ClientToHost,
+            &mut rx_guard,
+            &unk_rec,
+        ),
+        Err(ProtoError::ReplayNonce { nonce: 2, last: 2 })
+    );
+
+    // AAD binding: wrong channel or direction fails AEAD
+    let mut other_guard = ReplayGuard::new();
+    assert_eq!(
+        decrypt_record(
+            &key,
+            Channel::Media,
+            Direction::ClientToHost,
+            &mut other_guard,
+            &rec1,
+        ),
+        Err(ProtoError::AeadError)
+    );
+    assert_eq!(
+        decrypt_record(
+            &key,
+            Channel::Control,
+            Direction::HostToClient,
+            &mut other_guard,
+            &rec1,
+        ),
+        Err(ProtoError::AeadError)
+    );
+
+    // Nonce overflow never wraps u64::MAX
+    let mut edge = NonceCounter::starting_at(u64::MAX);
+    assert_eq!(edge.next_nonce().unwrap(), u64::MAX);
+    assert_eq!(edge.next_nonce(), Err(ProtoError::NonceOverflow));
+
+    // QUIC length-prefix helper
+    let quic_wire = encode_quic_record(&rec1).unwrap();
+    let (slice, consumed) = decode_quic_record_prefix(&quic_wire).unwrap();
+    assert_eq!(slice, rec1.as_slice());
+    assert_eq!(consumed, quic_wire.len());
+}
+
+#[test]
+fn uri_codecs_validate_schemes_and_bundles() {
+    let cfg = sample_relay_cfg(false, "wss://relay.example.com:443/v1/connect");
+    let uri = cfg.to_uri().unwrap();
+    assert!(uri.starts_with(RELAY_CONFIG_URI_PREFIX));
+    assert_eq!(RelayEndpointConfig::from_uri(&uri).unwrap(), cfg);
+
+    // ws:// rejected when allow_insecure_local == false, allowed when true
+    let bad_ws = sample_relay_cfg(false, "ws://127.0.0.1:9443/v1/connect");
+    assert!(matches!(bad_ws.to_uri(), Err(ProtoError::InvalidUri(_))));
+
+    let ok_ws = sample_relay_cfg(true, "ws://127.0.0.1:9443/v1/connect");
+    let ok_ws_uri = ok_ws.to_uri().unwrap();
+    assert_eq!(RelayEndpointConfig::from_uri(&ok_ws_uri).unwrap(), ok_ws);
+
+    // Pairing bundle URI
+    let host_id = IdentityKeypair::generate();
+    let bundle = PairingBundle {
+        room_id: "0123456789abcdef0123456789abcdef".to_owned(),
+        pairing_code: "AB12CD34".to_owned(),
+        host_id_pub: host_id.public_bytes(),
+        relay_config: cfg,
+    };
+    let pair_uri = bundle.to_uri().unwrap();
+    assert!(pair_uri.starts_with(PAIRING_BUNDLE_URI_PREFIX));
+    assert_eq!(PairingBundle::from_uri(&pair_uri).unwrap(), bundle);
+
+    let mut bad_bundle = bundle.clone();
+    bad_bundle.pairing_code = "abc".to_owned();
+    assert!(bad_bundle.to_uri().is_err());
+}
+
+#[test]
+fn pairing_e2ee_handshake_revocation_and_reconnect_key_uniqueness() {
+    let host_id = IdentityKeypair::generate();
+    let client_id = IdentityKeypair::generate();
+    let room_id = "0123456789abcdef0123456789abcdef".to_owned();
+    let mut trust_store = TrustStore::new();
+
+    // 1. Pairing
+    let mut session = PairingSession::new_random(room_id.clone(), 1_000).unwrap();
+    assert_eq!(session.pairing_code.len(), 8);
+    assert!(session.is_active(1_000));
+
+    let (client_pair, pair_req) = ClientPairingHandshake::start(
+        &client_id,
+        room_id.clone(),
+        "Android Pixel 9".to_owned(),
+        &session.pairing_code,
+        Some(host_id.public_bytes()),
+    )
+    .unwrap();
+
+    let pair_resp = session.handle_request(&host_id, &pair_req, 2_000, 1_700_000_000, &mut trust_store);
+    assert!(pair_resp.accepted);
+    assert!(session.consumed);
+    assert!(!session.is_active(2_001));
+
+    let client_trust_secret = client_pair.finish(&pair_resp).unwrap();
+    let stored = trust_store
+        .lookup_active(&client_id.device_id(), &client_id.public_bytes())
+        .unwrap();
+    assert_eq!(stored.trust_secret, client_trust_secret);
+
+    // Reuse of consumed session rejected
+    let (_cp2, req2) = ClientPairingHandshake::start(
+        &client_id,
+        room_id.clone(),
+        "Android 2".to_owned(),
+        &session.pairing_code,
+        None,
+    )
+    .unwrap();
+    let resp2 = session.handle_request(&host_id, &req2, 2_500, 1_700_000_001, &mut trust_store);
+    assert!(!resp2.accepted);
+
+    // 2. First 2-RTT E2EE Handshake
+    let (c_hs1, hello1) = ClientAuthHandshake::start(
+        &client_id,
+        room_id.clone(),
+        sample_caps(),
+        Some(host_id.public_bytes()),
+    )
+    .unwrap();
+    let (h_hs1, challenge1) =
+        HostAuthHandshake::process_hello(&host_id, &room_id, &trust_store, &hello1).unwrap();
+    let (confirm1, c_keys1) = c_hs1
+        .process_challenge(&challenge1, &client_trust_secret)
+        .unwrap();
+    let h_keys1 = h_hs1.process_confirm(&confirm1).unwrap();
+    assert_eq!(c_keys1, h_keys1);
+
+    // All 4 directional keys in one session must be distinct
+    assert_ne!(c_keys1.k_h2c_ctrl, c_keys1.k_c2h_ctrl);
+    assert_ne!(c_keys1.k_h2c_ctrl, c_keys1.k_h2c_media);
+    assert_ne!(c_keys1.k_h2c_ctrl, c_keys1.k_c2h_media);
+    assert_ne!(c_keys1.k_c2h_ctrl, c_keys1.k_h2c_media);
+    assert_ne!(c_keys1.k_c2h_ctrl, c_keys1.k_c2h_media);
+    assert_ne!(c_keys1.k_h2c_media, c_keys1.k_c2h_media);
+
+    // Verify encrypted Media frame H -> C with derived keys
+    let mut h_media_tx = NonceCounter::new();
+    let mut c_media_rx = ReplayGuard::new();
+    let vf = Frame::new(
+        1,
+        10_000,
+        FramePayload::VideoFrame(VideoFrame {
+            is_idr: true,
+            data: vec![0, 0, 0, 1, 0x65, 0x01, 0x02],
+        }),
+    )
+    .unwrap();
+    let enc = encrypt_record(
+        h_keys1.key_for(Channel::Media, Direction::HostToClient),
+        Channel::Media,
+        Direction::HostToClient,
+        &mut h_media_tx,
+        &vf,
+    )
+    .unwrap();
+    let dec = decrypt_record(
+        c_keys1.key_for(Channel::Media, Direction::HostToClient),
+        Channel::Media,
+        Direction::HostToClient,
+        &mut c_media_rx,
+        &enc,
+    )
+    .unwrap();
+    assert_eq!(dec, vf);
+
+    // 3. Second reconnect derives completely fresh session keys
+    let (c_hs2, hello2) = ClientAuthHandshake::start(
+        &client_id,
+        room_id.clone(),
+        sample_caps(),
+        Some(host_id.public_bytes()),
+    )
+    .unwrap();
+    let (h_hs2, challenge2) =
+        HostAuthHandshake::process_hello(&host_id, &room_id, &trust_store, &hello2).unwrap();
+    let (confirm2, c_keys2) = c_hs2
+        .process_challenge(&challenge2, &client_trust_secret)
+        .unwrap();
+    let h_keys2 = h_hs2.process_confirm(&confirm2).unwrap();
+    assert_eq!(c_keys2, h_keys2);
+    assert_ne!(c_keys1.k_h2c_ctrl, c_keys2.k_h2c_ctrl);
+    assert_ne!(c_keys1.k_c2h_ctrl, c_keys2.k_c2h_ctrl);
+    assert_ne!(c_keys1.k_h2c_media, c_keys2.k_h2c_media);
+    assert_ne!(c_keys1.k_c2h_media, c_keys2.k_c2h_media);
+
+    // 4. Tampered AuthHello signature rejected
+    let mut bad_hello = hello2.clone();
+    bad_hello.sig_c[0] ^= 0xFF;
+    let err = HostAuthHandshake::process_hello(&host_id, &room_id, &trust_store, &bad_hello)
+        .err()
+        .unwrap();
+    assert_eq!(err.code, AuthRejectCode::InvalidSignature);
+
+    // 5. All-zero X25519 key rejected
+    let mut zero_hello = hello2.clone();
+    zero_hello.e_c_pub = [0u8; 32];
+    let sign_msg = [
+        b"AUTH_HELLO".as_slice(),
+        &zero_hello.e_c_pub,
+        &zero_hello.nonce_c,
+        room_id.as_bytes(),
+    ]
+    .concat();
+    zero_hello.sig_c = client_id.sign(&sign_msg);
+    let err = HostAuthHandshake::process_hello(&host_id, &room_id, &trust_store, &zero_hello)
+        .err()
+        .unwrap();
+    assert_eq!(err.code, AuthRejectCode::ProtocolError);
+
+    // 6. Revocation takes effect immediately
+    assert!(trust_store.revoke(&client_id.device_id()));
+    let (_c_hs3, hello3) =
+        ClientAuthHandshake::start(&client_id, room_id.clone(), sample_caps(), None).unwrap();
+    let err = HostAuthHandshake::process_hello(&host_id, &room_id, &trust_store, &hello3)
+        .err()
+        .unwrap();
+    assert_eq!(err.code, AuthRejectCode::DeviceRevoked);
+
+    // 7. Unknown device rejected
+    let stranger = IdentityKeypair::generate();
+    let (_c_hs4, hello4) =
+        ClientAuthHandshake::start(&stranger, room_id.clone(), sample_caps(), None).unwrap();
+    let err = HostAuthHandshake::process_hello(&host_id, &room_id, &trust_store, &hello4)
+        .err()
+        .unwrap();
+    assert_eq!(err.code, AuthRejectCode::UnknownDevice);
+}
+
+#[test]
+fn pairing_brute_force_lockout_and_ttl_expiry() {
+    let host_id = IdentityKeypair::generate();
+    let client_id = IdentityKeypair::generate();
+    let room_id = "room-lockout-test".to_owned();
+    let mut trust_store = TrustStore::new();
+
+    // Brute force lockout after 5 wrong codes
+    let mut session = PairingSession::new(room_id.clone(), "RIGHT123".to_owned(), 10_000).unwrap();
+    for attempt in 0..5 {
+        let (_c, req) = ClientPairingHandshake::start(
+            &client_id,
+            room_id.clone(),
+            "Phone".to_owned(),
+            "WRONG999",
+            None,
+        )
+        .unwrap();
+        let resp = session.handle_request(&host_id, &req, 10_100 + attempt, 100, &mut trust_store);
+        assert!(!resp.accepted);
+    }
+    assert_eq!(session.failed_attempts, 5);
+    assert!(!session.is_active(10_200));
+
+    // Even the right code must now be rejected
+    let (_c_ok, req_ok) = ClientPairingHandshake::start(
+        &client_id,
+        room_id.clone(),
+        "Phone".to_owned(),
+        "RIGHT123",
+        None,
+    )
+    .unwrap();
+    let resp_locked = session.handle_request(&host_id, &req_ok, 10_300, 100, &mut trust_store);
+    assert!(!resp_locked.accepted);
+
+    // TTL expiry after 300_000 ms
+    let mut ttl_session = PairingSession::new(room_id.clone(), "GOODCODE".to_owned(), 5_000).unwrap();
+    let (_c_exp, req_exp) = ClientPairingHandshake::start(
+        &client_id,
+        room_id,
+        "Phone".to_owned(),
+        "GOODCODE",
+        None,
+    )
+    .unwrap();
+    let resp_exp = ttl_session.handle_request(
+        &host_id,
+        &req_exp,
+        5_000 + DEFAULT_PAIRING_TTL_MS + 1,
+        100,
+        &mut trust_store,
+    );
+    assert!(!resp_exp.accepted);
+}
+
+#[test]
+fn flow_controller_deadband_cooldowns_red_drain_and_timeout() {
+    assert!(FlowController::new(FlowConfig {
+        min_bitrate_kbps: 99,
+        ..Default::default()
+    })
+    .is_err());
+
+    let mut fc = FlowController::new(FlowConfig {
+        min_bitrate_kbps: 1_500,
+        max_bitrate_kbps: 20_000,
+        initial_bitrate_kbps: 10_000,
+        yellow_cut_cooldown_ms: 500,
+        green_ramp_cooldown_ms: 1_000,
+        drain_timeout_ms: 2_000,
+    })
+    .unwrap();
+
+    // Tick 0 Green baseline (no ramp yet)
+    let d0 = fc.on_tick(FlowInput {
+        in_flight_frames: 1,
+        send_stall_ms: 5,
+        rtt_ms: 30,
+        now_ms: 0,
+    });
+    assert_eq!(d0.tier, FlowTier::Green);
+    assert_eq!(d0.target_bitrate_kbps, 10_000);
+    assert!(!d0.bitrate_changed);
+
+    // Tick at 500ms: Green cooldown not elapsed
+    let d1 = fc.on_tick(FlowInput {
+        in_flight_frames: 2,
+        send_stall_ms: 10,
+        rtt_ms: 30,
+        now_ms: 500,
+    });
+    assert_eq!(d1.target_bitrate_kbps, 10_000);
+
+    // Tick at 1000ms: Green ramps +5% (10_000 -> 10_500)
+    let d2 = fc.on_tick(FlowInput {
+        in_flight_frames: 2,
+        send_stall_ms: 10,
+        rtt_ms: 30,
+        now_ms: 1_000,
+    });
+    assert_eq!(d2.tier, FlowTier::Green);
+    assert_eq!(d2.target_bitrate_kbps, 10_500);
+    assert!(d2.bitrate_changed);
+
+    // Hold deadband [15ms, 20ms) with in_flight <= 3 preserves tier & bitrate
+    let d_hold = fc.on_tick(FlowInput {
+        in_flight_frames: 3,
+        send_stall_ms: 17,
+        rtt_ms: 30,
+        now_ms: 2_500,
+    });
+    assert_eq!(d_hold.tier, FlowTier::Green);
+    assert_eq!(d_hold.target_bitrate_kbps, 10_500);
+    assert!(!d_hold.bitrate_changed);
+
+    // Yellow entry at in_flight = 4: -25% (10_500 * 75 / 100 = 7_875)
+    let d_y1 = fc.on_tick(FlowInput {
+        in_flight_frames: 4,
+        send_stall_ms: 10,
+        rtt_ms: 40,
+        now_ms: 3_000,
+    });
+    assert_eq!(d_y1.tier, FlowTier::Yellow);
+    assert_eq!(d_y1.target_bitrate_kbps, 7_875);
+    assert!(!d_y1.should_skip_pframe);
+
+    // Yellow within 500ms cooldown does not cut again
+    let d_y2 = fc.on_tick(FlowInput {
+        in_flight_frames: 5,
+        send_stall_ms: 25,
+        rtt_ms: 40,
+        now_ms: 3_200,
+    });
+    assert_eq!(d_y2.tier, FlowTier::Yellow);
+    assert_eq!(d_y2.target_bitrate_kbps, 7_875);
+
+    // Hold deadband while in Yellow keeps Yellow & 7_875
+    let d_y_hold = fc.on_tick(FlowInput {
+        in_flight_frames: 2,
+        send_stall_ms: 18,
+        rtt_ms: 40,
+        now_ms: 3_600,
+    });
+    assert_eq!(d_y_hold.tier, FlowTier::Yellow);
+    assert_eq!(d_y_hold.target_bitrate_kbps, 7_875);
+
+    // Red entry at in_flight = 8: drops to min (1_500) & skips P-frames
+    let d_r1 = fc.on_tick(FlowInput {
+        in_flight_frames: 8,
+        send_stall_ms: 10,
+        rtt_ms: 100,
+        now_ms: 4_000,
+    });
+    assert_eq!(d_r1.tier, FlowTier::Red);
+    assert_eq!(d_r1.target_bitrate_kbps, 1_500);
+    assert!(d_r1.should_skip_pframe);
+    assert!(!d_r1.force_idr);
+
+    // Still draining at in_flight = 5
+    let d_r2 = fc.on_tick(FlowInput {
+        in_flight_frames: 5,
+        send_stall_ms: 10,
+        rtt_ms: 100,
+        now_ms: 4_500,
+    });
+    assert_eq!(d_r2.tier, FlowTier::Red);
+    assert!(d_r2.should_skip_pframe);
+    assert!(!d_r2.force_idr);
+
+    // Drained at in_flight = 2 && stall < 80 -> exits to Yellow with force_idr = true
+    let d_exit = fc.on_tick(FlowInput {
+        in_flight_frames: 2,
+        send_stall_ms: 10,
+        rtt_ms: 60,
+        now_ms: 4_700,
+    });
+    assert_eq!(d_exit.tier, FlowTier::Yellow);
+    assert!(d_exit.force_idr);
+    assert!(!d_exit.should_skip_pframe);
+    assert_eq!(d_exit.target_bitrate_kbps, 1_500);
+
+    // Red drain timeout (2000ms) forces exit even if in_flight stays 6
+    let d_r_again = fc.on_tick(FlowInput {
+        in_flight_frames: 0,
+        send_stall_ms: 85,
+        rtt_ms: 120,
+        now_ms: 5_000,
+    });
+    assert_eq!(d_r_again.tier, FlowTier::Red);
+
+    let d_timeout = fc.on_tick(FlowInput {
+        in_flight_frames: 6,
+        send_stall_ms: 20,
+        rtt_ms: 120,
+        now_ms: 7_000,
+    });
+    assert_eq!(d_timeout.tier, FlowTier::Yellow);
+    assert!(d_timeout.force_idr);
+    assert!(!d_timeout.should_skip_pframe);
+}
+
+
+#[test]
+fn handshake_mac_tamper_pin_mismatch_and_key_spoof_rejected() {
+    let host_id = IdentityKeypair::generate();
+    let other_host = IdentityKeypair::generate();
+    let client_id = IdentityKeypair::generate();
+    let other_client = IdentityKeypair::generate();
+    let room_id = "room-mac-tests".to_owned();
+
+    let mut trust_store = TrustStore::new();
+    let mut session = PairingSession::new(room_id.clone(), "PAIR1234".to_owned(), 0).unwrap();
+    let (cp, req) = ClientPairingHandshake::start(
+        &client_id,
+        room_id.clone(),
+        "Phone".to_owned(),
+        "PAIR1234",
+        Some(host_id.public_bytes()),
+    )
+    .unwrap();
+    let resp = session.handle_request(&host_id, &req, 10, 10, &mut trust_store);
+    assert!(resp.accepted);
+
+    // Tampered PairResponse proof_h rejected by client
+    let mut bad_resp = resp.clone();
+    bad_resp.proof_h[0] ^= 0x01;
+    let (cp_bad, req_bad) = ClientPairingHandshake::start(
+        &client_id,
+        room_id.clone(),
+        "Phone".to_owned(),
+        "PAIR1234",
+        Some(host_id.public_bytes()),
+    )
+    .unwrap();
+    let mut s2 = PairingSession::new(room_id.clone(), "PAIR1234".to_owned(), 0).unwrap();
+    let r2 = s2.handle_request(&host_id, &req_bad, 10, 10, &mut TrustStore::new());
+    let mut r2_tampered = r2.clone();
+    r2_tampered.proof_h[5] ^= 0xAA;
+    assert!(matches!(
+        cp_bad.finish(&r2_tampered),
+        Err(ProtoError::PairingError(_))
+    ));
+
+    // Pinned host mismatch in pairing rejected
+    let (cp_pin, _req_pin) = ClientPairingHandshake::start(
+        &client_id,
+        room_id.clone(),
+        "Phone".to_owned(),
+        "PAIR1234",
+        Some(other_host.public_bytes()),
+    )
+    .unwrap();
+    assert!(matches!(cp_pin.finish(&r2), Err(ProtoError::PairingError(_))));
+
+    let trust_secret = cp.finish(&resp).unwrap();
+
+    // Tampered AuthChallenge mac_h rejected by client
+    let (c_hs, hello) = ClientAuthHandshake::start(
+        &client_id,
+        room_id.clone(),
+        sample_caps(),
+        Some(host_id.public_bytes()),
+    )
+    .unwrap();
+    let (_h_hs, mut challenge) =
+        HostAuthHandshake::process_hello(&host_id, &room_id, &trust_store, &hello).unwrap();
+    challenge.mac_h[0] ^= 0xFF;
+    assert_eq!(
+        c_hs.process_challenge(&challenge, &trust_secret).err(),
+        Some(ProtoError::InvalidMac)
+    );
+
+    // Pinned host mismatch in AuthChallenge rejected by client
+    let (c_hs_pin, hello_pin) = ClientAuthHandshake::start(
+        &client_id,
+        room_id.clone(),
+        sample_caps(),
+        Some(other_host.public_bytes()),
+    )
+    .unwrap();
+    let (_h_hs_pin, challenge_pin) =
+        HostAuthHandshake::process_hello(&host_id, &room_id, &trust_store, &hello_pin).unwrap();
+    assert!(matches!(
+        c_hs_pin.process_challenge(&challenge_pin, &trust_secret),
+        Err(ProtoError::AuthRejected {
+            code: AuthRejectCode::InvalidSignature,
+            ..
+        })
+    ));
+
+    // Tampered AuthConfirm mac_c rejected by host
+    let (c_hs2, hello2) =
+        ClientAuthHandshake::start(&client_id, room_id.clone(), sample_caps(), None).unwrap();
+    let (h_hs2, challenge2) =
+        HostAuthHandshake::process_hello(&host_id, &room_id, &trust_store, &hello2).unwrap();
+    let (mut confirm2, _) = c_hs2
+        .process_challenge(&challenge2, &trust_secret)
+        .unwrap();
+    confirm2.mac_c[31] ^= 0x01;
+    let err = h_hs2.process_confirm(&confirm2).err().unwrap();
+    assert_eq!(err.code, AuthRejectCode::InvalidMac);
+
+    // Key spoof: valid device_id paired with wrong client_id_pub
+    let (_c_spoof, mut spoof_hello) =
+        ClientAuthHandshake::start(&other_client, room_id.clone(), sample_caps(), None).unwrap();
+    spoof_hello.client_device_id = client_id.device_id();
+    let err_spoof =
+        HostAuthHandshake::process_hello(&host_id, &room_id, &trust_store, &spoof_hello)
+            .err()
+            .unwrap();
+    assert_eq!(err_spoof.code, AuthRejectCode::InvalidSignature);
+}
+
+#[test]
+fn additional_wire_and_flow_edge_cases() {
+    // VideoConfig extradata > 65536
+    assert!(VideoConfig {
+        codec: VideoCodec::Av1,
+        width: 1280,
+        height: 720,
+        fps: 30,
+        extradata: vec![0; 65_537],
+    }
+    .validate()
+    .is_err());
+
+    // AudioFrame empty & > 65536
+    assert!(AudioFrame { data: vec![] }.validate().is_err());
+    assert!(AudioFrame {
+        data: vec![1; 65_537]
+    }
+    .validate()
+    .is_err());
+    assert!(AudioFrame {
+        data: vec![1; 65_536]
+    }
+    .validate()
+    .is_ok());
+
+    // LanCandidates bounds
+    assert!(LanCandidates {
+        addrs: vec!["127.0.0.1:1".to_owned(); 17],
+        probe_token: [0; 16],
+    }
+    .validate()
+    .is_err());
+    assert!(LanCandidates {
+        addrs: vec!["".to_owned()],
+        probe_token: [0; 16],
+    }
+    .validate()
+    .is_err());
+    assert!(LanCandidates {
+        addrs: vec!["a".repeat(65)],
+        probe_token: [0; 16],
+    }
+    .validate()
+    .is_err());
+
+    // UnicodeText & ClipboardSync bounds
+    assert!(UnicodeText {
+        text: String::new()
+    }
+    .validate()
+    .is_err());
+    assert!(UnicodeText {
+        text: "x".repeat(4_097)
+    }
+    .validate()
+    .is_err());
+    assert!(ClipboardSync {
+        seq_hash: 1,
+        text: "c".repeat(1_048_577)
+    }
+    .validate()
+    .is_err());
+
+    // Invalid EnvelopeKind
+    assert_eq!(
+        decode_cleartext(&[0x02; 25]),
+        Err(ProtoError::InvalidEnvelopeKind(0x02))
+    );
+
+    // QUIC prefix edge cases
+    assert!(matches!(
+        decode_quic_record_prefix(&[0, 0, 1]),
+        Err(ProtoError::Truncated { .. })
+    ));
+    let mut big_len = [0u8; 4];
+    big_len.copy_from_slice(&((MAX_WIRE_RECORD_LEN as u32) + 1).to_be_bytes());
+    assert!(matches!(
+        decode_quic_record_prefix(&big_len),
+        Err(ProtoError::OversizedPayload { .. })
+    ));
+
+    // TrustStore list & remove
+    let mut store = TrustStore::new();
+    store.upsert(TrustedDevice {
+        device_id: "bbbb".to_owned(),
+        client_id_pub: [2; 32],
+        trust_secret: [3; 32],
+        device_name: "B".to_owned(),
+        paired_at: 1,
+        revoked: false,
+    });
+    store.upsert(TrustedDevice {
+        device_id: "aaaa".to_owned(),
+        client_id_pub: [4; 32],
+        trust_secret: [5; 32],
+        device_name: "A".to_owned(),
+        paired_at: 2,
+        revoked: false,
+    });
+    assert_eq!(
+        store.list().iter().map(|d| d.device_id.as_str()).collect::<Vec<_>>(),
+        vec!["aaaa", "bbbb"]
+    );
+    assert!(store.get("aaaa").is_some());
+    assert!(store.remove("aaaa").is_some());
+    assert!(store.get("aaaa").is_none());
+
+    // FlowController set_bitrate_bounds clamping
+    let mut fc = FlowController::new(FlowConfig::default()).unwrap();
+    fc.set_bitrate_bounds(2_000, 4_000).unwrap();
+    assert_eq!(fc.target_bitrate_kbps(), 4_000);
+    assert!(fc.set_bitrate_bounds(50, 4_000).is_err());
+}
