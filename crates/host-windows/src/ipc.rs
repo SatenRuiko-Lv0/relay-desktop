@@ -1,18 +1,20 @@
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use core_client::{HostHandle, TrustStoreRepository};
+use core_client::{HostAnnounceStatus, HostHandle, TrustStoreRepository};
 use core_proto::{DisplayConfig, RelayEndpointConfig};
 use qrcode::QrCode;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 use tracing::{debug, warn};
 
-use crate::control::{ControlDispatcher, InputRecord};
+use crate::config::{load_relay_endpoint, HostSettings, SharedDeviceAuditStore};
+use crate::control::{is_process_elevated, ControlDispatcher, InputRecord};
 use crate::display::{DisplayManager, DisplayState};
 use crate::error::HostError;
 use crate::flow::HostFlowBridge;
@@ -20,9 +22,18 @@ use crate::flow::HostFlowBridge;
 const MAX_HTTP_REQ_BYTES: usize = 128 * 1024;
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Shared host state exposed to the localhost HTTP/IPC server and WebUI.
+/// Shared host state exposed to the localhost HTTP/IPC server, desktop GUI app, and WebUI.
 pub struct HostIpcState {
     pub room_id: String,
+    pub data_dir: PathBuf,
+    pub host_name: RwLock<String>,
+    pub allow_vps_key_connect: AtomicBool,
+    pub lan_probe: AtomicBool,
+    pub relay_cfg_uri: Option<String>,
+    pub device_audit: Arc<SharedDeviceAuditStore>,
+    pub announce_status_tx: watch::Sender<HostAnnounceStatus>,
+    pub restart_notify: Arc<Notify>,
+    pub exit_notify: Arc<Notify>,
     pub ui_shell_alive: AtomicBool,
     pub active_sessions: AtomicUsize,
     pub tray_pid: Mutex<Option<u32>>,
@@ -48,7 +59,7 @@ struct CreatePairingReq {
 }
 
 #[derive(Debug, Deserialize)]
-struct RevokeDeviceReq {
+struct DeviceIdReq {
     device_id: String,
 }
 
@@ -77,9 +88,38 @@ struct UpdateDisplayReq {
     virtual_display: Option<bool>,
 }
 
+#[derive(Debug, Deserialize)]
+struct UpdateConfigReq {
+    #[serde(default)]
+    relay_cfg_uri: Option<String>,
+    #[serde(default)]
+    host_name: Option<String>,
+    #[serde(default)]
+    fps: Option<u8>,
+    #[serde(default)]
+    allow_vps_key_connect: Option<bool>,
+    #[serde(default)]
+    lan_probe: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ActiveClientJson {
+    pub device_id: String,
+    pub device_name: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct HostStateSnapshot {
     pub room_id: String,
+    pub host_name: String,
+    pub is_elevated: bool,
+    pub blocked_input_count: u64,
+    pub relay_configured: bool,
+    pub relay_wss_url: Option<String>,
+    pub relay_cfg_uri: Option<String>,
+    pub allow_vps_key_connect: bool,
+    pub lan_probe: bool,
+    pub active_client: Option<ActiveClientJson>,
     pub ui_shell_alive: bool,
     pub ui_shell_pid: Option<u32>,
     pub active_sessions: usize,
@@ -112,8 +152,25 @@ impl HostIpcState {
                 flow.quality_config(),
             )
         };
+        let active_client = self
+            .host_handle
+            .as_ref()
+            .and_then(|h| h.active_client_info())
+            .map(|(device_id, device_name)| ActiveClientJson {
+                device_id,
+                device_name,
+            });
         HostStateSnapshot {
             room_id: self.room_id.clone(),
+            host_name: self.host_name.read().unwrap().clone(),
+            is_elevated: is_process_elevated(),
+            blocked_input_count: self.dispatcher.blocked_input_count(),
+            relay_configured: self.relay_config.is_some(),
+            relay_wss_url: self.relay_config.as_ref().map(|r| r.wss_url.clone()),
+            relay_cfg_uri: self.relay_cfg_uri.clone(),
+            allow_vps_key_connect: self.allow_vps_key_connect.load(Ordering::Acquire),
+            lan_probe: self.lan_probe.load(Ordering::Acquire),
+            active_client,
             ui_shell_alive: self.ui_shell_alive.load(Ordering::Acquire),
             ui_shell_pid: *self.tray_pid.lock().unwrap(),
             active_sessions: self.active_sessions.load(Ordering::Acquire),
@@ -281,6 +338,58 @@ fn render_ascii_qr(data: &str) -> String {
     }
 }
 
+#[cfg(windows)]
+fn relaunch_self_elevated() -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+    let file: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+    let args_str = std::env::args()
+        .skip(1)
+        .map(|a| {
+            if a.contains(' ') {
+                format!("\"{}\"", a.replace('"', "\\\""))
+            } else {
+                a
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let params: Vec<u16> = if args_str.is_empty() {
+        vec![0]
+    } else {
+        args_str.encode_utf16().chain(Some(0)).collect()
+    };
+
+    let ret = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            if args_str.is_empty() {
+                PCWSTR::null()
+            } else {
+                PCWSTR(params.as_ptr())
+            },
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (ret.0 as isize) <= 32 {
+        return Err(format!("UAC elevation cancelled or failed (code={})", ret.0 as isize));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn relaunch_self_elevated() -> Result<(), String> {
+    Err("UAC elevation is only supported on Windows".to_string())
+}
+
 async fn handle_http_conn(mut stream: TcpStream, state: Arc<HostIpcState>) -> Result<(), HostError> {
     let req = match tokio::time::timeout(HTTP_READ_TIMEOUT, read_http_request(&mut stream)).await {
         Ok(Ok(Some(r))) => r,
@@ -308,7 +417,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<HostIpcState>) -> Re
     };
 
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/") => {
+        ("GET", "/") | ("GET", "/app") => {
             write_response(
                 &mut stream,
                 200,
@@ -326,34 +435,46 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<HostIpcState>) -> Re
             write_json(&mut stream, 200, "OK", &val).await
         }
         ("GET", "/host/devices") => {
-            let devices: Vec<serde_json::Value> = if let Some(ref handle) = state.host_handle {
-                handle
-                    .list_trusted_devices()
-                    .into_iter()
-                    .map(|d| {
-                        json!({
-                            "device_id": d.device_id,
-                            "device_name": d.device_name,
-                            "revoked": d.revoked,
-                            "paired_at": d.paired_at,
-                        })
-                    })
-                    .collect()
+            let active_id = state
+                .host_handle
+                .as_ref()
+                .and_then(|h| h.active_client_info())
+                .map(|(id, _)| id);
+            let trusted = if let Some(ref handle) = state.host_handle {
+                handle.list_trusted_devices()
             } else {
-                let store = state.trust_repo.load_trust_store()?;
-                store
+                state
+                    .trust_repo
+                    .load_trust_store()?
                     .list()
                     .into_iter()
-                    .map(|d| {
-                        json!({
-                            "device_id": d.device_id,
-                            "device_name": d.device_name,
-                            "revoked": d.revoked,
-                            "paired_at": d.paired_at,
-                        })
-                    })
+                    .cloned()
                     .collect()
             };
+            let mut devices: Vec<serde_json::Value> = trusted
+                .into_iter()
+                .map(|d| {
+                    let audit = state.device_audit.get(&d.device_id);
+                    let online_now = active_id.as_deref() == Some(d.device_id.as_str());
+                    json!({
+                        "device_id": d.device_id,
+                        "device_name": audit.as_ref().map(|a| a.device_name.as_str()).unwrap_or(d.device_name.as_str()),
+                        "revoked": d.revoked,
+                        "paired_at": d.paired_at,
+                        "first_seen_sec": audit.as_ref().map(|a| a.first_seen_sec).unwrap_or(d.paired_at),
+                        "last_seen_sec": audit.as_ref().map(|a| a.last_seen_sec).unwrap_or(d.paired_at),
+                        "connect_count": audit.as_ref().map(|a| a.connect_count).unwrap_or(0),
+                        "online_now": online_now,
+                    })
+                })
+                .collect();
+            devices.sort_by(|a, b| {
+                let a_on = a["online_now"].as_bool().unwrap_or(false);
+                let b_on = b["online_now"].as_bool().unwrap_or(false);
+                let a_ts = a["last_seen_sec"].as_u64().unwrap_or(0);
+                let b_ts = b["last_seen_sec"].as_u64().unwrap_or(0);
+                b_on.cmp(&a_on).then_with(|| b_ts.cmp(&a_ts))
+            });
             write_json(&mut stream, 200, "OK", &json!({"devices": devices})).await
         }
         ("POST", "/host/pairing/create") => {
@@ -448,7 +569,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<HostIpcState>) -> Re
             }
         }
         ("POST", "/host/devices/revoke") => {
-            let parsed: RevokeDeviceReq = match serde_json::from_slice(&req.body) {
+            let parsed: DeviceIdReq = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,
                 Err(err) => {
                     return write_json(
@@ -484,6 +605,240 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<HostIpcState>) -> Re
                 }),
             )
             .await
+        }
+        ("POST", "/host/devices/unrevoke") => {
+            let parsed: DeviceIdReq = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(err) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &json!({"ok": false, "error": format!("invalid JSON: {err}")}),
+                    )
+                    .await;
+                }
+            };
+            let device_id = parsed.device_id.trim().to_string();
+            let unrevoked = if device_id.is_empty() {
+                false
+            } else if let Some(ref handle) = state.host_handle {
+                handle.unrevoke_device(&device_id)?
+            } else {
+                let mut store = state.trust_repo.load_trust_store()?;
+                let changed = store.unrevoke(&device_id);
+                if changed {
+                    state.trust_repo.save_trust_store(&store)?;
+                }
+                changed
+            };
+            write_json(
+                &mut stream,
+                200,
+                "OK",
+                &json!({
+                    "ok": true,
+                    "unrevoked": unrevoked,
+                    "device_id": device_id,
+                }),
+            )
+            .await
+        }
+        ("POST", "/host/devices/remove") => {
+            let parsed: DeviceIdReq = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(err) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &json!({"ok": false, "error": format!("invalid JSON: {err}")}),
+                    )
+                    .await;
+                }
+            };
+            let device_id = parsed.device_id.trim().to_string();
+            let removed = if device_id.is_empty() {
+                false
+            } else if let Some(ref handle) = state.host_handle {
+                handle.remove_device(&device_id).await?
+            } else {
+                let mut store = state.trust_repo.load_trust_store()?;
+                let changed = store.remove(&device_id).is_some();
+                if changed {
+                    state.trust_repo.save_trust_store(&store)?;
+                }
+                changed
+            };
+            if removed {
+                state.device_audit.remove(&device_id);
+            }
+            write_json(
+                &mut stream,
+                200,
+                "OK",
+                &json!({
+                    "ok": true,
+                    "removed": removed,
+                    "device_id": device_id,
+                }),
+            )
+            .await
+        }
+        ("POST", "/host/session/kick") => {
+            let kicked = if let Some(ref handle) = state.host_handle {
+                handle.kick_active_client().await
+            } else {
+                false
+            };
+            write_json(&mut stream, 200, "OK", &json!({"ok": true, "kicked": kicked})).await
+        }
+        ("POST", "/host/config") => {
+            let parsed: UpdateConfigReq = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(err) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &json!({"ok": false, "error": format!("invalid JSON: {err}")}),
+                    )
+                    .await;
+                }
+            };
+
+            let mut settings = HostSettings::load(&state.data_dir);
+            let mut needs_restart = false;
+
+            if let Some(ref uri_raw) = parsed.relay_cfg_uri {
+                let trimmed = uri_raw.trim();
+                if trimmed.is_empty() {
+                    if settings.relay_cfg_uri.is_some() {
+                        settings.relay_cfg_uri = None;
+                        needs_restart = true;
+                    }
+                } else {
+                    if let Err(err) = load_relay_endpoint(trimmed) {
+                        return write_json(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            &json!({"ok": false, "error": format!("无效的 VPS 接入码: {err}")}),
+                        )
+                        .await;
+                    }
+                    if settings.relay_cfg_uri.as_deref() != Some(trimmed) {
+                        settings.relay_cfg_uri = Some(trimmed.to_owned());
+                        needs_restart = true;
+                    }
+                }
+            }
+
+            if let Some(ref name_raw) = parsed.host_name {
+                let clean: String = name_raw.trim().chars().take(64).collect();
+                if !clean.is_empty() {
+                    settings.host_name = clean.clone();
+                    *state.host_name.write().unwrap() = clean.clone();
+                    state.announce_status_tx.send_modify(|st| {
+                        st.host_name = clean;
+                    });
+                }
+            }
+
+            if let Some(fps) = parsed.fps {
+                let clamped = fps.clamp(15, 60);
+                settings.fps = clamped;
+                let cur = state.display_mgr.current();
+                if cur.fps != clamped {
+                    let cfg = DisplayConfig {
+                        target_width: cur.target_width,
+                        target_height: cur.target_height,
+                        fps: clamped,
+                        privacy_screen: cur.privacy_screen,
+                        virtual_display: cur.virtual_display,
+                    };
+                    if let Ok(next) = state.display_mgr.apply_config(cfg) {
+                        state.media_epoch.fetch_add(1, Ordering::AcqRel);
+                        state.need_video_config_flag.store(true, Ordering::Release);
+                        let _ = state.capture_reconfigure_tx.send((
+                            next.target_width,
+                            next.target_height,
+                            next.fps,
+                        ));
+                        state.announce_status_tx.send_modify(|st| {
+                            st.fps = next.fps;
+                        });
+                        state.force_idr_flag.store(true, Ordering::Release);
+                    }
+                }
+            }
+
+            if let Some(allow_vps) = parsed.allow_vps_key_connect {
+                if settings.allow_vps_key_connect != allow_vps {
+                    settings.allow_vps_key_connect = allow_vps;
+                    state.allow_vps_key_connect.store(allow_vps, Ordering::Release);
+                    needs_restart = true;
+                }
+            }
+
+            if let Some(lan) = parsed.lan_probe {
+                if settings.lan_probe != lan {
+                    settings.lan_probe = lan;
+                    state.lan_probe.store(lan, Ordering::Release);
+                    needs_restart = true;
+                }
+            }
+
+            if let Err(err) = settings.save(&state.data_dir) {
+                return write_json(
+                    &mut stream,
+                    500,
+                    "Internal Server Error",
+                    &json!({"ok": false, "error": err.to_string()}),
+                )
+                .await;
+            }
+
+            write_json(
+                &mut stream,
+                200,
+                "OK",
+                &json!({"ok": true, "restarting": needs_restart}),
+            )
+            .await?;
+
+            if needs_restart {
+                state.restart_notify.notify_one();
+            }
+            Ok(())
+        }
+        ("POST", "/host/relaunch-elevated") => {
+            if is_process_elevated() {
+                return write_json(
+                    &mut stream,
+                    200,
+                    "OK",
+                    &json!({"ok": true, "already_elevated": true}),
+                )
+                .await;
+            }
+            match relaunch_self_elevated() {
+                Ok(()) => {
+                    write_json(&mut stream, 200, "OK", &json!({"ok": true, "elevating": true}))
+                        .await?;
+                    state.exit_notify.notify_one();
+                    Ok(())
+                }
+                Err(err) => {
+                    write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &json!({"ok": false, "error": err}),
+                    )
+                    .await
+                }
+            }
         }
         ("POST", "/host/ui/register") => {
             let pid = if req.body.is_empty() {
@@ -584,6 +939,11 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<HostIpcState>) -> Re
                 let _ = state
                     .capture_reconfigure_tx
                     .send((next.target_width, next.target_height, next.fps));
+                state.announce_status_tx.send_modify(|st| {
+                    st.width = next.target_width;
+                    st.height = next.target_height;
+                    st.fps = next.fps;
+                });
                 state.force_idr_flag.store(true, Ordering::Release);
             }
             let dc_val = serde_json::to_value(next)
@@ -632,142 +992,4 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<HostIpcState>) -> Re
     }
 }
 
-const WEBUI_HTML: &str = r#"<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Windows Host Control Panel</title>
-<style>
-  :root { --bg: #0f172a; --card: #1e293b; --text: #f8fafc; --muted: #94a3b8; --accent: #38bdf8; --danger: #ef4444; --ok: #22c55e; }
-  body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, sans-serif; background: var(--bg); color: var(--text); padding: 24px; }
-  .wrap { max-width: 880px; margin: 0 auto; display: grid; gap: 16px; }
-  .card { background: var(--card); border-radius: 10px; padding: 16px 20px; border: 1px solid #334155; }
-  h1, h2 { margin: 0 0 12px 0; font-weight: 600; }
-  .row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
-  .pill { padding: 4px 10px; border-radius: 999px; font-size: 13px; background: #0f172a; color: var(--accent); }
-  button { background: var(--accent); color: #0f172a; border: 0; padding: 8px 14px; border-radius: 6px; font-weight: 600; cursor: pointer; }
-  button.danger { background: var(--danger); color: white; }
-  button.secondary { background: #334155; color: var(--text); }
-  pre { background: #020617; padding: 12px; border-radius: 6px; overflow-x: auto; font-size: 12px; line-height: 1.15; }
-  table { width: 100%; border-collapse: collapse; font-size: 14px; }
-  th, td { text-align: left; padding: 8px; border-bottom: 1px solid #334155; }
-</style>
-</head>
-<body>
-<div class="wrap">
-  <div class="card">
-    <h1>Windows Host Daemon</h1>
-    <div class="row" id="summary">Loading...</div>
-  </div>
-  <div class="card">
-    <h2>First-Time Pairing (R3)</h2>
-    <div class="row">
-      <button onclick="createPairing()">Generate One-Time Pairing Code</button>
-    </div>
-    <div id="pairBox" style="margin-top:12px;"></div>
-  </div>
-  <div class="card">
-    <h2>Display &amp; Privacy Screen</h2>
-    <div class="row">
-      <button onclick="togglePrivacy(true)">Enable Privacy Blackout</button>
-      <button class="secondary" onclick="togglePrivacy(false)">Disable Privacy Blackout</button>
-    </div>
-    <div id="dispBox" style="margin-top:8px;color:var(--muted);font-size:14px;"></div>
-  </div>
-  <div class="card">
-    <h2>Trusted Devices</h2>
-    <table>
-      <thead><tr><th>Device ID</th><th>Name</th><th>Status</th><th>Action</th></tr></thead>
-      <tbody id="devBody"></tbody>
-    </table>
-  </div>
-</div>
-<script>
-function makePill(text) {
-  const span = document.createElement('span');
-  span.className = 'pill';
-  span.textContent = text;
-  return span;
-}
-async function refresh() {
-  try {
-    const [stRes, devRes] = await Promise.all([fetch('/host/state'), fetch('/host/devices')]);
-    const st = await stRes.json();
-    const dv = await devRes.json();
-    const summaryEl = document.getElementById('summary');
-    summaryEl.replaceChildren(
-      makePill(`Room: ${st.room_id}`),
-      makePill(`Sessions: ${st.active_sessions}`),
-      makePill(`Flow: ${st.flow_state}`),
-      makePill(`Bitrate: ${st.bitrate_kbps} kbps`),
-      makePill(`UI Shell: ${st.ui_shell_alive ? 'Alive' : 'Detached'}`)
-    );
-    const dc = st.display_config;
-    document.getElementById('dispBox').textContent =
-      `${dc.target_width}x${dc.target_height} @ ${dc.fps}Hz | Privacy: ${dc.privacy_screen} | Virtual: ${dc.virtual_display}`;
-    const body = document.getElementById('devBody');
-    body.replaceChildren();
-    for (const d of (dv.devices || [])) {
-      const tr = document.createElement('tr');
-      const tdId = document.createElement('td');
-      const codeEl = document.createElement('code');
-      codeEl.textContent = String(d.device_id ?? '');
-      tdId.appendChild(codeEl);
-
-      const tdName = document.createElement('td');
-      tdName.textContent = String(d.device_name ?? '');
-
-      const tdStatus = document.createElement('td');
-      tdStatus.textContent = d.revoked ? 'Revoked' : 'Active';
-
-      const tdAction = document.createElement('td');
-      if (d.revoked) {
-        tdAction.textContent = '-';
-      } else {
-        const btn = document.createElement('button');
-        btn.className = 'danger';
-        btn.textContent = 'Revoke';
-        btn.addEventListener('click', () => revoke(String(d.device_id ?? '')));
-        tdAction.appendChild(btn);
-      }
-
-      tr.append(tdId, tdName, tdStatus, tdAction);
-      body.appendChild(tr);
-    }
-  } catch (e) {}
-}
-async function createPairing() {
-  const r = await fetch('/host/pairing/create', { method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}' });
-  const j = await r.json();
-  const box = document.getElementById('pairBox');
-  if (!j.ok) { box.textContent = j.error || 'Failed'; return; }
-  const p = document.createElement('p');
-  p.append('Code: ');
-  const strong = document.createElement('strong');
-  strong.textContent = String(j.pairing_code ?? '');
-  p.appendChild(strong);
-  const uriPre = document.createElement('pre');
-  uriPre.textContent = String(j.pair_uri ?? '');
-  const nodes = [p, uriPre];
-  if (j.qr_ascii) {
-    const qrPre = document.createElement('pre');
-    qrPre.textContent = String(j.qr_ascii);
-    nodes.push(qrPre);
-  }
-  box.replaceChildren(...nodes);
-}
-async function revoke(id) {
-  await fetch('/host/devices/revoke', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({device_id: id}) });
-  refresh();
-}
-async function togglePrivacy(on) {
-  await fetch('/host/display', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({privacy_screen: on}) });
-  refresh();
-}
-refresh();
-setInterval(refresh, 1500);
-</script>
-</body>
-</html>
-"#;
+const WEBUI_HTML: &str = include_str!("webui.html");

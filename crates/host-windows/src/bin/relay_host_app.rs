@@ -1,0 +1,476 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::path::PathBuf;
+
+use clap::Parser;
+use host_windows::config::init_dpi_awareness;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "relay-host-app",
+    about = "Relay Desktop — Native Windows Remote Host Desktop Application"
+)]
+struct Args {
+    /// Optional initial VPS rp-cfg://v1/... URI or config file path (saved into host_settings.json)
+    #[arg(long)]
+    relay_cfg: Option<String>,
+
+    /// Optional persistent data directory (defaults to %LOCALAPPDATA%\\RustDeskP2P\\host)
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+
+    /// Start hidden in the Windows system tray
+    #[arg(long, default_value_t = false)]
+    minimized: bool,
+}
+
+fn main() -> anyhow::Result<()> {
+    init_dpi_awareness();
+    let args = Args::parse();
+
+    #[cfg(windows)]
+    {
+        win_app::run(args)
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = args;
+        anyhow::bail!("relay-host-app requires Windows");
+    }
+}
+
+#[cfg(windows)]
+mod win_app {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::path::Path;
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::Duration;
+
+    use anyhow::Result;
+    use host_windows::config::{
+        default_data_dir, load_relay_endpoint, HostConfig, HostSettings, DEFAULT_IPC_ADDR,
+    };
+    use host_windows::HostRuntime;
+    use serde_json::{json, Value};
+    use tao::dpi::LogicalSize;
+    use tao::event::{Event, WindowEvent};
+    use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+    use tao::window::WindowBuilder;
+    use tokio::sync::watch;
+    use tracing::{info, warn};
+    use tracing_subscriber::EnvFilter;
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Shell::{
+        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+        DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, PostMessageW, PostQuitMessage,
+        RegisterClassW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, IDI_APPLICATION,
+        MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLOSE, WM_COMMAND,
+        WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
+    };
+    use wry::{WebContext, WebViewBuilder};
+
+    use crate::Args;
+
+    #[derive(Debug, Clone)]
+    enum AppEvent {
+        ShowWindow,
+        RuntimeReady(SocketAddr),
+        Quit,
+    }
+
+    const WM_TRAYICON: u32 = WM_APP + 10;
+    const CMD_SHOW_WINDOW: usize = 2001;
+    const CMD_TOGGLE_PRIVACY: usize = 2002;
+    const CMD_ELEVATE: usize = 2003;
+    const CMD_QUIT: usize = 2004;
+
+    struct TrayGlobals {
+        proxy: EventLoopProxy<AppEvent>,
+        ipc_addr: Arc<Mutex<Option<SocketAddr>>>,
+    }
+
+    static TRAY_GLOBALS: OnceLock<TrayGlobals> = OnceLock::new();
+
+    fn http_sync(addr: SocketAddr, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+        stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+        let body_bytes = match body {
+            Some(v) => serde_json::to_vec(v)?,
+            None => Vec::new(),
+        };
+        let req = if body.is_some() {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body_bytes.len()
+            )
+        } else {
+            format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+        };
+        stream.write_all(req.as_bytes())?;
+        if !body_bytes.is_empty() {
+            stream.write_all(&body_bytes)?;
+        }
+        stream.flush()?;
+
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw)?;
+        let hdr_end = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap_or(raw.len().saturating_sub(4))
+            + 4;
+        let v: Value = serde_json::from_slice(&raw[hdr_end..])?;
+        Ok(v)
+    }
+
+    unsafe extern "system" fn tray_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_TRAYICON => {
+                let mouse_msg = (lparam.0 & 0xFFFF) as u32;
+                if mouse_msg == WM_LBUTTONUP || mouse_msg == WM_LBUTTONDBLCLK {
+                    if let Some(g) = TRAY_GLOBALS.get() {
+                        let _ = g.proxy.send_event(AppEvent::ShowWindow);
+                    }
+                } else if mouse_msg == WM_RBUTTONUP {
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    if let Ok(hmenu) = CreatePopupMenu() {
+                        let _ = AppendMenuW(hmenu, MF_STRING, CMD_SHOW_WINDOW, w!("打开 Relay Desktop"));
+                        let _ = AppendMenuW(hmenu, MF_STRING, CMD_TOGGLE_PRIVACY, w!("切换防窥黑屏"));
+                        let _ = AppendMenuW(hmenu, MF_STRING, CMD_ELEVATE, w!("以管理员权限重启"));
+                        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+                        let _ = AppendMenuW(hmenu, MF_STRING, CMD_QUIT, w!("退出程序"));
+                        let _ = SetForegroundWindow(hwnd);
+                        let _ = TrackPopupMenu(
+                            hmenu,
+                            TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+                            pt.x,
+                            pt.y,
+                            None,
+                            hwnd,
+                            None,
+                        );
+                        let _ = DestroyMenu(hmenu);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_COMMAND => {
+                let cmd = wparam.0 & 0xFFFF;
+                if let Some(g) = TRAY_GLOBALS.get() {
+                    let maybe_addr = *g.ipc_addr.lock().unwrap();
+                    match cmd {
+                        CMD_SHOW_WINDOW => {
+                            let _ = g.proxy.send_event(AppEvent::ShowWindow);
+                        }
+                        CMD_TOGGLE_PRIVACY => {
+                            if let Some(addr) = maybe_addr {
+                                std::thread::spawn(move || {
+                                    if let Ok(st) = http_sync(addr, "GET", "/host/state", None) {
+                                        let cur = st["display_config"]["privacy_screen"]
+                                            .as_bool()
+                                            .unwrap_or(false);
+                                        let _ = http_sync(
+                                            addr,
+                                            "POST",
+                                            "/host/display",
+                                            Some(&json!({ "privacy_screen": !cur })),
+                                        );
+                                    }
+                                });
+                            }
+                        }
+                        CMD_ELEVATE => {
+                            if let Some(addr) = maybe_addr {
+                                std::thread::spawn(move || {
+                                    let _ = http_sync(
+                                        addr,
+                                        "POST",
+                                        "/host/relaunch-elevated",
+                                        Some(&json!({})),
+                                    );
+                                });
+                            }
+                        }
+                        CMD_QUIT => {
+                            let _ = g.proxy.send_event(AppEvent::Quit);
+                        }
+                        _ => {}
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    fn spawn_tray_thread(
+        proxy: EventLoopProxy<AppEvent>,
+        ipc_addr: Arc<Mutex<Option<SocketAddr>>>,
+    ) -> Arc<Mutex<Option<isize>>> {
+        let _ = TRAY_GLOBALS.set(TrayGlobals { proxy, ipc_addr });
+        let hwnd_slot = Arc::new(Mutex::new(None::<isize>));
+        let slot_clone = Arc::clone(&hwnd_slot);
+
+        std::thread::Builder::new()
+            .name("relay-tray".into())
+            .spawn(move || unsafe {
+                let Ok(hinst) = GetModuleHandleW(None) else {
+                    return;
+                };
+                let class_name = w!("RelayDesktopHostAppTrayClass");
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(tray_wnd_proc),
+                    hInstance: hinst.into(),
+                    lpszClassName: class_name,
+                    ..Default::default()
+                };
+                let _ = RegisterClassW(&wc);
+
+                let Ok(hwnd) = CreateWindowExW(
+                    Default::default(),
+                    class_name,
+                    w!("RelayDesktopTray"),
+                    Default::default(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    Some(hinst.into()),
+                    None,
+                ) else {
+                    return;
+                };
+                *slot_clone.lock().unwrap() = Some(hwnd.0 as isize);
+
+                let mut nid = NOTIFYICONDATAW {
+                    cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                    hWnd: hwnd,
+                    uID: 1,
+                    uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+                    uCallbackMessage: WM_TRAYICON,
+                    hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+                    ..Default::default()
+                };
+                let tip = "Relay Desktop — 个人私有远程主机";
+                for (i, ch) in tip.encode_utf16().enumerate().take(127) {
+                    nid.szTip[i] = ch;
+                }
+                let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            })
+            .ok();
+
+        hwnd_slot
+    }
+
+    async fn start_runtime_with_retry(
+        data_dir: &Path,
+        preferred_ipc: SocketAddr,
+    ) -> Result<HostRuntime> {
+        let settings = HostSettings::load(data_dir);
+        let mut cfg = HostConfig {
+            ipc_listen: preferred_ipc,
+            relay_cfg: settings.relay_cfg_uri.clone(),
+            data_dir: data_dir.to_path_buf(),
+            host_name: settings.host_name.clone(),
+            fps: settings.fps,
+            allow_vps_key_connect: settings.allow_vps_key_connect,
+            lan_probe: settings.lan_probe,
+            ..HostConfig::default()
+        };
+
+        // Retry preferred IPC address briefly so UAC-elevated relaunch seamlessly inherits port 19850.
+        for attempt in 0..15 {
+            match HostRuntime::start(cfg.clone()).await {
+                Ok(rt) => return Ok(rt),
+                Err(err) => {
+                    if attempt < 14 {
+                        tokio::time::sleep(Duration::from_millis(180)).await;
+                    } else {
+                        warn!(%err, "preferred IPC port busy; falling back to ephemeral port");
+                        cfg.ipc_listen = "127.0.0.1:0".parse().unwrap();
+                        return Ok(HostRuntime::start(cfg).await?);
+                    }
+                }
+            }
+        }
+        unreachable!()
+    }
+
+    pub fn run(args: Args) -> Result<()> {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(
+                EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+            )
+            .try_init();
+
+        let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+        let _ = std::fs::create_dir_all(&data_dir);
+
+        // If user launched with `--relay-cfg <uri-or-file>`, persist it into host_settings.json once.
+        if let Some(ref cli_relay) = args.relay_cfg {
+            if let Ok(ep) = load_relay_endpoint(cli_relay) {
+                if let Ok(uri) = ep.to_uri() {
+                    let mut settings = HostSettings::load(&data_dir);
+                    settings.relay_cfg_uri = Some(uri);
+                    let _ = settings.save(&data_dir);
+                }
+            }
+        }
+
+        let event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
+        let proxy = event_loop.create_proxy();
+
+        let ipc_addr_shared: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
+        let tray_hwnd = spawn_tray_thread(proxy.clone(), Arc::clone(&ipc_addr_shared));
+
+        let (quit_tx, mut quit_rx) = watch::channel(false);
+        let bg_proxy = proxy.clone();
+        let bg_ipc = Arc::clone(&ipc_addr_shared);
+        let bg_data_dir = data_dir.clone();
+
+        let runtime_thread = std::thread::Builder::new()
+            .name("relay-host-runtime".into())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                    .expect("tokio runtime");
+                rt.block_on(async move {
+                    let mut preferred_ipc: SocketAddr = DEFAULT_IPC_ADDR.parse().unwrap();
+                    loop {
+                        if *quit_rx.borrow() {
+                            break;
+                        }
+                        let host_rt = match start_runtime_with_retry(&bg_data_dir, preferred_ipc).await {
+                            Ok(r) => r,
+                            Err(err) => {
+                                warn!(%err, "failed to start host runtime; retrying");
+                                tokio::time::sleep(Duration::from_secs(1)).await;
+                                continue;
+                            }
+                        };
+                        let bound = host_rt.ipc_addr();
+                        preferred_ipc = bound;
+                        *bg_ipc.lock().unwrap() = Some(bound);
+                        info!(ipc = %bound, room_id = %host_rt.room_id(), "relay-host-app runtime ready");
+                        let _ = bg_proxy.send_event(AppEvent::RuntimeReady(bound));
+
+                        let restart_notify = host_rt.restart_notifier();
+                        let exit_notify = host_rt.exit_notifier();
+
+                        let action = tokio::select! {
+                            biased;
+                            _ = quit_rx.changed() => 0u8,
+                            _ = exit_notify.notified() => 1u8,
+                            _ = restart_notify.notified() => 2u8,
+                        };
+
+                        host_rt.shutdown().await;
+                        match action {
+                            0 => break,
+                            1 => {
+                                let _ = bg_proxy.send_event(AppEvent::Quit);
+                                break;
+                            }
+                            _ => {
+                                // Restarting cleanly with newly saved host_settings.json on same IPC port.
+                                tokio::time::sleep(Duration::from_millis(80)).await;
+                            }
+                        }
+                    }
+                });
+            })?;
+
+        let window = WindowBuilder::new()
+            .with_title("Relay Desktop — Windows 主机端")
+            .with_inner_size(LogicalSize::new(1000.0, 680.0))
+            .with_min_inner_size(LogicalSize::new(820.0, 560.0))
+            .with_visible(!args.minimized)
+            .build(&event_loop)?;
+
+        let mut web_ctx = WebContext::new(Some(data_dir.join("webview2")));
+        let loading_html = r#"<!DOCTYPE html><html><body style="margin:0;height:100vh;display:grid;place-items:center;font-family:'Segoe UI',sans-serif;background:#0c0e14;color:#e2e8f0;"><div style="text-align:center;"><div style="font-size:20px;font-weight:700;">Relay Desktop</div><div style="margin-top:8px;opacity:0.7;font-size:13px;">正在启动本地主机服务...</div></div></body></html>"#;
+        let webview = WebViewBuilder::with_web_context(&mut web_ctx)
+            .with_html(loading_html)
+            .with_devtools(cfg!(debug_assertions))
+            .build(&window)?;
+
+        let mut navigated_addr: Option<SocketAddr> = None;
+        let mut runtime_thread_opt = Some(runtime_thread);
+
+        event_loop.run(move |event, _, control_flow| {
+            *control_flow = ControlFlow::Wait;
+            match event {
+                Event::UserEvent(AppEvent::RuntimeReady(addr)) => {
+                    if navigated_addr != Some(addr) {
+                        navigated_addr = Some(addr);
+                        let url = format!("http://{addr}/app");
+                        let _ = webview.load_url(&url);
+                    }
+                }
+                Event::UserEvent(AppEvent::ShowWindow) => {
+                    window.set_visible(true);
+                    window.set_minimized(false);
+                    window.set_focus();
+                }
+                Event::UserEvent(AppEvent::Quit) => {
+                    let _ = quit_tx.send(true);
+                    if let Some(raw_hwnd) = tray_hwnd.lock().unwrap().take() {
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(raw_hwnd as *mut core::ffi::c_void)),
+                                WM_CLOSE,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                    if let Some(handle) = runtime_thread_opt.take() {
+                        let _ = handle.join();
+                    }
+                    *control_flow = ControlFlow::Exit;
+                }
+                Event::WindowEvent {
+                    event: WindowEvent::CloseRequested,
+                    ..
+                } => {
+                    // Hide to Windows system tray instead of killing the remote desktop host!
+                    window.set_visible(false);
+                }
+                _ => {}
+            }
+        });
+    }
+}

@@ -9,6 +9,35 @@ pub struct CapturedCursor {
     pub image: CursorImage,
 }
 
+/// Queries the real OS cursor position normalized into `0..=65535` virtual screen coordinates.
+pub fn query_os_cursor_normalized() -> Option<(u16, u16)> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+            SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        };
+        unsafe {
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_err() {
+                return None;
+            }
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(2);
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(2);
+            let nx = (((pt.x - vx) as i64 * 65535) / (vw as i64 - 1)).clamp(0, 65535) as u16;
+            let ny = (((pt.y - vy) as i64 * 65535) / (vh as i64 - 1)).clamp(0, 65535) as u16;
+            Some((nx, ny))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// Watches the Windows cursor shape (`GetCursorInfo` + `GetIconInfo` + `GetDIBits`)
 /// and emits `CursorImage` only when `cursor_hash` changes.
 pub struct CursorShapeWatcher {

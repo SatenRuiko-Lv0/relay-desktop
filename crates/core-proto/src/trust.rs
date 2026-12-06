@@ -70,6 +70,21 @@ impl TrustStore {
         }
     }
 
+    /// Re-enables a previously revoked device. Returns `true` if the device existed.
+    pub fn unrevoke(&mut self, device_id: &str) -> bool {
+        if let Some(record) = self.devices.get_mut(device_id) {
+            record.revoked = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns `true` iff `device_id` exists in the trust store and is marked revoked/blocked.
+    pub fn is_revoked(&self, device_id: &str) -> bool {
+        self.devices.get(device_id).is_some_and(|d| d.revoked)
+    }
+
     /// Removes a device record completely from the store.
     pub fn remove(&mut self, device_id: &str) -> Option<TrustedDevice> {
         self.devices.remove(device_id)

@@ -1,24 +1,26 @@
 # relay-desktop
 
-Low-latency, zero-trust dual-channel remote desktop system built with a single **Rust core** (`core-proto`, `core-transport`, `core-client`, `core-client-ffi` via UniFFI), a lightweight self-hosted Linux **VPS relay** (`relay-server`), a native **Windows host** (`host-windows`), and a native Kotlin/Compose **Android client** (`android`) featuring UU Remote–inspired mobile touch controls.
+Low-latency, zero-trust dual-channel remote desktop system built with a single **Rust core** (`core-proto`, `core-transport`, `core-client`, `core-client-ffi` via UniFFI), a lightweight self-hosted Linux **VPS relay** (`relay-server`), a native **Windows desktop GUI host app** (`relay-host-app.exe`), and a native Kotlin/Compose **Android client** (`android`) featuring an Apple iOS 26 **Liquid Glass** (Miuix + Kyant Capsule) interface and UU Remote–inspired mobile touch controls.
 
 ## Highlights
 
-- **Proxy- & Cross-Region-Friendly Dual-Channel Transport**:
-  - Separate **Control** (mouse/keyboard/cursor/clipboard) and **Media** (H.264 video) connections so video stalls never block input (zero head-of-line blocking).
-  - Supports **QUIC (UDP)** and **WSS (TCP/TLS 1.3)** with automatic racing (`AutoTransport`), plus optional **LAN Direct Offload** when on the same Wi-Fi/hotspot.
+- **Personal-VPS Unified Key & Auto-Discovery (No Expiring Codes)**:
+  - Your self-hosted VPS issues **one long-lived key URI** (`rp-cfg://v1/...`, rotatable live anytime).
+  - Enter that same VPS key in the Windows desktop app and Android app: online PCs announce themselves to the authenticated `/v1/directory` channel and appear automatically in the Android **「电脑」** tab for 1-tap encrypted connection.
+  - Full **Device Audit & Blocklist** on Windows: view every device that has ever connected (name, Ed25519 Device ID, connection count, last active time, live online indicator) with 1-click **Kick / Block / Unblock / Remove**. Legacy one-time pairing codes remain available as an optional fallback.
 - **Zero-Trust End-to-End Encryption (E2EE)**:
-  - **Layer 1 (VPS Admission)**: 256-bit `relay_token` + TLS certificate SHA-256 pinning (`rp-cfg://v1/...` URI / QR). Live token rotation supported without restarting.
-  - **Layer 2 (Device Pairing & Session Keys)**: First-time one-time pairing code + Ed25519 identity pinning (`rp-pair://v1/...`), followed by per-session ephemeral **X25519 + HKDF-SHA256 + ChaCha20-Poly1305** dynamic keys. The VPS only forwards opaque ciphertext.
-- **Ultra-Lightweight Linux Relay (~3–6 MB RAM)**:
-  - Single static `x86_64-unknown-linux-musl` binary, runs effortlessly on minimal `e2-micro` / 512 MB RAM VPS instances via hardened `systemd`.
-- **Windows Host (`host-windows`)**:
-  - DXGI Desktop Duplication with automatic WGC fallback, Media Foundation H.264 encoder with automatic HW/SW fallback and high-refresh-rate FPS negotiation, active congestion control, cursor bitmap caching, Unicode IME injection, privacy blackout screen, and localhost CLI/tray IPC.
-- **Android Client (`android`, UU Remote–Style Touch UX)**:
-  - **3 input modes**: Trackpad / Pointer (default), Touch-Mouse (point-and-tap with long-press RMB/drag & zoomed 1-finger pan), and Native 10-Point Multi-Touch.
-  - Draggable **Virtual Mouse Pad** (L/R press-and-hold, middle wheel strip, single-hand drag lock).
-  - Floating **Quick Keyboard Bar** with **sticky modifiers** (`Ctrl`/`Alt`/`Shift`/`Win`), `F1–F12`, PC shortcuts, and direct Chinese IME commit.
-  - Zoomed cursor-follow auto-pan, 0 ms local cursor & touch ripple/haptic feedback, auto-dimming edge-snapping floating orb, immersive fullscreen, and one-tap landscape/portrait toggle.
+  - **Layer 1 (VPS Admission)**: 256-bit `relay_token` + TLS certificate SHA-256 pinning (`rp-cfg://v1/...`).
+  - **Layer 2 (Per-Session E2EE)**: Ed25519 identity pinning + ephemeral **X25519 + HKDF-SHA256 + ChaCha20-Poly1305** dynamic keys. The VPS only forwards opaque ciphertext.
+- **Proxy- & Cross-Region-Friendly Dual-Channel Transport**:
+  - Separate **Control** (mouse/keyboard/cursor/clipboard) and **Media** (H.264 video) channels eliminate input head-of-line blocking.
+  - BDP-aware congestion control keeps high bitrate and smooth framerate even across high-RTT cross-region links (e.g. 250–350 ms).
+  - Supports **QUIC (UDP)** and **WSS (TCP/TLS 1.3)** racing (`AutoTransport`), plus optional **LAN Direct Offload**.
+- **Native Windows Host Desktop App (`relay-host-app.exe`)**:
+  - Clean double-clickable native Windows GUI (Edge WebView2 + system tray, minimizes to tray on close), DXGI/WGC capture, Media Foundation H.264 encoder, real OS cursor sync, UIPI elevation detection with 1-click **Run as Administrator** relaunch, privacy blackout screen, and live device security audit.
+- **Android Client (`android`, Miuix Liquid Glass + UU Remote Touch UX)**:
+  - 3-tab iOS 26 Liquid Glass shell (**「电脑」**, **「记录」**, **「设置」**) with AGSL optical refraction, floating capsule bottom bar, Light/Dark/System themes, and Monet dynamic color support.
+  - **Auto-landscape** upon entering a remote desktop session (configurable in Settings).
+  - **3 touch modes** (Trackpad, Touch-Mouse, Native 10-Point Multi-Touch), draggable Virtual Mouse Pad, Floating Quick Keyboard Bar with sticky modifiers, 0 ms local cursor & touch ripple/haptic feedback.
 
 ## Architecture & Protocol Docs
 
@@ -27,19 +29,16 @@ Low-latency, zero-trust dual-channel remote desktop system built with a single *
 
 ## Quick Start
 
-### 1. Deploy `relay-server` on your Linux VPS
-
-**Option A — Prebuilt static binary (recommended, no Rust needed on VPS):**
+### 1. Deploy (or Upgrade) `relay-server` on your Linux VPS
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/SatenRuiko-Lv0/relay-desktop/main/scripts/install-relay-vps.sh \
   | sudo bash -s -- --public-host <YOUR_VPS_IP_OR_DOMAIN>
 ```
 
-*(For a private repo, pass `GITHUB_TOKEN=<PAT>` with `sudo -E` and `-H "Authorization: Bearer $GITHUB_TOKEN"` to `curl`, or copy the prebuilt binary and run `sudo ./scripts/deploy-relay-vps.sh --bin ./relay-server-linux-x86_64 --public-host <IP>`.)*
+*Re-running the same command upgrades `relay-server` to the latest release while preserving your existing `/etc/relay-server/relay.toml`, TLS certificate, and `rp-cfg://v1/...` URI.*
 
 Open firewall ports **TCP `9443`** (WSS) and **UDP `9444`** (QUIC). Keep TCP `9445` localhost-only.
-Save the printed `rp-cfg://v1/...` URI.
 
 Rotate the relay token live anytime:
 
@@ -47,31 +46,21 @@ Rotate the relay token live anytime:
 sudo -u relay /usr/local/bin/relay-server rotate-token --config /etc/relay-server/relay.toml --kick-existing
 ```
 
-### 2. Run Windows Host
+### 2. Run Windows Desktop Host App
 
-```powershell
-cargo build --release -p host-windows --bins
-.\target\release\host-daemon.exe --relay-cfg "rp-cfg://v1/..." --fps 60
-```
+Download `relay-host-app-windows-x86_64.exe` from [GitHub Releases](https://github.com/SatenRuiko-Lv0/relay-desktop/releases) (or build with `cargo build --release -p host-windows --bin relay-host-app`):
 
-Generate a one-time pairing code + `rp-pair://v1/...` URI in another terminal:
+1. Double-click `relay-host-app.exe` (for full control over elevated Windows apps such as Task Manager or admin terminals, click **「以管理员权限重启」** inside the app).
+2. Paste your VPS `rp-cfg://v1/...` URI and click **「保存并上线」**.
 
-```powershell
-.\target\release\host-cli.exe pair
-```
+*(Headless CLI binaries `host-daemon.exe` and `host-cli.exe` remain available for scripted or server deployments.)*
 
-### 3. Build & Install Android Client
+### 3. Install Android Client
 
-```powershell
-# 1. Build Rust UniFFI shared libraries (requires Android NDK & cargo-ndk)
-.\scripts\build-android-ffi.ps1 -Profile release
+Download `relay-desktop-android.apk` from [GitHub Releases](https://github.com/SatenRuiko-Lv0/relay-desktop/releases) (or build locally with `scripts/build-android-ffi.ps1` + `android/gradlew assembleDebug`):
 
-# 2. Assemble APK
-cd android
-.\gradlew.bat assembleDebug
-```
-
-Install `android/app/build/outputs/apk/debug/app-debug.apk` on your phone, paste/scan the `rp-pair://v1/...` or `rp-cfg://v1/...` URI, and connect.
+1. Open the app and paste the same `rp-cfg://v1/...` VPS URI.
+2. Your online Windows PCs appear automatically under **「电脑」** — tap **「立即控制」** to enter full-screen landscape remote desktop.
 
 ## Workspace Layout
 
@@ -79,12 +68,12 @@ Install `android/app/build/outputs/apk/debug/app-debug.apk` on your phone, paste
 crates/
   core-proto/        Wire framing, postcard messages, E2EE X25519/HKDF/ChaCha20-Poly1305
   core-transport/    WSS + QUIC + AutoTransport + LAN direct probe
-  core-client/       Host & Client session state machines, pairing, TrustStore
+  core-client/       Host & Client session engines, VPS directory, pairing, TrustStore
   core-client-ffi/   UniFFI bridge for Android
-  relay-server/      Zero-trust dual-channel VPS relay & admin token rotation
+  relay-server/      Zero-trust dual-channel VPS relay, /v1/directory & live token rotation
   sim-net/           Deterministic multi-hop network simulator (RTT/jitter/loss/blackhole)
-  host-windows/      Windows capture (DXGI/WGC), MF H.264 encode, input/display/IPC
-android/             Native Kotlin + Jetpack Compose Android client
+  host-windows/      Native Windows GUI host app, DXGI/WGC capture, MF H.264, input/IPC
+android/             Native Kotlin + Compose (Miuix Liquid Glass) Android client
 scripts/             VPS deployment & Android FFI build helpers
 tests/e2e/           Multi-tier end-to-end verification suite
 ```

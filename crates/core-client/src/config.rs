@@ -322,6 +322,40 @@ fn atomic_write_file(path: &Path, data: &[u8]) -> Result<(), ClientError> {
     Ok(())
 }
 
+/// Persists a user's personal VPS `rp-cfg://v1/...` URI atomically to disk.
+pub fn save_relay_config_uri(path: &Path, uri: &str) -> Result<RelayEndpointConfig, ClientError> {
+    let trimmed = uri.trim();
+    let cfg = RelayEndpointConfig::from_uri(trimmed)?;
+    validate_endpoint_config(&cfg, false)?;
+    atomic_write_file(path, trimmed.as_bytes())?;
+    Ok(cfg)
+}
+
+/// Loads the persisted personal VPS `rp-cfg://v1/...` URI from disk if present.
+pub fn load_relay_config_uri(path: &Path) -> Result<Option<(String, RelayEndpointConfig)>, ClientError> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(path)
+        .map_err(|e| ClientError::Storage(format!("failed to read {}: {e}", path.display())))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let cfg = RelayEndpointConfig::from_uri(trimmed)?;
+    Ok(Some((trimmed.to_owned(), cfg)))
+}
+
+/// Removes a persisted personal VPS URI file if present.
+pub fn clear_relay_config_uri(path: &Path) -> Result<(), ClientError> {
+    if path.exists() {
+        fs::remove_file(path).map_err(|e| {
+            ClientError::Storage(format!("failed to remove {}: {e}", path.display()))
+        })?;
+    }
+    Ok(())
+}
+
 /// Validates a [`RelayEndpointConfig`] for session use (rejecting empty `relay_token` by default).
 pub fn validate_endpoint_config(
     cfg: &RelayEndpointConfig,
@@ -352,6 +386,10 @@ pub struct SessionConfig {
     pub lan_direct_tls_sha256: Option<[u8; 32]>,
     pub lan_direct_server_name: Option<String>,
     pub allow_empty_token_for_test: bool,
+    /// When `true` on Host, clients that have already proven possession of the personal VPS
+    /// `relay_token` (by reaching this room) may enroll via `VPSKEY` without a 5-minute code,
+    /// unless their `device_id` has been explicitly blocked/revoked in the Host `TrustStore`.
+    pub allow_vps_key_auto_enroll: bool,
 }
 
 impl Default for SessionConfig {
@@ -376,6 +414,7 @@ impl Default for SessionConfig {
             lan_direct_tls_sha256: None,
             lan_direct_server_name: None,
             allow_empty_token_for_test: false,
+            allow_vps_key_auto_enroll: false,
         }
     }
 }

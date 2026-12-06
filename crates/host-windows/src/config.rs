@@ -1,8 +1,10 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Once;
+use std::sync::{Once, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use core_proto::{IdentityKeypair, RelayEndpointConfig, RELAY_CONFIG_URI_PREFIX};
 use core_transport::TransportMode;
@@ -53,6 +55,11 @@ pub struct HostConfig {
     pub fps: u8,
     pub ui_shell_alive_init: bool,
     pub allow_empty_token_for_test: bool,
+    /// Human-readable PC name shown in the personal VPS directory & Android device list.
+    pub host_name: String,
+    /// Allow clients sharing the same personal VPS `relay_token` to enroll & connect directly
+    /// without a 5-minute pairing code (blocked/revoked devices remain strictly rejected).
+    pub allow_vps_key_connect: bool,
 }
 
 impl Default for HostConfig {
@@ -75,6 +82,8 @@ impl Default for HostConfig {
             fps: 60,
             ui_shell_alive_init: true,
             allow_empty_token_for_test: false,
+            host_name: default_host_name(),
+            allow_vps_key_connect: true,
         }
     }
 }
@@ -114,6 +123,193 @@ pub fn default_data_dir() -> PathBuf {
         }
     }
     PathBuf::from("host-data")
+}
+
+pub fn default_host_name() -> String {
+    for var in ["COMPUTERNAME", "HOSTNAME"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.chars().take(64).collect();
+            }
+        }
+    }
+    "Windows-PC".to_string()
+}
+
+fn unix_now_sec() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Persistent user-editable desktop host settings saved under `<data_dir>/host_settings.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostSettings {
+    #[serde(default)]
+    pub relay_cfg_uri: Option<String>,
+    #[serde(default = "default_host_name")]
+    pub host_name: String,
+    #[serde(default = "default_fps_60")]
+    pub fps: u8,
+    #[serde(default = "default_true")]
+    pub allow_vps_key_connect: bool,
+    #[serde(default = "default_true")]
+    pub lan_probe: bool,
+}
+
+fn default_fps_60() -> u8 {
+    60
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for HostSettings {
+    fn default() -> Self {
+        Self {
+            relay_cfg_uri: None,
+            host_name: default_host_name(),
+            fps: 60,
+            allow_vps_key_connect: true,
+            lan_probe: true,
+        }
+    }
+}
+
+impl HostSettings {
+    pub fn load(data_dir: &Path) -> Self {
+        let path = data_dir.join("host_settings.json");
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(mut parsed) = serde_json::from_str::<HostSettings>(&raw) {
+                if parsed.host_name.trim().is_empty() {
+                    parsed.host_name = default_host_name();
+                }
+                parsed.fps = parsed.fps.clamp(15, 60);
+                return parsed;
+            }
+        }
+        Self::default()
+    }
+
+    pub fn save(&self, data_dir: &Path) -> Result<(), HostError> {
+        fs::create_dir_all(data_dir)?;
+        let path = data_dir.join("host_settings.json");
+        let bytes = serde_json::to_vec_pretty(self)
+            .map_err(|e| HostError::Config(format!("failed to serialize host_settings: {e}")))?;
+        atomic_write(&path, &bytes)
+    }
+}
+
+/// Audit log record for every client device that has ever paired with or connected to this host.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceAuditRecord {
+    pub device_id: String,
+    pub device_name: String,
+    pub first_seen_sec: u64,
+    pub last_seen_sec: u64,
+    pub connect_count: u64,
+    pub last_event: String,
+}
+
+/// Thread-safe persistent connection audit store saved at `<data_dir>/device_audit.json`.
+pub struct SharedDeviceAuditStore {
+    path: PathBuf,
+    records: RwLock<BTreeMap<String, DeviceAuditRecord>>,
+}
+
+impl SharedDeviceAuditStore {
+    pub fn load(data_dir: &Path) -> Self {
+        let path = data_dir.join("device_audit.json");
+        let mut records = BTreeMap::new();
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(list) = serde_json::from_str::<Vec<DeviceAuditRecord>>(&raw) {
+                for r in list {
+                    records.insert(r.device_id.clone(), r);
+                }
+            }
+        }
+        Self {
+            path,
+            records: RwLock::new(records),
+        }
+    }
+
+    pub fn record_paired(&self, device_id: &str, device_name: &str) {
+        let now = unix_now_sec();
+        let snapshot = {
+            let mut guard = self.records.write().unwrap();
+            let entry = guard
+                .entry(device_id.to_owned())
+                .or_insert_with(|| DeviceAuditRecord {
+                    device_id: device_id.to_owned(),
+                    device_name: device_name.to_owned(),
+                    first_seen_sec: now,
+                    last_seen_sec: now,
+                    connect_count: 0,
+                    last_event: "paired".to_owned(),
+                });
+            if !device_name.trim().is_empty() {
+                entry.device_name = device_name.to_owned();
+            }
+            entry.last_seen_sec = now;
+            entry.last_event = "paired".to_owned();
+            guard.values().cloned().collect::<Vec<_>>()
+        };
+        let _ = self.persist(&snapshot);
+    }
+
+    pub fn record_connect(&self, device_id: &str, device_name: &str) {
+        let now = unix_now_sec();
+        let snapshot = {
+            let mut guard = self.records.write().unwrap();
+            let entry = guard
+                .entry(device_id.to_owned())
+                .or_insert_with(|| DeviceAuditRecord {
+                    device_id: device_id.to_owned(),
+                    device_name: device_name.to_owned(),
+                    first_seen_sec: now,
+                    last_seen_sec: now,
+                    connect_count: 0,
+                    last_event: "connected".to_owned(),
+                });
+            if !device_name.trim().is_empty() {
+                entry.device_name = device_name.to_owned();
+            }
+            entry.last_seen_sec = now;
+            entry.connect_count = entry.connect_count.saturating_add(1);
+            entry.last_event = "connected".to_owned();
+            guard.values().cloned().collect::<Vec<_>>()
+        };
+        let _ = self.persist(&snapshot);
+    }
+
+    pub fn remove(&self, device_id: &str) {
+        let snapshot = {
+            let mut guard = self.records.write().unwrap();
+            if guard.remove(device_id).is_none() {
+                return;
+            }
+            guard.values().cloned().collect::<Vec<_>>()
+        };
+        let _ = self.persist(&snapshot);
+    }
+
+    pub fn get(&self, device_id: &str) -> Option<DeviceAuditRecord> {
+        self.records.read().unwrap().get(device_id).cloned()
+    }
+
+    pub fn list(&self) -> Vec<DeviceAuditRecord> {
+        self.records.read().unwrap().values().cloned().collect()
+    }
+
+    fn persist(&self, records: &[DeviceAuditRecord]) -> Result<(), HostError> {
+        let bytes = serde_json::to_vec_pretty(records)
+            .map_err(|e| HostError::Config(format!("failed to serialize device_audit: {e}")))?;
+        atomic_write(&self.path, &bytes)
+    }
 }
 
 /// Initializes process DPI awareness to Per-Monitor V2 so DXGI/GDI/SendInput coordinates match 1:1.

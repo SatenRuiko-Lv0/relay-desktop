@@ -818,3 +818,58 @@ impl Transport for WssTransport {
         Ok(())
     }
 }
+
+/// Authenticated pinned-TLS WebSocket text channel used by the personal-VPS host directory
+/// (`/v1/directory`), reusing the exact same Happy Eyeballs TCP + SHA-256 TLS pinning pipeline
+/// as [`WssTransport`].
+pub struct WssTextChannel {
+    ws: WsStream,
+}
+
+impl WssTextChannel {
+    /// Connects a text WebSocket to `path` on `endpoint`'s WSS host:port using pinned TLS.
+    pub async fn connect(
+        endpoint: &RelayEndpointConfig,
+        path: &str,
+        connect_timeout: Duration,
+    ) -> Result<Self, TransportError> {
+        let (mut url, _host) = normalize_and_validate_ws_url(endpoint)?;
+        url.set_path(path);
+        let ws = dial_ws_stream_with_addrs(&url, endpoint, None, connect_timeout).await?;
+        Ok(Self { ws })
+    }
+
+    /// Sends a UTF-8 text message.
+    pub async fn send_text(&mut self, text: impl Into<String>) -> Result<(), TransportError> {
+        self.ws
+            .send(Message::Text(text.into().into()))
+            .await
+            .map_err(|e| TransportError::WebSocket(e.to_string()))
+    }
+
+    /// Receives the next UTF-8 text message, automatically replying to WebSocket pings.
+    /// Returns `Ok(None)` when the peer closes cleanly.
+    pub async fn recv_text(&mut self) -> Result<Option<String>, TransportError> {
+        loop {
+            match self.ws.next().await {
+                Some(Ok(Message::Text(txt))) => return Ok(Some(txt.to_string())),
+                Some(Ok(Message::Binary(bin))) => {
+                    let s = String::from_utf8(bin.to_vec())
+                        .map_err(|e| TransportError::WebSocket(format!("invalid utf8: {e}")))?;
+                    return Ok(Some(s));
+                }
+                Some(Ok(Message::Ping(p))) => {
+                    let _ = self.ws.send(Message::Pong(p)).await;
+                }
+                Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => continue,
+                Some(Ok(Message::Close(_))) | None => return Ok(None),
+                Some(Err(e)) => return Err(TransportError::WebSocket(e.to_string())),
+            }
+        }
+    }
+
+    /// Gracefully closes the WebSocket connection.
+    pub async fn close(&mut self) {
+        let _ = tokio::time::timeout(Duration::from_millis(200), self.ws.close(None)).await;
+    }
+}

@@ -1,14 +1,37 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use core_proto::{KeyEvent, MouseButton, MouseButtonEvent, MouseMoveAbs, MouseMoveRel, MouseWheel};
 
 use crate::error::HostError;
 
+/// Returns `true` when the current Windows process holds administrator elevation
+/// (required by Windows UIPI to inject mouse/keyboard/touch into elevated windows).
+pub fn is_process_elevated() -> bool {
+    #[cfg(windows)]
+    {
+        unsafe { windows::Win32::UI::Shell::IsUserAnAdmin().as_bool() }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 pub struct MouseKeyHandler {
     dry_run: bool,
+    blocked_inputs: AtomicU64,
 }
 
 impl MouseKeyHandler {
     pub fn new(dry_run: bool) -> Self {
-        Self { dry_run }
+        Self {
+            dry_run,
+            blocked_inputs: AtomicU64::new(0),
+        }
+    }
+
+    pub fn blocked_input_count(&self) -> u64 {
+        self.blocked_inputs.load(Ordering::Acquire)
     }
 
     pub fn handle_mouse_move_rel(&self, ev: MouseMoveRel) -> Result<(), HostError> {
@@ -17,7 +40,7 @@ impl MouseKeyHandler {
         }
         #[cfg(windows)]
         {
-            win_impl::send_mouse_rel(ev.dx, ev.dy)?;
+            win_impl::send_mouse_rel(ev.dx, ev.dy, &self.blocked_inputs)?;
         }
         #[cfg(not(windows))]
         let _ = ev;
@@ -30,7 +53,7 @@ impl MouseKeyHandler {
         }
         #[cfg(windows)]
         {
-            win_impl::send_mouse_abs(ev.x, ev.y)?;
+            win_impl::send_mouse_abs(ev.x, ev.y, &self.blocked_inputs)?;
         }
         #[cfg(not(windows))]
         let _ = ev;
@@ -43,7 +66,7 @@ impl MouseKeyHandler {
         }
         #[cfg(windows)]
         {
-            win_impl::send_mouse_button(ev.button, ev.pressed)?;
+            win_impl::send_mouse_button(ev.button, ev.pressed, &self.blocked_inputs)?;
         }
         #[cfg(not(windows))]
         let _ = ev;
@@ -56,7 +79,7 @@ impl MouseKeyHandler {
         }
         #[cfg(windows)]
         {
-            win_impl::send_mouse_wheel(ev.dx, ev.dy)?;
+            win_impl::send_mouse_wheel(ev.dx, ev.dy, &self.blocked_inputs)?;
         }
         #[cfg(not(windows))]
         let _ = ev;
@@ -69,7 +92,7 @@ impl MouseKeyHandler {
         }
         #[cfg(windows)]
         {
-            win_impl::send_key(ev)?;
+            win_impl::send_key(ev, &self.blocked_inputs)?;
         }
         #[cfg(not(windows))]
         let _ = ev;
@@ -100,19 +123,27 @@ mod win_impl {
     const XBUTTON1: u32 = 0x0001;
     const XBUTTON2: u32 = 0x0002;
 
-    fn send_inputs(inputs: &[INPUT]) -> Result<(), HostError> {
+    fn send_inputs(inputs: &[INPUT], blocked_counter: &AtomicU64) -> Result<(), HostError> {
         if inputs.is_empty() {
             return Ok(());
         }
         let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
         if sent == 0 {
+            let count = blocked_counter.fetch_add(1, Ordering::AcqRel) + 1;
             let err = std::io::Error::last_os_error();
-            tracing::debug!(%err, "SendInput returned 0 (UIPI or background session)");
+            if count == 1 || count.is_multiple_of(32) {
+                tracing::warn!(
+                    %err,
+                    blocked_total = count,
+                    elevated = is_process_elevated(),
+                    "SendInput blocked (likely Windows UIPI: foreground window is elevated; run host as Administrator)"
+                );
+            }
         }
         Ok(())
     }
 
-    pub fn send_mouse_rel(dx: i32, dy: i32) -> Result<(), HostError> {
+    pub fn send_mouse_rel(dx: i32, dy: i32, blocked: &AtomicU64) -> Result<(), HostError> {
         let input = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
@@ -126,10 +157,10 @@ mod win_impl {
                 },
             },
         };
-        send_inputs(&[input])
+        send_inputs(&[input], blocked)
     }
 
-    pub fn send_mouse_abs(x: u16, y: u16) -> Result<(), HostError> {
+    pub fn send_mouse_abs(x: u16, y: u16, blocked: &AtomicU64) -> Result<(), HostError> {
         let input = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
@@ -143,10 +174,14 @@ mod win_impl {
                 },
             },
         };
-        send_inputs(&[input])
+        send_inputs(&[input], blocked)
     }
 
-    pub fn send_mouse_button(button: MouseButton, pressed: bool) -> Result<(), HostError> {
+    pub fn send_mouse_button(
+        button: MouseButton,
+        pressed: bool,
+        blocked: &AtomicU64,
+    ) -> Result<(), HostError> {
         let (flags, data): (MOUSE_EVENT_FLAGS, u32) = match (button, pressed) {
             (MouseButton::Left, true) => (MOUSEEVENTF_LEFTDOWN, 0),
             (MouseButton::Left, false) => (MOUSEEVENTF_LEFTUP, 0),
@@ -172,10 +207,10 @@ mod win_impl {
                 },
             },
         };
-        send_inputs(&[input])
+        send_inputs(&[input], blocked)
     }
 
-    pub fn send_mouse_wheel(dx: i16, dy: i16) -> Result<(), HostError> {
+    pub fn send_mouse_wheel(dx: i16, dy: i16, blocked: &AtomicU64) -> Result<(), HostError> {
         let mut inputs = Vec::with_capacity(2);
         if dy != 0 {
             inputs.push(INPUT {
@@ -207,10 +242,10 @@ mod win_impl {
                 },
             });
         }
-        send_inputs(&inputs)
+        send_inputs(&inputs, blocked)
     }
 
-    pub fn send_key(ev: KeyEvent) -> Result<(), HostError> {
+    pub fn send_key(ev: KeyEvent, blocked: &AtomicU64) -> Result<(), HostError> {
         let (scan, is_ext) = split_extended_scancode(ev.scancode);
         let mut flags: KEYBD_EVENT_FLAGS = if scan != 0 {
             KEYEVENTF_SCANCODE
@@ -239,7 +274,7 @@ mod win_impl {
                 },
             },
         };
-        send_inputs(&[input])
+        send_inputs(&[input], blocked)
     }
 }
 

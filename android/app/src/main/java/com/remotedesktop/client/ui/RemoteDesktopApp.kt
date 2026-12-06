@@ -11,8 +11,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -44,6 +42,7 @@ import com.remotedesktop.client.input.TouchFeedbackEvent
 import com.remotedesktop.client.input.TouchFeedbackType
 import com.remotedesktop.client.input.TouchSettings
 import com.remotedesktop.client.media.MediaPipeline
+import com.remotedesktop.client.ui.theme.AppTheme
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharedFlow
 import uniffi.core_client_ffi.FfiIdrReason
@@ -55,21 +54,27 @@ fun RemoteDesktopApp(
     mediaPipeline: MediaPipeline,
     cursorModel: CursorStateModel,
     touchEngine: TouchEngine,
+    appPreferences: AppPreferences,
     touchFeedbackEvents: SharedFlow<TouchFeedbackEvent>,
     isLandscape: Boolean,
     onToggleOrientation: () -> Unit,
-    onSessionActiveChanged: (Boolean) -> Unit,
+    onSessionActiveChanged: (active: Boolean, autoLandscape: Boolean) -> Unit,
     onPushClipboard: () -> Unit,
 ) {
     val sessionState by rustBridge.sessionState.collectAsState()
     val stats by rustBridge.stats.collectAsState()
     val deviceId by rustBridge.deviceId.collectAsState()
     val pairedHosts by rustBridge.pairedHosts.collectAsState()
+    val onlineHosts by rustBridge.onlineHosts.collectAsState()
+    val isDiscoveringHosts by rustBridge.isDiscoveringHosts.collectAsState()
+    val savedRelayUri by rustBridge.savedRelayUri.collectAsState()
     val transportMode by rustBridge.transportMode.collectAsState()
     val importedRelayConfig by rustBridge.importedRelayConfig.collectAsState()
     val statusMessage by rustBridge.statusMessage.collectAsState()
     val lastError by rustBridge.lastError.collectAsState()
     val videoConfig by rustBridge.videoConfig.collectAsState()
+    val uiSettings by appPreferences.settings.collectAsState()
+    val connectionHistory by appPreferences.history.collectAsState()
 
     val showStreamView = when (sessionState) {
         is FfiSessionState.Connecting,
@@ -81,11 +86,25 @@ fun RemoteDesktopApp(
         else -> false
     }
 
-    LaunchedEffect(showStreamView) {
-        onSessionActiveChanged(showStreamView)
+    LaunchedEffect(showStreamView, uiSettings.autoLandscape) {
+        onSessionActiveChanged(showStreamView, uiSettings.autoLandscape)
     }
 
-    MaterialTheme(colorScheme = darkColorScheme()) {
+    LaunchedEffect(uiSettings.defaultInputMode, uiSettings.cursorSensitivity, uiSettings.scrollSpeed, uiSettings.naturalScroll, uiSettings.zoomFollowsCursor) {
+        if (!showStreamView) {
+            touchEngine.setInputMode(uiSettings.defaultInputMode)
+            touchEngine.updateSettings(uiSettings.toTouchSettings())
+        }
+    }
+
+    AppTheme(
+        themeMode = uiSettings.themeMode,
+        useMonet = uiSettings.useMonet,
+        enableBlur = uiSettings.enableBlur,
+        enableFloatingBottomBar = uiSettings.enableFloatingBottomBar,
+        enableLiquidGlass = uiSettings.enableLiquidGlass,
+        immersiveDarkStatus = showStreamView,
+    ) {
         if (showStreamView) {
             RemoteSessionScreen(
                 rustBridge = rustBridge,
@@ -101,23 +120,45 @@ fun RemoteDesktopApp(
                 videoWidth = (videoConfig?.width?.toInt() ?: 1920).coerceAtLeast(1),
                 videoHeight = (videoConfig?.height?.toInt() ?: 1080).coerceAtLeast(1),
                 onPushClipboard = onPushClipboard,
+                onPersistTouchSettings = { mode, ts ->
+                    appPreferences.updateSettings {
+                        it.copy(
+                            defaultInputMode = mode,
+                            cursorSensitivity = ts.pointerSensitivity,
+                            scrollSpeed = ts.scrollSpeed,
+                            naturalScroll = ts.naturalScroll,
+                            zoomFollowsCursor = ts.cursorFollowOnZoom,
+                        )
+                    }
+                },
             )
         } else {
-            PairingOnboardingScreen(
+            MainShell(
                 deviceId = deviceId,
                 sessionState = sessionState,
                 transportMode = transportMode,
-                pairedHosts = pairedHosts,
+                savedRelayUri = savedRelayUri,
                 importedRelayConfig = importedRelayConfig,
+                onlineHosts = onlineHosts,
+                isDiscoveringHosts = isDiscoveringHosts,
+                pairedHosts = pairedHosts,
+                connectionHistory = connectionHistory,
                 statusMessage = statusMessage,
                 lastError = lastError,
-                onImportUri = { uri -> rustBridge.importUri(uri) },
+                uiSettings = uiSettings,
+                onUpdateUiSettings = { block -> appPreferences.updateSettings(block) },
+                onSaveRelayUri = { uri -> rustBridge.saveRelayConfigUri(uri) },
+                onClearRelayUri = { rustBridge.clearSavedRelayConfig() },
+                onRefreshOnlineHosts = { rustBridge.refreshOnlineHosts() },
+                onConnectOnlineHost = { host -> rustBridge.connectOnlineHost(host) },
+                onConnectPairedHost = { roomId -> rustBridge.connect(roomId) },
+                onRemovePairedHost = { roomId -> rustBridge.removePairedHost(roomId) },
+                onImportLegacyUri = { uri -> rustBridge.importUri(uri) },
                 onPairWithCode = { cfg, roomId, code, name ->
                     rustBridge.pairWithCodeAndConnect(cfg, roomId, code, name)
                 },
-                onConnectHost = { roomId -> rustBridge.connect(roomId) },
-                onRemoveHost = { roomId -> rustBridge.removePairedHost(roomId) },
                 onSetTransportMode = { mode -> rustBridge.setTransportMode(mode) },
+                onClearHistory = { appPreferences.clearHistory() },
                 onDismissError = { rustBridge.clearError() },
             )
         }
@@ -140,6 +181,7 @@ private fun RemoteSessionScreen(
     videoWidth: Int,
     videoHeight: Int,
     onPushClipboard: () -> Unit,
+    onPersistTouchSettings: (InputMode, TouchSettings) -> Unit,
 ) {
     val haptic = LocalHapticFeedback.current
     var inputMode by remember { mutableStateOf(touchEngine.mode) }
@@ -402,6 +444,7 @@ private fun RemoteSessionScreen(
             onToggleInputMode = { newMode ->
                 touchEngine.setInputMode(newMode)
                 inputMode = touchEngine.mode
+                onPersistTouchSettings(inputMode, touchSettings)
                 showBanner(
                     when (newMode) {
                         InputMode.TRACKPAD -> "触控板模式：滑移指针 · 长按右键/拖 · 三指键盘"
@@ -413,6 +456,7 @@ private fun RemoteSessionScreen(
             onUpdateTouchSettings = { updated ->
                 touchEngine.updateSettings(updated)
                 touchSettings = touchEngine.settings
+                onPersistTouchSettings(inputMode, touchSettings)
             },
             onToggleVirtualMouse = {
                 virtualMouseVisible = !virtualMouseVisible

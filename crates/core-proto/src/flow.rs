@@ -135,10 +135,21 @@ impl FlowController {
     /// Evaluates one telemetry tick and returns the deterministic [`FlowDecision`].
     pub fn on_tick(&mut self, input: FlowInput) -> FlowDecision {
         let prev_bitrate = self.target_bitrate_kbps;
+        // BDP-aware in-flight allowance for cross-region high-RTT links (>100ms):
+        // At 30fps over a 250-350ms VPS relay, 8-12 frames are legitimately in flight
+        // with zero congestion. For LAN/low-RTT links (<=100ms), bdp_extra == 0.
+        let bdp_extra = if input.rtt_ms > 100 {
+            ((input.rtt_ms - 100) / 25).min(24) as u32
+        } else {
+            0
+        };
+        let drain_in_flight = 2u32.saturating_add(bdp_extra);
+        let yellow_in_flight = 4u32.saturating_add(bdp_extra);
+        let red_in_flight = 8u32.saturating_add(bdp_extra.saturating_mul(2));
 
         if self.tier == FlowTier::Red {
             let drain_start = self.drain_started_ms.unwrap_or(input.now_ms);
-            let drained = input.in_flight_frames <= 2 && input.send_stall_ms < 80;
+            let drained = input.in_flight_frames <= drain_in_flight && input.send_stall_ms < 80;
             let timed_out =
                 input.now_ms.saturating_sub(drain_start) >= self.config.drain_timeout_ms;
 
@@ -168,7 +179,7 @@ impl FlowController {
         }
 
         // Rule 1: Red (immediate entry)
-        if input.in_flight_frames >= 8 || input.send_stall_ms >= 80 {
+        if input.in_flight_frames >= red_in_flight || input.send_stall_ms >= 80 {
             self.tier = FlowTier::Red;
             self.drain_started_ms = Some(input.now_ms);
             self.target_bitrate_kbps = self.config.min_bitrate_kbps;
@@ -183,7 +194,7 @@ impl FlowController {
         }
 
         // Rule 2: Yellow (mild congestion, -25% step with cooldown)
-        if input.in_flight_frames >= 4 || input.send_stall_ms >= 20 {
+        if input.in_flight_frames >= yellow_in_flight || input.send_stall_ms >= 20 {
             self.tier = FlowTier::Yellow;
             let can_cut = self
                 .last_yellow_cut_ms

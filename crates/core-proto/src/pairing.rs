@@ -27,6 +27,9 @@ pub const PAIRING_BUNDLE_URI_PREFIX: &str = "rp-pair://v1/";
 /// Default pairing session time-to-live (5 minutes in milliseconds).
 pub const DEFAULT_PAIRING_TTL_MS: u64 = 300_000;
 
+/// Sentinel pairing code for zero-code personal-VPS auto-enrollment (Layer-1 VPS token already verified).
+pub const VPS_KEY_AUTO_PAIR_CODE: &str = "VPSKEY";
+
 /// Maximum consecutive failed pairing attempts before lockout.
 pub const MAX_PAIRING_FAILED_ATTEMPTS: u8 = 5;
 
@@ -416,6 +419,93 @@ impl PairingSession {
             proof_h,
             reject_reason: None,
         }
+    }
+}
+
+/// Processes a non-expiring personal-VPS direct enrollment `PairRequest` (`pairing_code == VPS_KEY_AUTO_PAIR_CODE`).
+///
+/// The client has already passed Layer-1 private VPS `relay_token` + TLS pinning admission.
+/// Any device previously blocked/revoked on this host is still strictly rejected.
+pub fn handle_vps_key_enroll(
+    room_id: &str,
+    host_identity: &IdentityKeypair,
+    req: &PairRequest,
+    paired_at_sec: u64,
+    trust_store: &mut TrustStore,
+) -> PairResponse {
+    let host_id_pub = host_identity.public_bytes();
+    let reject = |reason: String| PairResponse {
+        accepted: false,
+        host_id_pub,
+        e_h_pub: [0u8; 32],
+        nonce_h: [0u8; 32],
+        proof_h: [0u8; 32],
+        reject_reason: Some(reason),
+    };
+
+    if let Err(err) = req.validate() {
+        return reject(err.to_string());
+    }
+    if derive_device_id(&req.client_id_pub) != req.client_device_id {
+        return reject("client_device_id mismatch".into());
+    }
+    if trust_store.is_revoked(&req.client_device_id) {
+        return reject("device is blocked by host".into());
+    }
+    if !verify_pair_proof_c(
+        VPS_KEY_AUTO_PAIR_CODE,
+        room_id,
+        &req.client_id_pub,
+        &req.e_c_pub,
+        &req.nonce_c,
+        &req.proof_c,
+    ) {
+        return reject("invalid VPS key enrollment proof".into());
+    }
+
+    let e_h_priv = EphemeralSecret::random_from_rng(OsRng);
+    let e_h_pub = X25519PublicKey::from(&e_h_priv).to_bytes();
+    let mut nonce_h = [0u8; 32];
+    OsRng.fill_bytes(&mut nonce_h);
+
+    let shared = e_h_priv.diffie_hellman(&X25519PublicKey::from(req.e_c_pub));
+    let trust_secret = match derive_pair_trust_secret(
+        shared.as_bytes(),
+        VPS_KEY_AUTO_PAIR_CODE,
+        &req.nonce_c,
+        &nonce_h,
+    ) {
+        Ok(s) => s,
+        Err(_) => return reject("degenerate ephemeral X25519 key".into()),
+    };
+
+    let proof_h = compute_pair_proof_h(
+        &trust_secret,
+        room_id,
+        &host_id_pub,
+        &req.client_id_pub,
+        &req.e_c_pub,
+        &e_h_pub,
+        &req.nonce_c,
+        &nonce_h,
+    );
+
+    trust_store.upsert(TrustedDevice {
+        device_id: req.client_device_id.clone(),
+        client_id_pub: req.client_id_pub,
+        trust_secret,
+        device_name: req.device_name.clone(),
+        paired_at: paired_at_sec,
+        revoked: false,
+    });
+
+    PairResponse {
+        accepted: true,
+        host_id_pub,
+        e_h_pub,
+        nonce_h,
+        proof_h,
+        reject_reason: None,
     }
 }
 

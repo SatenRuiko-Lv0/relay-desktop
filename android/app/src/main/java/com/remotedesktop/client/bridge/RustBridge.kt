@@ -22,6 +22,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import uniffi.core_client_ffi.FfiAudioConfig
 import uniffi.core_client_ffi.FfiAudioFrame
+import uniffi.core_client_ffi.FfiAuthRejectCode
 import uniffi.core_client_ffi.FfiClientCapabilities
 import uniffi.core_client_ffi.FfiCursorImage
 import uniffi.core_client_ffi.FfiCursorState
@@ -29,6 +30,7 @@ import uniffi.core_client_ffi.FfiDisplayConfig
 import uniffi.core_client_ffi.FfiException
 import uniffi.core_client_ffi.FfiIdrReason
 import uniffi.core_client_ffi.FfiMouseButton
+import uniffi.core_client_ffi.FfiOnlineHost
 import uniffi.core_client_ffi.FfiPairedHost
 import uniffi.core_client_ffi.FfiPairingBundle
 import uniffi.core_client_ffi.FfiQualityConfig
@@ -198,6 +200,24 @@ class RustBridge internal constructor(
     private val _importedRelayConfig = MutableStateFlow<FfiRelayConfig?>(null)
     val importedRelayConfig: StateFlow<FfiRelayConfig?> = _importedRelayConfig.asStateFlow()
 
+    private val _savedRelayUri = MutableStateFlow<String?>(null)
+    val savedRelayUri: StateFlow<String?> = _savedRelayUri.asStateFlow()
+
+    private val _onlineHosts = MutableStateFlow<List<FfiOnlineHost>>(emptyList())
+    val onlineHosts: StateFlow<List<FfiOnlineHost>> = _onlineHosts.asStateFlow()
+
+    private val _isDiscoveringHosts = MutableStateFlow(false)
+    val isDiscoveringHosts: StateFlow<Boolean> = _isDiscoveringHosts.asStateFlow()
+
+    private val _activeHostName = MutableStateFlow<String?>(null)
+    val activeHostName: StateFlow<String?> = _activeHostName.asStateFlow()
+
+    @Volatile
+    private var lastAutoEnrollHost: FfiOnlineHost? = null
+
+    @Volatile
+    private var autoReEnrollAttemptedForRoom: String? = null
+
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
 
@@ -224,8 +244,21 @@ class RustBridge internal constructor(
                 if (state is FfiSessionState.Failed) {
                     _lastError.value = state.reason
                 } else if (state is FfiSessionState.AuthRejected) {
-                    _lastError.value = "Auth rejected (${state.code}): ${state.reason}"
+                    val hostToRetry = lastAutoEnrollHost
+                    if (state.code == FfiAuthRejectCode.UNKNOWN_DEVICE &&
+                        hostToRetry != null &&
+                        autoReEnrollAttemptedForRoom != hostToRetry.roomId
+                    ) {
+                        autoReEnrollAttemptedForRoom = hostToRetry.roomId
+                        connectOnlineHost(hostToRetry, forceEnroll = true)
+                    } else {
+                        _lastError.value = when (state.code) {
+                            FfiAuthRejectCode.DEVICE_REVOKED -> "该设备已被主机拉黑，请在电脑端解除拉黑后再试"
+                            else -> "认证被拒绝 (${state.code}): ${state.reason}"
+                        }
+                    }
                 } else if (state is FfiSessionState.Connected) {
+                    autoReEnrollAttemptedForRoom = null
                     _lastError.value = null
                 }
             }
@@ -358,6 +391,11 @@ class RustBridge internal constructor(
                         _pairedHosts.value = created.listPairedHosts()
                         _transportMode.value = created.transportMode()
                         _sessionState.value = created.state()
+                        val saved = runCatching { created.loadSavedRelayConfig() }.getOrNull()
+                        if (saved != null && saved.uri.startsWith("rp-cfg://")) {
+                            _savedRelayUri.value = saved.uri
+                            _importedRelayConfig.value = saved.config
+                        }
                     } catch (t: Throwable) {
                         if (!closed.get()) {
                             Log.e(TAG, "Failed to initialize SessionController", t)
@@ -375,6 +413,8 @@ class RustBridge internal constructor(
             }
             if (!deepLinkToRun.isNullOrBlank() && !closed.get()) {
                 processDeepLinkOnIo(deepLinkToRun, pendingDeviceName ?: deviceName)
+            } else if (_importedRelayConfig.value != null && !closed.get()) {
+                refreshOnlineHosts()
             }
         }
     }
@@ -454,9 +494,12 @@ class RustBridge internal constructor(
 
                     uri.startsWith("rp-cfg://") -> {
                         val relayCfg = uriParser.parseRelayConfig(uri)
+                        runCatching { ctrl.saveRelayConfigUri(uri) }
+                        _savedRelayUri.value = uri
                         _importedRelayConfig.value = relayCfg
-                        _statusMessage.value = "Imported relay config: ${relayCfg.wssUrl}"
+                        _statusMessage.value = "已保存个人 VPS 接入码"
                         _lastError.value = null
+                        discoverOnlineHostsInternal(ctrl, relayCfg)
                     }
 
                     else -> {
@@ -501,9 +544,12 @@ class RustBridge internal constructor(
 
                     trimmed.startsWith("rp-cfg://") -> {
                         val relayCfg = uriParser.parseRelayConfig(trimmed)
+                        ctrl.saveRelayConfigUri(trimmed)
+                        _savedRelayUri.value = trimmed
                         _importedRelayConfig.value = relayCfg
-                        _statusMessage.value = "Imported relay config (${relayCfg.wssUrl})"
+                        _statusMessage.value = "已保存个人 VPS 接入码，正在发现主机..."
                         _lastError.value = null
+                        discoverOnlineHostsInternal(ctrl, relayCfg)
                     }
 
                     else -> {
@@ -512,6 +558,112 @@ class RustBridge internal constructor(
                 }
             } catch (t: Throwable) {
                 _lastError.value = t.message ?: "Failed to import URI"
+            }
+        }
+    }
+
+    fun saveRelayConfigUri(uri: String) {
+        val trimmed = uri.trim()
+        if (trimmed.isEmpty()) {
+            _lastError.value = "请先粘贴 rp-cfg://v1/... 接入码"
+            return
+        }
+        scope.launch {
+            val ctrl = controller
+            if (ctrl == null) {
+                _lastError.value = "核心服务尚未就绪"
+                return@launch
+            }
+            try {
+                val cfg = ctrl.saveRelayConfigUri(trimmed)
+                _savedRelayUri.value = trimmed
+                _importedRelayConfig.value = cfg
+                _lastError.value = null
+                _statusMessage.value = "已绑定 VPS 节点，正在扫描在线主机..."
+                discoverOnlineHostsInternal(ctrl, cfg)
+            } catch (t: Throwable) {
+                _lastError.value = t.message ?: "无效的 VPS 接入码"
+            }
+        }
+    }
+
+    fun clearSavedRelayConfig() {
+        scope.launch {
+            val ctrl = controller ?: return@launch
+            try {
+                ctrl.clearSavedRelayConfig()
+                _savedRelayUri.value = null
+                _importedRelayConfig.value = null
+                _onlineHosts.value = emptyList()
+                _statusMessage.value = "已清除 VPS 接入码"
+                _lastError.value = null
+            } catch (t: Throwable) {
+                _lastError.value = t.message ?: "清除失败"
+            }
+        }
+    }
+
+    fun refreshOnlineHosts() {
+        scope.launch {
+            val ctrl = controller ?: return@launch
+            val cfg = _importedRelayConfig.value ?: return@launch
+            discoverOnlineHostsInternal(ctrl, cfg)
+        }
+    }
+
+    private fun discoverOnlineHostsInternal(ctrl: SessionControllerInterface, cfg: FfiRelayConfig) {
+        if (closed.get()) return
+        _isDiscoveringHosts.value = true
+        try {
+            val found = ctrl.discoverOnlineHosts(cfg)
+            _onlineHosts.value = found
+            _lastError.value = null
+            _statusMessage.value = if (found.isEmpty()) {
+                "当前暂无在线主机，请在电脑端打开 Relay Desktop 并填入同一份接入码"
+            } else {
+                "发现 ${found.size} 台在线电脑"
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "discoverOnlineHosts failed: ${t.message}")
+            if (t !is FfiException.NotConnected) {
+                _lastError.value = t.message ?: "无法连接 VPS 主机目录"
+            }
+        } finally {
+            _isDiscoveringHosts.value = false
+        }
+    }
+
+    fun connectOnlineHost(
+        host: FfiOnlineHost,
+        deviceName: String = defaultDeviceName,
+        forceEnroll: Boolean = false,
+    ) {
+        scope.launch {
+            val ctrl = controller
+            val cfg = _importedRelayConfig.value
+            if (ctrl == null || cfg == null) {
+                _lastError.value = "请先配置个人 VPS 接入码"
+                return@launch
+            }
+            try {
+                lastAutoEnrollHost = host
+                if (!forceEnroll) {
+                    autoReEnrollAttemptedForRoom = null
+                }
+                _lastError.value = null
+                _activeRoomId.value = host.roomId
+                _activeHostName.value = host.hostName
+                _statusMessage.value = "正在连接 ${host.hostName}..."
+                ctrl.connectOnlineHost(
+                    relayConfig = cfg,
+                    roomId = host.roomId,
+                    hostIdPubHex = host.hostIdPubHex,
+                    deviceName = deviceName,
+                    forceEnroll = forceEnroll,
+                )
+                _pairedHosts.value = ctrl.listPairedHosts()
+            } catch (t: Throwable) {
+                _lastError.value = t.message ?: "连接 ${host.hostName} 失败"
             }
         }
     }

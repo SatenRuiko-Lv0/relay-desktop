@@ -78,6 +78,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.kyant.capsule.ContinuousCapsule
 import com.remotedesktop.client.input.InputMode
 import com.remotedesktop.client.input.TouchSettings
 import kotlinx.coroutines.delay
@@ -141,16 +142,18 @@ fun TelemetryHud(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Surface(
-            modifier = Modifier.pointerInput(Unit) {
-                awaitPointerEventScope {
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        event.changes.forEach { it.consume() }
+            modifier = Modifier
+                .border(0.75.dp, Color.White.copy(alpha = 0.20f), ContinuousCapsule)
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            event.changes.forEach { it.consume() }
+                        }
                     }
-                }
-            },
-            shape = RoundedCornerShape(20.dp),
-            color = Color(0xAA10141C),
+                },
+            shape = ContinuousCapsule,
+            color = Color(0xBA0C1018),
             tonalElevation = 4.dp,
         ) {
             Row(
@@ -181,9 +184,11 @@ fun TelemetryHud(
 
         if (zoomScale > 1.05f) {
             Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = Color(0xCC2563EB),
-                modifier = Modifier.clickable(onClick = onResetZoom),
+                shape = ContinuousCapsule,
+                color = Color(0xDD0A84FF),
+                modifier = Modifier
+                    .border(0.75.dp, Color.White.copy(alpha = 0.28f), ContinuousCapsule)
+                    .clickable(onClick = onResetZoom),
             ) {
                 Text(
                     text = "${"%.1f".format(zoomScale)}x 还原",
@@ -516,11 +521,11 @@ private fun QuickCapsuleBar(
     onClose: () -> Unit,
 ) {
     Surface(
-        shape = RoundedCornerShape(24.dp),
-        color = Color(0xE60F172A),
+        shape = ContinuousCapsule,
+        color = Color(0xE00C1018),
         tonalElevation = 8.dp,
         modifier = Modifier
-            .border(1.dp, Color(0x6660A5FA), RoundedCornerShape(24.dp))
+            .border(0.9.dp, Color.White.copy(alpha = 0.22f), ContinuousCapsule)
             .pointerInput(Unit) {
                 awaitPointerEventScope {
                     while (true) {

@@ -1,11 +1,13 @@
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use core_proto::{
     RelayRegisterPacket, RelayReply, RelayStatus, MAX_WIRE_RECORD_LEN, RELAY_REPLY_MAGIC,
 };
 use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::json;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
@@ -14,7 +16,10 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, warn};
 
-use crate::hub::{RelayHub, RelayOutbound};
+use crate::hub::{OnlineHostInfo, RelayHub, RelayOutbound};
+
+const DIRECTORY_PATH: &str = "/v1/directory";
+const DIRECTORY_IDLE_TIMEOUT: Duration = Duration::from_secs(70);
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -73,18 +78,22 @@ async fn handle_wss_connection(
     ws_cfg.max_frame_size = Some(MAX_WIRE_RECORD_LEN);
 
     let expected_owned = expected_path.to_string();
+    let matched_path = Arc::new(Mutex::new(String::new()));
+    let matched_path_cb = Arc::clone(&matched_path);
     let mut ws = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
         tokio_tungstenite::accept_hdr_async_with_config(
             tls_stream,
             move |req: &Request, response: Response| -> std::result::Result<Response, ErrorResponse> {
-                if req.uri().path() != expected_owned {
+                let path = req.uri().path();
+                if path != expected_owned && path != DIRECTORY_PATH {
                     let resp = http::Response::builder()
                         .status(404)
                         .body(Some("Not Found".to_string()))
                         .unwrap();
                     return Err(resp);
                 }
+                *matched_path_cb.lock().unwrap() = path.to_string();
                 Ok(response)
             },
             Some(ws_cfg),
@@ -93,6 +102,10 @@ async fn handle_wss_connection(
     .await
     .context("websocket upgrade timeout")?
     .context("websocket upgrade failed")?;
+
+    if matched_path.lock().unwrap().as_str() == DIRECTORY_PATH {
+        return handle_directory_ws(ws, hub).await;
+    }
 
     let first_msg = tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.next())
         .await
@@ -226,4 +239,183 @@ async fn handle_wss_connection(
     hub.unregister(peer_id);
     writer_task.abort();
     Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+struct DirectoryRequest {
+    relay_token: String,
+    action: String,
+    #[serde(default)]
+    room_id: String,
+    #[serde(default)]
+    host_name: String,
+    #[serde(default)]
+    host_id_pub_hex: String,
+    #[serde(default)]
+    width: u16,
+    #[serde(default)]
+    height: u16,
+    #[serde(default)]
+    fps: u8,
+    #[serde(default)]
+    in_session: bool,
+    #[serde(default)]
+    active_client_name: Option<String>,
+}
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+async fn handle_directory_ws(
+    mut ws: tokio_tungstenite::WebSocketStream<tokio_rustls::server::TlsStream<TcpStream>>,
+    hub: Arc<RelayHub>,
+) -> Result<()> {
+    let first = tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.next())
+        .await
+        .context("directory read timeout")?;
+    let raw_text = match first {
+        Some(Ok(Message::Text(t))) => t.to_string(),
+        Some(Ok(Message::Binary(b))) => String::from_utf8(b.to_vec()).unwrap_or_default(),
+        _ => {
+            let _ = ws.close(None).await;
+            return Ok(());
+        }
+    };
+
+    let req: DirectoryRequest = match serde_json::from_str(&raw_text) {
+        Ok(r) => r,
+        Err(err) => {
+            hub.record_rejected_auth();
+            let _ = ws
+                .send(Message::Text(
+                    json!({ "ok": false, "error": format!("invalid json: {err}") })
+                        .to_string()
+                        .into(),
+                ))
+                .await;
+            let _ = ws.close(None).await;
+            return Ok(());
+        }
+    };
+
+    if !hub.token_matches(&req.relay_token) {
+        hub.record_rejected_auth();
+        let _ = ws
+            .send(Message::Text(
+                json!({ "ok": false, "error": "invalid relay_token" })
+                    .to_string()
+                    .into(),
+            ))
+            .await;
+        let _ = ws.close(None).await;
+        return Ok(());
+    }
+
+    match req.action.as_str() {
+        "list_hosts" => {
+            let hosts = hub.list_online_hosts();
+            let _ = ws
+                .send(Message::Text(
+                    json!({ "ok": true, "hosts": hosts }).to_string().into(),
+                ))
+                .await;
+            let _ = ws.close(None).await;
+            Ok(())
+        }
+        "announce_host" => {
+            if req.room_id.trim().is_empty() || req.host_id_pub_hex.len() != 64 {
+                let _ = ws
+                    .send(Message::Text(
+                        json!({ "ok": false, "error": "invalid room_id or host_id_pub_hex" })
+                            .to_string()
+                            .into(),
+                    ))
+                    .await;
+                let _ = ws.close(None).await;
+                return Ok(());
+            }
+            let dir_id = hub.next_directory_id();
+            let room_id = req.room_id.trim().to_string();
+            let online_since = unix_now_ms();
+            let mut current = OnlineHostInfo {
+                room_id: room_id.clone(),
+                host_name: if req.host_name.trim().is_empty() {
+                    room_id.clone()
+                } else {
+                    req.host_name.trim().chars().take(64).collect()
+                },
+                host_id_pub_hex: req.host_id_pub_hex.clone(),
+                width: req.width,
+                height: req.height,
+                fps: req.fps,
+                in_session: req.in_session,
+                active_client_name: req.active_client_name.clone(),
+                online_since_ms: online_since,
+            };
+            hub.announce_host(dir_id, current.clone());
+            let _ = ws
+                .send(Message::Text(json!({ "ok": true }).to_string().into()))
+                .await;
+
+            let mut epoch_rx = hub.subscribe_token_epoch();
+            let initial_epoch = *epoch_rx.borrow();
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = epoch_rx.changed() => {
+                        if changed.is_err() || *epoch_rx.borrow() != initial_epoch {
+                            break;
+                        }
+                    }
+                    next = tokio::time::timeout(DIRECTORY_IDLE_TIMEOUT, ws.next()) => {
+                        match next {
+                            Ok(Some(Ok(Message::Text(txt)))) => {
+                                if let Ok(upd) = serde_json::from_str::<DirectoryRequest>(txt.as_ref()) {
+                                    if !hub.token_matches(&upd.relay_token) {
+                                        break;
+                                    }
+                                    if !upd.host_name.trim().is_empty() {
+                                        current.host_name = upd.host_name.trim().chars().take(64).collect();
+                                    }
+                                    if upd.width > 0 { current.width = upd.width; }
+                                    if upd.height > 0 { current.height = upd.height; }
+                                    if upd.fps > 0 { current.fps = upd.fps; }
+                                    current.in_session = upd.in_session;
+                                    current.active_client_name = upd.active_client_name;
+                                    hub.announce_host(dir_id, current.clone());
+                                    let _ = ws.send(Message::Text(json!({ "ok": true }).to_string().into())).await;
+                                }
+                            }
+                            Ok(Some(Ok(Message::Ping(p)))) => {
+                                if ws.send(Message::Pong(p)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(Some(Ok(Message::Pong(_)))) => {}
+                            _ => break,
+                        }
+                    }
+                }
+            }
+
+            hub.remove_announced_host(&room_id, dir_id);
+            let _ = ws.close(None).await;
+            Ok(())
+        }
+        other => {
+            let _ = ws
+                .send(Message::Text(
+                    json!({ "ok": false, "error": format!("unknown action: {other}") })
+                        .to_string()
+                        .into(),
+                ))
+                .await;
+            let _ = ws.close(None).await;
+            Ok(())
+        }
+    }
 }

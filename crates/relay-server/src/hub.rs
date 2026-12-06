@@ -4,9 +4,9 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use bytes::Bytes;
 use core_proto::{Channel, RelayRegisterPacket, RelayReply, RelayStatus, Role, RELAY_REPLY_MAGIC};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 const CONTROL_OUTBOUND_CAP: usize = 128;
 const MEDIA_OUTBOUND_CAP: usize = 256;
@@ -203,19 +203,35 @@ pub struct HubStats {
     pub bytes_relayed: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OnlineHostInfo {
+    pub room_id: String,
+    pub host_name: String,
+    pub host_id_pub_hex: String,
+    pub width: u16,
+    pub height: u16,
+    pub fps: u8,
+    pub in_session: bool,
+    pub active_client_name: Option<String>,
+    pub online_since_ms: u64,
+}
+
 #[derive(Default)]
 struct HubInner {
     rooms: HashMap<String, RoomState>,
     peer_room: HashMap<u64, String>,
     all_peers: HashMap<u64, PeerHandle>,
+    online_hosts: HashMap<String, (u64, OnlineHostInfo)>,
 }
 
 pub struct RelayHub {
     active_token: RwLock<String>,
+    token_epoch_tx: watch::Sender<u64>,
     inner: Mutex<HubInner>,
     quic_conns: Mutex<HashMap<u64, quinn::Connection>>,
     next_peer_id: AtomicU64,
     next_quic_id: AtomicU64,
+    next_dir_id: AtomicU64,
     total_registrations: AtomicU64,
     rejected_auth: AtomicU64,
     bytes_relayed: AtomicU64,
@@ -223,16 +239,59 @@ pub struct RelayHub {
 
 impl RelayHub {
     pub fn new(initial_token: String) -> Arc<Self> {
+        let (token_epoch_tx, _) = watch::channel(0u64);
         Arc::new(Self {
             active_token: RwLock::new(initial_token),
+            token_epoch_tx,
             inner: Mutex::new(HubInner::default()),
             quic_conns: Mutex::new(HashMap::new()),
             next_peer_id: AtomicU64::new(1),
             next_quic_id: AtomicU64::new(1),
+            next_dir_id: AtomicU64::new(1),
             total_registrations: AtomicU64::new(0),
             rejected_auth: AtomicU64::new(0),
             bytes_relayed: AtomicU64::new(0),
         })
+    }
+
+    pub fn next_directory_id(&self) -> u64 {
+        self.next_dir_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn subscribe_token_epoch(&self) -> watch::Receiver<u64> {
+        self.token_epoch_tx.subscribe()
+    }
+
+    pub fn announce_host(&self, dir_id: u64, info: OnlineHostInfo) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.online_hosts.insert(info.room_id.clone(), (dir_id, info));
+    }
+
+    pub fn remove_announced_host(&self, room_id: &str, dir_id: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner
+            .online_hosts
+            .get(room_id)
+            .is_some_and(|(owner, _)| *owner == dir_id)
+        {
+            inner.online_hosts.remove(room_id);
+        }
+    }
+
+    pub fn list_online_hosts(&self) -> Vec<OnlineHostInfo> {
+        let inner = self.inner.lock().unwrap();
+        let mut out: Vec<OnlineHostInfo> = inner
+            .online_hosts
+            .values()
+            .map(|(_, info)| info.clone())
+            .collect();
+        out.sort_by(|a, b| {
+            a.host_name
+                .to_lowercase()
+                .cmp(&b.host_name.to_lowercase())
+                .then_with(|| a.room_id.cmp(&b.room_id))
+        });
+        out
     }
 
     pub fn token_matches(&self, provided: &str) -> bool {
@@ -330,8 +389,11 @@ impl RelayHub {
             let mut inner = self.inner.lock().unwrap();
             inner.rooms.clear();
             inner.peer_room.clear();
+            inner.online_hosts.clear();
             inner.all_peers.drain().map(|(_, p)| p).collect()
         };
+        let next_epoch = self.token_epoch_tx.borrow().wrapping_add(1);
+        let _ = self.token_epoch_tx.send(next_epoch);
         let count = drained_peers.len();
         for peer in drained_peers {
             peer.send_close(Some((

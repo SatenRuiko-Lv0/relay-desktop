@@ -192,17 +192,16 @@ fn is_transient_pairing_error(err: &ClientError) -> bool {
     )
 }
 
-/// Connects via `connector` using a decoded `rp-pair://v1/...` [`PairingBundle`] URI
-/// and completes first-time pairing, persisting the [`ClientCredential`].
-pub async fn pair_from_bundle_uri(
-    bundle_uri: &str,
+/// Connects via `connector` using a [`PairingBundle`] and completes first-time pairing
+/// (or VPS-Key auto-enrollment), persisting the [`ClientCredential`].
+pub async fn pair_with_bundle(
+    bundle: &PairingBundle,
     identity: &IdentityKeypair,
     device_name: &str,
     connector: Arc<dyn TransportConnector>,
     store: &dyn CredentialStore,
     config: &SessionConfig,
 ) -> Result<ClientCredential, ClientError> {
-    let bundle = PairingBundle::from_uri(bundle_uri)?;
     validate_endpoint_config(&bundle.relay_config, config.allow_empty_token_for_test)?;
 
     let pair_timeout = config.handshake_timeout.max(MIN_PAIR_HANDSHAKE_TIMEOUT);
@@ -236,7 +235,7 @@ pub async fn pair_from_bundle_uri(
         let res = pair_over_transport(
             transport.as_ref(),
             identity,
-            &bundle,
+            bundle,
             device_name,
             store,
             pair_timeout,
@@ -257,6 +256,20 @@ pub async fn pair_from_bundle_uri(
     }
 
     Err(last_err.unwrap_or(ClientError::HandshakeTimeout))
+}
+
+/// Connects via `connector` using a decoded `rp-pair://v1/...` [`PairingBundle`] URI
+/// and completes first-time pairing, persisting the [`ClientCredential`].
+pub async fn pair_from_bundle_uri(
+    bundle_uri: &str,
+    identity: &IdentityKeypair,
+    device_name: &str,
+    connector: Arc<dyn TransportConnector>,
+    store: &dyn CredentialStore,
+    config: &SessionConfig,
+) -> Result<ClientCredential, ClientError> {
+    let bundle = PairingBundle::from_uri(bundle_uri)?;
+    pair_with_bundle(&bundle, identity, device_name, connector, store, config).await
 }
 
 pub(crate) async fn wait_for_peer_paired(

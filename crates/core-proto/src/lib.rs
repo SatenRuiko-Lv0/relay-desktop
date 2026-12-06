@@ -29,9 +29,10 @@ pub use frame::{
     FRAME_HEADER_LEN, MAX_FRAME_PAYLOAD_LEN,
 };
 pub use pairing::{
-    generate_pairing_code, validate_pairing_code, ClientPairingHandshake, PairingBundle,
-    PairingSession, RelayEndpointConfig, DEFAULT_PAIRING_TTL_MS, MAX_PAIRING_FAILED_ATTEMPTS,
-    PAIRING_BUNDLE_URI_PREFIX, RELAY_CONFIG_URI_PREFIX,
+    generate_pairing_code, handle_vps_key_enroll, validate_pairing_code, ClientPairingHandshake,
+    PairingBundle, PairingSession, RelayEndpointConfig, DEFAULT_PAIRING_TTL_MS,
+    MAX_PAIRING_FAILED_ATTEMPTS, PAIRING_BUNDLE_URI_PREFIX, RELAY_CONFIG_URI_PREFIX,
+    VPS_KEY_AUTO_PAIR_CODE,
 };
 pub use relay::{
     Channel, RelayRegisterPacket, RelayRegisterPayload, RelayReply, RelayReplyStatus, RelayStatus,

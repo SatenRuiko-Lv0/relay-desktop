@@ -29,6 +29,7 @@ import com.remotedesktop.client.media.MediaFeedbackListener
 import com.remotedesktop.client.media.MediaPipeline
 import com.remotedesktop.client.ui.AndroidClipboardBridge
 import com.remotedesktop.client.ui.AndroidKeyMapper
+import com.remotedesktop.client.ui.AppPreferences
 import com.remotedesktop.client.ui.KeyEventSender
 import com.remotedesktop.client.ui.RemoteDesktopApp
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -51,6 +52,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var cursorModel: CursorStateModel
     private lateinit var touchEngine: TouchEngine
     private lateinit var clipboardBridge: AndroidClipboardBridge
+    private lateinit var appPreferences: AppPreferences
 
     private val touchFeedbackFlow = MutableSharedFlow<TouchFeedbackEvent>(extraBufferCapacity = 16)
     private var isLandscapeUi by mutableStateOf(false)
@@ -75,6 +77,7 @@ class MainActivity : ComponentActivity() {
 
         rustBridge = RustBridge()
         cursorModel = CursorStateModel()
+        appPreferences = AppPreferences(this)
 
         mediaPipeline = MediaPipeline(
             feedback = object : MediaFeedbackListener {
@@ -132,6 +135,9 @@ class MainActivity : ComponentActivity() {
             }
         )
 
+        touchEngine.setInputMode(appPreferences.settings.value.defaultInputMode)
+        touchEngine.updateSettings(appPreferences.settings.value.toTouchSettings())
+
         clipboardBridge = AndroidClipboardBridge(this) { seqHash, text ->
             rustBridge.sendClipboard(seqHash, text)
         }
@@ -174,7 +180,13 @@ class MainActivity : ComponentActivity() {
 
         lifecycleScope.launch {
             rustBridge.sessionState.collect { state ->
-                if (state is FfiSessionState.Disconnected ||
+                if (state is FfiSessionState.Connected) {
+                    val room = rustBridge.activeRoomId.value.orEmpty()
+                    val name = rustBridge.activeHostName.value ?: room
+                    if (room.isNotBlank()) {
+                        appPreferences.recordConnection(room, name)
+                    }
+                } else if (state is FfiSessionState.Disconnected ||
                     state is FfiSessionState.Failed ||
                     state is FfiSessionState.Replaced ||
                     state is FfiSessionState.AuthRejected
@@ -208,10 +220,13 @@ class MainActivity : ComponentActivity() {
                 mediaPipeline = mediaPipeline,
                 cursorModel = cursorModel,
                 touchEngine = touchEngine,
+                appPreferences = appPreferences,
                 touchFeedbackEvents = touchFeedbackFlow.asSharedFlow(),
                 isLandscape = isLandscapeUi,
                 onToggleOrientation = { toggleScreenOrientation() },
-                onSessionActiveChanged = { active -> applyImmersiveMode(active) },
+                onSessionActiveChanged = { active, autoLandscape ->
+                    applyImmersiveMode(active, autoLandscape)
+                },
                 onPushClipboard = { clipboardBridge.pushLocalClipboardIfChanged() },
             )
         }
@@ -225,12 +240,15 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun applyImmersiveMode(enabled: Boolean) {
+    private fun applyImmersiveMode(enabled: Boolean, autoLandscape: Boolean) {
         val controller = WindowCompat.getInsetsController(window, window.decorView)
         if (enabled) {
             controller.systemBarsBehavior =
                 WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             controller.hide(WindowInsetsCompat.Type.systemBars())
+            if (autoLandscape) {
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            }
         } else {
             controller.show(WindowInsetsCompat.Type.systemBars())
             if (requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) {

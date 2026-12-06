@@ -4,6 +4,7 @@
 
 pub mod client_session;
 pub mod config;
+pub mod directory;
 pub mod error;
 pub mod heartbeat;
 pub mod host_session;
@@ -13,9 +14,13 @@ pub mod session;
 
 pub use client_session::ClientSession;
 pub use config::{
-    validate_endpoint_config, ClientCredential, CredentialStore, FileCredentialStore,
-    FileTrustStoreRepo, InMemoryCredentialStore, InMemoryTrustStoreRepo, SessionConfig,
-    TrustStoreRepository,
+    clear_relay_config_uri, load_relay_config_uri, save_relay_config_uri, validate_endpoint_config,
+    ClientCredential, CredentialStore, FileCredentialStore, FileTrustStoreRepo,
+    InMemoryCredentialStore, InMemoryTrustStoreRepo, SessionConfig, TrustStoreRepository,
+};
+pub use directory::{
+    discover_online_hosts, enroll_with_vps_key, run_host_directory_announcer, HostAnnounceStatus,
+    OnlineHostEntry, VPS_DIRECTORY_PATH,
 };
 pub use error::ClientError;
 pub use heartbeat::{
@@ -25,7 +30,7 @@ pub use host_session::{
     HostHandle, HostSessionManager, HostTransportAcceptor, RelayHostAcceptor,
 };
 pub use pairing::{
-    current_unix_ms, current_unix_sec, pair_from_bundle_uri, pair_over_transport,
+    current_unix_ms, current_unix_sec, pair_from_bundle_uri, pair_over_transport, pair_with_bundle,
     HostPairingManager,
 };
 pub use reconnect::{ReconnectBackoff, ReconnectConfig};

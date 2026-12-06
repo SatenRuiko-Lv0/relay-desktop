@@ -1,0 +1,687 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta name="description" content="Windows Host Daemon - Relay Desktop" />
+<title>Relay Desktop · Windows 主机端</title>
+<style>
+  :root {
+    --bg: #f3f5fa;
+    --sidebar: rgba(255, 255, 255, 0.78);
+    --card: rgba(255, 255, 255, 0.92);
+    --card-border: rgba(15, 23, 42, 0.08);
+    --text: #0f172a;
+    --sub: #64748b;
+    --accent: #007aff;
+    --accent-soft: rgba(0, 122, 255, 0.12);
+    --ok: #16a34a;
+    --ok-soft: rgba(22, 163, 74, 0.13);
+    --warn: #d97706;
+    --warn-soft: rgba(217, 119, 6, 0.13);
+    --danger: #dc2626;
+    --danger-soft: rgba(220, 38, 38, 0.12);
+    --input-bg: #f8fafc;
+    --shadow: 0 8px 24px rgba(15, 23, 42, 0.06);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0c0e14;
+      --sidebar: rgba(20, 24, 34, 0.84);
+      --card: rgba(26, 31, 44, 0.92);
+      --card-border: rgba(255, 255, 255, 0.08);
+      --text: #f1f5f9;
+      --sub: #94a3b8;
+      --accent: #0a84ff;
+      --accent-soft: rgba(10, 132, 255, 0.18);
+      --ok: #30d158;
+      --ok-soft: rgba(48, 209, 88, 0.16);
+      --warn: #ff9f0a;
+      --warn-soft: rgba(255, 159, 10, 0.16);
+      --danger: #ff453a;
+      --danger-soft: rgba(255, 69, 58, 0.16);
+      --input-bg: rgba(12, 15, 22, 0.72);
+      --shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+    }
+  }
+  * { box-sizing: border-box; user-select: none; }
+  input, textarea, code, pre { user-select: text; }
+  html, body {
+    margin: 0; height: 100%; overflow: hidden;
+    font-family: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+    background: var(--bg); color: var(--text);
+    -webkit-font-smoothing: antialiased;
+  }
+  .app { display: grid; grid-template-columns: 224px 1fr; height: 100vh; }
+  .sidebar {
+    background: var(--sidebar);
+    backdrop-filter: blur(22px);
+    border-right: 1px solid var(--card-border);
+    padding: 20px 14px;
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .brand {
+    display: flex; align-items: center; gap: 11px;
+    padding: 6px 10px 18px;
+  }
+  .brand-logo {
+    width: 36px; height: 36px; border-radius: 11px;
+    background: linear-gradient(135deg, #007aff, #5856d6);
+    display: grid; place-items: center; color: #fff; font-weight: 800; font-size: 16px;
+    box-shadow: 0 6px 16px rgba(0, 122, 255, 0.35);
+  }
+  .brand-title { font-size: 15px; font-weight: 700; letter-spacing: -0.2px; }
+  .brand-sub { font-size: 11px; color: var(--sub); }
+  .nav-btn {
+    border: 0; background: transparent; color: var(--sub);
+    display: flex; align-items: center; gap: 10px;
+    padding: 10px 12px; border-radius: 11px; font-size: 14px; font-weight: 600;
+    cursor: pointer; text-align: left; transition: all 0.16s ease;
+  }
+  .nav-btn:hover { background: var(--accent-soft); color: var(--text); }
+  .nav-btn.active { background: var(--accent); color: #fff; box-shadow: 0 4px 14px rgba(0, 122, 255, 0.28); }
+  .nav-badge {
+    margin-left: auto; font-size: 11px; font-weight: 700;
+    padding: 2px 7px; border-radius: 999px; background: rgba(255,255,255,0.2);
+  }
+  .nav-btn:not(.active) .nav-badge { background: var(--accent-soft); color: var(--accent); }
+  .sidebar-foot {
+    margin-top: auto; padding: 12px; border-radius: 12px;
+    background: var(--card); border: 1px solid var(--card-border);
+    font-size: 12px; color: var(--sub); display: flex; flex-direction: column; gap: 6px;
+  }
+  .dot-row { display: flex; align-items: center; gap: 8px; color: var(--text); font-weight: 600; }
+  .dot {
+    width: 9px; height: 9px; border-radius: 999px; background: var(--warn);
+    flex-shrink: 0;
+  }
+  .dot.ok { background: var(--ok); box-shadow: 0 0 0 4px var(--ok-soft); }
+  .main { overflow-y: auto; padding: 24px 28px 36px; }
+  .page { display: none; flex-direction: column; gap: 16px; max-width: 780px; }
+  .page.active { display: flex; }
+  .page-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 2px; }
+  .page-title { font-size: 22px; font-weight: 700; margin: 0; letter-spacing: -0.3px; }
+  .page-sub { font-size: 13px; color: var(--sub); margin: 4px 0 0; }
+  .card {
+    background: var(--card); border: 1px solid var(--card-border);
+    border-radius: 18px; padding: 18px 20px; box-shadow: var(--shadow);
+  }
+  .card-title { font-size: 15px; font-weight: 700; margin: 0 0 4px; display: flex; align-items: center; gap: 8px; }
+  .card-desc { font-size: 12.5px; color: var(--sub); margin: 0 0 14px; line-height: 1.5; }
+  .banner {
+    display: flex; align-items: center; justify-content: space-between; gap: 14px;
+    padding: 14px 16px; border-radius: 14px; font-size: 13px; line-height: 1.45;
+  }
+  .banner.warn { background: var(--warn-soft); border: 1px solid rgba(217, 119, 6, 0.28); }
+  .banner.ok { background: var(--ok-soft); border: 1px solid rgba(22, 163, 74, 0.24); }
+  .banner.accent { background: var(--accent-soft); border: 1px solid rgba(0, 122, 255, 0.25); }
+  .stats-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-top: 12px; }
+  .stat-box {
+    background: var(--input-bg); border: 1px solid var(--card-border);
+    border-radius: 13px; padding: 11px 13px;
+  }
+  .stat-k { font-size: 11px; color: var(--sub); }
+  .stat-v { font-size: 15px; font-weight: 700; margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .row-between { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+  input[type="text"], textarea {
+    width: 100%; background: var(--input-bg); color: var(--text);
+    border: 1px solid var(--card-border); border-radius: 11px;
+    padding: 10px 12px; font-size: 13px; font-family: inherit; outline: none;
+    transition: border-color 0.15s ease;
+  }
+  input[type="text"]:focus, textarea:focus { border-color: var(--accent); }
+  textarea { resize: vertical; min-height: 68px; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+  .btn {
+    border: 0; border-radius: 10px; padding: 9px 15px; font-size: 13px; font-weight: 600;
+    cursor: pointer; transition: opacity 0.15s ease, transform 0.08s ease;
+    display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
+  }
+  .btn:active { transform: scale(0.98); }
+  .btn.primary { background: var(--accent); color: #fff; }
+  .btn.soft { background: var(--accent-soft); color: var(--accent); }
+  .btn.warn { background: var(--warn); color: #fff; }
+  .btn.danger { background: var(--danger); color: #fff; }
+  .btn.danger-soft { background: var(--danger-soft); color: var(--danger); }
+  .btn.ok-soft { background: var(--ok-soft); color: var(--ok); }
+  .btn.ghost { background: var(--input-bg); color: var(--text); border: 1px solid var(--card-border); }
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 700;
+  }
+  .pill.ok { background: var(--ok-soft); color: var(--ok); }
+  .pill.warn { background: var(--warn-soft); color: var(--warn); }
+  .pill.danger { background: var(--danger-soft); color: var(--danger); }
+  .pill.accent { background: var(--accent-soft); color: var(--accent); }
+  .dev-list { display: flex; flex-direction: column; gap: 10px; }
+  .dev-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 13px 15px; border-radius: 14px;
+    background: var(--input-bg); border: 1px solid var(--card-border);
+  }
+  .dev-meta { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .dev-name { font-size: 14px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+  .dev-sub { font-size: 12px; color: var(--sub); display: flex; gap: 12px; flex-wrap: wrap; }
+  .switch-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    padding: 12px 0; border-bottom: 1px solid var(--card-border);
+  }
+  .switch-row:last-child { border-bottom: 0; padding-bottom: 0; }
+  .switch-row:first-child { padding-top: 0; }
+  .switch {
+    position: relative; width: 44px; height: 26px; flex-shrink: 0;
+  }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .slider {
+    position: absolute; inset: 0; background: rgba(148, 163, 184, 0.35);
+    border-radius: 999px; cursor: pointer; transition: background 0.18s;
+  }
+  .slider::before {
+    content: ""; position: absolute; width: 20px; height: 20px; left: 3px; top: 3px;
+    border-radius: 50%; background: #fff; box-shadow: 0 2px 5px rgba(0,0,0,0.2);
+    transition: transform 0.18s;
+  }
+  .switch input:checked + .slider { background: var(--accent); }
+  .switch input:checked + .slider::before { transform: translateX(18px); }
+  .toast {
+    position: fixed; right: 22px; bottom: 20px; z-index: 99;
+    padding: 10px 16px; border-radius: 12px; background: var(--text); color: var(--bg);
+    font-size: 13px; font-weight: 600; box-shadow: 0 10px 28px rgba(0,0,0,0.28);
+    opacity: 0; transform: translateY(10px); pointer-events: none; transition: all 0.2s ease;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+  pre.qr {
+    background: #0b1020; color: #e2e8f0; padding: 12px; border-radius: 12px;
+    overflow-x: auto; font-size: 11px; line-height: 1.05; margin: 10px 0 0;
+  }
+  .empty { text-align: center; padding: 28px 16px; color: var(--sub); font-size: 13px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-logo">R</div>
+      <div>
+        <div class="brand-title">Relay Desktop</div>
+        <div class="brand-sub">个人私有远程主机</div>
+      </div>
+    </div>
+    <button class="nav-btn active" data-tab="home" onclick="switchTab('home')">
+      <span>🖥️</span><span>本机总览</span>
+    </button>
+    <button class="nav-btn" data-tab="devices" onclick="switchTab('devices')">
+      <span>🛡️</span><span>设备与记录</span>
+      <span class="nav-badge" id="devCountBadge">0</span>
+    </button>
+    <button class="nav-btn" data-tab="settings" onclick="switchTab('settings')">
+      <span>⚙️</span><span>高级设置</span>
+    </button>
+    <div class="sidebar-foot">
+      <div class="dot-row">
+        <span class="dot" id="sideDot"></span>
+        <span id="sideStatus">等待配置 VPS</span>
+      </div>
+      <div id="sideMeta">房间号: -</div>
+      <div id="sidePriv">权限: 检测中</div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <!-- TAB 1: 本机总览 -->
+    <section class="page active" id="page-home">
+      <div class="page-head">
+        <div>
+          <h1 class="page-title" id="heroHostName">本机远程主机</h1>
+          <p class="page-sub" id="heroSubtitle">在手机端输入同一个 VPS 接入码，即可自动发现并一键连接本机</p>
+        </div>
+        <span class="pill accent" id="heroFlowPill">待机</span>
+      </div>
+
+      <div id="uipiBanner" class="banner warn" style="display:none;">
+        <div>
+          <strong>⚠️ 当前为普通用户权限（未提权）</strong><br/>
+          Windows 安全机制 (UIPI) 会拦截对任务管理器、终端及管理员软件的远程触控和点击。建议一键提权重启。
+          <span id="blockedHint" style="font-weight:700;"></span>
+        </div>
+        <button class="btn warn" onclick="relaunchElevated()">以管理员权限重启</button>
+      </div>
+
+      <div id="activeSessionBanner" class="banner ok" style="display:none;">
+        <div>
+          <strong id="activeClientTitle">正在被远程控制</strong><br/>
+          <span id="activeClientSub" style="font-size:12px;"></span>
+        </div>
+        <button class="btn danger" onclick="kickActive()">立即断开</button>
+      </div>
+
+      <div class="card">
+        <div class="row-between">
+          <div>
+            <h2 class="card-title">本机在线状态</h2>
+            <p class="card-desc" id="relayNodeText">尚未绑定私有 VPS 节点</p>
+          </div>
+          <span class="pill warn" id="onlineBadge">未配置节点</span>
+        </div>
+        <div class="stats-grid">
+          <div class="stat-box">
+            <div class="stat-k">本机 Room ID</div>
+            <div class="stat-v" id="statRoom">-</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-k">画面规格</div>
+            <div class="stat-v" id="statDisplay">-</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-k">实时码率</div>
+            <div class="stat-v" id="statBitrate">-</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-k">流控状态</div>
+            <div class="stat-v" id="statFlow">-</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2 class="card-title">🔑 个人 VPS 接入码（长期有效，免过期）</h2>
+        <p class="card-desc">
+          粘贴你的 VPS 生成的 <code>rp-cfg://v1/...</code> 密钥。电脑与手机输入同一个接入码后，手机打开即可看到本机并一键直连（全程 E2EE 端到端加密）。
+        </p>
+        <textarea id="vpsUriInput" placeholder="粘贴 rp-cfg://v1/..."></textarea>
+        <div class="row" style="margin-top:12px;">
+          <button class="btn primary" onclick="saveVpsConfig()">保存并上线</button>
+          <button class="btn soft" onclick="copyCurrentUri()">复制当前接入码</button>
+          <button class="btn ghost" onclick="clearVpsConfig()">断开节点</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: 设备与记录 -->
+    <section class="page" id="page-devices">
+      <div class="page-head">
+        <div>
+          <h1 class="page-title">连接设备与安全审计</h1>
+          <p class="page-sub">查看所有连过本机的设备与连接次数，随时拉黑陌生设备或一键解封</p>
+        </div>
+        <button class="btn ghost" onclick="refresh()">刷新列表</button>
+      </div>
+      <div class="card">
+        <div id="devList" class="dev-list">
+          <div class="empty">暂无连接记录</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: 高级设置 -->
+    <section class="page" id="page-settings">
+      <div class="page-head">
+        <div>
+          <h1 class="page-title">主机与画面设置</h1>
+          <p class="page-sub">修改本机显示名称、帧率、防窥屏及安全策略</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2 class="card-title">本机名称</h2>
+        <p class="card-desc">在手机端「我的电脑」列表中显示的名称</p>
+        <div class="row">
+          <input type="text" id="hostNameInput" placeholder="例如：家里的台式机" style="flex:1;" />
+          <button class="btn primary" onclick="saveHostName()">保存名称</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="switch-row">
+          <div>
+            <div style="font-weight:700;font-size:14px;">允许同 VPS 密钥设备免配对码直连</div>
+            <div style="font-size:12px;color:var(--sub);margin-top:2px;">
+              关闭后仅接受一次性配对码绑定；已拉黑设备在任何模式下都会被拒绝
+            </div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="chkVpsAuto" onchange="toggleConfigBool('allow_vps_key_connect', this.checked)" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="switch-row">
+          <div>
+            <div style="font-weight:700;font-size:14px;">局域网自动直连加速</div>
+            <div style="font-size:12px;color:var(--sub);margin-top:2px;">
+              同一 Wi-Fi / 内网时自动切换低延迟局域网通道
+            </div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="chkLanProbe" onchange="toggleConfigBool('lan_probe', this.checked)" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="switch-row">
+          <div>
+            <div style="font-weight:700;font-size:14px;">防窥黑屏模式</div>
+            <div style="font-size:12px;color:var(--sub);margin-top:2px;">
+              远控期间黑屏保护本机物理显示器内容
+            </div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="chkPrivacy" onchange="togglePrivacy(this.checked)" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="switch-row">
+          <div>
+            <div style="font-weight:700;font-size:14px;">目标采集帧率</div>
+            <div style="font-size:12px;color:var(--sub);margin-top:2px;">
+              60 FPS 更顺滑，30 FPS 更省 VPS 流量
+            </div>
+          </div>
+          <div class="row">
+            <button class="btn ghost" id="fps30Btn" onclick="setFps(30)">30 FPS</button>
+            <button class="btn ghost" id="fps60Btn" onclick="setFps(60)">60 FPS</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="row-between">
+          <div>
+            <h2 class="card-title">传统一次性配对码（备用）</h2>
+            <p class="card-desc" style="margin-bottom:0;">兼容旧版客户端手动扫码或 8 位配对码绑定</p>
+          </div>
+          <button class="btn soft" onclick="createLegacyPair()">生成一次性配对码</button>
+        </div>
+        <div id="legacyPairBox" style="margin-top:12px;"></div>
+      </div>
+    </section>
+  </main>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+let currentState = null;
+let vpsInputDirty = false;
+let hostNameDirty = false;
+
+document.getElementById('vpsUriInput').addEventListener('input', () => { vpsInputDirty = true; });
+document.getElementById('hostNameInput').addEventListener('input', () => { hostNameDirty = true; });
+
+function switchTab(name) {
+  document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
+  document.querySelectorAll('.page').forEach(p => p.classList.toggle('active', p.id === 'page-' + name));
+}
+
+let toastTimer = null;
+function showToast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2600);
+}
+
+function fmtTime(sec) {
+  if (!sec) return '未知';
+  const d = new Date(sec * 1000);
+  const pad = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+async function refresh() {
+  try {
+    const [stRes, devRes] = await Promise.all([fetch('/host/state'), fetch('/host/devices')]);
+    const st = await stRes.json();
+    const dv = await devRes.json();
+    currentState = st;
+
+    const hostName = st.host_name || '本机远程主机';
+    document.getElementById('heroHostName').textContent = hostName;
+    if (!hostNameDirty) document.getElementById('hostNameInput').value = hostName;
+    if (!vpsInputDirty && st.relay_cfg_uri) document.getElementById('vpsUriInput').value = st.relay_cfg_uri;
+
+    const dot = document.getElementById('sideDot');
+    const onlineBadge = document.getElementById('onlineBadge');
+    if (st.relay_configured) {
+      dot.classList.add('ok');
+      document.getElementById('sideStatus').textContent = st.active_sessions > 0 ? '正在远控中' : '已上线待机';
+      onlineBadge.className = 'pill ok';
+      onlineBadge.textContent = st.active_sessions > 0 ? '● 远控会话中' : '● 已上线';
+      document.getElementById('relayNodeText').textContent = `已连接至私有节点：${st.relay_wss_url || ''}`;
+    } else {
+      dot.classList.remove('ok');
+      document.getElementById('sideStatus').textContent = '未配置 VPS';
+      onlineBadge.className = 'pill warn';
+      onlineBadge.textContent = '未配置节点';
+      document.getElementById('relayNodeText').textContent = '请在下方粘贴你的 VPS 接入码 (rp-cfg://v1/...)';
+    }
+
+    document.getElementById('sideMeta').textContent = `Room: ${st.room_id}`;
+    document.getElementById('sidePriv').textContent = st.is_elevated ? '权限: 管理员 (可全控)' : '权限: 普通用户';
+
+    const uipiBanner = document.getElementById('uipiBanner');
+    uipiBanner.style.display = st.is_elevated ? 'none' : 'flex';
+    document.getElementById('blockedHint').textContent =
+      st.blocked_input_count > 0 ? `（已检测到 ${st.blocked_input_count} 次输入被系统拦截）` : '';
+
+    const activeBanner = document.getElementById('activeSessionBanner');
+    if (st.active_client) {
+      activeBanner.style.display = 'flex';
+      document.getElementById('activeClientTitle').textContent = `📱 正在被 ${st.active_client.device_name} 控制`;
+      document.getElementById('activeClientSub').textContent = `设备 ID: ${st.active_client.device_id} · 实时码率 ${st.bitrate_kbps} kbps`;
+    } else {
+      activeBanner.style.display = 'none';
+    }
+
+    const dc = st.display_config || {};
+    document.getElementById('statRoom').textContent = st.room_id || '-';
+    document.getElementById('statDisplay').textContent = `${dc.target_width || 0}×${dc.target_height || 0} @ ${dc.fps || 0}Hz`;
+    document.getElementById('statBitrate').textContent = `${st.bitrate_kbps || 0} kbps`;
+    document.getElementById('statFlow').textContent = st.flow_state || '-';
+
+    const flowPill = document.getElementById('heroFlowPill');
+    flowPill.textContent = st.active_sessions > 0 ? `远控中 · ${st.bitrate_kbps} kbps` : (st.relay_configured ? '在线待机' : '离线');
+    flowPill.className = 'pill ' + (st.active_sessions > 0 ? 'ok' : (st.relay_configured ? 'accent' : 'warn'));
+
+    document.getElementById('chkVpsAuto').checked = !!st.allow_vps_key_connect;
+    document.getElementById('chkLanProbe').checked = !!st.lan_probe;
+    document.getElementById('chkPrivacy').checked = !!dc.privacy_screen;
+    document.getElementById('fps30Btn').className = 'btn ' + (dc.fps <= 30 ? 'primary' : 'ghost');
+    document.getElementById('fps60Btn').className = 'btn ' + (dc.fps > 30 ? 'primary' : 'ghost');
+
+    const devices = dv.devices || [];
+    document.getElementById('devCountBadge').textContent = String(devices.length);
+    const listEl = document.getElementById('devList');
+    if (devices.length === 0) {
+      listEl.innerHTML = '<div class="empty">还没有设备连接过这台电脑。<br/>在手机 App 中输入同一份 VPS 接入码后即可发现并一键连接。</div>';
+    } else {
+      listEl.replaceChildren();
+      for (const d of devices) {
+        const item = document.createElement('div');
+        item.className = 'dev-item';
+
+        const meta = document.createElement('div');
+        meta.className = 'dev-meta';
+
+        const nameRow = document.createElement('div');
+        nameRow.className = 'dev-name';
+        nameRow.textContent = d.device_name || '未命名设备';
+
+        const badge = document.createElement('span');
+        if (d.revoked) {
+          badge.className = 'pill danger';
+          badge.textContent = '已拉黑';
+        } else if (d.online_now) {
+          badge.className = 'pill ok';
+          badge.textContent = '正在连接';
+        } else {
+          badge.className = 'pill accent';
+          badge.textContent = '已信任';
+        }
+        nameRow.appendChild(badge);
+
+        const subRow = document.createElement('div');
+        subRow.className = 'dev-sub';
+        subRow.textContent = `ID: ${d.device_id}  ·  累计连接 ${d.connect_count || 0} 次  ·  最近活跃: ${fmtTime(d.last_seen_sec)}`;
+
+        meta.append(nameRow, subRow);
+
+        const actions = document.createElement('div');
+        actions.className = 'row';
+        if (d.revoked) {
+          const unBtn = document.createElement('button');
+          unBtn.className = 'btn ok-soft';
+          unBtn.textContent = '解除拉黑';
+          unBtn.onclick = () => deviceAction('/host/devices/unrevoke', d.device_id, '已解除拉黑');
+          actions.appendChild(unBtn);
+        } else {
+          const blkBtn = document.createElement('button');
+          blkBtn.className = 'btn danger-soft';
+          blkBtn.textContent = '拉黑';
+          blkBtn.onclick = () => deviceAction('/host/devices/revoke', d.device_id, '已拉黑并断开该设备');
+          actions.appendChild(blkBtn);
+        }
+        const rmBtn = document.createElement('button');
+        rmBtn.className = 'btn ghost';
+        rmBtn.textContent = '删除记录';
+        rmBtn.onclick = () => deviceAction('/host/devices/remove', d.device_id, '已删除设备记录');
+        actions.appendChild(rmBtn);
+
+        item.append(meta, actions);
+        listEl.appendChild(item);
+      }
+    }
+  } catch (_) {}
+}
+
+async function saveVpsConfig() {
+  const uri = document.getElementById('vpsUriInput').value.trim();
+  if (!uri) { showToast('请先粘贴 rp-cfg://v1/... 接入码'); return; }
+  const r = await fetch('/host/config', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ relay_cfg_uri: uri })
+  });
+  const j = await r.json();
+  if (!j.ok) { showToast(j.error || '保存失败'); return; }
+  vpsInputDirty = false;
+  showToast(j.restarting ? 'VPS 接入码已保存，正在重连上线...' : 'VPS 接入码已更新');
+  setTimeout(refresh, 700);
+}
+
+async function clearVpsConfig() {
+  const r = await fetch('/host/config', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ relay_cfg_uri: '' })
+  });
+  const j = await r.json();
+  if (j.ok) {
+    vpsInputDirty = false;
+    document.getElementById('vpsUriInput').value = '';
+    showToast('已断开 VPS 节点');
+    setTimeout(refresh, 700);
+  }
+}
+
+async function copyCurrentUri() {
+  const val = document.getElementById('vpsUriInput').value.trim();
+  if (!val) { showToast('当前没有接入码'); return; }
+  try {
+    await navigator.clipboard.writeText(val);
+    showToast('已复制 VPS 接入码到剪贴板');
+  } catch (_) {
+    showToast('复制失败，请手动选中复制');
+  }
+}
+
+async function saveHostName() {
+  const name = document.getElementById('hostNameInput').value.trim();
+  if (!name) { showToast('主机名不能为空'); return; }
+  const r = await fetch('/host/config', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ host_name: name })
+  });
+  const j = await r.json();
+  if (j.ok) {
+    hostNameDirty = false;
+    showToast('主机名称已更新');
+    refresh();
+  }
+}
+
+async function toggleConfigBool(key, val) {
+  const body = {}; body[key] = val;
+  const r = await fetch('/host/config', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(body)
+  });
+  const j = await r.json();
+  if (j.ok) {
+    showToast(j.restarting ? '配置已保存，正在应用...' : '配置已更新');
+    setTimeout(refresh, 700);
+  }
+}
+
+async function setFps(fps) {
+  const r = await fetch('/host/config', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ fps })
+  });
+  const j = await r.json();
+  if (j.ok) { showToast(`已切换为 ${fps} FPS`); refresh(); }
+}
+
+async function togglePrivacy(on) {
+  await fetch('/host/display', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ privacy_screen: on })
+  });
+  showToast(on ? '已开启防窥黑屏' : '已关闭防窥黑屏');
+  refresh();
+}
+
+async function kickActive() {
+  await fetch('/host/session/kick', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}' });
+  showToast('已断开当前远程控制');
+  refresh();
+}
+
+async function deviceAction(url, deviceId, msg) {
+  await fetch(url, {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ device_id: deviceId })
+  });
+  showToast(msg);
+  refresh();
+}
+
+async function relaunchElevated() {
+  const r = await fetch('/host/relaunch-elevated', {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'
+  });
+  const j = await r.json();
+  if (!j.ok) { showToast(j.error || '提权失败'); return; }
+  showToast('正在以管理员权限重启...');
+}
+
+async function createLegacyPair() {
+  const r = await fetch('/host/pairing/create', {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'
+  });
+  const j = await r.json();
+  const box = document.getElementById('legacyPairBox');
+  if (!j.ok) { box.textContent = j.error || '生成失败'; return; }
+  const info = document.createElement('div');
+  info.innerHTML = `<div style="font-size:13px;">一次性配对码：<strong style="font-size:16px;letter-spacing:1px;"></strong></div>`;
+  info.querySelector('strong').textContent = j.pairing_code || '';
+  const pre = document.createElement('pre');
+  pre.className = 'qr';
+  pre.textContent = j.pair_uri || '';
+  box.replaceChildren(info, pre);
+}
+
+refresh();
+setInterval(refresh, 1500);
+</script>
+</body>
+</html>

@@ -41,7 +41,7 @@ impl TouchHandler {
                 self.initialized = true;
             }
             if let Err(err) = win_impl::inject_touch(ev) {
-                tracing::debug!(%err, "InjectTouchInput failed");
+                tracing::warn!(%err, "InjectTouchInput failed (may require elevated host or touch-capable desktop)");
             }
         }
         #[cfg(not(windows))]

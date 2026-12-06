@@ -10,9 +10,9 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use core_proto::{
-    encode_cleartext, AuthReject, AuthRejectCode, Channel, Direction, Frame, FramePayload,
-    HostAuthHandshake, IdentityKeypair, LanCandidates, PairingBundle, RelayEndpointConfig,
-    RelayStatus, Role, TrustStore, TrustedDevice,
+    encode_cleartext, handle_vps_key_enroll, AuthReject, AuthRejectCode, Channel, Direction, Frame,
+    FramePayload, HostAuthHandshake, IdentityKeypair, LanCandidates, PairingBundle,
+    RelayEndpointConfig, RelayStatus, Role, TrustStore, TrustedDevice,
 };
 use core_transport::{
     SendMetrics, StallMetrics, Transport, TransportConnectConfig, TransportConnector,
@@ -256,6 +256,7 @@ enum ActiveControlSignal {
 struct ActiveHostClient {
     session_uid: u64,
     device_id: String,
+    device_name: String,
     cmd_tx: mpsc::Sender<SessionCommand>,
     signal_tx: mpsc::Sender<ActiveControlSignal>,
 }
@@ -394,6 +395,81 @@ impl HostHandle {
         }
 
         Ok(existed)
+    }
+
+    /// Returns `(device_id, device_name)` of the currently connected client, if any.
+    pub fn active_client_info(&self) -> Option<(String, String)> {
+        self.shared
+            .active_client
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|c| (c.device_id.clone(), c.device_name.clone()))
+    }
+
+    /// Disconnects the currently active client session without revoking/blocking the device.
+    pub async fn kick_active_client(&self) -> bool {
+        let active = self.shared.active_client.lock().unwrap().take();
+        if let Some(client) = active {
+            let _ = client.signal_tx.send(ActiveControlSignal::Shutdown).await;
+            let _ = self.shared.state_tx.send(SessionState::Disconnected);
+            let _ = self
+                .shared
+                .event_tx
+                .try_send(SessionEvent::StateChanged(SessionState::Disconnected));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Re-enables (unblocks) a previously revoked device in `TrustStore`.
+    pub fn unrevoke_device(&self, device_id: &str) -> Result<bool, ClientError> {
+        let mut store = self.shared.trust_store.write().unwrap();
+        let changed = store.unrevoke(device_id);
+        if changed {
+            self.shared.trust_repo.save_trust_store(&store)?;
+        }
+        Ok(changed)
+    }
+
+    /// Completely removes a device from `TrustStore` and kicks it if currently active.
+    pub async fn remove_device(&self, device_id: &str) -> Result<bool, ClientError> {
+        let (removed, active_to_kick) = {
+            let mut store = self.shared.trust_store.write().unwrap();
+            let removed = store.remove(device_id).is_some();
+            if removed {
+                self.shared.trust_repo.save_trust_store(&store)?;
+            }
+            let kicked = {
+                let mut active = self.shared.active_client.lock().unwrap();
+                if active
+                    .as_ref()
+                    .is_some_and(|a| a.device_id == device_id)
+                {
+                    active.take()
+                } else {
+                    None
+                }
+            };
+            (removed, kicked)
+        };
+
+        if let Some(client) = active_to_kick {
+            let _ = client
+                .signal_tx
+                .send(ActiveControlSignal::Revoke(AuthReject {
+                    code: AuthRejectCode::DeviceRevoked,
+                    reason: "device removed by host".into(),
+                }))
+                .await;
+            let _ = self.shared.state_tx.send(SessionState::Disconnected);
+            let _ = self
+                .shared
+                .event_tx
+                .try_send(SessionEvent::StateChanged(SessionState::Disconnected));
+        }
+        Ok(removed)
     }
 
     /// Shuts down the host acceptor and any active client session.
@@ -772,12 +848,36 @@ async fn handle_pending_host_connection(
                     let (resp, save_failed) = {
                         let mut store = shared.trust_store.write().unwrap();
                         let mut mgr = shared.pairing_mgr.lock().unwrap();
-                        let r = mgr.handle_pair_request(
-                            &req,
-                            current_unix_ms(),
-                            current_unix_sec(),
-                            &mut store,
-                        );
+                        let r = if shared.config.allow_vps_key_auto_enroll {
+                            let vps_res = handle_vps_key_enroll(
+                                &shared.room_id,
+                                &shared.host_identity,
+                                &req,
+                                current_unix_sec(),
+                                &mut store,
+                            );
+                            if !vps_res.accepted
+                                && vps_res.reject_reason.as_deref()
+                                    == Some("invalid VPS key enrollment proof")
+                                && mgr.active_session().is_some()
+                            {
+                                mgr.handle_pair_request(
+                                    &req,
+                                    current_unix_ms(),
+                                    current_unix_sec(),
+                                    &mut store,
+                                )
+                            } else {
+                                vps_res
+                            }
+                        } else {
+                            mgr.handle_pair_request(
+                                &req,
+                                current_unix_ms(),
+                                current_unix_sec(),
+                                &mut store,
+                            )
+                        };
                         let mut failed = false;
                         if r.accepted {
                             if shared.trust_repo.save_trust_store(&store).is_err() {
@@ -1006,6 +1106,7 @@ async fn handle_pending_host_connection(
                         *active = Some(ActiveHostClient {
                             session_uid,
                             device_id: device_id.clone(),
+                            device_name: device_name.clone(),
                             cmd_tx: session_cmd_tx,
                             signal_tx,
                         });

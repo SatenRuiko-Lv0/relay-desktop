@@ -817,7 +817,11 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_core_client_ffi_checksum_func_parse_transport_mode(
     ): Int
+    external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_clear_saved_relay_config(
+    ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_connect(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_connect_online_host(
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_connect_with_relay_config(
     ): Int
@@ -825,7 +829,11 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_disconnect(
     ): Int
+    external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_discover_online_hosts(
+    ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_list_paired_hosts(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_load_saved_relay_config(
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_pair_with_bundle(
     ): Int
@@ -836,6 +844,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_remove_paired_host(
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_request_idr(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_save_relay_config_uri(
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_send_clipboard(
     ): Int
@@ -927,15 +937,23 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_core_client_ffi_fn_constructor_sessioncontroller_new_in_memory(`listener`: Long,uniffi_out_err: Pointer, 
     ): Long
+    external fun uniffi_core_client_ffi_fn_method_sessioncontroller_clear_saved_relay_config(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): Unit
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_connect(`ptr`: Long,`roomId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_core_client_ffi_fn_method_sessioncontroller_connect_online_host(`ptr`: Long,`relayConfig`: RustBuffer.ByValue,`roomId`: RustBuffer.ByValue,`hostIdPubHex`: RustBuffer.ByValue,`deviceName`: RustBuffer.ByValue,`forceEnroll`: Byte,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_connect_with_relay_config(`ptr`: Long,`roomId`: RustBuffer.ByValue,`relayConfig`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_device_id(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_disconnect(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_core_client_ffi_fn_method_sessioncontroller_discover_online_hosts(`ptr`: Long,`relayConfig`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_list_paired_hosts(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_client_ffi_fn_method_sessioncontroller_load_saved_relay_config(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_pair_with_bundle(`ptr`: Long,`bundleUri`: RustBuffer.ByValue,`deviceName`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
@@ -947,6 +965,8 @@ internal object UniffiLib {
     ): Byte
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_request_idr(`ptr`: Long,`reason`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_core_client_ffi_fn_method_sessioncontroller_save_relay_config_uri(`ptr`: Long,`uri`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_send_clipboard(`ptr`: Long,`seqHash`: Long,`text`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_send_display_config(`ptr`: Long,`config`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
@@ -1119,7 +1139,13 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_core_client_ffi_checksum_func_parse_transport_mode() and 0xFFFF) != 18410) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_clear_saved_relay_config() and 0xFFFF) != 47273) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_connect() and 0xFFFF) != 14556) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_connect_online_host() and 0xFFFF) != 3074) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_connect_with_relay_config() and 0xFFFF) != 26443) {
@@ -1131,7 +1157,13 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_disconnect() and 0xFFFF) != 5613) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_discover_online_hosts() and 0xFFFF) != 62606) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_list_paired_hosts() and 0xFFFF) != 25955) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_load_saved_relay_config() and 0xFFFF) != 12725) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_pair_with_bundle() and 0xFFFF) != 24604) {
@@ -1147,6 +1179,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_request_idr() and 0xFFFF) != 14264) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_save_relay_config_uri() and 0xFFFF) != 39414) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_send_clipboard() and 0xFFFF) != 1210) {
@@ -1798,9 +1833,23 @@ public object FfiConverterByteArray: FfiConverterRustBuffer<ByteArray> {
 public interface SessionControllerInterface {
     
     /**
+     * Clears the saved personal VPS URI.
+     */
+    fun `clearSavedRelayConfig`()
+    
+    /**
      * Connects to a previously paired `room_id` using its stored relay configuration.
      */
     fun `connect`(`roomId`: kotlin.String)
+    
+    /**
+     * Connects to an online host discovered on the personal VPS.
+     *
+     * If no valid cached credential exists (or `force_enroll` is true), transparently performs
+     * VPS-Key X25519 enrollment (`VPSKEY`, no expiring pairing code) and immediately connects.
+     * Blocked/revoked devices remain strictly rejected by the host.
+     */
+    fun `connectOnlineHost`(`relayConfig`: FfiRelayConfig, `roomId`: kotlin.String, `hostIdPubHex`: kotlin.String, `deviceName`: kotlin.String, `forceEnroll`: kotlin.Boolean): FfiPairedHost
     
     /**
      * Updates the stored relay endpoint for a paired `room_id` and connects.
@@ -1818,9 +1867,19 @@ public interface SessionControllerInterface {
     fun `disconnect`()
     
     /**
+     * Queries the personal VPS `/v1/directory` for all online PCs sharing this `relay_config`.
+     */
+    fun `discoverOnlineHosts`(`relayConfig`: FfiRelayConfig): List<FfiOnlineHost>
+    
+    /**
      * Lists all paired hosts stored in the credential store.
      */
     fun `listPairedHosts`(): List<FfiPairedHost>
+    
+    /**
+     * Loads the saved personal VPS `rp-cfg://v1/...` URI and parsed config, if any.
+     */
+    fun `loadSavedRelayConfig`(): FfiSavedRelayConfig?
     
     /**
      * Performs first-time pairing using an `rp-pair://v1/...` bundle URI and persists credentials.
@@ -1844,6 +1903,11 @@ public interface SessionControllerInterface {
     fun `removePairedHost`(`roomId`: kotlin.String): kotlin.Boolean
     
     fun `requestIdr`(`reason`: FfiIdrReason)
+    
+    /**
+     * Saves a personal VPS `rp-cfg://v1/...` URI to persistent storage (or in-memory store).
+     */
+    fun `saveRelayConfigUri`(`uri`: kotlin.String): FfiRelayConfig
     
     fun `sendClipboard`(`seqHash`: kotlin.ULong, `text`: kotlin.String)
     
@@ -2032,6 +2096,22 @@ open class SessionController: Disposable, AutoCloseable, SessionControllerInterf
 
     
     /**
+     * Clears the saved personal VPS URI.
+     */
+    @Throws(FfiException::class)override fun `clearSavedRelayConfig`()
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_core_client_ffi_fn_method_sessioncontroller_clear_saved_relay_config(
+        it,
+        _status)
+}
+    }
+    
+    
+
+    
+    /**
      * Connects to a previously paired `room_id` using its stored relay configuration.
      */
     @Throws(FfiException::class)override fun `connect`(`roomId`: kotlin.String)
@@ -2045,6 +2125,32 @@ open class SessionController: Disposable, AutoCloseable, SessionControllerInterf
 }
     }
     
+    
+
+    
+    /**
+     * Connects to an online host discovered on the personal VPS.
+     *
+     * If no valid cached credential exists (or `force_enroll` is true), transparently performs
+     * VPS-Key X25519 enrollment (`VPSKEY`, no expiring pairing code) and immediately connects.
+     * Blocked/revoked devices remain strictly rejected by the host.
+     */
+    @Throws(FfiException::class)override fun `connectOnlineHost`(`relayConfig`: FfiRelayConfig, `roomId`: kotlin.String, `hostIdPubHex`: kotlin.String, `deviceName`: kotlin.String, `forceEnroll`: kotlin.Boolean): FfiPairedHost {
+            return FfiConverterTypeFfiPairedHost.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_core_client_ffi_fn_method_sessioncontroller_connect_online_host(
+        it,
+        
+        FfiConverterTypeFfiRelayConfig.lower(`relayConfig`),
+        FfiConverterString.lower(`roomId`),
+        FfiConverterString.lower(`hostIdPubHex`),
+        FfiConverterString.lower(`deviceName`),
+        FfiConverterBoolean.lower(`forceEnroll`),_status)
+}
+    }
+    )
+    }
     
 
     
@@ -2099,6 +2205,24 @@ open class SessionController: Disposable, AutoCloseable, SessionControllerInterf
 
     
     /**
+     * Queries the personal VPS `/v1/directory` for all online PCs sharing this `relay_config`.
+     */
+    @Throws(FfiException::class)override fun `discoverOnlineHosts`(`relayConfig`: FfiRelayConfig): List<FfiOnlineHost> {
+            return FfiConverterSequenceTypeFfiOnlineHost.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_core_client_ffi_fn_method_sessioncontroller_discover_online_hosts(
+        it,
+        
+        FfiConverterTypeFfiRelayConfig.lower(`relayConfig`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Lists all paired hosts stored in the credential store.
      */
     @Throws(FfiException::class)override fun `listPairedHosts`(): List<FfiPairedHost> {
@@ -2106,6 +2230,23 @@ open class SessionController: Disposable, AutoCloseable, SessionControllerInterf
     callWithHandle {
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.uniffi_core_client_ffi_fn_method_sessioncontroller_list_paired_hosts(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Loads the saved personal VPS `rp-cfg://v1/...` URI and parsed config, if any.
+     */
+    @Throws(FfiException::class)override fun `loadSavedRelayConfig`(): FfiSavedRelayConfig? {
+            return FfiConverterOptionalTypeFfiSavedRelayConfig.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_core_client_ffi_fn_method_sessioncontroller_load_saved_relay_config(
         it,
         _status)
 }
@@ -2202,6 +2343,24 @@ open class SessionController: Disposable, AutoCloseable, SessionControllerInterf
 }
     }
     
+    
+
+    
+    /**
+     * Saves a personal VPS `rp-cfg://v1/...` URI to persistent storage (or in-memory store).
+     */
+    @Throws(FfiException::class)override fun `saveRelayConfigUri`(`uri`: kotlin.String): FfiRelayConfig {
+            return FfiConverterTypeFfiRelayConfig.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_core_client_ffi_fn_method_sessioncontroller_save_relay_config_uri(
+        it,
+        
+        FfiConverterString.lower(`uri`),_status)
+}
+    }
+    )
+    }
     
 
     
@@ -2835,6 +2994,79 @@ public object FfiConverterTypeFfiDisplayConfig: FfiConverterRustBuffer<FfiDispla
 
 
 
+data class FfiOnlineHost (
+    var `roomId`: kotlin.String
+    , 
+    var `hostName`: kotlin.String
+    , 
+    var `hostIdPubHex`: kotlin.String
+    , 
+    var `width`: kotlin.UShort
+    , 
+    var `height`: kotlin.UShort
+    , 
+    var `fps`: kotlin.UByte
+    , 
+    var `inSession`: kotlin.Boolean
+    , 
+    var `activeClientName`: kotlin.String?
+    , 
+    var `onlineSinceMs`: kotlin.ULong
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiOnlineHost: FfiConverterRustBuffer<FfiOnlineHost> {
+    override fun read(buf: ByteBuffer): FfiOnlineHost {
+        return FfiOnlineHost(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterUShort.read(buf),
+            FfiConverterUShort.read(buf),
+            FfiConverterUByte.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiOnlineHost) = (
+            FfiConverterString.allocationSize(value.`roomId`) +
+            FfiConverterString.allocationSize(value.`hostName`) +
+            FfiConverterString.allocationSize(value.`hostIdPubHex`) +
+            FfiConverterUShort.allocationSize(value.`width`) +
+            FfiConverterUShort.allocationSize(value.`height`) +
+            FfiConverterUByte.allocationSize(value.`fps`) +
+            FfiConverterBoolean.allocationSize(value.`inSession`) +
+            FfiConverterOptionalString.allocationSize(value.`activeClientName`) +
+            FfiConverterULong.allocationSize(value.`onlineSinceMs`)
+    )
+
+    override fun write(value: FfiOnlineHost, buf: ByteBuffer) {
+            FfiConverterString.write(value.`roomId`, buf)
+            FfiConverterString.write(value.`hostName`, buf)
+            FfiConverterString.write(value.`hostIdPubHex`, buf)
+            FfiConverterUShort.write(value.`width`, buf)
+            FfiConverterUShort.write(value.`height`, buf)
+            FfiConverterUByte.write(value.`fps`, buf)
+            FfiConverterBoolean.write(value.`inSession`, buf)
+            FfiConverterOptionalString.write(value.`activeClientName`, buf)
+            FfiConverterULong.write(value.`onlineSinceMs`, buf)
+    }
+}
+
+
+
 data class FfiPairedHost (
     var `roomId`: kotlin.String
     , 
@@ -3022,6 +3254,44 @@ public object FfiConverterTypeFfiRelayConfig: FfiConverterRustBuffer<FfiRelayCon
             FfiConverterString.write(value.`relayToken`, buf)
             FfiConverterOptionalByteArray.write(value.`tlsSha256`, buf)
             FfiConverterBoolean.write(value.`allowInsecureLocal`, buf)
+    }
+}
+
+
+
+data class FfiSavedRelayConfig (
+    var `uri`: kotlin.String
+    , 
+    var `config`: FfiRelayConfig
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiSavedRelayConfig: FfiConverterRustBuffer<FfiSavedRelayConfig> {
+    override fun read(buf: ByteBuffer): FfiSavedRelayConfig {
+        return FfiSavedRelayConfig(
+            FfiConverterString.read(buf),
+            FfiConverterTypeFfiRelayConfig.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiSavedRelayConfig) = (
+            FfiConverterString.allocationSize(value.`uri`) +
+            FfiConverterTypeFfiRelayConfig.allocationSize(value.`config`)
+    )
+
+    override fun write(value: FfiSavedRelayConfig, buf: ByteBuffer) {
+            FfiConverterString.write(value.`uri`, buf)
+            FfiConverterTypeFfiRelayConfig.write(value.`config`, buf)
     }
 }
 
@@ -4346,6 +4616,38 @@ public object FfiConverterOptionalByteArray: FfiConverterRustBuffer<kotlin.ByteA
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypeFfiSavedRelayConfig: FfiConverterRustBuffer<FfiSavedRelayConfig?> {
+    override fun read(buf: ByteBuffer): FfiSavedRelayConfig? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiSavedRelayConfig.read(buf)
+    }
+
+    override fun allocationSize(value: FfiSavedRelayConfig?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiSavedRelayConfig.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiSavedRelayConfig?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiSavedRelayConfig.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalTypeFfiTransportKind: FfiConverterRustBuffer<FfiTransportKind?> {
     override fun read(buf: ByteBuffer): FfiTransportKind? {
         if (buf.get().toInt() == 0) {
@@ -4368,6 +4670,34 @@ public object FfiConverterOptionalTypeFfiTransportKind: FfiConverterRustBuffer<F
         } else {
             buf.put(1)
             FfiConverterTypeFfiTransportKind.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiOnlineHost: FfiConverterRustBuffer<List<FfiOnlineHost>> {
+    override fun read(buf: ByteBuffer): List<FfiOnlineHost> {
+        val len = buf.getInt()
+        return List<FfiOnlineHost>(len) {
+            FfiConverterTypeFfiOnlineHost.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiOnlineHost>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiOnlineHost.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiOnlineHost>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiOnlineHost.write(it, buf)
         }
     }
 }

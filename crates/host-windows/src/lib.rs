@@ -10,24 +10,26 @@ pub mod pipeline;
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle as ThreadJoinHandle;
 use std::time::{Duration, Instant};
 
 use core_client::{
-    validate_endpoint_config, FileTrustStoreRepo, HostHandle, HostSessionManager,
-    HostTransportAcceptor, RelayHostAcceptor, SessionConfig, SessionEvent, SessionState,
-    TrustStoreRepository,
+    run_host_directory_announcer, validate_endpoint_config, FileTrustStoreRepo,
+    HostAnnounceStatus, HostHandle, HostSessionManager, HostTransportAcceptor, RelayHostAcceptor,
+    SessionConfig, SessionEvent, SessionState, TrustStoreRepository,
 };
 use core_proto::{FlowConfig, RelayEndpointConfig, VideoCodec, VideoConfig, VideoFrame};
 use core_transport::{DefaultTransportConnector, NetworkRouteCache, TransportMode};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::capture::{AutoCapturer, CapturedFrame, ScreenCapturer};
-use crate::config::{init_dpi_awareness, load_relay_endpoint, HostConfig, HostIdentityStore};
+use crate::config::{
+    init_dpi_awareness, load_relay_endpoint, HostConfig, HostIdentityStore, SharedDeviceAuditStore,
+};
 use crate::control::ControlDispatcher;
 use crate::display::{DisplayManager, Win32DisplayManager};
 use crate::encode::{MfH264Encoder, VideoEncoder};
@@ -166,6 +168,7 @@ impl HostRuntime {
                 lan_listen_addr: config.lan_listen,
                 lan_include_loopback: config.lan_include_loopback,
                 allow_empty_token_for_test: config.allow_empty_token_for_test,
+                allow_vps_key_auto_enroll: config.allow_vps_key_connect,
                 ..SessionConfig::default()
             };
             let (h, rx, t) = HostSessionManager::start(
@@ -180,14 +183,42 @@ impl HostRuntime {
             (None, None, None)
         };
 
+        let host_id_pub = identity_store.identity().public_bytes();
+        let relay_cfg_uri = relay_config
+            .as_ref()
+            .and_then(|ep| ep.to_uri().ok())
+            .or_else(|| config.relay_cfg.clone());
+        let (announce_status_tx, announce_status_rx) = watch::channel(HostAnnounceStatus {
+            room_id: room_id.clone(),
+            host_name: config.host_name.clone(),
+            host_id_pub,
+            width: init_disp.target_width,
+            height: init_disp.target_height,
+            fps: init_disp.fps,
+            in_session: false,
+            active_client_name: None,
+        });
+        let device_audit = Arc::new(SharedDeviceAuditStore::load(&config.data_dir));
+        let restart_notify = Arc::new(Notify::new());
+        let exit_notify = Arc::new(Notify::new());
+
         let ipc_state = Arc::new(HostIpcState {
             room_id: room_id.clone(),
+            data_dir: config.data_dir.clone(),
+            host_name: RwLock::new(config.host_name.clone()),
+            allow_vps_key_connect: AtomicBool::new(config.allow_vps_key_connect),
+            lan_probe: AtomicBool::new(config.lan_probe),
+            relay_cfg_uri,
+            device_audit: Arc::clone(&device_audit),
+            announce_status_tx: announce_status_tx.clone(),
+            restart_notify: Arc::clone(&restart_notify),
+            exit_notify: Arc::clone(&exit_notify),
             ui_shell_alive: AtomicBool::new(config.ui_shell_alive_init),
             active_sessions: AtomicUsize::new(0),
             tray_pid: Mutex::new(None),
             trust_repo,
             host_handle: host_handle.clone(),
-            relay_config,
+            relay_config: relay_config.clone(),
             display_mgr: Arc::clone(&display_mgr),
             dispatcher: Arc::clone(&dispatcher),
             flow: Arc::clone(&flow),
@@ -204,6 +235,12 @@ impl HostRuntime {
         let mut async_tasks = Vec::new();
         if let Some(t) = session_task {
             async_tasks.push(t);
+        }
+        if let Some(ep) = relay_config {
+            let shut = shutdown_rx.clone();
+            async_tasks.push(tokio::spawn(async move {
+                run_host_directory_announcer(ep, announce_status_rx, shut).await;
+            }));
         }
 
         // 1. OS Capture Thread -> cap_to_enc (BoundedDropOldestChannel(2))
@@ -461,6 +498,10 @@ impl HostRuntime {
                     };
 
                     match ev {
+                        SessionEvent::DevicePaired(dev) => {
+                            info!(device_id = %dev.device_id, device_name = %dev.device_name, "device paired/enrolled");
+                            ipc.device_audit.record_paired(&dev.device_id, &dev.device_name);
+                        }
                         SessionEvent::SessionReplaced { old_device_id, new_device_id } => {
                             info!(%old_device_id, %new_device_id, "session replaced by incoming client");
                             sess_gen.fetch_add(1, Ordering::AcqRel);
@@ -469,9 +510,14 @@ impl HostRuntime {
                             ipc.active_sessions.store(0, Ordering::Release);
                             need_vcfg.store(true, Ordering::Release);
                             idr_flag.store(true, Ordering::Release);
+                            ipc.announce_status_tx.send_modify(|st| {
+                                st.in_session = false;
+                                st.active_client_name = None;
+                            });
                         }
                         SessionEvent::PeerAuthenticated { device_id, device_name, .. } => {
                             info!(%device_id, %device_name, "client authenticated");
+                            ipc.device_audit.record_connect(&device_id, &device_name);
                             connected.store(false, Ordering::Release);
                             sess_gen.fetch_add(1, Ordering::AcqRel);
                             media_epoch_ref.fetch_add(1, Ordering::AcqRel);
@@ -486,6 +532,10 @@ impl HostRuntime {
                             idr_flag.store(true, Ordering::Release);
                             connected.store(true, Ordering::Release);
                             ipc.active_sessions.store(1, Ordering::Release);
+                            ipc.announce_status_tx.send_modify(|st| {
+                                st.in_session = true;
+                                st.active_client_name = Some(device_name.clone());
+                            });
                         }
                         SessionEvent::StateChanged(SessionState::Disconnected)
                         | SessionEvent::StateChanged(SessionState::Failed { .. })
@@ -505,6 +555,13 @@ impl HostRuntime {
                                     restored.target_height,
                                     restored.fps,
                                 ));
+                                ipc.announce_status_tx.send_modify(|st| {
+                                    st.width = restored.target_width;
+                                    st.height = restored.target_height;
+                                    st.fps = restored.fps;
+                                    st.in_session = false;
+                                    st.active_client_name = None;
+                                });
                             }
                         }
                         SessionEvent::MediaAck(ack) => {
@@ -541,6 +598,11 @@ impl HostRuntime {
                                             next.target_height,
                                             next.fps,
                                         ));
+                                        ipc.announce_status_tx.send_modify(|st| {
+                                            st.width = next.target_width;
+                                            st.height = next.target_height;
+                                            st.fps = next.fps;
+                                        });
                                         idr_flag.store(true, Ordering::Release);
                                     }
                                 }
@@ -654,6 +716,14 @@ impl HostRuntime {
 
     pub fn host_handle(&self) -> Option<&HostHandle> {
         self.host_handle.as_ref()
+    }
+
+    pub fn restart_notifier(&self) -> Arc<Notify> {
+        Arc::clone(&self.ipc_state.restart_notify)
+    }
+
+    pub fn exit_notifier(&self) -> Arc<Notify> {
+        Arc::clone(&self.ipc_state.exit_notify)
     }
 
     pub async fn shutdown(mut self) {

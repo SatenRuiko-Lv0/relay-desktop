@@ -1,4 +1,4 @@
-use core_client::{ClientCredential, SessionState, SessionStats};
+use core_client::{ClientCredential, OnlineHostEntry, SessionState, SessionStats};
 use core_proto::{
     AudioCodec, AudioConfig, ClientCapabilities, CursorImage, CursorState, DisplayConfig,
     IdrReason, MouseButton, PairingBundle, QualityConfig, RelayEndpointConfig, TouchPhase,
@@ -306,6 +306,41 @@ impl From<ClientCredential> for FfiPairedHost {
             paired_at_sec: value.paired_at_sec,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiOnlineHost {
+    pub room_id: String,
+    pub host_name: String,
+    pub host_id_pub_hex: String,
+    pub width: u16,
+    pub height: u16,
+    pub fps: u8,
+    pub in_session: bool,
+    pub active_client_name: Option<String>,
+    pub online_since_ms: u64,
+}
+
+impl From<OnlineHostEntry> for FfiOnlineHost {
+    fn from(value: OnlineHostEntry) -> Self {
+        Self {
+            room_id: value.room_id,
+            host_name: value.host_name,
+            host_id_pub_hex: value.host_id_pub_hex,
+            width: value.width,
+            height: value.height,
+            fps: value.fps,
+            in_session: value.in_session,
+            active_client_name: value.active_client_name,
+            online_since_ms: value.online_since_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiSavedRelayConfig {
+    pub uri: String,
+    pub config: FfiRelayConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]

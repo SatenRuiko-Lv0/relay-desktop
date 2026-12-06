@@ -6,8 +6,9 @@ use std::time::Duration;
 use tokio::task::JoinHandle;
 
 use core_client::{
-    ClientCredential, ClientError, ClientSession, CredentialStore, FileCredentialStore,
-    InMemoryCredentialStore, SessionConfig, SessionHandle, SessionState,
+    clear_relay_config_uri, discover_online_hosts, enroll_with_vps_key, load_relay_config_uri,
+    save_relay_config_uri, ClientCredential, ClientError, ClientSession, CredentialStore,
+    FileCredentialStore, InMemoryCredentialStore, SessionConfig, SessionHandle, SessionState,
 };
 use core_proto::frame::MAX_UNICODE_TEXT_LEN;
 use core_proto::{
@@ -25,9 +26,9 @@ use crate::pairing::{
     validate_ffi_relay_config,
 };
 use crate::types::{
-    FfiClientCapabilities, FfiDisplayConfig, FfiIdrReason, FfiMouseButton, FfiPairedHost,
-    FfiQualityConfig, FfiRelayConfig, FfiSessionState, FfiSessionStats, FfiTouchPoint,
-    FfiTransportMode,
+    FfiClientCapabilities, FfiDisplayConfig, FfiIdrReason, FfiMouseButton, FfiOnlineHost,
+    FfiPairedHost, FfiQualityConfig, FfiRelayConfig, FfiSavedRelayConfig, FfiSessionState,
+    FfiSessionStats, FfiTouchPoint, FfiTransportMode,
 };
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -77,6 +78,8 @@ fn abort_or_close_session(handle: SessionHandle, mut session_task: JoinHandle<()
 /// transport selection, session lifecycle, event callbacks, and input/control senders.
 #[derive(uniffi::Object)]
 pub struct SessionController {
+    storage_dir: Option<PathBuf>,
+    mem_relay_uri: RwLock<Option<String>>,
     store: Arc<dyn CredentialStore>,
     connector: Arc<dyn TransportConnector>,
     dispatcher: Arc<CallbackDispatcher>,
@@ -97,9 +100,21 @@ impl SessionController {
         config: SessionConfig,
         listener: Box<dyn SessionListener>,
     ) -> Result<Arc<Self>, FfiError> {
+        Self::new_with_storage_and_connector(None, store, connector, config, listener)
+    }
+
+    fn new_with_storage_and_connector(
+        storage_dir: Option<PathBuf>,
+        store: Arc<dyn CredentialStore>,
+        connector: Arc<dyn TransportConnector>,
+        config: SessionConfig,
+        listener: Box<dyn SessionListener>,
+    ) -> Result<Arc<Self>, FfiError> {
         let _ = store.load_or_create_identity()?;
         let dispatcher = Arc::new(CallbackDispatcher::spawn(Arc::from(listener))?);
         Ok(Arc::new(Self {
+            storage_dir,
+            mem_relay_uri: RwLock::new(None),
             store,
             connector,
             dispatcher,
@@ -292,7 +307,13 @@ impl SessionController {
             Arc::new(FileCredentialStore::new(dir.join("credentials.postcard")));
         let connector: Arc<dyn TransportConnector> =
             Arc::new(DefaultTransportConnector::new(Arc::new(NetworkRouteCache::default())));
-        Self::new_with_connector(store, connector, SessionConfig::default(), listener)
+        Self::new_with_storage_and_connector(
+            Some(dir),
+            store,
+            connector,
+            SessionConfig::default(),
+            listener,
+        )
     }
 
     /// Creates an ephemeral in-memory `SessionController` (useful for tests or transient sessions).
@@ -315,6 +336,142 @@ impl SessionController {
     pub fn list_paired_hosts(&self) -> Result<Vec<FfiPairedHost>, FfiError> {
         let creds = self.store.list_credentials()?;
         Ok(creds.into_iter().map(FfiPairedHost::from).collect())
+    }
+
+    /// Saves a personal VPS `rp-cfg://v1/...` URI to persistent storage (or in-memory store).
+    pub fn save_relay_config_uri(&self, uri: String) -> Result<FfiRelayConfig, FfiError> {
+        let trimmed = uri.trim().to_owned();
+        if let Some(ref dir) = self.storage_dir {
+            let cfg = save_relay_config_uri(&dir.join("relay_config.txt"), &trimmed)?;
+            Ok(FfiRelayConfig::from(cfg))
+        } else {
+            let cfg = core_proto::RelayEndpointConfig::from_uri(&trimmed)?;
+            let allow_empty = self.config.read().unwrap().allow_empty_token_for_test;
+            core_client::validate_endpoint_config(&cfg, allow_empty)?;
+            *self.mem_relay_uri.write().unwrap() = Some(trimmed);
+            Ok(FfiRelayConfig::from(cfg))
+        }
+    }
+
+    /// Loads the saved personal VPS `rp-cfg://v1/...` URI and parsed config, if any.
+    pub fn load_saved_relay_config(&self) -> Result<Option<FfiSavedRelayConfig>, FfiError> {
+        if let Some(ref dir) = self.storage_dir {
+            let loaded = load_relay_config_uri(&dir.join("relay_config.txt"))?;
+            Ok(loaded.map(|(uri, cfg)| FfiSavedRelayConfig {
+                uri,
+                config: FfiRelayConfig::from(cfg),
+            }))
+        } else {
+            let guard = self.mem_relay_uri.read().unwrap();
+            match guard.as_deref() {
+                Some(uri) => {
+                    let cfg = core_proto::RelayEndpointConfig::from_uri(uri)?;
+                    Ok(Some(FfiSavedRelayConfig {
+                        uri: uri.to_owned(),
+                        config: FfiRelayConfig::from(cfg),
+                    }))
+                }
+                None => Ok(None),
+            }
+        }
+    }
+
+    /// Clears the saved personal VPS URI.
+    pub fn clear_saved_relay_config(&self) -> Result<(), FfiError> {
+        if let Some(ref dir) = self.storage_dir {
+            clear_relay_config_uri(&dir.join("relay_config.txt"))?;
+        }
+        *self.mem_relay_uri.write().unwrap() = None;
+        Ok(())
+    }
+
+    /// Queries the personal VPS `/v1/directory` for all online PCs sharing this `relay_config`.
+    pub fn discover_online_hosts(
+        &self,
+        relay_config: FfiRelayConfig,
+    ) -> Result<Vec<FfiOnlineHost>, FfiError> {
+        let allow_empty = self.config.read().unwrap().allow_empty_token_for_test;
+        let endpoint = validate_ffi_relay_config(relay_config, allow_empty)?;
+        let hosts = bridge::block_on(async move {
+            discover_online_hosts(&endpoint, Duration::from_secs(8)).await
+        })??;
+        Ok(hosts.into_iter().map(FfiOnlineHost::from).collect())
+    }
+
+    /// Connects to an online host discovered on the personal VPS.
+    ///
+    /// If no valid cached credential exists (or `force_enroll` is true), transparently performs
+    /// VPS-Key X25519 enrollment (`VPSKEY`, no expiring pairing code) and immediately connects.
+    /// Blocked/revoked devices remain strictly rejected by the host.
+    pub fn connect_online_host(
+        &self,
+        relay_config: FfiRelayConfig,
+        room_id: String,
+        host_id_pub_hex: String,
+        device_name: String,
+        force_enroll: bool,
+    ) -> Result<FfiPairedHost, FfiError> {
+        if room_id.trim().is_empty() {
+            return Err(FfiError::InvalidInput {
+                reason: "room_id must not be empty".into(),
+            });
+        }
+        let pub_bytes = hex::decode(host_id_pub_hex.trim()).map_err(|e| FfiError::InvalidInput {
+            reason: format!("invalid host_id_pub_hex: {e}"),
+        })?;
+        let host_id_pub: [u8; 32] = pub_bytes.try_into().map_err(|_| FfiError::InvalidInput {
+            reason: "host_id_pub_hex must decode to 32 bytes".into(),
+        })?;
+
+        let cfg = self.config.read().unwrap().clone();
+        let endpoint = validate_ffi_relay_config(relay_config, cfg.allow_empty_token_for_test)?;
+        let identity = self.store.load_or_create_identity()?;
+
+        let cached = if !force_enroll {
+            self.store
+                .load_credential(&room_id)?
+                .filter(|c| c.host_id_pub == host_id_pub)
+        } else {
+            None
+        };
+
+        let cred = if let Some(mut existing) = cached {
+            if existing.relay_config != endpoint {
+                existing.relay_config = endpoint;
+                self.store.save_credential(&existing)?;
+            }
+            existing
+        } else {
+            let connector = Arc::clone(&self.connector);
+            let store = Arc::clone(&self.store);
+            let id_clone = identity.clone();
+            let room_clone = room_id.clone();
+            let clean_name = if device_name.trim().is_empty() {
+                "Android".to_owned()
+            } else {
+                device_name.trim().chars().take(64).collect()
+            };
+            let pair_gen = self.begin_pairing_state();
+            let res = bridge::block_on(async move {
+                enroll_with_vps_key(
+                    &endpoint,
+                    &room_clone,
+                    host_id_pub,
+                    &id_clone,
+                    &clean_name,
+                    connector,
+                    store.as_ref(),
+                    &cfg,
+                )
+                .await
+            });
+            self.finish_pairing_state(pair_gen);
+            res??
+        };
+
+        let paired = FfiPairedHost::from(cred.clone());
+        self.connect_with_credential(cred, identity)?;
+        Ok(paired)
     }
 
     /// Removes a paired host credential by `room_id`. Returns `true` if one existed.

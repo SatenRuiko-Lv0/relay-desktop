@@ -184,6 +184,7 @@ async fn main() -> Result<()> {
         fps: args.fps,
         ui_shell_alive_init: true,
         allow_empty_token_for_test: false,
+        ..HostConfig::default()
     };
 
     let runtime = HostRuntime::start(cfg).await?;

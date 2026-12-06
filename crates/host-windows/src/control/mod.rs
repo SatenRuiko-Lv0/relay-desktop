@@ -16,8 +16,8 @@ use crate::error::HostError;
 
 pub use audio::{AudioCapturer, NullAudioCapturer};
 pub use clipboard::ClipboardHandler;
-pub use cursor::{CapturedCursor, CursorShapeWatcher};
-pub use mouse_key::MouseKeyHandler;
+pub use cursor::{query_os_cursor_normalized, CapturedCursor, CursorShapeWatcher};
+pub use mouse_key::{is_process_elevated, MouseKeyHandler};
 pub use touch::TouchHandler;
 pub use unicode::UnicodeImeHandler;
 
@@ -93,6 +93,10 @@ impl ControlDispatcher {
         self.dry_run
     }
 
+    pub fn blocked_input_count(&self) -> u64 {
+        self.mouse_key.blocked_input_count()
+    }
+
     fn push_record(&self, rec: InputRecord) {
         let mut q = self.recorded_inputs.lock().unwrap();
         if q.len() >= MAX_RECORDED_INPUTS {
@@ -120,8 +124,15 @@ impl ControlDispatcher {
                 self.mouse_key.handle_mouse_move_rel(*m)?;
                 self.push_record(InputRecord::MouseMoveRel { dx: m.dx, dy: m.dy });
                 let mut cur = self.virtual_cursor.lock().unwrap();
-                cur.0 = (cur.0 as i32).saturating_add(m.dx).clamp(0, 65535) as u16;
-                cur.1 = (cur.1 as i32).saturating_add(m.dy).clamp(0, 65535) as u16;
+                if !self.dry_run {
+                    if let Some((nx, ny)) = query_os_cursor_normalized() {
+                        cur.0 = nx;
+                        cur.1 = ny;
+                    }
+                } else {
+                    cur.0 = (cur.0 as i32).saturating_add(m.dx).clamp(0, 65535) as u16;
+                    cur.1 = (cur.1 as i32).saturating_add(m.dy).clamp(0, 65535) as u16;
+                }
                 Ok(Some(CursorState {
                     visible: true,
                     x: cur.0,
@@ -133,8 +144,18 @@ impl ControlDispatcher {
                 self.mouse_key.handle_mouse_move_abs(*m)?;
                 self.push_record(InputRecord::MouseMoveAbs { x: m.x, y: m.y });
                 let mut cur = self.virtual_cursor.lock().unwrap();
-                cur.0 = m.x;
-                cur.1 = m.y;
+                if !self.dry_run {
+                    if let Some((nx, ny)) = query_os_cursor_normalized() {
+                        cur.0 = nx;
+                        cur.1 = ny;
+                    } else {
+                        cur.0 = m.x;
+                        cur.1 = m.y;
+                    }
+                } else {
+                    cur.0 = m.x;
+                    cur.1 = m.y;
+                }
                 Ok(Some(CursorState {
                     visible: true,
                     x: cur.0,

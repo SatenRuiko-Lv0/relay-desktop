@@ -28,4 +28,4 @@ pub use traits::{
     DEFAULT_QUIC_HEDGE_DELAY_MS, DEFAULT_ROUTE_CACHE_TTL_SECS, DEFAULT_WSS_CONNECT_TIMEOUT_MS,
     DEFAULT_WSS_PATH, RP_QUIC_ALPN,
 };
-pub use wss::{normalize_and_validate_ws_url, WssTransport};
+pub use wss::{normalize_and_validate_ws_url, WssTextChannel, WssTransport};

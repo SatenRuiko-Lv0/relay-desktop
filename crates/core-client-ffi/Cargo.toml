@@ -15,6 +15,7 @@ path = "src/bin/uniffi_bindgen.rs"
 core-proto.workspace = true
 core-transport.workspace = true
 core-client.workspace = true
+hex.workspace = true
 rand.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
