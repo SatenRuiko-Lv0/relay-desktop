@@ -31,10 +31,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AdsClick
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentPaste
-import androidx.compose.material.icons.filled.Gamepad
 import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.Mouse
 import androidx.compose.material.icons.filled.PowerSettingsNew
@@ -83,7 +81,6 @@ import com.remotedesktop.client.input.InputMode
 import com.remotedesktop.client.input.TouchSettings
 import kotlinx.coroutines.delay
 import uniffi.core_client_ffi.FfiDisplayConfig
-import uniffi.core_client_ffi.FfiMouseButton
 import uniffi.core_client_ffi.FfiQualityConfig
 import uniffi.core_client_ffi.FfiSessionState
 import uniffi.core_client_ffi.FfiSessionStats
@@ -131,9 +128,8 @@ fun TelemetryHud(
         null -> "--"
     }
     val modeLabel = when (inputMode) {
-        InputMode.TRACKPAD -> "触控板"
-        InputMode.TOUCH_MOUSE -> "触屏"
-        InputMode.DIRECT_TOUCH -> "多点"
+        InputMode.TRACKPAD -> "传统鼠标"
+        InputMode.DIRECT_TOUCH -> "Win触控"
     }
 
     Row(
@@ -222,7 +218,6 @@ fun FloatingOrbAndControls(
     zoomScale: Float,
     transportMode: FfiTransportMode,
     isLandscape: Boolean,
-    virtualMouseVisible: Boolean,
     keyboardBarVisible: Boolean,
     bannerText: String?,
     panelUiState: ControlPanelUiState,
@@ -230,12 +225,9 @@ fun FloatingOrbAndControls(
     keySender: KeyEventSender,
     onToggleInputMode: (InputMode) -> Unit,
     onUpdateTouchSettings: (TouchSettings) -> Unit,
-    onToggleVirtualMouse: () -> Unit,
     onToggleKeyboardBar: () -> Unit,
     onToggleOrientation: () -> Unit,
     onResetZoom: () -> Unit,
-    onSendMouseButton: (FfiMouseButton, Boolean) -> Unit,
-    onSendMouseWheel: (Short, Short) -> Unit,
     onSendQualityConfig: (FfiQualityConfig) -> Unit,
     onSendDisplayConfig: (FfiDisplayConfig) -> Unit,
     onSetTransportMode: (FfiTransportMode) -> Unit,
@@ -333,18 +325,6 @@ fun FloatingOrbAndControls(
             }
         }
 
-        // Draggable Floating Virtual Mouse Pad (UU Remote signature precision control)
-        if (virtualMouseVisible) {
-            FloatingVirtualMousePad(
-                containerWidthPx = containerW,
-                containerHeightPx = containerH,
-                touchSettings = touchSettings,
-                onSendMouseButton = onSendMouseButton,
-                onSendMouseWheel = onSendMouseWheel,
-                onClose = onToggleVirtualMouse,
-            )
-        }
-
         // Floating Quick Keyboard + Sticky Modifiers Bar
         if (keyboardBarVisible) {
             FloatingKeyboardBar(
@@ -355,7 +335,7 @@ fun FloatingOrbAndControls(
             )
         }
 
-        // UU Remote Compact Quick Capsule Bar (1-tap actions without blocking the desktop)
+        // Compact Quick Capsule Bar (clean 2-mode switcher: 传统鼠标 / Win 触控)
         AnimatedVisibility(
             visible = quickBarExpanded && !settingsExpanded,
             enter = fadeIn(),
@@ -367,16 +347,11 @@ fun FloatingOrbAndControls(
         ) {
             QuickCapsuleBar(
                 inputMode = inputMode,
-                virtualMouseVisible = virtualMouseVisible,
                 keyboardBarVisible = keyboardBarVisible,
                 isLandscape = isLandscape,
                 zoomScale = zoomScale,
                 onSelectMode = { mode ->
                     onToggleInputMode(mode)
-                    quickBarExpanded = false
-                },
-                onToggleVirtualMouse = {
-                    onToggleVirtualMouse()
                     quickBarExpanded = false
                 },
                 onToggleKeyboard = {
@@ -508,12 +483,10 @@ fun FloatingOrbAndControls(
 @Composable
 private fun QuickCapsuleBar(
     inputMode: InputMode,
-    virtualMouseVisible: Boolean,
     keyboardBarVisible: Boolean,
     isLandscape: Boolean,
     zoomScale: Float,
     onSelectMode: (InputMode) -> Unit,
-    onToggleVirtualMouse: () -> Unit,
     onToggleKeyboard: () -> Unit,
     onToggleOrientation: () -> Unit,
     onResetZoom: () -> Unit,
@@ -544,27 +517,15 @@ private fun QuickCapsuleBar(
         ) {
             QuickActionButton(
                 icon = Icons.Default.Mouse,
-                label = "触控板",
+                label = "传统鼠标",
                 active = inputMode == InputMode.TRACKPAD,
                 onClick = { onSelectMode(InputMode.TRACKPAD) },
             )
             QuickActionButton(
-                icon = Icons.Default.AdsClick,
-                label = "触屏",
-                active = inputMode == InputMode.TOUCH_MOUSE,
-                onClick = { onSelectMode(InputMode.TOUCH_MOUSE) },
-            )
-            QuickActionButton(
                 icon = Icons.Default.TouchApp,
-                label = "多点",
+                label = "Win 触控",
                 active = inputMode == InputMode.DIRECT_TOUCH,
                 onClick = { onSelectMode(InputMode.DIRECT_TOUCH) },
-            )
-            QuickActionButton(
-                icon = Icons.Default.Gamepad,
-                label = "虚拟鼠标",
-                active = virtualMouseVisible,
-                onClick = onToggleVirtualMouse,
             )
             QuickActionButton(
                 icon = Icons.Default.Keyboard,
@@ -701,7 +662,7 @@ private fun ControlPanelOverlay(
             }
 
             // 1. 操控模式 & 手势速查卡
-            Text("触控操作模式", color = Color(0xFF9CA3AF), fontSize = 12.sp)
+            Text("控制方案", color = Color(0xFF9CA3AF), fontSize = 12.sp)
             Row(
                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -709,19 +670,13 @@ private fun ControlPanelOverlay(
                 FilterChip(
                     selected = inputMode == InputMode.TRACKPAD,
                     onClick = { onToggleInputMode(InputMode.TRACKPAD) },
-                    label = { Text("触控板（指针）") },
+                    label = { Text("传统鼠标") },
                     leadingIcon = { Icon(Icons.Default.Mouse, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                )
-                FilterChip(
-                    selected = inputMode == InputMode.TOUCH_MOUSE,
-                    onClick = { onToggleInputMode(InputMode.TOUCH_MOUSE) },
-                    label = { Text("触屏（指哪打哪）") },
-                    leadingIcon = { Icon(Icons.Default.AdsClick, contentDescription = null, modifier = Modifier.size(16.dp)) },
                 )
                 FilterChip(
                     selected = inputMode == InputMode.DIRECT_TOUCH,
                     onClick = { onToggleInputMode(InputMode.DIRECT_TOUCH) },
-                    label = { Text("原生多点触控") },
+                    label = { Text("Win 触控") },
                     leadingIcon = { Icon(Icons.Default.TouchApp, contentDescription = null, modifier = Modifier.size(16.dp)) },
                 )
             }
@@ -734,13 +689,10 @@ private fun ControlPanelOverlay(
             ) {
                 val guideText = when (inputMode) {
                     InputMode.TRACKPAD ->
-                        "单指滑动：移指针 · 单指轻点：左键 · 双击按住/长按拖动：左键拖拽\n" +
-                            "长按松手 / 双指轻点：右键 · 双指滑：滚轮 · 双指捏：缩放 · 三指点：键盘 · 三指拖：移视野"
-                    InputMode.TOUCH_MOUSE ->
-                        "单指轻点：指哪打哪左键 · 1.0x单指拖：左键拖拽 · 放大后单指拖：平移画面\n" +
-                            "长按松手 / 双指轻点：右键 · 长按再拖：强制左键拖拽 · 双指滑：滚轮 · 三指点：键盘"
+                        "单指滑移指针 · 单指轻点左键 · 双击按住/长按拖动左键拖拽\n" +
+                            "长按松手 / 双指轻点右键 · 双指滑动滚轮 · 双指捏合缩放 · 三指轻点呼出键盘"
                     InputMode.DIRECT_TOUCH ->
-                        "直通 Windows 原生 10 点触控（适合画图/触控软件）· 双指捏合可缩放画面"
+                        "1:1 直通 Windows 原生多点触控：轻点、滑动滚动、长按右键、双指缩放均由 Windows 原生响应"
                 }
                 Text(
                     text = guideText,

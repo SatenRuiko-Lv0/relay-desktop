@@ -1,4 +1,4 @@
-use crate::capture::{CapturedFrame, ScreenCapturer};
+use crate::capture::{CaptureBounds, CapturedFrame, ScreenCapturer};
 use crate::error::HostError;
 
 #[cfg(windows)]
@@ -20,7 +20,9 @@ mod win_impl {
     };
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
     use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+    };
     use windows::Win32::System::WinRT::Direct3D11::{
         CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
     };
@@ -36,6 +38,7 @@ mod win_impl {
         pool: Direct3D11CaptureFramePool,
         _session: GraphicsCaptureSession,
         staging: ID3D11Texture2D,
+        bounds: CaptureBounds,
         width: u16,
         height: u16,
         fps: u8,
@@ -89,6 +92,10 @@ mod win_impl {
                     .map_err(|e| HostError::Capture(format!("IDirect3DDevice cast failed: {e}")))?;
 
                 let hmonitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+                let mut monitor_info = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
                 let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
                     .map_err(|e| HostError::Capture(format!("IGraphicsCaptureItemInterop factory failed: {e}")))?;
                 let item: GraphicsCaptureItem = interop
@@ -100,6 +107,12 @@ mod win_impl {
                     .map_err(|e| HostError::Capture(format!("GraphicsCaptureItem::Size failed: {e}")))?;
                 let width = ((size.Width.max(2) as u16) & !1).max(2);
                 let height = ((size.Height.max(2) as u16) & !1).max(2);
+                let bounds = if GetMonitorInfoW(hmonitor, &mut monitor_info).as_bool() {
+                    let rc = monitor_info.rcMonitor;
+                    CaptureBounds::from_rect(rc.left, rc.top, rc.right, rc.bottom)
+                } else {
+                    CaptureBounds::from_dimensions(width, height)
+                };
 
                 let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
                     &winrt_device,
@@ -124,6 +137,7 @@ mod win_impl {
                     pool,
                     _session: session,
                     staging,
+                    bounds,
                     width,
                     height,
                     fps,
@@ -174,6 +188,10 @@ mod win_impl {
             self.fps
         }
 
+        fn capture_bounds(&self) -> CaptureBounds {
+            self.bounds
+        }
+
         fn capture_next(&mut self) -> Result<Option<CapturedFrame>, HostError> {
             let mut maybe_frame = None;
             for _ in 0..4 {
@@ -212,6 +230,8 @@ mod win_impl {
             if w_even != self.width || h_even != self.height {
                 self.width = w_even;
                 self.height = h_even;
+                self.bounds.width = desc.Width.max(2) as i32;
+                self.bounds.height = desc.Height.max(2) as i32;
                 self.staging =
                     unsafe { create_staging(&self.device, self.width as u32, self.height as u32)? };
             }

@@ -1,6 +1,9 @@
+use std::sync::{Arc, RwLock};
+
 use core_proto::frame::MAX_CURSOR_DIM;
 use core_proto::{CursorImage, CursorState};
 
+use crate::capture::CaptureBounds;
 use crate::pipeline::hash_frame_bytes;
 
 #[derive(Debug, Clone)]
@@ -9,33 +12,32 @@ pub struct CapturedCursor {
     pub image: CursorImage,
 }
 
-/// Queries the real OS cursor position normalized into `0..=65535` virtual screen coordinates.
-pub fn query_os_cursor_normalized() -> Option<(u16, u16)> {
+/// Queries the real OS cursor position normalized into `0..=65535` coordinates
+/// relative to `bounds` (the actively captured monitor).
+pub fn query_os_cursor_normalized_in_bounds(bounds: CaptureBounds) -> Option<(u16, u16)> {
     #[cfg(windows)]
     {
         use windows::Win32::Foundation::POINT;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-            SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-        };
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
         unsafe {
             let mut pt = POINT::default();
             if GetCursorPos(&mut pt).is_err() {
                 return None;
             }
-            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(2);
-            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(2);
-            let nx = (((pt.x - vx) as i64 * 65535) / (vw as i64 - 1)).clamp(0, 65535) as u16;
-            let ny = (((pt.y - vy) as i64 * 65535) / (vh as i64 - 1)).clamp(0, 65535) as u16;
-            Some((nx, ny))
+            Some(bounds.pixel_to_normalized(pt.x, pt.y))
         }
     }
     #[cfg(not(windows))]
     {
+        let _ = bounds;
         None
     }
+}
+
+/// Queries the real OS cursor position normalized into `0..=65535` coordinates
+/// relative to the primary display bounds.
+pub fn query_os_cursor_normalized() -> Option<(u16, u16)> {
+    query_os_cursor_normalized_in_bounds(CaptureBounds::primary_default())
 }
 
 /// Watches the Windows cursor shape (`GetCursorInfo` + `GetIconInfo` + `GetDIBits`)
@@ -43,13 +45,22 @@ pub fn query_os_cursor_normalized() -> Option<(u16, u16)> {
 pub struct CursorShapeWatcher {
     dry_run: bool,
     last_hash: Option<u64>,
+    capture_bounds: Arc<RwLock<CaptureBounds>>,
 }
 
 impl CursorShapeWatcher {
     pub fn new(dry_run: bool) -> Self {
+        Self::with_capture_bounds(dry_run, Arc::new(RwLock::new(CaptureBounds::primary_default())))
+    }
+
+    pub fn with_capture_bounds(
+        dry_run: bool,
+        capture_bounds: Arc<RwLock<CaptureBounds>>,
+    ) -> Self {
         Self {
             dry_run,
             last_hash: None,
+            capture_bounds,
         }
     }
 
@@ -63,7 +74,8 @@ impl CursorShapeWatcher {
         }
         #[cfg(windows)]
         {
-            match win_impl::capture_os_cursor() {
+            let bounds = *self.capture_bounds.read().unwrap();
+            match win_impl::capture_os_cursor(bounds) {
                 Ok(Some(c)) => {
                     if self.last_hash == Some(c.image.cursor_hash) {
                         None
@@ -124,8 +136,7 @@ mod win_impl {
         BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetCursorInfo, GetIconInfo, GetSystemMetrics, CURSORINFO, CURSOR_SHOWING, ICONINFO,
-        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        GetCursorInfo, GetIconInfo, CURSORINFO, CURSOR_SHOWING, ICONINFO,
     };
 
     use super::*;
@@ -141,7 +152,7 @@ mod win_impl {
         }
     }
 
-    pub fn capture_os_cursor() -> Result<Option<CapturedCursor>, ()> {
+    pub fn capture_os_cursor(bounds: CaptureBounds) -> Result<Option<CapturedCursor>, ()> {
         unsafe {
             let mut ci = CURSORINFO {
                 cbSize: std::mem::size_of::<CURSORINFO>() as u32,
@@ -189,14 +200,7 @@ mod win_impl {
             );
 
             let cursor_hash = hash_frame_bytes(&rgba).max(1);
-            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(2);
-            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(2);
-            let nx = (((ci.ptScreenPos.x - vx) as i64 * 65535) / (vw as i64 - 1)).clamp(0, 65535)
-                as u16;
-            let ny = (((ci.ptScreenPos.y - vy) as i64 * 65535) / (vh as i64 - 1)).clamp(0, 65535)
-                as u16;
+            let (nx, ny) = bounds.pixel_to_normalized(ci.ptScreenPos.x, ci.ptScreenPos.y);
 
             let image = CursorImage {
                 cursor_hash,

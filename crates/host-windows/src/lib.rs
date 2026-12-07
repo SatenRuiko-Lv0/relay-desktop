@@ -26,7 +26,7 @@ use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-use crate::capture::{AutoCapturer, CapturedFrame, ScreenCapturer};
+use crate::capture::{AutoCapturer, CaptureBounds, CapturedFrame, ScreenCapturer};
 use crate::config::{
     init_dpi_awareness, load_relay_endpoint, HostConfig, HostIdentityStore, SharedDeviceAuditStore,
 };
@@ -250,6 +250,7 @@ impl HostRuntime {
             let cap_h = init_disp.target_height;
             let cap_fps = init_disp.fps;
             let cap_tx = Arc::clone(&cap_to_enc);
+            let cap_bounds = dispatcher.capture_bounds_handle();
             let connected = Arc::clone(&session_connected);
             let static_cap = Arc::clone(&static_capture);
             let mut reconf_rx = capture_reconfigure_rx;
@@ -263,6 +264,7 @@ impl HostRuntime {
                         cap_fps,
                         cap_mode,
                         cap_tx,
+                        cap_bounds,
                         connected,
                         static_cap,
                         &mut reconf_rx,
@@ -504,6 +506,7 @@ impl HostRuntime {
                         }
                         SessionEvent::SessionReplaced { old_device_id, new_device_id } => {
                             info!(%old_device_id, %new_device_id, "session replaced by incoming client");
+                            ctrl.reset_session_caches();
                             sess_gen.fetch_add(1, Ordering::AcqRel);
                             media_epoch_ref.fetch_add(1, Ordering::AcqRel);
                             connected.store(false, Ordering::Release);
@@ -540,6 +543,7 @@ impl HostRuntime {
                         SessionEvent::StateChanged(SessionState::Disconnected)
                         | SessionEvent::StateChanged(SessionState::Failed { .. })
                         | SessionEvent::DeviceRevoked { .. } => {
+                            ctrl.reset_session_caches();
                             sess_gen.fetch_add(1, Ordering::AcqRel);
                             media_epoch_ref.fetch_add(1, Ordering::AcqRel);
                             ipc.active_sessions.store(0, Ordering::Release);
@@ -751,6 +755,7 @@ fn run_capture_thread(
     init_fps: u8,
     mode: crate::config::CaptureMode,
     cap_tx: Arc<BoundedDropOldestChannel<CapturedFrame>>,
+    capture_bounds: Arc<RwLock<CaptureBounds>>,
     connected: Arc<AtomicBool>,
     static_capture: Arc<AtomicBool>,
     reconf_rx: &mut watch::Receiver<(u16, u16, u8)>,
@@ -759,6 +764,7 @@ fn run_capture_thread(
     let mut capturer: Option<AutoCapturer> = None;
     let mut target = (init_w.max(2) & !1, init_h.max(2) & !1, init_fps.max(1));
     let mut last_static = static_capture.load(Ordering::Acquire);
+    let mut last_bounds = *capture_bounds.read().unwrap();
 
     while !*shutdown_rx.borrow() {
         if reconf_rx.has_changed().unwrap_or(false) {
@@ -779,7 +785,15 @@ fn run_capture_thread(
                 Ok(mut c) => {
                     last_static = static_capture.load(Ordering::Acquire);
                     c.set_static_mode(last_static);
-                    info!(capturer = c.name(), dims = ?c.dimensions(), "capture initialized");
+                    let bounds = c.capture_bounds();
+                    *capture_bounds.write().unwrap() = bounds;
+                    last_bounds = bounds;
+                    info!(
+                        capturer = c.name(),
+                        dims = ?c.dimensions(),
+                        ?bounds,
+                        "capture initialized"
+                    );
                     capturer = Some(c);
                 }
                 Err(err) => {
@@ -802,6 +816,12 @@ fn run_capture_thread(
             }
             match c.capture_next() {
                 Ok(Some(frame)) => {
+                    let bounds = c.capture_bounds();
+                    if bounds != last_bounds {
+                        *capture_bounds.write().unwrap() = bounds;
+                        last_bounds = bounds;
+                        info!(?bounds, "capture bounds updated");
+                    }
                     if cap_tx.push(frame).is_err() {
                         break;
                     }

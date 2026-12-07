@@ -153,7 +153,7 @@ class RustBridge internal constructor(
     @Volatile
     private var cursorSink: CursorEventSink? = null
 
-    private val inputChannel = Channel<() -> Unit>(
+    private val inputChannel = Channel<suspend () -> Unit>(
         capacity = INPUT_QUEUE_CAPACITY,
         onBufferOverflow = BufferOverflow.DROP_OLDEST,
     )
@@ -834,6 +834,19 @@ class RustBridge internal constructor(
     fun sendMouseButton(button: FfiMouseButton, pressed: Boolean) {
         inputChannel.trySend {
             controller?.sendMouseButton(button, pressed)
+        }
+    }
+
+    /**
+     * Emits a crisp sequential button click (`DOWN` -> ~22ms hold -> `UP`) on the ordered
+     * input channel so Windows Win32/UWP/Electron/game windows never miss 0ms synthetic taps.
+     */
+    fun sendMouseClick(button: FfiMouseButton, holdMs: Long = 22L) {
+        inputChannel.trySend {
+            val ctrl = controller ?: return@trySend
+            ctrl.sendMouseButton(button, true)
+            delay(holdMs)
+            ctrl.sendMouseButton(button, false)
         }
     }
 

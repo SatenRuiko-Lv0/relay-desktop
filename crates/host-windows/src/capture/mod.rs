@@ -10,6 +10,123 @@ pub use dxgi::DxgiCapturer;
 pub use mock::MockCapturer;
 pub use wgc::WgcCapturer;
 
+/// Virtual-desktop pixel rectangle of the actively captured display (in physical pixels,
+/// matching `IDXGIOutput::GetDesc().DesktopCoordinates` / `MONITORINFO::rcMonitor`).
+///
+/// Storing the exact captured display bounds prevents multi-monitor coordinate offset when
+/// secondary displays exist to the left, right, above, or below the captured screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureBounds {
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl CaptureBounds {
+    pub fn from_rect(left: i32, top: i32, right: i32, bottom: i32) -> Self {
+        Self {
+            left,
+            top,
+            width: (right - left).max(2),
+            height: (bottom - top).max(2),
+        }
+    }
+
+    pub fn from_dimensions(width: u16, height: u16) -> Self {
+        Self {
+            left: 0,
+            top: 0,
+            width: (width as i32).max(2),
+            height: (height as i32).max(2),
+        }
+    }
+
+    /// Queries the primary monitor's physical dimensions `(0, 0, SM_CXSCREEN, SM_CYSCREEN)` on
+    /// Windows (always starts at `(0, 0)`), or `(0, 0, 1920, 1080)` on non-Windows.
+    pub fn primary_default() -> Self {
+        #[cfg(windows)]
+        {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
+            };
+            unsafe {
+                let w = GetSystemMetrics(SM_CXSCREEN).max(2);
+                let h = GetSystemMetrics(SM_CYSCREEN).max(2);
+                Self {
+                    left: 0,
+                    top: 0,
+                    width: w,
+                    height: h,
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {
+                left: 0,
+                top: 0,
+                width: 1920,
+                height: 1080,
+            }
+        }
+    }
+
+    /// Maps client normalized `[0..=65535]` coordinates into exact physical pixel coordinates
+    /// inside this captured monitor.
+    pub fn normalized_to_pixel(self, x: u16, y: u16) -> (i32, i32) {
+        let w = self.width.max(2) as i64;
+        let h = self.height.max(2) as i64;
+        let px = self.left + ((x as i64 * (w - 1) + 32767) / 65535) as i32;
+        let py = self.top + ((y as i64 * (h - 1) + 32767) / 65535) as i32;
+        (px, py)
+    }
+
+    /// Maps a physical virtual-desktop pixel `(px, py)` back into `[0..=65535]` coordinates
+    /// relative to this captured monitor (clamped to `[0, 65535]`).
+    pub fn pixel_to_normalized(self, px: i32, py: i32) -> (u16, u16) {
+        let w = self.width.max(2) as i64;
+        let h = self.height.max(2) as i64;
+        let nx = (((px - self.left) as i64 * 65535 + (w - 1) / 2) / (w - 1)).clamp(0, 65535) as u16;
+        let ny = (((py - self.top) as i64 * 65535 + (h - 1) / 2) / (h - 1)).clamp(0, 65535) as u16;
+        (nx, ny)
+    }
+
+    /// Converts a physical virtual-desktop pixel `(px, py)` into Windows `SendInput`
+    /// `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` coordinates `(0..=65535)` with exact
+    /// pixel-center rounding (`+0.5`), matching Sunshine & RustDesk's Win32 mouse mapping.
+    pub fn pixel_to_virtual_desktop_abs(
+        px: i32,
+        py: i32,
+        vx: i32,
+        vy: i32,
+        vw: i32,
+        vh: i32,
+    ) -> (i32, i32) {
+        let safe_w = vw.max(1) as f64;
+        let safe_h = vh.max(1) as f64;
+        let dx = ((((px - vx) as f64 + 0.5) * 65536.0) / safe_w).floor() as i32;
+        let dy = ((((py - vy) as f64 + 0.5) * 65536.0) / safe_h).floor() as i32;
+        (dx.clamp(0, 65535), dy.clamp(0, 65535))
+    }
+
+    /// End-to-end mapping from client normalized `(x, y)` on the captured monitor into Windows
+    /// `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` coordinates across virtual screen
+    /// `(vx, vy, vw, vh)`.
+    pub fn normalized_to_virtual_desktop_abs(
+        self,
+        x: u16,
+        y: u16,
+        vx: i32,
+        vy: i32,
+        vw: i32,
+        vh: i32,
+    ) -> (i32, i32) {
+        let (px, py) = self.normalized_to_pixel(x, y);
+        Self::pixel_to_virtual_desktop_abs(px, py, vx, vy, vw, vh)
+    }
+}
+
 /// Captured raw BGRA8 desktop frame.
 #[derive(Debug, Clone)]
 pub struct CapturedFrame {
@@ -68,6 +185,10 @@ pub trait ScreenCapturer: Send {
     fn name(&self) -> &'static str;
     fn dimensions(&self) -> (u16, u16);
     fn fps(&self) -> u8;
+    fn capture_bounds(&self) -> CaptureBounds {
+        let (w, h) = self.dimensions();
+        CaptureBounds::from_dimensions(w, h)
+    }
     fn capture_next(&mut self) -> Result<Option<CapturedFrame>, HostError>;
     fn set_target_mode(&mut self, _width: u16, _height: u16, _fps: u8) -> Result<(), HostError> {
         Ok(())
@@ -134,6 +255,10 @@ impl ScreenCapturer for AutoCapturer {
         self.inner.fps()
     }
 
+    fn capture_bounds(&self) -> CaptureBounds {
+        self.inner.capture_bounds()
+    }
+
     fn capture_next(&mut self) -> Result<Option<CapturedFrame>, HostError> {
         match self.inner.capture_next() {
             Ok(v) => Ok(v),
@@ -169,5 +294,74 @@ impl ScreenCapturer for AutoCapturer {
 
     fn set_static_mode(&mut self, static_mode: bool) {
         self.inner.set_static_mode(static_mode);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_monitor_left_secondary_maps_captured_primary_without_offset() {
+        // Reproduces real dual-monitor desktop:
+        // Secondary display on the left: (-1920, 0) .. (0, 1080)
+        // Captured primary display:      (0, 0)     .. (2560, 1600)
+        // Virtual desktop metrics:       vx = -1920, vy = 0, vw = 4480, vh = 1600
+        let cap = CaptureBounds::from_rect(0, 0, 2560, 1600);
+        let (vx, vy, vw, vh) = (-1920, 0, 4480, 1600);
+
+        // Helper modeling Windows' own reverse conversion of MOUSEEVENTF_VIRTUALDESK -> pixel
+        let win_reverse_px = |dx: i32, dy: i32| -> (i32, i32) {
+            let px = vx + ((dx as i64 * vw as i64) / 65536) as i32;
+            let py = vy + ((dy as i64 * vh as i64) / 65536) as i32;
+            (px, py)
+        };
+
+        // Top-left of captured monitor -> exact pixel (0, 0), NOT (-1920, 0)!
+        let (px0, py0) = cap.normalized_to_pixel(0, 0);
+        assert_eq!((px0, py0), (0, 0));
+        let (vdx0, vdy0) = cap.normalized_to_virtual_desktop_abs(0, 0, vx, vy, vw, vh);
+        assert_eq!(win_reverse_px(vdx0, vdy0), (0, 0));
+
+        // Center of captured monitor -> exact pixel (1280, 800)
+        let (pxc, pyc) = cap.normalized_to_pixel(32768, 32768);
+        assert_eq!((pxc, pyc), (1280, 800));
+        let (vdxc, vdyc) = cap.normalized_to_virtual_desktop_abs(32768, 32768, vx, vy, vw, vh);
+        assert_eq!(win_reverse_px(vdxc, vdyc), (1280, 800));
+
+        // Bottom-right of captured monitor -> exact pixel (2559, 1599)
+        let (px1, py1) = cap.normalized_to_pixel(65535, 65535);
+        assert_eq!((px1, py1), (2559, 1599));
+        let (vdx1, vdy1) = cap.normalized_to_virtual_desktop_abs(65535, 65535, vx, vy, vw, vh);
+        assert_eq!(win_reverse_px(vdx1, vdy1), (2559, 1599));
+
+        // Cursor readback round-trip stays strictly within primary display
+        assert_eq!(cap.pixel_to_normalized(0, 0), (0, 0));
+        assert_eq!(cap.pixel_to_normalized(1280, 800), (32780, 32788));
+        assert_eq!(cap.pixel_to_normalized(2559, 1599), (65535, 65535));
+        // Cursor parked on left secondary monitor clamps cleanly to left edge (0)
+        assert_eq!(cap.pixel_to_normalized(-500, 400).0, 0);
+    }
+
+    #[test]
+    fn single_monitor_and_right_secondary_map_pixel_perfect() {
+        let cap = CaptureBounds::from_rect(0, 0, 1920, 1080);
+        // Single monitor: vx=0, vy=0, vw=1920, vh=1080
+        for &(nx, ny) in &[(0u16, 0u16), (16384, 49152), (32768, 32768), (65535, 65535)] {
+            let (px, py) = cap.normalized_to_pixel(nx, ny);
+            let (vdx, vdy) = cap.normalized_to_virtual_desktop_abs(nx, ny, 0, 0, 1920, 1080);
+            let rx = ((vdx as i64 * 1920) / 65536) as i32;
+            let ry = ((vdy as i64 * 1080) / 65536) as i32;
+            assert_eq!((rx, ry), (px, py));
+        }
+
+        // Secondary monitor captured at positive offset (1920, 0) .. (3840, 1080)
+        let sec = CaptureBounds::from_rect(1920, 0, 3840, 1080);
+        let (px, py) = sec.normalized_to_pixel(0, 0);
+        assert_eq!((px, py), (1920, 0));
+        let (vdx, vdy) = sec.normalized_to_virtual_desktop_abs(0, 0, 0, 0, 3840, 1080);
+        let rx = ((vdx as i64 * 3840) / 65536) as i32;
+        let ry = ((vdy as i64 * 1080) / 65536) as i32;
+        assert_eq!((rx, ry), (1920, 0));
     }
 }

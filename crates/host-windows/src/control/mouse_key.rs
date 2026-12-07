@@ -1,7 +1,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 use core_proto::{KeyEvent, MouseButton, MouseButtonEvent, MouseMoveAbs, MouseMoveRel, MouseWheel};
 
+use crate::capture::CaptureBounds;
 use crate::error::HostError;
 
 /// Returns `true` when the current Windows process holds administrator elevation
@@ -20,13 +22,22 @@ pub fn is_process_elevated() -> bool {
 pub struct MouseKeyHandler {
     dry_run: bool,
     blocked_inputs: AtomicU64,
+    capture_bounds: Arc<RwLock<CaptureBounds>>,
 }
 
 impl MouseKeyHandler {
     pub fn new(dry_run: bool) -> Self {
+        Self::with_capture_bounds(dry_run, Arc::new(RwLock::new(CaptureBounds::primary_default())))
+    }
+
+    pub fn with_capture_bounds(
+        dry_run: bool,
+        capture_bounds: Arc<RwLock<CaptureBounds>>,
+    ) -> Self {
         Self {
             dry_run,
             blocked_inputs: AtomicU64::new(0),
+            capture_bounds,
         }
     }
 
@@ -53,7 +64,8 @@ impl MouseKeyHandler {
         }
         #[cfg(windows)]
         {
-            win_impl::send_mouse_abs(ev.x, ev.y, &self.blocked_inputs)?;
+            let bounds = *self.capture_bounds.read().unwrap();
+            win_impl::send_mouse_abs(ev.x, ev.y, bounds, &self.blocked_inputs)?;
         }
         #[cfg(not(windows))]
         let _ = ev;
@@ -117,6 +129,10 @@ mod win_impl {
         MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP,
         MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
     };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
 
     use super::*;
 
@@ -160,13 +176,25 @@ mod win_impl {
         send_inputs(&[input], blocked)
     }
 
-    pub fn send_mouse_abs(x: u16, y: u16, blocked: &AtomicU64) -> Result<(), HostError> {
+    pub fn send_mouse_abs(
+        x: u16,
+        y: u16,
+        bounds: CaptureBounds,
+        blocked: &AtomicU64,
+    ) -> Result<(), HostError> {
+        let (vdx, vdy) = unsafe {
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+            bounds.normalized_to_virtual_desktop_abs(x, y, vx, vy, vw, vh)
+        };
         let input = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
                 mi: MOUSEINPUT {
-                    dx: x as i32,
-                    dy: y as i32,
+                    dx: vdx,
+                    dy: vdy,
                     mouseData: 0,
                     dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                     time: 0,

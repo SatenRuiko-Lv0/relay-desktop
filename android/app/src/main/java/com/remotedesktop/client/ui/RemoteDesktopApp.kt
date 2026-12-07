@@ -4,6 +4,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.Choreographer
+import android.view.MotionEvent
 import android.view.SurfaceView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -29,6 +30,7 @@ import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -45,6 +47,7 @@ import com.remotedesktop.client.media.MediaPipeline
 import com.remotedesktop.client.ui.theme.AppTheme
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
 import uniffi.core_client_ffi.FfiIdrReason
 import uniffi.core_client_ffi.FfiSessionState
 
@@ -56,6 +59,7 @@ fun RemoteDesktopApp(
     touchEngine: TouchEngine,
     appPreferences: AppPreferences,
     touchFeedbackEvents: SharedFlow<TouchFeedbackEvent>,
+    decodedVideoSizeFlow: StateFlow<Pair<Int, Int>?>,
     isLandscape: Boolean,
     onToggleOrientation: () -> Unit,
     onSessionActiveChanged: (active: Boolean, autoLandscape: Boolean) -> Unit,
@@ -73,6 +77,7 @@ fun RemoteDesktopApp(
     val statusMessage by rustBridge.statusMessage.collectAsState()
     val lastError by rustBridge.lastError.collectAsState()
     val videoConfig by rustBridge.videoConfig.collectAsState()
+    val decodedVideoSize by decodedVideoSizeFlow.collectAsState()
     val uiSettings by appPreferences.settings.collectAsState()
     val connectionHistory by appPreferences.history.collectAsState()
 
@@ -117,8 +122,8 @@ fun RemoteDesktopApp(
                 transportMode = transportMode,
                 isLandscape = isLandscape,
                 onToggleOrientation = onToggleOrientation,
-                videoWidth = (videoConfig?.width?.toInt() ?: 1920).coerceAtLeast(1),
-                videoHeight = (videoConfig?.height?.toInt() ?: 1080).coerceAtLeast(1),
+                videoWidth = (decodedVideoSize?.first ?: videoConfig?.width?.toInt() ?: 1920).coerceAtLeast(1),
+                videoHeight = (decodedVideoSize?.second ?: videoConfig?.height?.toInt() ?: 1080).coerceAtLeast(1),
                 onPushClipboard = onPushClipboard,
                 onPersistTouchSettings = { mode, ts ->
                     appPreferences.updateSettings {
@@ -184,13 +189,13 @@ private fun RemoteSessionScreen(
     onPersistTouchSettings: (InputMode, TouchSettings) -> Unit,
 ) {
     val haptic = LocalHapticFeedback.current
+    val hostView = LocalView.current
     var inputMode by remember { mutableStateOf(touchEngine.mode) }
     var touchSettings by remember { mutableStateOf(touchEngine.settings) }
     var viewportTransform by remember { mutableStateOf(touchEngine.viewportTransform) }
     var viewSizeW by remember { mutableStateOf(1080f) }
     var viewSizeH by remember { mutableStateOf(1920f) }
     var panelUiState by remember { mutableStateOf(ControlPanelUiState()) }
-    var virtualMouseVisible by remember { mutableStateOf(false) }
     var keyboardBarVisible by remember { mutableStateOf(false) }
     var activeRipples by remember { mutableStateOf<List<TouchFeedbackEvent>>(emptyList()) }
     var bannerText by remember { mutableStateOf<String?>(null) }
@@ -358,29 +363,33 @@ private fun RemoteSessionScreen(
             modifier = Modifier.size(svWidthDp, svHeightDp),
         )
 
-        // 120Hz local cursor overlay aligned with current ViewportTransform
-        AndroidView(
-            factory = { ctx ->
-                LocalCursorOverlayView(
-                    context = ctx,
-                    model = cursorModel,
-                    viewportTransformProvider = { touchEngine.viewportTransform },
-                )
-            },
-            update = { view ->
-                view.requestCursorRedraw()
-            },
-            modifier = Modifier.fillMaxSize(),
-        )
+        // 120Hz local cursor overlay shown only in Traditional Mouse mode (hidden in native Win Touch)
+        if (inputMode == InputMode.TRACKPAD) {
+            AndroidView(
+                factory = { ctx ->
+                    LocalCursorOverlayView(
+                        context = ctx,
+                        model = cursorModel,
+                        viewportTransformProvider = { touchEngine.viewportTransform },
+                    )
+                },
+                update = { view ->
+                    view.requestCursorRedraw()
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
 
-        // 0ms visual touch ripples (click, right-click, long-press armed, drag start)
-        TouchFeedbackOverlay(
-            feedbackEvents = activeRipples,
-            onPruneExpired = { nowMs ->
-                activeRipples = activeRipples.filter { (nowMs - it.timestampMs) < 460L }
-            },
-            modifier = Modifier.fillMaxSize(),
-        )
+        // 0ms visual touch ripples in mouse mode (Windows draws native touch feedback in Win Touch mode)
+        if (inputMode == InputMode.TRACKPAD) {
+            TouchFeedbackOverlay(
+                feedbackEvents = activeRipples,
+                onPruneExpired = { nowMs ->
+                    activeRipples = activeRipples.filter { (nowMs - it.timestampMs) < 460L }
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
 
         // Expose active RemoteSurfaceView node to accessibility/UIAutomator without occlusion by full-screen overlay
         Box(
@@ -394,6 +403,9 @@ private fun RemoteSessionScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .pointerInteropFilter { motionEvent ->
+                    if (motionEvent.actionMasked == MotionEvent.ACTION_DOWN) {
+                        hostView.requestUnbufferedDispatch(motionEvent)
+                    }
                     val handled = touchEngine.onAndroidMotionEvent(motionEvent)
                     viewportTransform = touchEngine.viewportTransform
                     mainHandler.removeCallbacks(longPressRunnable)
@@ -426,7 +438,7 @@ private fun RemoteSessionScreen(
                 .padding(top = 6.dp),
         )
 
-        // Floating Orb, Quick Capsule Bar, Virtual Mouse Pad, Floating Keyboard Bar & Settings
+        // Floating Orb, Quick Capsule Bar, Floating Keyboard Bar & Settings
         FloatingOrbAndControls(
             sessionState = sessionState,
             stats = stats,
@@ -435,7 +447,6 @@ private fun RemoteSessionScreen(
             zoomScale = viewportTransform.scale,
             transportMode = transportMode,
             isLandscape = isLandscape,
-            virtualMouseVisible = virtualMouseVisible,
             keyboardBarVisible = keyboardBarVisible,
             bannerText = bannerText,
             panelUiState = panelUiState,
@@ -447,9 +458,8 @@ private fun RemoteSessionScreen(
                 onPersistTouchSettings(inputMode, touchSettings)
                 showBanner(
                     when (newMode) {
-                        InputMode.TRACKPAD -> "触控板模式：滑移指针 · 长按右键/拖 · 三指键盘"
-                        InputMode.TOUCH_MOUSE -> "触屏模式：指哪打哪 · 长按右键/拖 · 放大单指移视野"
-                        InputMode.DIRECT_TOUCH -> "原生多点触控：直通 Windows 10点触控"
+                        InputMode.TRACKPAD -> "传统鼠标：滑移指针 · 轻点左键 · 长按/双指右键 · 双指滚轮"
+                        InputMode.DIRECT_TOUCH -> "Win 触控：直通 Windows 原生多点触控"
                     }
                 )
             },
@@ -457,10 +467,6 @@ private fun RemoteSessionScreen(
                 touchEngine.updateSettings(updated)
                 touchSettings = touchEngine.settings
                 onPersistTouchSettings(inputMode, touchSettings)
-            },
-            onToggleVirtualMouse = {
-                virtualMouseVisible = !virtualMouseVisible
-                showBanner(if (virtualMouseVisible) "已开启悬浮虚拟鼠标（可自由拖动）" else "已关闭悬浮虚拟鼠标")
             },
             onToggleKeyboardBar = {
                 keyboardBarVisible = !keyboardBarVisible
@@ -472,12 +478,6 @@ private fun RemoteSessionScreen(
                 touchEngine.resetZoom()
                 viewportTransform = touchEngine.viewportTransform
                 showBanner("已还原 1.0x 画面比例")
-            },
-            onSendMouseButton = { btn, pressed ->
-                rustBridge.sendMouseButton(btn, pressed)
-            },
-            onSendMouseWheel = { dx, dy ->
-                rustBridge.sendMouseWheel(dx, dy)
             },
             onSendQualityConfig = { cfg -> rustBridge.sendQualityConfig(cfg) },
             onSendDisplayConfig = { cfg -> rustBridge.sendDisplayConfig(cfg) },
@@ -492,7 +492,6 @@ private fun RemoteSessionScreen(
             },
             onDisconnect = {
                 mainHandler.removeCallbacks(longPressRunnable)
-                virtualMouseVisible = false
                 keyboardBarVisible = false
                 touchEngine.cancelAllActiveInputs()
                 rustBridge.disconnect()

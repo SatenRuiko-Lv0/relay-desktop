@@ -1346,24 +1346,19 @@ private fun SettingsTabScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Text(
-                            text = "默认触控模式",
+                            text = "默认控制方案",
                             color = MiuixTheme.colorScheme.onSurface,
                             fontSize = 15.sp,
                             fontWeight = FontWeight.Medium,
                         )
                         TabRow(
-                            tabs = listOf("触控板", "触屏直点", "原生多点"),
+                            tabs = listOf("传统鼠标", "Win 触控"),
                             selectedTabIndex = when (uiSettings.defaultInputMode) {
                                 InputMode.TRACKPAD -> 0
-                                InputMode.TOUCH_MOUSE -> 1
-                                InputMode.DIRECT_TOUCH -> 2
+                                InputMode.DIRECT_TOUCH -> 1
                             },
                             onTabSelected = { idx ->
-                                val mode = when (idx) {
-                                    0 -> InputMode.TRACKPAD
-                                    1 -> InputMode.TOUCH_MOUSE
-                                    else -> InputMode.DIRECT_TOUCH
-                                }
+                                val mode = if (idx == 0) InputMode.TRACKPAD else InputMode.DIRECT_TOUCH
                                 onUpdateUiSettings { it.copy(defaultInputMode = mode) }
                             },
                         )

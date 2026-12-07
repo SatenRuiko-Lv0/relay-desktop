@@ -6,17 +6,21 @@ pub mod touch;
 pub mod unicode;
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 
 use core_client::InputEvent;
 use core_proto::{ClipboardSync, CursorState};
 use serde::{Deserialize, Serialize};
 
+use crate::capture::CaptureBounds;
 use crate::error::HostError;
 
 pub use audio::{AudioCapturer, NullAudioCapturer};
 pub use clipboard::ClipboardHandler;
-pub use cursor::{query_os_cursor_normalized, CapturedCursor, CursorShapeWatcher};
+pub use cursor::{
+    query_os_cursor_normalized, query_os_cursor_normalized_in_bounds, CapturedCursor,
+    CursorShapeWatcher,
+};
 pub use mouse_key::{is_process_elevated, MouseKeyHandler};
 pub use touch::TouchHandler;
 pub use unicode::UnicodeImeHandler;
@@ -66,6 +70,7 @@ pub enum InputRecord {
 /// plus virtual cursor coordinates for `CURSOR_STATE` feedback.
 pub struct ControlDispatcher {
     dry_run: bool,
+    capture_bounds: Arc<RwLock<CaptureBounds>>,
     mouse_key: MouseKeyHandler,
     touch: Mutex<TouchHandler>,
     unicode: UnicodeImeHandler,
@@ -77,16 +82,32 @@ pub struct ControlDispatcher {
 
 impl ControlDispatcher {
     pub fn new(dry_run: bool) -> Self {
+        let capture_bounds = Arc::new(RwLock::new(CaptureBounds::primary_default()));
         Self {
             dry_run,
-            mouse_key: MouseKeyHandler::new(dry_run),
-            touch: Mutex::new(TouchHandler::new(dry_run)),
+            mouse_key: MouseKeyHandler::with_capture_bounds(dry_run, Arc::clone(&capture_bounds)),
+            touch: Mutex::new(TouchHandler::with_capture_bounds(
+                dry_run,
+                Arc::clone(&capture_bounds),
+            )),
             unicode: UnicodeImeHandler::new(dry_run),
             clipboard: Mutex::new(ClipboardHandler::new(dry_run)),
-            cursor: Mutex::new(CursorShapeWatcher::new(dry_run)),
+            cursor: Mutex::new(CursorShapeWatcher::with_capture_bounds(
+                dry_run,
+                Arc::clone(&capture_bounds),
+            )),
+            capture_bounds,
             virtual_cursor: Mutex::new((32768, 32768, 1)),
             recorded_inputs: Mutex::new(VecDeque::with_capacity(MAX_RECORDED_INPUTS)),
         }
+    }
+
+    pub fn capture_bounds_handle(&self) -> Arc<RwLock<CaptureBounds>> {
+        Arc::clone(&self.capture_bounds)
+    }
+
+    pub fn set_capture_bounds(&self, bounds: CaptureBounds) {
+        *self.capture_bounds.write().unwrap() = bounds;
     }
 
     pub fn is_dry_run(&self) -> bool {
@@ -123,9 +144,10 @@ impl ControlDispatcher {
             InputEvent::MouseMoveRel(m) => {
                 self.mouse_key.handle_mouse_move_rel(*m)?;
                 self.push_record(InputRecord::MouseMoveRel { dx: m.dx, dy: m.dy });
+                let bounds = *self.capture_bounds.read().unwrap();
                 let mut cur = self.virtual_cursor.lock().unwrap();
                 if !self.dry_run {
-                    if let Some((nx, ny)) = query_os_cursor_normalized() {
+                    if let Some((nx, ny)) = query_os_cursor_normalized_in_bounds(bounds) {
                         cur.0 = nx;
                         cur.1 = ny;
                     }
@@ -143,9 +165,10 @@ impl ControlDispatcher {
             InputEvent::MouseMoveAbs(m) => {
                 self.mouse_key.handle_mouse_move_abs(*m)?;
                 self.push_record(InputRecord::MouseMoveAbs { x: m.x, y: m.y });
+                let bounds = *self.capture_bounds.read().unwrap();
                 let mut cur = self.virtual_cursor.lock().unwrap();
                 if !self.dry_run {
-                    if let Some((nx, ny)) = query_os_cursor_normalized() {
+                    if let Some((nx, ny)) = query_os_cursor_normalized_in_bounds(bounds) {
                         cur.0 = nx;
                         cur.1 = ny;
                     } else {
@@ -229,6 +252,7 @@ impl ControlDispatcher {
     }
 
     pub fn reset_session_caches(&self) {
+        self.touch.lock().unwrap().reset_contacts();
         self.cursor.lock().unwrap().reset_session_cache();
         let mut cur = self.virtual_cursor.lock().unwrap();
         cur.0 = 32768;

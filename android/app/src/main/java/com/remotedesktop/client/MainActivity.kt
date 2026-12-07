@@ -6,6 +6,7 @@ import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -33,7 +34,9 @@ import com.remotedesktop.client.ui.AppPreferences
 import com.remotedesktop.client.ui.KeyEventSender
 import com.remotedesktop.client.ui.RemoteDesktopApp
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import uniffi.core_client_ffi.FfiCursorImage
 import uniffi.core_client_ffi.FfiCursorState
@@ -55,6 +58,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var appPreferences: AppPreferences
 
     private val touchFeedbackFlow = MutableSharedFlow<TouchFeedbackEvent>(extraBufferCapacity = 16)
+    private val decodedVideoSizeFlow = MutableStateFlow<Pair<Int, Int>?>(null)
     private var isLandscapeUi by mutableStateOf(false)
 
     private val keyEventSender by lazy {
@@ -72,12 +76,27 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                } else {
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+            }
+        }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         isLandscapeUi = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
         rustBridge = RustBridge()
         cursorModel = CursorStateModel()
         appPreferences = AppPreferences(this)
+
+        val dm = resources.displayMetrics
+        val scaledTouchSlopPx = maxOf(
+            ViewConfiguration.get(this).scaledTouchSlop * 1.25f,
+            dm.density * 14f,
+        )
 
         mediaPipeline = MediaPipeline(
             feedback = object : MediaFeedbackListener {
@@ -103,6 +122,10 @@ class MainActivity : ComponentActivity() {
 
                 override fun sendMouseButton(button: FfiMouseButton, pressed: Boolean) {
                     rustBridge.sendMouseButton(button, pressed)
+                }
+
+                override fun sendMouseClick(button: FfiMouseButton) {
+                    rustBridge.sendMouseClick(button)
                 }
 
                 override fun sendMouseWheel(dx: Short, dy: Short) {
@@ -132,7 +155,8 @@ class MainActivity : ComponentActivity() {
                 override fun onTouchFeedback(event: TouchFeedbackEvent) {
                     touchFeedbackFlow.tryEmit(event)
                 }
-            }
+            },
+            touchSlopPx = scaledTouchSlopPx,
         )
 
         touchEngine.setInputMode(appPreferences.settings.value.defaultInputMode)
@@ -163,13 +187,9 @@ class MainActivity : ComponentActivity() {
         })
 
         mediaPipeline.setOnVideoSizeChangedListener { w, h ->
-            val current = touchEngine.viewportTransform
-            touchEngine.updateViewportAndVideo(
-                viewWidth = current.viewWidth,
-                viewHeight = current.viewHeight,
-                videoWidth = w.toFloat(),
-                videoHeight = h.toFloat(),
-            )
+            if (w > 0 && h > 0) {
+                decodedVideoSizeFlow.value = w to h
+            }
         }
 
         lifecycleScope.launch {
@@ -192,11 +212,11 @@ class MainActivity : ComponentActivity() {
                     state is FfiSessionState.AuthRejected
                 ) {
                     touchEngine.cancelAllActiveInputs()
+                    decodedVideoSizeFlow.value = null
                 }
             }
         }
 
-        val dm = resources.displayMetrics
         val caps = rustBridge.defaultCapabilities(
             width = dm.widthPixels,
             height = dm.heightPixels,
@@ -222,6 +242,7 @@ class MainActivity : ComponentActivity() {
                 touchEngine = touchEngine,
                 appPreferences = appPreferences,
                 touchFeedbackEvents = touchFeedbackFlow.asSharedFlow(),
+                decodedVideoSizeFlow = decodedVideoSizeFlow.asStateFlow(),
                 isLandscape = isLandscapeUi,
                 onToggleOrientation = { toggleScreenOrientation() },
                 onSessionActiveChanged = { active, autoLandscape ->

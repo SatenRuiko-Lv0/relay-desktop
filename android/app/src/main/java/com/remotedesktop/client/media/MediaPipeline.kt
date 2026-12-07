@@ -66,6 +66,7 @@ private object AndroidMediaCodecFactory : VideoCodecFactory {
         val created = MediaCodec.createDecoderByType(mime)
         try {
             created.configure(format, surface, null, 0)
+            created.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT)
             created.start()
         } catch (t: Throwable) {
             try {
@@ -99,9 +100,21 @@ private object AndroidMediaCodecFactory : VideoCodecFactory {
                     outIdx >= 0 -> OutputPollResult.FrameReady(outIdx, bufferInfo.size)
                     outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         val fmt = created.outputFormat
-                        val w = fmt.getInteger(MediaFormat.KEY_WIDTH)
-                        val h = fmt.getInteger(MediaFormat.KEY_HEIGHT)
-                        OutputPollResult.FormatChanged(w, h)
+                        val hasCrop = fmt.containsKey("crop-left") &&
+                            fmt.containsKey("crop-right") &&
+                            fmt.containsKey("crop-top") &&
+                            fmt.containsKey("crop-bottom")
+                        val w = if (hasCrop) {
+                            fmt.getInteger("crop-right") - fmt.getInteger("crop-left") + 1
+                        } else {
+                            fmt.getInteger(MediaFormat.KEY_WIDTH)
+                        }
+                        val h = if (hasCrop) {
+                            fmt.getInteger("crop-bottom") - fmt.getInteger("crop-top") + 1
+                        } else {
+                            fmt.getInteger(MediaFormat.KEY_HEIGHT)
+                        }
+                        OutputPollResult.FormatChanged(w.coerceAtLeast(1), h.coerceAtLeast(1))
                     }
                     else -> OutputPollResult.TryAgain
                 }

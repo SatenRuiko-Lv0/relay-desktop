@@ -1,4 +1,4 @@
-use crate::capture::{CapturedFrame, ScreenCapturer};
+use crate::capture::{CaptureBounds, CapturedFrame, ScreenCapturer};
 use crate::error::HostError;
 
 #[cfg(windows)]
@@ -27,6 +27,7 @@ mod win_impl {
         context: ID3D11DeviceContext,
         duplication: IDXGIOutputDuplication,
         staging: ID3D11Texture2D,
+        bounds: CaptureBounds,
         width: u16,
         height: u16,
         fps: u8,
@@ -60,7 +61,7 @@ mod win_impl {
                 let context = context
                     .ok_or_else(|| HostError::Capture("D3D11CreateDevice context None".into()))?;
 
-                let (duplication, width, height) = create_duplication(&device)?;
+                let (duplication, bounds, width, height) = create_duplication(&device)?;
                 let staging = create_staging_texture(&device, width as u32, height as u32)?;
 
                 Ok(Self {
@@ -68,6 +69,7 @@ mod win_impl {
                     context,
                     duplication,
                     staging,
+                    bounds,
                     width,
                     height,
                     fps,
@@ -79,12 +81,13 @@ mod win_impl {
 
         fn recreate(&mut self) -> Result<(), HostError> {
             unsafe {
-                let (dupl, w, h) = create_duplication(&self.device)?;
+                let (dupl, bounds, w, h) = create_duplication(&self.device)?;
                 if w != self.width || h != self.height {
                     self.staging = create_staging_texture(&self.device, w as u32, h as u32)?;
                     self.width = w;
                     self.height = h;
                 }
+                self.bounds = bounds;
                 self.duplication = dupl;
                 self.last_hash = None;
                 Ok(())
@@ -94,21 +97,51 @@ mod win_impl {
 
     unsafe fn create_duplication(
         device: &ID3D11Device,
-    ) -> Result<(IDXGIOutputDuplication, u16, u16), HostError> {
+    ) -> Result<(IDXGIOutputDuplication, CaptureBounds, u16, u16), HostError> {
         let dxgi_device: IDXGIDevice = device
             .cast()
             .map_err(|e| HostError::Capture(format!("IDXGIDevice cast failed: {e}")))?;
         let adapter = dxgi_device
             .GetAdapter()
             .map_err(|e| HostError::Capture(format!("GetAdapter failed: {e}")))?;
-        let output = adapter
-            .EnumOutputs(0)
-            .map_err(|e| HostError::Capture(format!("EnumOutputs(0) failed: {e}")))?;
-        let desc = output
-            .GetDesc()
-            .map_err(|e| HostError::Capture(format!("IDXGIOutput::GetDesc failed: {e}")))?;
-        let raw_w = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).max(2) as u16;
-        let raw_h = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).max(2) as u16;
+
+        // Prefer the Windows primary display (DesktopCoordinates top-left == (0, 0)),
+        // falling back cleanly to EnumOutputs(0) if no output starts at origin.
+        let mut chosen_output = None;
+        let mut fallback_output = None;
+        let mut idx = 0u32;
+        while let Ok(out) = adapter.EnumOutputs(idx) {
+            if let Ok(desc) = out.GetDesc() {
+                if desc.AttachedToDesktop.as_bool() {
+                    let rc = desc.DesktopCoordinates;
+                    if rc.left == 0 && rc.top == 0 {
+                        chosen_output = Some((out, desc));
+                        break;
+                    }
+                    if fallback_output.is_none() {
+                        fallback_output = Some((out, desc));
+                    }
+                }
+            }
+            idx += 1;
+        }
+        let (output, desc) = match chosen_output.or(fallback_output) {
+            Some(pair) => pair,
+            None => {
+                let out = adapter
+                    .EnumOutputs(0)
+                    .map_err(|e| HostError::Capture(format!("EnumOutputs(0) failed: {e}")))?;
+                let desc = out
+                    .GetDesc()
+                    .map_err(|e| HostError::Capture(format!("IDXGIOutput::GetDesc failed: {e}")))?;
+                (out, desc)
+            }
+        };
+
+        let rc = desc.DesktopCoordinates;
+        let bounds = CaptureBounds::from_rect(rc.left, rc.top, rc.right, rc.bottom);
+        let raw_w = bounds.width.max(2) as u16;
+        let raw_h = bounds.height.max(2) as u16;
         let width = raw_w & !1;
         let height = raw_h & !1;
 
@@ -124,7 +157,7 @@ mod win_impl {
                 HostError::Capture(format!("IDXGIOutput1::DuplicateOutput failed: {e}"))
             }
         })?;
-        Ok((dupl, width, height))
+        Ok((dupl, bounds, width, height))
     }
 
     unsafe fn create_staging_texture(
@@ -165,6 +198,10 @@ mod win_impl {
 
         fn fps(&self) -> u8 {
             self.fps
+        }
+
+        fn capture_bounds(&self) -> CaptureBounds {
+            self.bounds
         }
 
         fn capture_next(&mut self) -> Result<Option<CapturedFrame>, HostError> {

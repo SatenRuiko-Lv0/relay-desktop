@@ -88,7 +88,6 @@ class TouchEngineAndViewportTest {
 
     @Test
     fun `inverse matrix maps screen coordinates accurately before clamping`() {
-        // 1920x1080 video aspect-fit inside 1080x1920 view -> width=1080, height=607.5, top=656.25
         val base = ViewportTransform(
             viewWidth = 1080f,
             viewHeight = 1920f,
@@ -104,13 +103,11 @@ class TouchEngineAndViewportTest {
         )
         assertEquals(2.0f, zoomed.scale, 1e-4f)
 
-        // Round-trip forward -> inverse for arbitrary normalized point
         val (sx, sy) = zoomed.normalizedToScreen(0.25f, 0.75f)
         val back = zoomed.screenToNormalized(sx, sy)
         assertEquals(0.25f, back.normX, 1e-3f)
         assertEquals(0.75f, back.normY, 1e-3f)
 
-        // Outside aspect-fit video bounds -> clamped to [0, 65535] AFTER inverse transform
         val topOutside = base.screenToNormalized(540f, 10f)
         assertEquals(0.toUShort(), topOutside.u16Y)
         val bottomRightOutside = base.screenToNormalized(2000f, 1910f)
@@ -129,40 +126,53 @@ class TouchEngineAndViewportTest {
     }
 
     @Test
-    fun `trackpad gestures emit 1-tap LMB, 2-tap RMB, double-tap drag, and inertial scroll`() {
+    fun `trackpad gestures emit crisp 1-tap LMB with zero dead zone, DPI-scaled slop, 2-tap RMB, double-tap drag, and inertial scroll`() {
         val disp = RecordingDispatcher()
-        val engine = TouchEngine(disp)
+        // Simulate a high-DPI phone (3x density -> 42px touch slop)
+        val engine = TouchEngine(disp, touchSlopPx = 42f)
 
-        // 1-finger tap -> LMB click
+        // 1) Normal quick tap with natural 25px fingertip roll -> MUST still register as Left Click!
         engine.onTouchFrame(TouchFrame(TouchActionType.DOWN, 0, 100L, listOf(PointerSample(0, 300f, 300f))))
-        engine.onTouchFrame(TouchFrame(TouchActionType.UP, 0, 160L, listOf(PointerSample(0, 302f, 301f))))
+        engine.onTouchFrame(TouchFrame(TouchActionType.MOVE, 0, 130L, listOf(PointerSample(0, 320f, 315f))))
+        engine.onTouchFrame(TouchFrame(TouchActionType.UP, 0, 170L, listOf(PointerSample(0, 320f, 315f))))
+        assertEquals(
+            listOf(FfiMouseButton.LEFT to true, FfiMouseButton.LEFT to false),
+            disp.buttons,
+        )
+        assertTrue("Click must sync host cursor via abs move first", disp.absMoves.isNotEmpty())
+
+        // 2) Deliberate 320ms tap (previously dropped in 230..380ms dead zone) -> MUST still emit Left Click!
+        disp.buttons.clear()
+        engine.onTouchFrame(TouchFrame(TouchActionType.DOWN, 0, 1000L, listOf(PointerSample(0, 300f, 300f))))
+        engine.onTouchFrame(TouchFrame(TouchActionType.UP, 0, 1320L, listOf(PointerSample(0, 305f, 303f))))
         assertEquals(
             listOf(FfiMouseButton.LEFT to true, FfiMouseButton.LEFT to false),
             disp.buttons,
         )
 
-        // Double-tap-hold-move -> drag
+        // 3) Double-tap-hold-move -> LMB drag synced 1:1 via abs moves
         disp.buttons.clear()
-        disp.relMoves.clear()
-        engine.onTouchFrame(TouchFrame(TouchActionType.DOWN, 0, 240L, listOf(PointerSample(0, 302f, 301f))))
+        disp.absMoves.clear()
+        disp.localCursorAbs.clear()
+        engine.onTouchFrame(TouchFrame(TouchActionType.DOWN, 0, 1450L, listOf(PointerSample(0, 305f, 303f))))
         assertEquals(listOf(FfiMouseButton.LEFT to true), disp.buttons)
-        engine.onTouchFrame(TouchFrame(TouchActionType.MOVE, 0, 256L, listOf(PointerSample(0, 342f, 321f))))
-        assertTrue(disp.relMoves.isNotEmpty())
-        assertTrue(disp.localCursorDeltas.isNotEmpty())
-        engine.onTouchFrame(TouchFrame(TouchActionType.UP, 0, 320L, listOf(PointerSample(0, 342f, 321f))))
+        engine.onTouchFrame(TouchFrame(TouchActionType.MOVE, 0, 1466L, listOf(PointerSample(0, 385f, 343f))))
+        assertTrue(disp.absMoves.size >= 2)
+        assertTrue(disp.localCursorAbs.isNotEmpty())
+        engine.onTouchFrame(TouchFrame(TouchActionType.UP, 0, 1520L, listOf(PointerSample(0, 385f, 343f))))
         assertEquals(
             listOf(FfiMouseButton.LEFT to true, FfiMouseButton.LEFT to false),
             disp.buttons,
         )
 
-        // 2-finger tap -> RMB click
+        // 4) 2-finger tap -> RMB click
         disp.buttons.clear()
-        engine.onTouchFrame(TouchFrame(TouchActionType.DOWN, 0, 1000L, listOf(PointerSample(0, 400f, 400f))))
+        engine.onTouchFrame(TouchFrame(TouchActionType.DOWN, 0, 2000L, listOf(PointerSample(0, 400f, 400f))))
         engine.onTouchFrame(
             TouchFrame(
                 TouchActionType.POINTER_DOWN,
                 1,
-                1010L,
+                2010L,
                 listOf(PointerSample(0, 400f, 400f), PointerSample(1, 500f, 400f)),
             )
         )
@@ -170,24 +180,24 @@ class TouchEngineAndViewportTest {
             TouchFrame(
                 TouchActionType.POINTER_UP,
                 1,
-                1080L,
+                2090L,
                 listOf(PointerSample(0, 400f, 400f), PointerSample(1, 500f, 400f)),
             )
         )
-        engine.onTouchFrame(TouchFrame(TouchActionType.UP, 0, 1090L, listOf(PointerSample(0, 400f, 400f))))
+        engine.onTouchFrame(TouchFrame(TouchActionType.UP, 0, 2100L, listOf(PointerSample(0, 400f, 400f))))
         assertEquals(
             listOf(FfiMouseButton.RIGHT to true, FfiMouseButton.RIGHT to false),
             disp.buttons,
         )
 
-        // 2-finger scroll + inertial decay
+        // 5) 2-finger scroll + inertial decay
         disp.wheels.clear()
-        engine.onTouchFrame(TouchFrame(TouchActionType.DOWN, 0, 2000L, listOf(PointerSample(0, 400f, 400f))))
+        engine.onTouchFrame(TouchFrame(TouchActionType.DOWN, 0, 3000L, listOf(PointerSample(0, 400f, 400f))))
         engine.onTouchFrame(
             TouchFrame(
                 TouchActionType.POINTER_DOWN,
                 1,
-                2005L,
+                3005L,
                 listOf(PointerSample(0, 400f, 400f), PointerSample(1, 500f, 400f)),
             )
         )
@@ -195,16 +205,16 @@ class TouchEngineAndViewportTest {
             TouchFrame(
                 TouchActionType.MOVE,
                 0,
-                2021L,
-                listOf(PointerSample(0, 400f, 460f), PointerSample(1, 500f, 460f)),
+                3021L,
+                listOf(PointerSample(0, 400f, 500f), PointerSample(1, 500f, 500f)),
             )
         )
         engine.onTouchFrame(
             TouchFrame(
                 TouchActionType.POINTER_UP,
                 1,
-                2030L,
-                listOf(PointerSample(0, 400f, 460f), PointerSample(1, 500f, 460f)),
+                3030L,
+                listOf(PointerSample(0, 400f, 500f), PointerSample(1, 500f, 500f)),
             )
         )
         assertTrue(disp.wheels.isNotEmpty())
@@ -218,11 +228,39 @@ class TouchEngineAndViewportTest {
     }
 
     @Test
-    fun `direct touch caps at 10 pointers and cancels cleanly on mode switch`() {
+    fun `win touch passes 1-10 pointers directly through including 2-finger pinch without hijacking and cancels on mode switch`() {
         val disp = RecordingDispatcher()
-        val engine = TouchEngine(disp)
+        val engine = TouchEngine(
+            disp,
+            ViewportTransform(viewWidth = 1080f, viewHeight = 1920f, videoWidth = 1920f, videoHeight = 1080f)
+        )
         engine.setInputMode(InputMode.DIRECT_TOUCH)
 
+        // 2-finger pinch must pass straight to Windows InjectTouchInput (not hijack Android viewport zoom!)
+        engine.onTouchFrame(TouchFrame(TouchActionType.DOWN, 0, 10L, listOf(PointerSample(0, 440f, 960f))))
+        engine.onTouchFrame(
+            TouchFrame(
+                TouchActionType.POINTER_DOWN,
+                1,
+                20L,
+                listOf(PointerSample(0, 440f, 960f), PointerSample(1, 640f, 960f)),
+            )
+        )
+        engine.onTouchFrame(
+            TouchFrame(
+                TouchActionType.MOVE,
+                0,
+                36L,
+                listOf(PointerSample(0, 300f, 960f), PointerSample(1, 780f, 960f)),
+            )
+        )
+        assertEquals("Win Touch must not hijack 2-finger pinch into local viewport zoom", 1.0f, engine.viewportTransform.scale, 1e-4f)
+        assertEquals(3, disp.touchBatches.size)
+        assertEquals(2, disp.touchBatches.last().size)
+        assertTrue(disp.touchBatches.last().all { it.phase == FfiTouchPhase.MOVE })
+
+        // Cap at 10 simultaneous pointers
+        disp.touchBatches.clear()
         val twelvePointers = (0 until 12).map { i ->
             PointerSample(id = i, x = 100f + i * 40f, y = 960f)
         }
@@ -230,7 +268,7 @@ class TouchEngineAndViewportTest {
         assertEquals(1, disp.touchBatches.size)
         assertEquals(10, disp.touchBatches[0].size)
 
-        // Switching back to trackpad must cancel all 10 active touch points
+        // Switching back to traditional mouse cancels all active Windows touch contacts cleanly
         engine.setInputMode(InputMode.TRACKPAD)
         assertEquals(2, disp.touchBatches.size)
         val cancelBatch = disp.touchBatches[1]
@@ -239,7 +277,7 @@ class TouchEngineAndViewportTest {
     }
 
     @Test
-    fun `pinch zoom scales viewport in trackpad mode`() {
+    fun `pinch zoom scales viewport in traditional mouse mode and cancelAllActiveInputs releases held drag`() {
         val disp = RecordingDispatcher()
         val engine = TouchEngine(
             disp,
@@ -264,38 +302,10 @@ class TouchEngineAndViewportTest {
         )
         assertTrue(engine.viewportTransform.scale > 1.5f)
         assertTrue(engine.viewportTransform.scale <= ViewportTransform.MAX_SCALE)
-    }
 
-    @Test
-    fun `direct touch pinch zoom cancels active touch pointers and cancelAllActiveInputs releases held drag`() {
-        val disp = RecordingDispatcher()
-        val engine = TouchEngine(
-            disp,
-            ViewportTransform(viewWidth = 1080f, viewHeight = 1920f, videoWidth = 1920f, videoHeight = 1080f)
-        )
-        engine.setInputMode(InputMode.DIRECT_TOUCH)
-        engine.onTouchFrame(TouchFrame(TouchActionType.DOWN, 0, 10L, listOf(PointerSample(0, 440f, 960f))))
-        engine.onTouchFrame(
-            TouchFrame(
-                TouchActionType.POINTER_DOWN,
-                1,
-                20L,
-                listOf(PointerSample(0, 440f, 960f), PointerSample(1, 640f, 960f)),
-            )
-        )
-        engine.onTouchFrame(
-            TouchFrame(
-                TouchActionType.MOVE,
-                0,
-                36L,
-                listOf(PointerSample(0, 320f, 960f), PointerSample(1, 760f, 960f)),
-            )
-        )
-        assertTrue(engine.viewportTransform.scale > 1.5f)
-        assertTrue(disp.touchBatches.last().all { it.phase == FfiTouchPhase.CANCEL })
+        engine.onTouchFrame(TouchFrame(TouchActionType.UP, 0, 60L, listOf(PointerSample(0, 340f, 960f))))
 
-        // Switch to trackpad, start double-tap drag, and verify cancelAllActiveInputs releases LMB
-        engine.setInputMode(InputMode.TRACKPAD)
+        // Double-tap drag + cancelAllActiveInputs must release held LMB
         disp.buttons.clear()
         engine.onTouchFrame(TouchFrame(TouchActionType.DOWN, 0, 100L, listOf(PointerSample(0, 500f, 500f))))
         engine.onTouchFrame(TouchFrame(TouchActionType.UP, 0, 140L, listOf(PointerSample(0, 500f, 500f))))
@@ -308,11 +318,9 @@ class TouchEngineAndViewportTest {
     @Test
     fun `surfaceViewTransform matches normalizedToScreen across portrait landscape zoom and pan`() {
         val configs = listOf(
-            // Portrait rd_test (1080x2400) with 1920x1080 stream
             ViewportTransform(viewWidth = 1080f, viewHeight = 2400f, videoWidth = 1920f, videoHeight = 1080f),
-            // Landscape (2400x1080) with 1920x1080 stream
             ViewportTransform(viewWidth = 2400f, viewHeight = 1080f, videoWidth = 1920f, videoHeight = 1080f),
-            // 4:3 stream in portrait
+            ViewportTransform(viewWidth = 2400f, viewHeight = 1080f, videoWidth = 2560f, videoHeight = 1600f),
             ViewportTransform(viewWidth = 1080f, viewHeight = 2400f, videoWidth = 1280f, videoHeight = 960f),
         )
         val scales = listOf(1.0f, 1.5f, 2.5f, 5.0f)
@@ -351,70 +359,10 @@ class TouchEngineAndViewportTest {
     }
 
     @Test
-    fun `direct touch exits directInPinch on POINTER_UP and resumes 1-finger and 2-finger touch`() {
-        val disp = RecordingDispatcher()
-        val engine = TouchEngine(
-            disp,
-            ViewportTransform(viewWidth = 1080f, viewHeight = 2400f, videoWidth = 1920f, videoHeight = 1080f)
-        )
-        engine.setInputMode(InputMode.DIRECT_TOUCH)
-
-        // Start 2-finger pinch
-        engine.onTouchFrame(TouchFrame(TouchActionType.DOWN, 0, 10L, listOf(PointerSample(0, 400f, 1200f))))
-        engine.onTouchFrame(
-            TouchFrame(
-                TouchActionType.POINTER_DOWN,
-                1,
-                20L,
-                listOf(PointerSample(0, 400f, 1200f), PointerSample(1, 600f, 1200f)),
-            )
-        )
-        engine.onTouchFrame(
-            TouchFrame(
-                TouchActionType.MOVE,
-                0,
-                36L,
-                listOf(PointerSample(0, 250f, 1200f), PointerSample(1, 750f, 1200f)),
-            )
-        )
-        assertTrue(engine.viewportTransform.scale > 1.5f)
-        disp.touchBatches.clear()
-
-        // Lift 1 finger (Android POINTER_UP still includes both pointers -> ptrs.size == 2)
-        engine.onTouchFrame(
-            TouchFrame(
-                TouchActionType.POINTER_UP,
-                1,
-                50L,
-                listOf(PointerSample(0, 250f, 1200f), PointerSample(1, 750f, 1200f)),
-            )
-        )
-
-        // Remaining 1-finger MOVE must now emit touch events again (DOWN/MOVE)
-        engine.onTouchFrame(TouchFrame(TouchActionType.MOVE, 0, 66L, listOf(PointerSample(0, 300f, 1200f))))
-        assertEquals(1, disp.touchBatches.size)
-        assertEquals(1, disp.touchBatches[0].size)
-        assertEquals(FfiTouchPhase.DOWN, disp.touchBatches[0][0].phase)
-
-        // Subsequent 2-finger POINTER_DOWN without lifting finger 0 must also dispatch touch batch
-        engine.onTouchFrame(
-            TouchFrame(
-                TouchActionType.POINTER_DOWN,
-                1,
-                80L,
-                listOf(PointerSample(0, 300f, 1200f), PointerSample(1, 500f, 1200f)),
-            )
-        )
-        assertEquals(2, disp.touchBatches.size)
-        assertEquals(2, disp.touchBatches[1].size)
-    }
-
-    @Test
     fun `trackpad POINTER_DOWN stops active inertial scroll immediately`() {
         val disp = RecordingDispatcher()
         val engine = TouchEngine(disp)
 
-        // Trigger active inertial scroll via 2-finger scroll + POINTER_UP (keeping finger 0 down)
         engine.onTouchFrame(TouchFrame(TouchActionType.DOWN, 0, 100L, listOf(PointerSample(0, 400f, 400f))))
         engine.onTouchFrame(
             TouchFrame(
@@ -442,7 +390,6 @@ class TouchEngineAndViewportTest {
         )
         assertTrue(engine.isInertialScrollActive())
 
-        // Touching down a 2nd finger must halt inertial scroll immediately
         engine.onTouchFrame(
             TouchFrame(
                 TouchActionType.POINTER_DOWN,
@@ -462,10 +409,10 @@ class TouchEngineAndViewportTest {
         // 1) Stationary long-press + release -> RMB click
         engine.onTouchFrame(TouchFrame(TouchActionType.DOWN, 0, 100L, listOf(PointerSample(0, 400f, 500f))))
         assertTrue(engine.isWaitingForLongPress())
-        assertTrue(engine.checkLongPress(520L))
+        assertTrue(engine.checkLongPress(560L))
         assertEquals(TouchFeedbackType.LONG_PRESS_ARMED, disp.feedbackEvents.last().type)
 
-        engine.onTouchFrame(TouchFrame(TouchActionType.UP, 0, 560L, listOf(PointerSample(0, 402f, 501f))))
+        engine.onTouchFrame(TouchFrame(TouchActionType.UP, 0, 600L, listOf(PointerSample(0, 402f, 501f))))
         assertEquals(
             listOf(FfiMouseButton.RIGHT to true, FfiMouseButton.RIGHT to false),
             disp.buttons,
@@ -474,77 +421,17 @@ class TouchEngineAndViewportTest {
 
         // 2) Long-press + drag -> holds LMB while moving and releases on UP
         disp.buttons.clear()
-        disp.relMoves.clear()
+        disp.absMoves.clear()
         engine.onTouchFrame(TouchFrame(TouchActionType.DOWN, 0, 1000L, listOf(PointerSample(0, 400f, 500f))))
-        assertTrue(engine.checkLongPress(1420L))
-        engine.onTouchFrame(TouchFrame(TouchActionType.MOVE, 0, 1450L, listOf(PointerSample(0, 460f, 540f))))
+        assertTrue(engine.checkLongPress(1460L))
+        engine.onTouchFrame(TouchFrame(TouchActionType.MOVE, 0, 1490L, listOf(PointerSample(0, 460f, 540f))))
         assertEquals(listOf(FfiMouseButton.LEFT to true), disp.buttons)
-        assertTrue(disp.relMoves.isNotEmpty())
-        engine.onTouchFrame(TouchFrame(TouchActionType.UP, 0, 1500L, listOf(PointerSample(0, 460f, 540f))))
+        assertTrue(disp.absMoves.size >= 2)
+        engine.onTouchFrame(TouchFrame(TouchActionType.UP, 0, 1540L, listOf(PointerSample(0, 460f, 540f))))
         assertEquals(
             listOf(FfiMouseButton.LEFT to true, FfiMouseButton.LEFT to false),
             disp.buttons,
         )
-    }
-
-    @Test
-    fun `touch-mouse mode supports point-and-tap, long-press RMB, direct drag, and zoomed pan`() {
-        val disp = RecordingDispatcher()
-        val baseVp = ViewportTransform(viewWidth = 1080f, viewHeight = 1920f, videoWidth = 1920f, videoHeight = 1080f)
-        val engine = TouchEngine(disp, baseVp)
-        engine.setInputMode(InputMode.TOUCH_MOUSE)
-
-        // 1) Tap -> abs move + LMB click
-        engine.onTouchFrame(TouchFrame(TouchActionType.DOWN, 0, 100L, listOf(PointerSample(0, 540f, 960f))))
-        engine.onTouchFrame(TouchFrame(TouchActionType.UP, 0, 150L, listOf(PointerSample(0, 542f, 960f))))
-        assertEquals(1, disp.absMoves.size)
-        assertEquals(listOf(FfiMouseButton.LEFT to true, FfiMouseButton.LEFT to false), disp.buttons)
-        assertEquals(TouchFeedbackType.LEFT_CLICK, disp.feedbackEvents.last().type)
-
-        // 2) Direct drag at 1.0x -> LMB held + abs moves + release
-        disp.absMoves.clear()
-        disp.buttons.clear()
-        engine.onTouchFrame(TouchFrame(TouchActionType.DOWN, 0, 600L, listOf(PointerSample(0, 300f, 960f))))
-        engine.onTouchFrame(TouchFrame(TouchActionType.MOVE, 0, 620L, listOf(PointerSample(0, 380f, 960f))))
-        engine.onTouchFrame(TouchFrame(TouchActionType.UP, 0, 660L, listOf(PointerSample(0, 380f, 960f))))
-        assertEquals(listOf(FfiMouseButton.LEFT to true, FfiMouseButton.LEFT to false), disp.buttons)
-        assertTrue(disp.absMoves.size >= 2)
-
-        // 3) Long-press release -> RMB at touch location
-        disp.buttons.clear()
-        engine.onTouchFrame(TouchFrame(TouchActionType.DOWN, 0, 1200L, listOf(PointerSample(0, 500f, 960f))))
-        assertTrue(engine.checkLongPress(1650L))
-        engine.onTouchFrame(TouchFrame(TouchActionType.UP, 0, 1700L, listOf(PointerSample(0, 500f, 960f))))
-        assertEquals(listOf(FfiMouseButton.RIGHT to true, FfiMouseButton.RIGHT to false), disp.buttons)
-
-        // 4) Zoom in to 2.5x -> single-finger drag pans viewport without pressing LMB
-        engine.onTouchFrame(TouchFrame(TouchActionType.DOWN, 0, 2000L, listOf(PointerSample(0, 440f, 960f))))
-        engine.onTouchFrame(
-            TouchFrame(
-                TouchActionType.POINTER_DOWN,
-                1,
-                2010L,
-                listOf(PointerSample(0, 440f, 960f), PointerSample(1, 640f, 960f)),
-            )
-        )
-        engine.onTouchFrame(
-            TouchFrame(
-                TouchActionType.MOVE,
-                0,
-                2030L,
-                listOf(PointerSample(0, 290f, 960f), PointerSample(1, 790f, 960f)),
-            )
-        )
-        engine.onTouchFrame(TouchFrame(TouchActionType.UP, 0, 2050L, listOf(PointerSample(0, 290f, 960f))))
-        assertTrue(engine.viewportTransform.scale > 2.0f)
-
-        val panBefore = engine.viewportTransform.panX
-        disp.buttons.clear()
-        engine.onTouchFrame(TouchFrame(TouchActionType.DOWN, 0, 2500L, listOf(PointerSample(0, 500f, 960f))))
-        engine.onTouchFrame(TouchFrame(TouchActionType.MOVE, 0, 2520L, listOf(PointerSample(0, 650f, 960f))))
-        engine.onTouchFrame(TouchFrame(TouchActionType.UP, 0, 2560L, listOf(PointerSample(0, 650f, 960f))))
-        assertTrue("1-finger drag while zoomed should pan viewport", engine.viewportTransform.panX != panBefore)
-        assertTrue("1-finger pan must not click LMB", disp.buttons.isEmpty())
     }
 
     @Test
@@ -561,7 +448,6 @@ class TouchEngineAndViewportTest {
         ).clamped()
         val engine = TouchEngine(disp, zoomedVp)
 
-        // 3-finger tap emits THREE_FINGER_KEYBOARD and does not click mouse buttons
         val threePtrs = listOf(
             PointerSample(0, 300f, 900f),
             PointerSample(1, 500f, 900f),
