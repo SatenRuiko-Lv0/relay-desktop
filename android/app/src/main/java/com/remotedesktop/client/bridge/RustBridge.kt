@@ -30,6 +30,7 @@ import uniffi.core_client_ffi.FfiCursorState
 import uniffi.core_client_ffi.FfiDisplayConfig
 import uniffi.core_client_ffi.FfiException
 import uniffi.core_client_ffi.FfiIdrReason
+import uniffi.core_client_ffi.FfiMonitorList
 import uniffi.core_client_ffi.FfiMouseButton
 import uniffi.core_client_ffi.FfiOnlineHost
 import uniffi.core_client_ffi.FfiPairedHost
@@ -346,6 +347,23 @@ class RustBridge internal constructor(
         override fun onClipboard(seqHash: ULong, text: String) {
             safeCallback("onClipboard") {
                 _inboundClipboard.tryEmit(ClipboardEvent(seqHash = seqHash, text = text))
+            }
+        }
+
+        override fun onMonitorList(list: FfiMonitorList) {
+            safeCallback("onMonitorList") {
+                val mapped = list.monitors.map { m ->
+                    RemoteDisplayInfo(
+                        index = m.index.toInt(),
+                        name = m.name,
+                        left = m.left,
+                        top = m.top,
+                        width = m.width.toInt(),
+                        height = m.height.toInt(),
+                        isPrimary = m.isPrimary,
+                    )
+                }
+                updateMonitorList(mapped, list.activeIndex.toInt())
             }
         }
 
@@ -833,6 +851,7 @@ class RustBridge internal constructor(
                 val ctrl = controller ?: return@withLock
                 try {
                     _lastError.value = null
+                    runCatching { ctrl.clearRouteCache() }
                     ctrl.reconnect()
                 } catch (t: CancellationException) {
                     throw t
@@ -930,28 +949,35 @@ class RustBridge internal constructor(
         }
     }
 
-    /** Updates cached monitor state (hooked directly to UniFFI `SessionListener.onMonitorList(FfiMonitorList)` once regenerated). */
+    /** Clears cached transport route preferences (e.g. stale PreferWss after Wi-Fi/5G switch). */
+    fun clearRouteCache() {
+        if (closed.get()) return
+        urgentControlChannel.trySend {
+            controller?.clearRouteCache()
+        }
+    }
+
+    /** Updates cached monitor state from UniFFI `SessionListener.onMonitorList(FfiMonitorList)`. */
     fun updateMonitorList(displays: List<RemoteDisplayInfo>, activeIndex: Int) {
         _monitors.value = displays
         _activeMonitorIndex.value = activeIndex.coerceAtLeast(0)
     }
 
-    /** Queries remote monitors on the urgent control lane (hooked to `controller?.requestMonitorList()` post-UniFFI regen). */
+    /** Queries remote monitors on the urgent control lane. */
     fun requestMonitorList() {
         if (closed.get()) return
         urgentControlChannel.trySend {
-            // Post-merge UniFFI hookup: controller?.requestMonitorList()
+            controller?.requestMonitorList()
         }
     }
 
-    /** Switches active capture monitor on the urgent control lane (hooked to `controller?.switchMonitor(index.toUInt())` post-UniFFI regen). */
+    /** Switches active capture monitor on the urgent control lane. */
     fun switchMonitor(monitorIndex: Int) {
         if (closed.get()) return
         val safeIndex = monitorIndex.coerceAtLeast(0)
         _activeMonitorIndex.value = safeIndex
         urgentControlChannel.trySend {
-            // Post-merge UniFFI hookup: controller?.switchMonitor(safeIndex.toUInt())
-            controller?.requestIdr(FfiIdrReason.RECOVERY)
+            controller?.switchMonitor(safeIndex.toUInt())
         }
     }
 

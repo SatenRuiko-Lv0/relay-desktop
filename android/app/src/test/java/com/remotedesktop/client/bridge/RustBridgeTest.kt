@@ -23,6 +23,8 @@ import java.util.concurrent.atomic.AtomicReference
 import uniffi.core_client_ffi.FfiDisplayConfig
 import uniffi.core_client_ffi.FfiException
 import uniffi.core_client_ffi.FfiIdrReason
+import uniffi.core_client_ffi.FfiMonitorInfo
+import uniffi.core_client_ffi.FfiMonitorList
 import uniffi.core_client_ffi.FfiMouseButton
 import uniffi.core_client_ffi.FfiPairedHost
 import uniffi.core_client_ffi.FfiPairingBundle
@@ -642,5 +644,53 @@ class RustBridgeTest {
         } finally {
             bridge.close()
         }
+    }
+
+    @Test
+    fun `monitor list callback and urgent switch, query, and route cache clear forward through UniFFI`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val controller = mockk<CloseableController>(relaxed = true)
+        every { controller.deviceId() } returns "dev-monitors"
+        every { controller.listPairedHosts() } returns emptyList()
+        every { controller.transportMode() } returns FfiTransportMode.AUTO
+        every { controller.state() } returns FfiSessionState.Connected(FfiTransportKind.QUIC_LAN_DIRECT)
+
+        val bridge = RustBridge(
+            controllerFactory = SessionControllerFactory { _, _ -> controller },
+            uriParser = DefaultUriParser,
+            ioDispatcher = dispatcher,
+        )
+        bridge.initialize("/tmp/test-monitors")
+        advanceUntilIdle()
+
+        bridge.listener.onMonitorList(
+            FfiMonitorList(
+                monitors = listOf(
+                    FfiMonitorInfo(0u, "Main", 0, 0, 2560u, 1600u, true),
+                    FfiMonitorInfo(1u, "Left", -1920, 0, 1920u, 1080u, false),
+                ),
+                activeIndex = 1u,
+            )
+        )
+        assertEquals(2, bridge.monitors.value.size)
+        assertEquals(-1920, bridge.monitors.value[1].left)
+        assertEquals(1, bridge.activeMonitorIndex.value)
+
+        bridge.requestMonitorList()
+        bridge.switchMonitor(0)
+        bridge.clearRouteCache()
+        advanceUntilIdle()
+
+        assertEquals(0, bridge.activeMonitorIndex.value)
+        verify(exactly = 1) { controller.requestMonitorList() }
+        verify(exactly = 1) { controller.switchMonitor(0u) }
+        verify(exactly = 1) { controller.clearRouteCache() }
+
+        bridge.reconnect()
+        advanceUntilIdle()
+        verify(exactly = 2) { controller.clearRouteCache() }
+        verify(exactly = 1) { controller.reconnect() }
+
+        bridge.close()
     }
 }
