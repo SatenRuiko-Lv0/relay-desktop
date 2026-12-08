@@ -34,7 +34,6 @@ import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.DesktopWindows
-import androidx.compose.material.icons.filled.DonutLarge
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.Monitor
@@ -324,8 +323,6 @@ fun FloatingOrbAndControls(
     onToggleShowConnectionHud: (Boolean) -> Unit,
     showVirtualMouseWheel: Boolean,
     onToggleVirtualMouseWheel: (Boolean) -> Unit,
-    virtualMouseStyle: VirtualMouseStyle,
-    onSelectVirtualMouseStyle: (VirtualMouseStyle) -> Unit,
     showLeftMouseButtons: Boolean,
     onToggleLeftMouseButtons: (Boolean) -> Unit,
     sidebarVisible: Boolean,
@@ -446,8 +443,6 @@ fun FloatingOrbAndControls(
                 onToggleShowConnectionHud = onToggleShowConnectionHud,
                 showVirtualMouseWheel = showVirtualMouseWheel,
                 onToggleVirtualMouseWheel = onToggleVirtualMouseWheel,
-                virtualMouseStyle = virtualMouseStyle,
-                onSelectVirtualMouseStyle = onSelectVirtualMouseStyle,
                 showLeftMouseButtons = showLeftMouseButtons,
                 onToggleLeftMouseButtons = onToggleLeftMouseButtons,
                 panelUiState = panelUiState,
@@ -756,8 +751,6 @@ private fun UuRightControlDrawer(
     onToggleShowConnectionHud: (Boolean) -> Unit,
     showVirtualMouseWheel: Boolean,
     onToggleVirtualMouseWheel: (Boolean) -> Unit,
-    virtualMouseStyle: VirtualMouseStyle,
-    onSelectVirtualMouseStyle: (VirtualMouseStyle) -> Unit,
     showLeftMouseButtons: Boolean,
     onToggleLeftMouseButtons: (Boolean) -> Unit,
     panelUiState: ControlPanelUiState,
@@ -972,7 +965,7 @@ private fun UuRightControlDrawer(
                         }
                     }
 
-                    // Always-visible `虚拟鼠标` Card (works in BOTH 屏幕触控 & 鼠标指针 like UU Remote!)
+                    // Always-visible `虚拟鼠标轮盘` Card (Wujie style — works in BOTH 屏幕触控 & 鼠标指针!)
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -988,13 +981,13 @@ private fun UuRightControlDrawer(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "虚拟鼠标",
+                                    text = "虚拟鼠标轮盘",
                                     color = Color.White,
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.SemiBold,
                                 )
                                 Text(
-                                    text = "触控与指针模式均可随时展开精控",
+                                    text = "五区磨砂轮盘 · 触控与指针模式均可展开",
                                     color = Color(0xFF9CA3AF),
                                     fontSize = 10.5.sp,
                                 )
@@ -1006,30 +999,6 @@ private fun UuRightControlDrawer(
                         }
 
                         if (showVirtualMouseWheel) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(Color(0xFF1A1E27))
-                                    .padding(3.dp),
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                UuStyleSegment(
-                                    label = "轮盘 (无界)",
-                                    icon = Icons.Default.DonutLarge,
-                                    selected = virtualMouseStyle == VirtualMouseStyle.RADIAL,
-                                    onClick = { onSelectVirtualMouseStyle(VirtualMouseStyle.RADIAL) },
-                                    modifier = Modifier.weight(1f),
-                                )
-                                UuStyleSegment(
-                                    label = "实体 (UU)",
-                                    icon = Icons.Default.Mouse,
-                                    selected = virtualMouseStyle == VirtualMouseStyle.CLASSIC,
-                                    onClick = { onSelectVirtualMouseStyle(VirtualMouseStyle.CLASSIC) },
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
-
                             HorizontalDivider(color = Color(0xFF313746))
 
                             Row(
@@ -1045,7 +1014,7 @@ private fun UuRightControlDrawer(
                                         fontWeight = FontWeight.Medium,
                                     )
                                     Text(
-                                        text = "左手按住左键、右手滑移鼠标拖选",
+                                        text = "左手按住左键、右手滑移轮盘拖选",
                                         color = Color(0xFF94A3B8),
                                         fontSize = 10.sp,
                                     )
@@ -1507,41 +1476,6 @@ private fun UuDrawerNavRow(
             contentDescription = null,
             tint = Color(0xFF64748B),
             modifier = Modifier.size(18.dp),
-        )
-    }
-}
-
-@Composable
-private fun UuStyleSegment(
-    label: String,
-    icon: ImageVector,
-    selected: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Row(
-        modifier = modifier
-            .height(34.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(if (selected) Color(0xFF2563EB) else Color.Transparent)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 6.dp),
-        horizontalArrangement = Arrangement.Center,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = if (selected) Color.White else Color(0xFF94A3B8),
-            modifier = Modifier.size(14.dp),
-        )
-        Spacer(Modifier.width(4.dp))
-        Text(
-            text = label,
-            color = if (selected) Color.White else Color(0xFFCBD5E1),
-            fontSize = 11.5.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            maxLines = 1,
         )
     }
 }

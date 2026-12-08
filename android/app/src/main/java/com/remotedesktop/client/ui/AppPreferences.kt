@@ -17,14 +17,6 @@ data class ConnectionHistoryEntry(
     val connectedAtMs: Long,
 )
 
-enum class VirtualMouseStyle {
-    /** 无界趣连同款：五区磨砂轮盘（滚动 / 左键 / 右键 / 中键 / 十字拖动） */
-    RADIAL,
-
-    /** 网易 UU 远程同款：拟物实体鼠标（大左/右键 / 中间滚轮 / 底部蓝亮移动区） */
-    CLASSIC,
-}
-
 data class AppUiSettings(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val useMonet: Boolean = false,
@@ -39,7 +31,6 @@ data class AppUiSettings(
     val zoomFollowsCursor: Boolean = true,
     val showConnectionHud: Boolean = false,
     val showVirtualMouseWheel: Boolean = true,
-    val virtualMouseStyle: VirtualMouseStyle = VirtualMouseStyle.RADIAL,
     val showLeftMouseButtons: Boolean = true,
 ) {
     fun toTouchSettings(): TouchSettings = TouchSettings(
@@ -77,7 +68,6 @@ class AppPreferences(context: Context) {
             .putBoolean("zoom_follows_cursor", next.zoomFollowsCursor)
             .putBoolean("show_connection_hud", next.showConnectionHud)
             .putBoolean("show_virtual_mouse_wheel", next.showVirtualMouseWheel)
-            .putString("virtual_mouse_style", next.virtualMouseStyle.name)
             .putBoolean("show_left_mouse_buttons", next.showLeftMouseButtons)
             .apply()
     }
@@ -103,8 +93,6 @@ class AppPreferences(context: Context) {
     private fun loadSettings(): AppUiSettings {
         val modeStr = prefs.getString("default_input_mode", InputMode.TRACKPAD.name)
         val inputMode = InputMode.entries.find { it.name == modeStr } ?: InputMode.TRACKPAD
-        val vmStyleStr = prefs.getString("virtual_mouse_style", VirtualMouseStyle.RADIAL.name)
-        val vmStyle = VirtualMouseStyle.entries.find { it.name == vmStyleStr } ?: VirtualMouseStyle.RADIAL
         return AppUiSettings(
             themeMode = ThemeMode.fromId(prefs.getInt("theme_mode", ThemeMode.SYSTEM.id)),
             useMonet = prefs.getBoolean("use_monet", false),
@@ -119,7 +107,6 @@ class AppPreferences(context: Context) {
             zoomFollowsCursor = prefs.getBoolean("zoom_follows_cursor", true),
             showConnectionHud = prefs.getBoolean("show_connection_hud", false),
             showVirtualMouseWheel = prefs.getBoolean("show_virtual_mouse_wheel", true),
-            virtualMouseStyle = vmStyle,
             showLeftMouseButtons = prefs.getBoolean("show_left_mouse_buttons", true),
         )
     }

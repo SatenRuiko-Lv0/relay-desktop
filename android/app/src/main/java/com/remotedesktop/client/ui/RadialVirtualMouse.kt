@@ -101,66 +101,25 @@ internal object RadialMouseHitTest {
     }
 }
 
-/** Pure hit-testing zones for the UU Remote-style (`网易 UU 远程`) Skeuomorphic Physical Mouse. */
-internal enum class ClassicMouseZone {
-    LEFT_BUTTON,
-    RIGHT_BUTTON,
-    SCROLL_WHEEL,
-    PALM_MOVE,
-    OUTSIDE,
-}
-
-internal object ClassicMouseHitTest {
-    fun hitZone(
-        x: Float,
-        y: Float,
-        width: Float,
-        height: Float,
-    ): ClassicMouseZone {
-        if (!x.isFinite() || !y.isFinite() || width <= 0f || height <= 0f) return ClassicMouseZone.OUTSIDE
-        if (x < 0f || x > width || y < 0f || y > height) return ClassicMouseZone.OUTSIDE
-
-        val splitY = height * 0.56f
-        val wheelHalfW = width * 0.16f
-        val wheelTop = height * 0.12f
-        val wheelBottom = height * 0.48f
-        val centerX = width * 0.5f
-
-        if (x in (centerX - wheelHalfW)..(centerX + wheelHalfW) && y in wheelTop..wheelBottom) {
-            return ClassicMouseZone.SCROLL_WHEEL
-        }
-        if (y <= splitY) {
-            return if (x < centerX) ClassicMouseZone.LEFT_BUTTON else ClassicMouseZone.RIGHT_BUTTON
-        }
-        return ClassicMouseZone.PALM_MOVE
-    }
-}
-
 /**
- * Dual-style Virtual Mouse Overlay modeled directly after **无界趣连** & **网易 UU 远程**:
+ * Wujie-style (`无界趣连`) Radial Virtual Mouse Overlay:
  *
  * - **All drag tracking uses `LayoutCoordinates.localToRoot()`**, completely eliminating the
- *   Jetpack Compose self-offset coordinate feedback loop (zero jitter, zero bounce, 1:1 thumb lock!).
- * - **Style 1 — `RADIAL`（无界趣连五区轮盘）**:
- *   - Collapsed: translucent circular mouse icon (draggable anywhere, tap to expand).
- *   - Expanded: frosted 5-zone radial wheel (`滚动 / 左键 / 右键 / 中键 / ✛`) with sky-blue press
- *     glow, 1:1 thumb-locked dragging, single-thumb left-drag (hold `左键` + slide >10dp), smooth
- *     wheel scrolling, and top-right `×` collapse button.
- * - **Style 2 — `CLASSIC`（网易 UU 远程拟物实体鼠标）**:
- *   - Collapsed: crisp white pill mouse icon on the edge (draggable anywhere, tap to expand).
- *   - Expanded: translucent light-slate rounded physical mouse (`左键 / 右键 / 中间滚轮 / 底部蓝亮移动区`)
- *     able to hang partially into the black bars so bottom taskbar & corner `[×]` buttons are always reachable.
- * - **Left Black-Bar Dual-Thumb Trigger Buttons（无界趣连同款）**:
- *   - When expanded (and `showLeftMouseButtons == true`), shows crisp `右键` (upper) & `左键` (lower)
- *     triggers in the **left black bar** with independent multi-touch: hold `左键` with your left thumb
- *     while gliding the cursor with your right thumb to highlight text or drag windows effortlessly!
+ *   Jetpack Compose self-offset coordinate feedback loop (zero jitter, zero bounce, 1:1 thumb lock).
+ * - **Collapsed**: translucent circular mouse icon (draggable anywhere, tap to expand).
+ * - **Expanded**: frosted 5-zone radial wheel (`滚动 / 左键 / 右键 / 中键 / ✛`) with sky-blue press
+ *   glow, 1:1 thumb-locked dragging, single-thumb left-drag (hold `左键` + slide >10dp), smooth
+ *   wheel scrolling, and top-right `×` collapse button. Allowed to hang partially into the black bars
+ *   so bottom taskbar & corner `[×]` buttons are always reachable.
+ * - **Left Black-Bar Dual-Thumb Trigger Buttons**: when expanded (and `showLeftMouseButtons == true`),
+ *   shows crisp `右键` (upper) & `左键` (lower) triggers in the **left black bar** with independent
+ *   multi-touch: hold `左键` with your left thumb while gliding the wheel with your right thumb.
  */
 @Composable
 fun RadialVirtualMouseOverlay(
     containerWidthPx: Float,
     containerHeightPx: Float,
     rightSidebarWidthPx: Float,
-    style: VirtualMouseStyle,
     showLeftMouseButtons: Boolean,
     showLeftTelemetry: Boolean,
     touchSettings: TouchSettings,
@@ -183,33 +142,24 @@ fun RadialVirtualMouseOverlay(
     val wheelRadiusPx = wheelSizePx * 0.5f
     val wheelCenterRadiusPx = with(density) { 29.dp.toPx() }
 
-    val classicWdp = 86.dp
-    val classicHdp = 122.dp
-    val classicWpx = with(density) { classicWdp.toPx() }
-    val classicHpx = with(density) { classicHdp.toPx() }
-
     val closeBtnSizeDp = 26.dp
     val marginPx = with(density) { 8.dp.toPx() }
     val tapSlopPx = with(density) { 8.dp.toPx() }
     val leftDragSlopPx = with(density) { 10.dp.toPx() }
     val scrollStepPx = with(density) { 14.dp.toPx() }
 
-    // Allow widgets to hang partially into the right/bottom black bars (like UU Remote 8s/14s)
-    // so every single corner pixel of the Windows desktop (taskbar, tray clock, top-right X) is reachable!
+    // Allow the wheel to hang partially into the black bars so every desktop corner is reachable.
     val safeRightEdge = (containerWidthPx - rightSidebarWidthPx).coerceAtLeast(collapsedSizePx + marginPx)
     val safeBottomEdge = containerHeightPx.coerceAtLeast(collapsedSizePx + marginPx)
 
-    // Cursor sits cleanly at top-left outside the virtual mouse so your thumb never blocks the tip!
+    // Cursor sits cleanly at top-left outside the wheel so your thumb never blocks the tip.
     val radialLeadX = with(density) { 14.dp.toPx() }
     val radialLeadY = with(density) { 10.dp.toPx() }
-    val classicLeadX = with(density) { 10.dp.toPx() }
-    val classicLeadY = with(density) { 8.dp.toPx() }
 
     var lastInteractMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var dimmed by remember { mutableStateOf(false) }
 
     var activeRadialZone by remember { mutableStateOf(RadialMouseZone.OUTSIDE) }
-    var activeClassicZone by remember { mutableStateOf(ClassicMouseZone.OUTSIDE) }
     var leftBarLeftHeld by remember { mutableStateOf(false) }
     var leftBarRightHeld by remember { mutableStateOf(false) }
     var widgetHeldButton by remember { mutableStateOf<FfiMouseButton?>(null) }
@@ -247,11 +197,10 @@ fun RadialVirtualMouseOverlay(
         onDispose { releaseAllButtons() }
     }
 
-    LaunchedEffect(expanded, style) {
+    LaunchedEffect(expanded) {
         if (!expanded) {
             releaseAllButtons()
             activeRadialZone = RadialMouseZone.OUTSIDE
-            activeClassicZone = ClassicMouseZone.OUTSIDE
         }
     }
 
@@ -271,23 +220,10 @@ fun RadialVirtualMouseOverlay(
             )
         )
     }
-    var classicTopLeft by remember {
-        mutableStateOf(
-            Offset(
-                x = (containerWidthPx * 0.55f).coerceIn(marginPx, (safeRightEdge - classicWpx).coerceAtLeast(marginPx)),
-                y = (containerHeightPx * 0.44f).coerceIn(marginPx, (safeBottomEdge - classicHpx).coerceAtLeast(marginPx)),
-            )
-        )
-    }
 
     fun clampWheel(x: Float, y: Float): Offset = Offset(
         x = x.coerceIn(-wheelRadiusPx * 0.25f, (safeRightEdge - wheelSizePx * 0.72f).coerceAtLeast(marginPx)),
         y = y.coerceIn(-wheelRadiusPx * 0.15f, (safeBottomEdge - wheelSizePx * 0.72f).coerceAtLeast(marginPx)),
-    )
-
-    fun clampClassic(x: Float, y: Float): Offset = Offset(
-        x = x.coerceIn(-classicWpx * 0.15f, (safeRightEdge - classicWpx * 0.65f).coerceAtLeast(marginPx)),
-        y = y.coerceIn(marginPx, (safeBottomEdge - classicHpx * 0.72f).coerceAtLeast(marginPx)),
     )
 
     LaunchedEffect(containerWidthPx, containerHeightPx, rightSidebarWidthPx) {
@@ -296,11 +232,9 @@ fun RadialVirtualMouseOverlay(
             y = collapsedPos.y.coerceIn(marginPx, (safeBottomEdge - collapsedSizePx - marginPx).coerceAtLeast(marginPx)),
         )
         wheelTopLeft = clampWheel(wheelTopLeft.x, wheelTopLeft.y)
-        classicTopLeft = clampClassic(classicTopLeft.x, classicTopLeft.y)
     }
 
     val isInteracting = activeRadialZone != RadialMouseZone.OUTSIDE ||
-        activeClassicZone != ClassicMouseZone.OUTSIDE ||
         leftBarLeftHeld ||
         leftBarRightHeld
 
@@ -367,24 +301,19 @@ fun RadialVirtualMouseOverlay(
         }
 
         if (!expanded) {
-            // Collapsed floating mouse toggle — jitter-free localToRoot drag + crisp tap to expand!
+            // Collapsed floating circular mouse toggle (Wujie style) — jitter-free localToRoot drag
             var toggleCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
-            val isClassic = style == VirtualMouseStyle.CLASSIC
             Box(
                 modifier = Modifier
                     .offset { IntOffset(collapsedPos.x.roundToInt(), collapsedPos.y.roundToInt()) }
-                    .size(if (isClassic) 38.dp else collapsedSizeDp, if (isClassic) 46.dp else collapsedSizeDp)
+                    .size(collapsedSizeDp)
                     .onGloballyPositioned { toggleCoords = it }
                     .alpha(idleAlpha)
-                    .clip(if (isClassic) RoundedCornerShape(18.dp) else CircleShape)
-                    .background(if (isClassic) Color(0xE6F1F5F9) else Color(0xBD545C68))
-                    .border(
-                        1.dp,
-                        if (isClassic) Color(0xFF94A3B8) else Color.White.copy(alpha = 0.28f),
-                        if (isClassic) RoundedCornerShape(18.dp) else CircleShape,
-                    )
+                    .clip(CircleShape)
+                    .background(Color(0xBD545C68))
+                    .border(1.dp, Color.White.copy(alpha = 0.28f), CircleShape)
                     .semantics { contentDescription = "VirtualMouseToggle" }
-                    .pointerInput(containerWidthPx, containerHeightPx, rightSidebarWidthPx, style) {
+                    .pointerInput(containerWidthPx, containerHeightPx, rightSidebarWidthPx) {
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = true)
                             down.consume()
@@ -401,7 +330,6 @@ fun RadialVirtualMouseOverlay(
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         val (cx, cy) = getCursorScreenPos()
                                         wheelTopLeft = clampWheel(cx + radialLeadX, cy + radialLeadY)
-                                        classicTopLeft = clampClassic(cx + classicLeadX, cy + classicLeadY)
                                         onExpandedChange(true)
                                     }
                                     break
@@ -435,12 +363,12 @@ fun RadialVirtualMouseOverlay(
                 Icon(
                     imageVector = Icons.Default.Mouse,
                     contentDescription = "虚拟鼠标",
-                    tint = if (isClassic) Color(0xFF1E293B) else Color.White,
-                    modifier = Modifier.size(if (isClassic) 20.dp else 22.dp),
+                    tint = Color.White,
+                    modifier = Modifier.size(22.dp),
                 )
             }
-        } else if (style == VirtualMouseStyle.RADIAL) {
-            // ── Style 1: 无界趣连 Five-Zone Frosted Radial Mouse Wheel ──
+        } else {
+            // 无界趣连 Five-Zone Frosted Radial Mouse Wheel
             var wheelCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
             Box(
                 modifier = Modifier
@@ -677,225 +605,6 @@ fun RadialVirtualMouseOverlay(
                         contentDescription = "收起虚拟鼠标",
                         tint = Color.White,
                         modifier = Modifier.size(15.dp),
-                    )
-                }
-            }
-        } else {
-            // ── Style 2: 网易 UU 远程 Skeuomorphic Physical Mouse (`8s / 14s / 16s`) ──
-            var classicCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
-            Box(
-                modifier = Modifier
-                    .offset { IntOffset(classicTopLeft.x.roundToInt(), classicTopLeft.y.roundToInt()) }
-                    .size(classicWdp + 12.dp, classicHdp + 8.dp)
-                    .alpha(idleAlpha)
-                    .semantics { contentDescription = "ClassicVirtualMouse" },
-            ) {
-                Canvas(
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .size(classicWdp, classicHdp)
-                        .onGloballyPositioned { classicCoords = it }
-                        .pointerInput(containerWidthPx, containerHeightPx, rightSidebarWidthPx, touchSettings) {
-                            awaitEachGesture {
-                                val down = awaitFirstDown(requireUnconsumed = true)
-                                val zone = ClassicMouseHitTest.hitZone(
-                                    x = down.position.x,
-                                    y = down.position.y,
-                                    width = classicWpx,
-                                    height = classicHpx,
-                                )
-                                if (zone == ClassicMouseZone.OUTSIDE) return@awaitEachGesture
-
-                                down.consume()
-                                lastInteractMs = System.currentTimeMillis()
-                                activeClassicZone = zone
-
-                                when (zone) {
-                                    ClassicMouseZone.LEFT_BUTTON -> {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        widgetHeldButton = FfiMouseButton.LEFT
-                                        setSourceButton("widget", FfiMouseButton.LEFT)
-                                    }
-                                    ClassicMouseZone.RIGHT_BUTTON -> {
-                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        widgetHeldButton = FfiMouseButton.RIGHT
-                                        setSourceButton("widget", FfiMouseButton.RIGHT)
-                                    }
-                                    else -> Unit
-                                }
-
-                                var prevRoot = classicCoords?.localToRoot(down.position)
-                                    ?: (classicTopLeft + down.position)
-                                var totalDragDist = 0f
-                                var scrollAccum = 0f
-                                var didScrollDrag = false
-
-                                try {
-                                    while (true) {
-                                        val event = awaitPointerEvent()
-                                        val change = event.changes.firstOrNull { it.id == down.id }
-                                            ?: break
-                                        if (!change.pressed) {
-                                            change.consume()
-                                            // Tap scroll wheel -> Middle click!
-                                            if (zone == ClassicMouseZone.SCROLL_WHEEL && !didScrollDrag && totalDragDist <= tapSlopPx) {
-                                                onSendMouseButton(FfiMouseButton.MIDDLE, true)
-                                                onSendMouseButton(FfiMouseButton.MIDDLE, false)
-                                            }
-                                            break
-                                        }
-                                        val curRoot = classicCoords?.localToRoot(change.position)
-                                            ?: (classicTopLeft + change.position)
-                                        val delta = curRoot - prevRoot
-                                        if (delta != Offset.Zero) {
-                                            change.consume()
-                                            prevRoot = curRoot
-                                            lastInteractMs = System.currentTimeMillis()
-                                            totalDragDist += hypot(delta.x, delta.y)
-
-                                            when (zone) {
-                                                ClassicMouseZone.PALM_MOVE -> {
-                                                    val (nextCx, nextCy) = onMoveCursorByScreenDelta(delta.x, delta.y)
-                                                    classicTopLeft = clampClassic(nextCx + classicLeadX, nextCy + classicLeadY)
-                                                }
-                                                ClassicMouseZone.LEFT_BUTTON -> {
-                                                    if (totalDragDist > leftDragSlopPx) {
-                                                        val (nextCx, nextCy) = onMoveCursorByScreenDelta(delta.x, delta.y)
-                                                        classicTopLeft = clampClassic(nextCx + classicLeadX, nextCy + classicLeadY)
-                                                    }
-                                                }
-                                                ClassicMouseZone.SCROLL_WHEEL -> {
-                                                    val dir = if (touchSettings.naturalScroll) 1f else -1f
-                                                    scrollAccum += delta.y * dir * touchSettings.scrollSpeed
-                                                    val notches = (scrollAccum / scrollStepPx).toInt()
-                                                    if (notches != 0) {
-                                                        didScrollDrag = true
-                                                        scrollAccum -= notches * scrollStepPx
-                                                        val wheelDy = (notches * 90).coerceIn(-600, 600).toShort()
-                                                        onSendMouseWheel(0, wheelDy)
-                                                    }
-                                                }
-                                                else -> Unit
-                                            }
-                                        }
-                                    }
-                                } finally {
-                                    widgetHeldButton = null
-                                    setSourceButton("widget", null)
-                                    activeClassicZone = ClassicMouseZone.OUTSIDE
-                                }
-                            }
-                        },
-                ) {
-                    val w = size.width
-                    val h = size.height
-                    val corner = w * 0.44f
-                    val splitY = h * 0.56f
-                    val bodyPath = Path().apply {
-                        addRoundRect(
-                            RoundRect(
-                                rect = Rect(0f, 0f, w, h),
-                                cornerRadius = CornerRadius(corner, corner),
-                            )
-                        )
-                    }
-
-                    val bodyBase = Color(0xE8EEF2F7)
-                    val activeBlue = Color(0xEB93C5FD) // Exact UU Remote soft-blue active highlight (`14.0s`)
-                    val lineStroke = Color(0xFF64748B)
-
-                    clipPath(bodyPath) {
-                        // Left button top-left quadrant
-                        drawRect(
-                            color = if (activeClassicZone == ClassicMouseZone.LEFT_BUTTON || leftBarLeftHeld) activeBlue else bodyBase,
-                            topLeft = Offset(0f, 0f),
-                            size = Size(w * 0.5f, splitY),
-                        )
-                        // Right button top-right quadrant
-                        drawRect(
-                            color = if (activeClassicZone == ClassicMouseZone.RIGHT_BUTTON || leftBarRightHeld) activeBlue else bodyBase,
-                            topLeft = Offset(w * 0.5f, 0f),
-                            size = Size(w * 0.5f, splitY),
-                        )
-                        // Bottom palm drag zone
-                        drawRect(
-                            color = if (activeClassicZone == ClassicMouseZone.PALM_MOVE) activeBlue else Color(0xE8E2E8F0),
-                            topLeft = Offset(0f, splitY),
-                            size = Size(w, h - splitY),
-                        )
-                        // Divider lines
-                        drawLine(lineStroke, Offset(w * 0.5f, 0f), Offset(w * 0.5f, splitY), strokeWidth = 1.2.dp.toPx())
-                        drawLine(lineStroke, Offset(0f, splitY), Offset(w, splitY), strokeWidth = 1.2.dp.toPx())
-                    }
-
-                    // Outer mouse body outline
-                    drawPath(
-                        path = bodyPath,
-                        color = lineStroke.copy(alpha = 0.85f),
-                        style = Stroke(width = 1.4.dp.toPx()),
-                    )
-
-                    // Center vertical scroll wheel capsule
-                    val wheelW = w * 0.25f
-                    val wheelH = h * 0.30f
-                    val wheelLeft = (w - wheelW) * 0.5f
-                    val wheelTop = h * 0.14f
-                    drawRoundRect(
-                        color = if (activeClassicZone == ClassicMouseZone.SCROLL_WHEEL) Color(0xFF3B82F6) else Color.White,
-                        topLeft = Offset(wheelLeft, wheelTop),
-                        size = Size(wheelW, wheelH),
-                        cornerRadius = CornerRadius(wheelW * 0.5f, wheelW * 0.5f),
-                    )
-                    drawRoundRect(
-                        color = lineStroke,
-                        topLeft = Offset(wheelLeft, wheelTop),
-                        size = Size(wheelW, wheelH),
-                        cornerRadius = CornerRadius(wheelW * 0.5f, wheelW * 0.5f),
-                        style = Stroke(width = 1.2.dp.toPx()),
-                    )
-                    // Scroll wheel tactile ribs
-                    val ribColor = if (activeClassicZone == ClassicMouseZone.SCROLL_WHEEL) Color.White else lineStroke
-                    for (frac in listOf(0.32f, 0.50f, 0.68f)) {
-                        val ry = wheelTop + wheelH * frac
-                        drawLine(
-                            ribColor,
-                            Offset(wheelLeft + wheelW * 0.28f, ry),
-                            Offset(wheelLeft + wheelW * 0.72f, ry),
-                            strokeWidth = 1.1.dp.toPx(),
-                            cap = StrokeCap.Round,
-                        )
-                    }
-
-                    // Small tactile drag dot/bars in bottom palm (matching UU `14.0s`)
-                    val pillW = w * 0.24f
-                    val pillH = 3.dp.toPx()
-                    drawRoundRect(
-                        color = lineStroke.copy(alpha = 0.55f),
-                        topLeft = Offset((w - pillW) * 0.5f, splitY + (h - splitY) * 0.48f),
-                        size = Size(pillW, pillH),
-                        cornerRadius = CornerRadius(pillH * 0.5f, pillH * 0.5f),
-                    )
-                }
-
-                // Mini top-right `×` collapse badge
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .size(22.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xCC334155))
-                        .border(1.dp, Color.White.copy(alpha = 0.45f), CircleShape)
-                        .clickable {
-                            releaseAllButtons()
-                            onExpandedChange(false)
-                        },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "收起实体鼠标",
-                        tint = Color.White,
-                        modifier = Modifier.size(13.dp),
                     )
                 }
             }

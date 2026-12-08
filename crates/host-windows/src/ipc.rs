@@ -13,6 +13,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Notify};
 use tracing::{debug, warn};
 
+use crate::autostart::{self, AutostartStatus};
 use crate::config::{load_relay_endpoint, HostSettings, SharedDeviceAuditStore};
 use crate::control::{is_process_elevated, ControlDispatcher, InputRecord};
 use crate::display::{DisplayManager, DisplayState};
@@ -102,6 +103,15 @@ struct UpdateConfigReq {
     lan_probe: Option<bool>,
 }
 
+#[derive(Debug, Deserialize)]
+struct UpdateAutostartReq {
+    enabled: bool,
+    #[serde(default)]
+    elevated: bool,
+    #[serde(default)]
+    minimized: Option<bool>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct ActiveClientJson {
     pub device_id: String,
@@ -113,6 +123,7 @@ pub struct HostStateSnapshot {
     pub room_id: String,
     pub host_name: String,
     pub is_elevated: bool,
+    pub autostart: AutostartStatus,
     pub blocked_input_count: u64,
     pub relay_configured: bool,
     pub relay_wss_url: Option<String>,
@@ -170,6 +181,7 @@ impl HostIpcState {
             room_id: self.room_id.clone(),
             host_name: self.host_name.read().unwrap().clone(),
             is_elevated: is_process_elevated(),
+            autostart: autostart::cached_status(),
             blocked_input_count: self.dispatcher.blocked_input_count(),
             relay_configured: self.relay_config.is_some(),
             relay_wss_url: self.relay_config.as_ref().map(|r| r.wss_url.clone()),
@@ -345,56 +357,8 @@ fn render_ascii_qr(data: &str) -> String {
     }
 }
 
-#[cfg(windows)]
 fn relaunch_self_elevated() -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::core::PCWSTR;
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
-    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
-    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
-    let file: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
-    let args_str = std::env::args()
-        .skip(1)
-        .map(|a| {
-            if a.contains(' ') {
-                format!("\"{}\"", a.replace('"', "\\\""))
-            } else {
-                a
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    let params: Vec<u16> = if args_str.is_empty() {
-        vec![0]
-    } else {
-        args_str.encode_utf16().chain(Some(0)).collect()
-    };
-
-    let ret = unsafe {
-        ShellExecuteW(
-            None,
-            PCWSTR(verb.as_ptr()),
-            PCWSTR(file.as_ptr()),
-            if args_str.is_empty() {
-                PCWSTR::null()
-            } else {
-                PCWSTR(params.as_ptr())
-            },
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    if (ret.0 as isize) <= 32 {
-        return Err(format!("UAC elevation cancelled or failed (code={})", ret.0 as isize));
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn relaunch_self_elevated() -> Result<(), String> {
-    Err("UAC elevation is only supported on Windows".to_string())
+    autostart::relaunch_elevated_with_args(&[], None)
 }
 
 async fn handle_http_conn(mut stream: TcpStream, state: Arc<HostIpcState>) -> Result<(), HostError> {
@@ -818,6 +782,183 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<HostIpcState>) -> Re
                 state.restart_notify.notify_one();
             }
             Ok(())
+        }
+        ("POST", "/host/autostart") => {
+            let parsed: UpdateAutostartReq = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(err) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &json!({"ok": false, "error": format!("invalid JSON: {err}")}),
+                    )
+                    .await;
+                }
+            };
+            if parsed.enabled && parsed.elevated {
+                if is_process_elevated() {
+                    let res = tokio::task::spawn_blocking(autostart::enable_elevated_task)
+                        .await
+                        .unwrap_or_else(|e| Err(format!("autostart worker failed: {e}")));
+                    match res {
+                        Ok(status) => {
+                            write_json(
+                                &mut stream,
+                                200,
+                                "OK",
+                                &json!({"ok": true, "elevating": false, "autostart": status}),
+                            )
+                            .await
+                        }
+                        Err(err) => {
+                            write_json(
+                                &mut stream,
+                                400,
+                                "Bad Request",
+                                &json!({"ok": false, "error": err}),
+                            )
+                            .await
+                        }
+                    }
+                } else {
+                    match autostart::relaunch_elevated_with_args(
+                        &["--install-elevated-autostart"],
+                        parsed.minimized,
+                    ) {
+                        Ok(()) => {
+                            write_json(
+                                &mut stream,
+                                200,
+                                "OK",
+                                &json!({"ok": true, "elevating": true}),
+                            )
+                            .await?;
+                            state.exit_notify.notify_one();
+                            Ok(())
+                        }
+                        Err(err) => {
+                            write_json(
+                                &mut stream,
+                                400,
+                                "Bad Request",
+                                &json!({"ok": false, "error": err}),
+                            )
+                            .await
+                        }
+                    }
+                }
+            } else if parsed.enabled {
+                let res = tokio::task::spawn_blocking(autostart::enable_user_run)
+                    .await
+                    .unwrap_or_else(|e| Err(format!("autostart worker failed: {e}")));
+                match res {
+                    Ok(status) => {
+                        write_json(
+                            &mut stream,
+                            200,
+                            "OK",
+                            &json!({"ok": true, "elevating": false, "autostart": status}),
+                        )
+                        .await
+                    }
+                    Err(err) if err == "needs_elevation_to_remove_task" => {
+                        match autostart::relaunch_elevated_with_args(
+                            &["--switch-user-autostart-only"],
+                            Some(true),
+                        ) {
+                            Ok(()) => {
+                                tokio::spawn(async {
+                                    for secs in [2u64, 3, 5] {
+                                        tokio::time::sleep(Duration::from_secs(secs)).await;
+                                        let _ = tokio::task::spawn_blocking(autostart::refresh_status).await;
+                                    }
+                                });
+                                write_json(
+                                    &mut stream,
+                                    200,
+                                    "OK",
+                                    &json!({"ok": true, "pending_uac_helper": true}),
+                                )
+                                .await
+                            }
+                            Err(uac_err) => {
+                                write_json(
+                                    &mut stream,
+                                    400,
+                                    "Bad Request",
+                                    &json!({"ok": false, "error": uac_err}),
+                                )
+                                .await
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        write_json(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            &json!({"ok": false, "error": err}),
+                        )
+                        .await
+                    }
+                }
+            } else {
+                let res = tokio::task::spawn_blocking(autostart::disable_all)
+                    .await
+                    .unwrap_or_else(|e| Err(format!("autostart worker failed: {e}")));
+                match res {
+                    Ok(status) => {
+                        write_json(
+                            &mut stream,
+                            200,
+                            "OK",
+                            &json!({"ok": true, "elevating": false, "autostart": status}),
+                        )
+                        .await
+                    }
+                    Err(err) if err == "needs_elevation_to_remove_task" => {
+                        match autostart::relaunch_elevated_with_args(
+                            &["--remove-autostart-only"],
+                            Some(true),
+                        ) {
+                            Ok(()) => {
+                                tokio::spawn(async {
+                                    for secs in [2u64, 3, 5] {
+                                        tokio::time::sleep(Duration::from_secs(secs)).await;
+                                        let _ = tokio::task::spawn_blocking(autostart::refresh_status).await;
+                                    }
+                                });
+                                write_json(
+                                    &mut stream,
+                                    200,
+                                    "OK",
+                                    &json!({"ok": true, "pending_uac_helper": true}),
+                                )
+                                .await
+                            }
+                            Err(uac_err) => {
+                                write_json(
+                                    &mut stream,
+                                    400,
+                                    "Bad Request",
+                                    &json!({"ok": false, "error": uac_err}),
+                                )
+                                .await
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        write_json(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            &json!({"ok": false, "error": err}),
+                        )
+                        .await
+                    }
+                }
+            }
         }
         ("POST", "/host/relaunch-elevated") => {
             if is_process_elevated() {

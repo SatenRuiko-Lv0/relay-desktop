@@ -1,3 +1,4 @@
+pub mod autostart;
 pub mod capture;
 pub mod config;
 pub mod control;

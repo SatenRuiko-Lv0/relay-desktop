@@ -135,10 +135,6 @@ fun RemoteDesktopApp(
                 onToggleVirtualMouseWheel = { enabled ->
                     appPreferences.updateSettings { it.copy(showVirtualMouseWheel = enabled) }
                 },
-                virtualMouseStyle = uiSettings.virtualMouseStyle,
-                onSelectVirtualMouseStyle = { style ->
-                    appPreferences.updateSettings { it.copy(virtualMouseStyle = style) }
-                },
                 showLeftMouseButtons = uiSettings.showLeftMouseButtons,
                 onToggleLeftMouseButtons = { enabled ->
                     appPreferences.updateSettings { it.copy(showLeftMouseButtons = enabled) }
@@ -208,8 +204,6 @@ private fun RemoteSessionScreen(
     onToggleShowConnectionHud: (Boolean) -> Unit,
     showVirtualMouseWheel: Boolean,
     onToggleVirtualMouseWheel: (Boolean) -> Unit,
-    virtualMouseStyle: VirtualMouseStyle,
-    onSelectVirtualMouseStyle: (VirtualMouseStyle) -> Unit,
     showLeftMouseButtons: Boolean,
     onToggleLeftMouseButtons: (Boolean) -> Unit,
     onPushClipboard: () -> Unit,
@@ -506,14 +500,13 @@ private fun RemoteSessionScreen(
             }
         }
 
-        // Dual-style Virtual Mouse Overlay (Wujie 5-zone radial wheel / UU skeuomorphic physical mouse)
-        // + Left black-bar dual-thumb triggers. Available independently in BOTH Touch & Pointer modes!
+        // Wujie-style 5-zone radial virtual mouse wheel + left black-bar dual-thumb triggers.
+        // Available independently in BOTH Touch & Pointer modes!
         if (isConnected && showVirtualMouseWheel) {
             RadialVirtualMouseOverlay(
                 containerWidthPx = viewSizeW,
                 containerHeightPx = viewSizeH,
                 rightSidebarWidthPx = rightSidebarWidthPx,
-                style = virtualMouseStyle,
                 showLeftMouseButtons = showLeftMouseButtons,
                 showLeftTelemetry = showConnectionHud,
                 touchSettings = touchSettings,
@@ -554,16 +547,6 @@ private fun RemoteSessionScreen(
                     virtualMouseBtnPressed = false
                 }
                 onToggleVirtualMouseWheel(enabled)
-            },
-            virtualMouseStyle = virtualMouseStyle,
-            onSelectVirtualMouseStyle = { style ->
-                onSelectVirtualMouseStyle(style)
-                showBanner(
-                    when (style) {
-                        VirtualMouseStyle.RADIAL -> "虚拟鼠标已切换：无界五区轮盘"
-                        VirtualMouseStyle.CLASSIC -> "虚拟鼠标已切换：UU 拟物实体鼠标"
-                    }
-                )
             },
             showLeftMouseButtons = showLeftMouseButtons,
             onToggleLeftMouseButtons = onToggleLeftMouseButtons,

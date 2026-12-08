@@ -22,6 +22,18 @@ struct Args {
     /// Start hidden in the Windows system tray
     #[arg(long, default_value_t = false)]
     minimized: bool,
+
+    /// Internal one-time UAC helper: register elevated logon task and continue running as host
+    #[arg(long, default_value_t = false, hide = true)]
+    install_elevated_autostart: bool,
+
+    /// Internal one-time UAC helper: remove elevated logon task + user Run entry and exit
+    #[arg(long, default_value_t = false, hide = true)]
+    remove_autostart_only: bool,
+
+    /// Internal one-time UAC helper: replace elevated logon task with user Run entry and exit
+    #[arg(long, default_value_t = false, hide = true)]
+    switch_user_autostart_only: bool,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -51,6 +63,7 @@ mod win_app {
     use std::time::Duration;
 
     use anyhow::Result;
+    use host_windows::autostart;
     use host_windows::config::{
         default_data_dir, load_relay_endpoint, HostConfig, HostSettings, DEFAULT_IPC_ADDR,
     };
@@ -74,8 +87,8 @@ mod win_app {
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
         DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, PostMessageW, PostQuitMessage,
         RegisterClassW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, IDI_APPLICATION,
-        MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLOSE, WM_COMMAND,
-        WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
+        MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLOSE,
+        WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
     };
     use wry::{WebContext, WebViewBuilder};
 
@@ -91,6 +104,7 @@ mod win_app {
     const WM_TRAYICON: u32 = WM_APP + 10;
     const CMD_SHOW_WINDOW: usize = 2001;
     const CMD_TOGGLE_PRIVACY: usize = 2002;
+    const CMD_TOGGLE_AUTOSTART: usize = 2005;
     const CMD_ELEVATE: usize = 2003;
     const CMD_QUIT: usize = 2004;
 
@@ -153,7 +167,23 @@ mod win_app {
                     if let Ok(hmenu) = CreatePopupMenu() {
                         let _ = AppendMenuW(hmenu, MF_STRING, CMD_SHOW_WINDOW, w!("打开 Relay Desktop"));
                         let _ = AppendMenuW(hmenu, MF_STRING, CMD_TOGGLE_PRIVACY, w!("切换防窥黑屏"));
-                        let _ = AppendMenuW(hmenu, MF_STRING, CMD_ELEVATE, w!("以管理员权限重启"));
+                        let auto_st = autostart::cached_status();
+                        let auto_flags = if auto_st.enabled {
+                            MF_STRING | MF_CHECKED
+                        } else {
+                            MF_STRING
+                        };
+                        let auto_label = if auto_st.elevated {
+                            w!("开机自启动（管理员免弹窗）")
+                        } else if auto_st.enabled {
+                            w!("开机自启动（普通模式）")
+                        } else {
+                            w!("开机自启动（管理员免弹窗）")
+                        };
+                        let _ = AppendMenuW(hmenu, auto_flags, CMD_TOGGLE_AUTOSTART, auto_label);
+                        if !is_process_elevated() {
+                            let _ = AppendMenuW(hmenu, MF_STRING, CMD_ELEVATE, w!("以管理员权限重启"));
+                        }
                         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
                         let _ = AppendMenuW(hmenu, MF_STRING, CMD_QUIT, w!("退出程序"));
                         let _ = SetForegroundWindow(hwnd);
@@ -193,6 +223,19 @@ mod win_app {
                                             Some(&json!({ "privacy_screen": !cur })),
                                         );
                                     }
+                                });
+                            }
+                        }
+                        CMD_TOGGLE_AUTOSTART => {
+                            if let Some(addr) = maybe_addr {
+                                std::thread::spawn(move || {
+                                    let cur = autostart::refresh_status();
+                                    let payload = if cur.enabled {
+                                        json!({ "enabled": false, "elevated": false, "minimized": true })
+                                    } else {
+                                        json!({ "enabled": true, "elevated": true, "minimized": true })
+                                    };
+                                    let _ = http_sync(addr, "POST", "/host/autostart", Some(&payload));
                                 });
                             }
                         }
@@ -412,9 +455,29 @@ mod win_app {
             )
             .try_init();
 
+        if args.remove_autostart_only {
+            let _ = autostart::disable_all();
+            return Ok(());
+        }
+        if args.switch_user_autostart_only {
+            let _ = autostart::enable_user_run();
+            return Ok(());
+        }
+
+        let install_elevated_autostart = args.install_elevated_autostart;
         std::thread::Builder::new()
             .name("relay-fw-init".into())
-            .spawn(ensure_lan_firewall_rule)
+            .spawn(move || {
+                ensure_lan_firewall_rule();
+                if install_elevated_autostart {
+                    match autostart::enable_elevated_task() {
+                        Ok(_) => info!("installed elevated logon auto-start task"),
+                        Err(err) => warn!(%err, "failed to install elevated logon auto-start task"),
+                    }
+                } else {
+                    autostart::sync_if_elevated_and_moved();
+                }
+            })
             .ok();
 
         let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
