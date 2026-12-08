@@ -503,5 +503,44 @@ class UiHelpersTest {
             RadialMouseLayoutHelper.computeCanvasLiftY(500f, wheelSize, containerH, margin, maxLift, expanded = true),
             1e-3f,
         )
+
+        // Collapsed icon & expanded wheel never get trapped behind the left black-bar edge strip
+        val leftStripPx = 180f // ~60dp @ 3x density
+        val clampedCollapsed = RadialMouseLayoutHelper.clampCollapsedPos(
+            pos = Offset(0f, 500f),
+            collapsedSizePx = 138f,
+            containerWidthPx = containerW,
+            containerHeightPx = containerH,
+            rightSidebarWidthPx = sidebarW,
+            marginPx = margin,
+            leftBarWidthPx = leftStripPx,
+        )
+        assertTrue(
+            "Collapsed mouse icon must clamp clear of left strip (${clampedCollapsed.x} < ${leftStripPx + margin})",
+            clampedCollapsed.x >= leftStripPx + margin,
+        )
+        val clampedWheelX = RadialMouseLayoutHelper.clampWheelX(
+            x = 0f,
+            wheelSizePx = wheelSize,
+            containerWidthPx = containerW,
+            rightSidebarWidthPx = sidebarW,
+            marginPx = margin,
+            leftBarWidthPx = leftStripPx,
+        )
+        assertTrue(
+            "Expanded radial wheel must clamp clear of left strip ($clampedWheelX < ${leftStripPx + margin})",
+            clampedWheelX >= leftStripPx + margin,
+        )
+        // Narrow viewport safety: minX never exceeds maxX or throws IllegalArgumentException
+        val narrowCollapsed = RadialMouseLayoutHelper.clampCollapsedPos(
+            pos = Offset(0f, 0f),
+            collapsedSizePx = 138f,
+            containerWidthPx = 220f,
+            containerHeightPx = 300f,
+            rightSidebarWidthPx = 100f,
+            marginPx = 16f,
+            leftBarWidthPx = 180f,
+        )
+        assertTrue(narrowCollapsed.x.isFinite() && narrowCollapsed.x >= 16f)
     }
 }

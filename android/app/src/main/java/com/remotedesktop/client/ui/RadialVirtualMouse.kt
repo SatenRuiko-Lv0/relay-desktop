@@ -230,12 +230,15 @@ internal object RadialMouseLayoutHelper {
         containerWidthPx: Float,
         rightSidebarWidthPx: Float,
         marginPx: Float,
+        leftBarWidthPx: Float = 0f,
     ): Float {
         val safeW = if (containerWidthPx.isFinite() && containerWidthPx > 0f) containerWidthPx else wheelSizePx
+        val safeLeft = if (leftBarWidthPx.isFinite()) leftBarWidthPx.coerceAtLeast(0f) else 0f
+        val safeMargin = if (marginPx.isFinite()) marginPx.coerceAtLeast(0f) else 0f
         val safeRight = (safeW - rightSidebarWidthPx.coerceAtLeast(0f)).coerceAtLeast(wheelSizePx * 0.5f)
-        val minX = marginPx.coerceAtLeast(0f)
-        val maxX = (safeRight - wheelSizePx * 0.72f).coerceAtLeast(minX)
-        return (if (x.isFinite()) x else minX).coerceIn(minX, maxX)
+        val rawMaxX = (safeRight - wheelSizePx * 0.72f).coerceAtLeast(safeMargin)
+        val minX = (safeLeft + safeMargin).coerceAtMost(rawMaxX)
+        return (if (x.isFinite()) x else minX).coerceIn(minX, rawMaxX)
     }
 
     fun clampUnliftedWheelY(
@@ -263,11 +266,12 @@ internal object RadialMouseLayoutHelper {
         rightSidebarWidthPx: Float,
         marginPx: Float,
         maxLiftPx: Float,
+        leftBarWidthPx: Float = 0f,
     ): Offset {
-        val rawX = if (cursorUnliftedX.isFinite()) cursorUnliftedX + leadX else marginPx
+        val rawX = if (cursorUnliftedX.isFinite()) cursorUnliftedX + leadX else leftBarWidthPx + marginPx
         val rawY = if (cursorUnliftedY.isFinite()) cursorUnliftedY + leadY else marginPx
         return Offset(
-            x = clampWheelX(rawX, wheelSizePx, containerWidthPx, rightSidebarWidthPx, marginPx),
+            x = clampWheelX(rawX, wheelSizePx, containerWidthPx, rightSidebarWidthPx, marginPx, leftBarWidthPx),
             y = clampUnliftedWheelY(rawY, wheelSizePx, containerHeightPx, marginPx, maxLiftPx),
         )
     }
@@ -286,11 +290,19 @@ internal object RadialMouseLayoutHelper {
         rightSidebarWidthPx: Float,
         marginPx: Float,
         maxLiftPx: Float,
+        leftBarWidthPx: Float = 0f,
     ): Offset {
         val dx = if (appliedCursorDx.isFinite()) appliedCursorDx else 0f
         val dy = if (appliedCursorDy.isFinite()) appliedCursorDy else 0f
         return Offset(
-            x = clampWheelX(prevUnliftedWheelTopLeft.x + dx, wheelSizePx, containerWidthPx, rightSidebarWidthPx, marginPx),
+            x = clampWheelX(
+                x = prevUnliftedWheelTopLeft.x + dx,
+                wheelSizePx = wheelSizePx,
+                containerWidthPx = containerWidthPx,
+                rightSidebarWidthPx = rightSidebarWidthPx,
+                marginPx = marginPx,
+                leftBarWidthPx = leftBarWidthPx,
+            ),
             y = clampUnliftedWheelY(prevUnliftedWheelTopLeft.y + dy, wheelSizePx, containerHeightPx, marginPx, maxLiftPx),
         )
     }
@@ -330,12 +342,13 @@ internal object RadialMouseLayoutHelper {
         containerHeightPx: Float,
         rightSidebarWidthPx: Float,
         marginPx: Float,
+        leftBarWidthPx: Float = 0f,
     ): Offset {
         val safeLift = if (effectiveLiftY.isFinite()) effectiveLiftY else 0f
         val minY = marginPx.coerceAtLeast(0f) * 0.5f
         val maxVisualY = (containerHeightPx - wheelSizePx - marginPx).coerceAtLeast(minY)
         return Offset(
-            x = clampWheelX(unliftedWheelTopLeft.x, wheelSizePx, containerWidthPx, rightSidebarWidthPx, marginPx),
+            x = clampWheelX(unliftedWheelTopLeft.x, wheelSizePx, containerWidthPx, rightSidebarWidthPx, marginPx, leftBarWidthPx),
             y = (unliftedWheelTopLeft.y + safeLift).coerceIn(minY, maxVisualY),
         )
     }
@@ -347,13 +360,21 @@ internal object RadialMouseLayoutHelper {
         containerHeightPx: Float,
         rightSidebarWidthPx: Float,
         marginPx: Float,
+        leftBarWidthPx: Float = 0f,
     ): Offset {
+        val safeMargin = if (marginPx.isFinite()) marginPx.coerceAtLeast(0f) else 0f
+        val safeLeft = if (leftBarWidthPx.isFinite()) leftBarWidthPx.coerceAtLeast(0f) else 0f
         val safeRight = (containerWidthPx - rightSidebarWidthPx.coerceAtLeast(0f))
-            .coerceAtLeast(collapsedSizePx + marginPx)
-        val safeBottom = containerHeightPx.coerceAtLeast(collapsedSizePx + marginPx)
+            .coerceAtLeast(collapsedSizePx + safeMargin)
+        val safeBottom = containerHeightPx.coerceAtLeast(collapsedSizePx + safeMargin)
+        val maxX = (safeRight - collapsedSizePx - 4f).coerceAtLeast(safeMargin)
+        val minX = (safeLeft + safeMargin).coerceAtMost(maxX)
         return Offset(
-            x = pos.x.coerceIn(marginPx, (safeRight - collapsedSizePx - 4f).coerceAtLeast(marginPx)),
-            y = pos.y.coerceIn(marginPx, (safeBottom - collapsedSizePx - marginPx).coerceAtLeast(marginPx)),
+            x = (if (pos.x.isFinite()) pos.x else minX).coerceIn(minX, maxX),
+            y = (if (pos.y.isFinite()) pos.y else safeMargin).coerceIn(
+                safeMargin,
+                (safeBottom - collapsedSizePx - safeMargin).coerceAtLeast(safeMargin),
+            ),
         )
     }
 }
@@ -435,6 +456,7 @@ fun RadialVirtualMouseOverlay(
 
     val latestContainerW by rememberUpdatedState(containerWidthPx)
     val latestContainerH by rememberUpdatedState(containerHeightPx)
+    val latestLeftBarW by rememberUpdatedState(leftBarWidthPx)
     val latestRightSidebarW by rememberUpdatedState(rightSidebarWidthPx)
     val latestMaxLiftPx by rememberUpdatedState(maxLiftPx)
     val latestTouchSettings by rememberUpdatedState(touchSettings)
@@ -522,6 +544,7 @@ fun RadialVirtualMouseOverlay(
                     containerWidthPx = containerWidthPx,
                     rightSidebarWidthPx = rightSidebarWidthPx,
                     marginPx = marginPx,
+                    leftBarWidthPx = leftBarWidthPx,
                 ),
                 y = RadialMouseLayoutHelper.clampUnliftedWheelY(
                     y = containerHeightPx * 0.40f,
@@ -564,7 +587,7 @@ fun RadialVirtualMouseOverlay(
         }
     }
 
-    LaunchedEffect(containerWidthPx, containerHeightPx, rightSidebarWidthPx, expanded) {
+    LaunchedEffect(containerWidthPx, containerHeightPx, leftBarWidthPx, rightSidebarWidthPx, expanded) {
         collapsedPos = RadialMouseLayoutHelper.clampCollapsedPos(
             pos = collapsedPos,
             collapsedSizePx = collapsedSizePx,
@@ -572,6 +595,7 @@ fun RadialVirtualMouseOverlay(
             containerHeightPx = containerHeightPx,
             rightSidebarWidthPx = rightSidebarWidthPx,
             marginPx = marginPx,
+            leftBarWidthPx = leftBarWidthPx,
         )
         val reclamped = Offset(
             x = RadialMouseLayoutHelper.clampWheelX(
@@ -580,6 +604,7 @@ fun RadialVirtualMouseOverlay(
                 containerWidthPx = containerWidthPx,
                 rightSidebarWidthPx = rightSidebarWidthPx,
                 marginPx = marginPx,
+                leftBarWidthPx = leftBarWidthPx,
             ),
             y = RadialMouseLayoutHelper.clampUnliftedWheelY(
                 y = unliftedWheelTopLeft.y,
@@ -637,6 +662,7 @@ fun RadialVirtualMouseOverlay(
         containerHeightPx = containerHeightPx,
         rightSidebarWidthPx = rightSidebarWidthPx,
         marginPx = marginPx,
+        leftBarWidthPx = leftBarWidthPx,
     )
 
     val triggerColumnWidthDp = with(density) { leftBarWidthPx.coerceAtLeast(52.dp.toPx()).toDp() }
@@ -739,6 +765,7 @@ fun RadialVirtualMouseOverlay(
                                         containerHeightPx = latestContainerH,
                                         rightSidebarWidthPx = latestRightSidebarW,
                                         marginPx = marginPx,
+                                        leftBarWidthPx = latestLeftBarW,
                                     )
                                 }
                                 true
@@ -761,6 +788,7 @@ fun RadialVirtualMouseOverlay(
                                         rightSidebarWidthPx = latestRightSidebarW,
                                         marginPx = marginPx,
                                         maxLiftPx = latestMaxLiftPx,
+                                        leftBarWidthPx = latestLeftBarW,
                                     )
                                     unliftedWheelTopLeft = initial
                                     syncLiftForWheel(initial.y, isExpanded = true)
@@ -787,6 +815,7 @@ fun RadialVirtualMouseOverlay(
                                         rightSidebarWidthPx = latestRightSidebarW,
                                         marginPx = marginPx,
                                         maxLiftPx = latestMaxLiftPx,
+                                        leftBarWidthPx = latestLeftBarW,
                                     )
                                     unliftedWheelTopLeft = initial
                                     syncLiftForWheel(initial.y, isExpanded = true)
@@ -909,6 +938,7 @@ fun RadialVirtualMouseOverlay(
                                                     rightSidebarWidthPx = latestRightSidebarW,
                                                     marginPx = marginPx,
                                                     maxLiftPx = latestMaxLiftPx,
+                                                    leftBarWidthPx = latestLeftBarW,
                                                 )
                                                 unliftedWheelTopLeft = nextTopLeft
                                                 syncLiftForWheel(nextTopLeft.y, isExpanded = true)
@@ -929,6 +959,7 @@ fun RadialVirtualMouseOverlay(
                                                         rightSidebarWidthPx = latestRightSidebarW,
                                                         marginPx = marginPx,
                                                         maxLiftPx = latestMaxLiftPx,
+                                                        leftBarWidthPx = latestLeftBarW,
                                                     )
                                                     unliftedWheelTopLeft = nextTopLeft
                                                     syncLiftForWheel(nextTopLeft.y, isExpanded = true)

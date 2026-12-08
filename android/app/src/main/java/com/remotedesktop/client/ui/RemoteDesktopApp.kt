@@ -41,6 +41,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.zIndex
 import kotlin.math.roundToInt
 import com.remotedesktop.client.bridge.RustBridge
 import com.remotedesktop.client.cursor.CursorStateModel
@@ -600,12 +601,16 @@ private fun RemoteSessionScreen(
                 onSendMouseWheel = { dx, dy ->
                     touchEngine.sendSyncedMouseWheel(dx, dy)
                 },
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(1.5f),
             )
         }
 
-        // Pure 无界趣连 Left Black-Bar 3-Zone Edge Drawers + Vertical Monitor Swipe + `拖动` badge
-        // (suppressed cleanly while virtual mouse dynamic `右键/左键` left-bar triggers are active)
+        // Pure 无界趣连 Left Black-Bar 3-Zone Edge Drawers + Vertical Monitor Swipe + `拖动` badge.
+        // Idle strip stays at zIndex 0.5f (above desktop touch capture, below radial virtual mouse so
+        // it can never trap the collapsed icon or steal `左键` petal taps); lifts to zIndex 2.5f
+        // whenever a left drawer is open without remounting the active swipe gesture stream!
         if (isConnected) {
             WujieLeftEdgePanelsOverlay(
                 stripWidthDp = leftStripWidthDp,
@@ -660,7 +665,9 @@ private fun RemoteSessionScreen(
                     rustBridge.connectOnlineHost(host)
                 },
                 onShowBanner = { msg -> showBanner(msg) },
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(if (activeLeftDrawer != null) 2.5f else 0.5f),
             )
         }
 
@@ -756,6 +763,9 @@ private fun RemoteSessionScreen(
                     activeLeftDrawer = null
                 }
             },
+            modifier = Modifier
+                .fillMaxSize()
+                .zIndex(3.5f),
         )
     }
 }
