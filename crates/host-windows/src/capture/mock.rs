@@ -184,7 +184,7 @@ impl MockCapturer {
             width: self.width,
             height: self.height,
             stride,
-            bgra,
+            bgra: std::sync::Arc::new(bgra),
             dirty,
             frame_hash,
         };

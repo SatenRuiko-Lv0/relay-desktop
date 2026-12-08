@@ -2,6 +2,8 @@ pub mod dxgi;
 pub mod mock;
 pub mod wgc;
 
+use std::sync::Arc;
+
 use core_proto::frame::{MAX_MONITORS, MAX_MONITOR_NAME_LEN, MAX_VIDEO_DIM};
 use core_proto::MonitorInfo;
 
@@ -142,7 +144,8 @@ impl CaptureBounds {
     }
 }
 
-/// Captured raw BGRA8 desktop frame.
+/// Captured raw BGRA8 desktop frame backed by reference-counted `Arc<Vec<u8>>` so static-frame
+/// cache cloning is O(1) zero-copy instead of copying 16+ MB per frame.
 #[derive(Debug, Clone)]
 pub struct CapturedFrame {
     pub seq: u64,
@@ -150,7 +153,7 @@ pub struct CapturedFrame {
     pub width: u16,
     pub height: u16,
     pub stride: usize,
-    pub bgra: Vec<u8>,
+    pub bgra: Arc<Vec<u8>>,
     pub dirty: bool,
     pub frame_hash: u64,
 }

@@ -63,9 +63,17 @@ private object AndroidMediaCodecFactory : VideoCodecFactory {
             max(width * height, 512 * 1024)
         )
         if (config.extradata.isNotEmpty()) {
-            val spsPps = AnnexBParser.extractSpsPps(config.extradata)
-            spsPps.sps?.let { format.setByteBuffer("csd-0", ByteBuffer.wrap(it)) }
-            spsPps.pps?.let { format.setByteBuffer("csd-1", ByteBuffer.wrap(it)) }
+            when (config.codec) {
+                FfiVideoCodec.HEVC -> {
+                    val csd0 = AnnexBParser.extractHevcParameterSets(config.extradata) ?: config.extradata
+                    format.setByteBuffer("csd-0", ByteBuffer.wrap(csd0))
+                }
+                else -> {
+                    val spsPps = AnnexBParser.extractSpsPps(config.extradata)
+                    spsPps.sps?.let { format.setByteBuffer("csd-0", ByteBuffer.wrap(it)) }
+                    spsPps.pps?.let { format.setByteBuffer("csd-1", ByteBuffer.wrap(it)) }
+                }
+            }
         }
 
         val created = MediaCodec.createDecoderByType(mime)
@@ -850,6 +858,8 @@ class MediaPipeline internal constructor(
                                     inputBuf.clear()
                                     val nalBytes = if (cfg.codec == FfiVideoCodec.H264 && item.frame.isIdr) {
                                         AnnexBParser.prependSpsPpsIfMissing(item.frame.data, cfg.extradata)
+                                    } else if (cfg.codec == FfiVideoCodec.HEVC && item.frame.isIdr) {
+                                        AnnexBParser.prependHevcParamsIfMissing(item.frame.data, cfg.extradata)
                                     } else if (AnnexBParser.hasStartCode(item.frame.data)) {
                                         item.frame.data
                                     } else {

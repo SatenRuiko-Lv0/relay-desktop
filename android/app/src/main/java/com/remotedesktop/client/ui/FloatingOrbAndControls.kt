@@ -175,7 +175,7 @@ private fun formatTransportLabel(kind: FfiTransportKind?): String = when (kind) 
     FfiTransportKind.WSS -> "中继 WSS"
     FfiTransportKind.QUIC -> "中继 QUIC"
     FfiTransportKind.WSS_LAN_DIRECT,
-    FfiTransportKind.QUIC_LAN_DIRECT -> "局域网直连"
+    FfiTransportKind.QUIC_LAN_DIRECT -> "P2P 直连"
     FfiTransportKind.MOCK -> "MOCK"
     null -> "--"
 }
@@ -184,7 +184,7 @@ private fun formatShortTransportLabel(kind: FfiTransportKind?): String = when (k
     FfiTransportKind.WSS -> "WSS"
     FfiTransportKind.QUIC -> "QUIC"
     FfiTransportKind.WSS_LAN_DIRECT,
-    FfiTransportKind.QUIC_LAN_DIRECT -> "LAN QUIC"
+    FfiTransportKind.QUIC_LAN_DIRECT -> "P2P QUIC"
     FfiTransportKind.MOCK -> "MOCK"
     null -> "--"
 }
@@ -362,7 +362,7 @@ data class ControlPanelUiState(
     val selectedHeight: Int = 1080,
     val selectedFps: Int = 60,
     val selectedMaxBitrate: UInt = 8000u,
-    val selectedCodec: FfiVideoCodec = FfiVideoCodec.H264,
+    val selectedCodec: FfiVideoCodec = FfiVideoCodec.HEVC,
     val directCommitEnabled: Boolean = true,
 )
 
@@ -1344,6 +1344,35 @@ private fun UuRightControlDrawer(
                                             maxBitrateKbps = kbps,
                                             minBitrateKbps = 500u,
                                             preferCodec = updated.selectedCodec,
+                                        )
+                                    )
+                                },
+                                label = { Text(label, fontSize = 11.5.sp) },
+                            )
+                        }
+                    }
+
+                    Text("视频编码", color = Color(0xFF94A3B8), fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(
+                            "H.265 省流高清" to FfiVideoCodec.HEVC,
+                            "H.264 极速兼容" to FfiVideoCodec.H264,
+                        ).forEach { (label, codec) ->
+                            FilterChip(
+                                selected = panelUiState.selectedCodec == codec,
+                                onClick = {
+                                    val updated = panelUiState.copy(selectedCodec = codec)
+                                    onPanelUiStateChange(updated)
+                                    onSendQualityConfig(
+                                        FfiQualityConfig(
+                                            maxBitrateKbps = updated.selectedMaxBitrate,
+                                            minBitrateKbps = 500u,
+                                            preferCodec = codec,
                                         )
                                     )
                                 },

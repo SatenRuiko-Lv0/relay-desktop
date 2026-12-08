@@ -97,6 +97,10 @@ impl Transport for PairedHostTransport {
         self.inner.local_lan_candidates()
     }
 
+    async fn discover_local_lan_candidates(&self) -> Option<LanCandidates> {
+        self.inner.discover_local_lan_candidates().await
+    }
+
     async fn wait_kind_change(&self, current: TransportKind) -> TransportKind {
         self.inner.wait_kind_change(current).await
     }
@@ -155,8 +159,8 @@ impl RelayHostAcceptor {
             lan_include_loopback: std::sync::atomic::AtomicBool::new(false),
             lan_direct_tls_sha256: RwLock::new(None),
             lan_direct_server_name: RwLock::new(None),
-            lan_probe_timeout_ms: AtomicU64::new(1500),
-            lan_rtt_threshold_ms: AtomicU64::new(80),
+            lan_probe_timeout_ms: AtomicU64::new(2500),
+            lan_rtt_threshold_ms: AtomicU64::new(150),
             lan_allow_private_self_signed: std::sync::atomic::AtomicBool::new(true),
             lan_upgrade_control: std::sync::atomic::AtomicBool::new(true),
         }
@@ -1217,15 +1221,25 @@ async fn handle_pending_host_connection(
         )
         .await;
 
+        let mut initial_lan_cands: Option<LanCandidates> = None;
+        let mut stun_cands_rx: Option<oneshot::Receiver<Option<LanCandidates>>> = None;
         if shared.config.enable_lan_probe && shared.config.transport_mode != TransportMode::ForceWss
         {
             if let Some(cands) = transport.local_lan_candidates() {
-                if let Ok(enc) =
-                    aead.build_and_encrypt(Channel::Control, FramePayload::LanCandidates(cands))
-                {
+                if let Ok(enc) = aead.build_and_encrypt(
+                    Channel::Control,
+                    FramePayload::LanCandidates(cands.clone()),
+                ) {
                     let _ = transport.send(Channel::Control, &enc).await;
                 }
+                initial_lan_cands = Some(cands);
             }
+            let (tx, rx) = oneshot::channel();
+            let tr_stun = Arc::clone(&transport);
+            tokio::spawn(async move {
+                let _ = tx.send(tr_stun.discover_local_lan_candidates().await);
+            });
+            stun_cands_rx = Some(rx);
         }
 
         let exit = run_active_host_loop(
@@ -1236,6 +1250,8 @@ async fn handle_pending_host_connection(
             &mut session_cmd_rx,
             &mut signal_rx,
             &mut shutdown_rx,
+            initial_lan_cands,
+            stun_cands_rx,
         )
         .await;
 
@@ -1283,6 +1299,7 @@ async fn handle_pending_host_connection(
     let _ = transport.close().await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_active_host_loop(
     shared: &Arc<HostShared>,
     _session_uid: u64,
@@ -1291,6 +1308,8 @@ async fn run_active_host_loop(
     cmd_rx: &mut mpsc::Receiver<SessionCommand>,
     signal_rx: &mut mpsc::Receiver<ActiveControlSignal>,
     shutdown_rx: &mut watch::Receiver<bool>,
+    initial_lan_cands: Option<LanCandidates>,
+    mut stun_cands_rx: Option<oneshot::Receiver<Option<LanCandidates>>>,
 ) -> HostLoopExit {
     let mut tracker = HeartbeatTracker::new(
         shared.config.heartbeat_interval,
@@ -1421,6 +1440,32 @@ async fn run_active_host_loop(
 
             _ = transport.wait_kind_change(last_kind) => {
                 sync_host_transport_kind(shared, transport.as_ref(), &mut last_kind).await;
+            }
+
+            stun_res = async {
+                if let Some(rx) = stun_cands_rx.as_mut() {
+                    rx.await
+                } else {
+                    std::future::pending().await
+                }
+            }, if stun_cands_rx.is_some() => {
+                stun_cands_rx = None;
+                if let Ok(Some(cands)) = stun_res {
+                    let already_direct = matches!(
+                        transport.kind(),
+                        TransportKind::QuicLanDirect | TransportKind::WssLanDirect
+                    );
+                    if !already_direct && initial_lan_cands.as_ref() != Some(&cands) {
+                        let _ = host_send_encrypted(
+                            transport.as_ref(),
+                            aead,
+                            Channel::Control,
+                            FramePayload::LanCandidates(cands),
+                            &shared.stats,
+                        )
+                        .await;
+                    }
+                }
             }
 
             maybe_media_err = media_fatal_rx.recv() => {

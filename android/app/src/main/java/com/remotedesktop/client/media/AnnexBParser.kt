@@ -143,6 +143,75 @@ object AnnexBParser {
         return combined
     }
 
+    /**
+     * Extracts HEVC VPS (NAL type 32), SPS (33), and PPS (34) units from [annexB] and concatenates
+     * them in canonical `VPS + SPS + PPS` order with 4-byte Annex-B start codes as expected by
+     * Android `MediaCodec` (`MIMETYPE_VIDEO_HEVC`) in `csd-0`.
+     */
+    fun extractHevcParameterSets(annexB: ByteArray): ByteArray? {
+        var vpsOut: ByteArrayOutputStream? = null
+        var spsOut: ByteArrayOutputStream? = null
+        var ppsOut: ByteArrayOutputStream? = null
+        for (nal in splitNalUnits(annexB)) {
+            if (nal.size <= 5) continue
+            val nalType = (nal[4].toInt() ushr 1) and 0x3F
+            when (nalType) {
+                32 -> (vpsOut ?: ByteArrayOutputStream().also { vpsOut = it }).write(nal)
+                33 -> (spsOut ?: ByteArrayOutputStream().also { spsOut = it }).write(nal)
+                34 -> (ppsOut ?: ByteArrayOutputStream().also { ppsOut = it }).write(nal)
+            }
+        }
+        val combined = ByteArrayOutputStream()
+        vpsOut?.toByteArray()?.let { combined.write(it) }
+        spsOut?.toByteArray()?.let { combined.write(it) }
+        ppsOut?.toByteArray()?.let { combined.write(it) }
+        val bytes = combined.toByteArray()
+        return if (bytes.isEmpty()) null else bytes
+    }
+
+    /**
+     * Prepends missing Annex-B HEVC VPS (32) / SPS (33) / PPS (34) parameter sets from [extradata]
+     * ahead of an HEVC IRAP (IDR/CRA) frame payload for strict OEM hardware decoders.
+     */
+    fun prependHevcParamsIfMissing(frameData: ByteArray, extradata: ByteArray): ByteArray {
+        val normalizedFrame = if (hasStartCode(frameData)) {
+            frameData
+        } else {
+            byteArrayOf(0, 0, 0, 1) + frameData
+        }
+        if (extradata.isEmpty()) return normalizedFrame
+
+        val configBytes = extractHevcParameterSets(extradata) ?: return normalizedFrame
+
+        var hasVps = false
+        var hasSps = false
+        var hasPps = false
+        for (nal in splitNalUnits(normalizedFrame)) {
+            if (nal.size <= 5) continue
+            when ((nal[4].toInt() ushr 1) and 0x3F) {
+                32 -> hasVps = true
+                33 -> hasSps = true
+                34 -> hasPps = true
+            }
+            if (hasVps && hasSps && hasPps) return normalizedFrame
+        }
+
+        val prefix = ByteArrayOutputStream()
+        for (nal in splitNalUnits(configBytes)) {
+            if (nal.size <= 5) continue
+            val nalType = (nal[4].toInt() ushr 1) and 0x3F
+            if ((nalType == 32 && !hasVps) || (nalType == 33 && !hasSps) || (nalType == 34 && !hasPps)) {
+                prefix.write(nal)
+            }
+        }
+        val prefixBytes = prefix.toByteArray()
+        if (prefixBytes.isEmpty()) return normalizedFrame
+        val combined = ByteArray(prefixBytes.size + normalizedFrame.size)
+        System.arraycopy(prefixBytes, 0, combined, 0, prefixBytes.size)
+        System.arraycopy(normalizedFrame, 0, combined, prefixBytes.size, normalizedFrame.size)
+        return combined
+    }
+
     fun hasStartCode(data: ByteArray): Boolean {
         if (data.size < 4) return false
         return (data[0] == 0.toByte() && data[1] == 0.toByte() && data[2] == 1.toByte()) ||

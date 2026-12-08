@@ -10,7 +10,7 @@ pub mod ipc;
 pub mod pipeline;
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle as ThreadJoinHandle;
 use std::time::{Duration, Instant};
@@ -50,6 +50,20 @@ const PRE_ENCODE_BACKPRESSURE_DEPTH: usize = 2;
 
 fn is_lan_direct_kind(kind: TransportKind) -> bool {
     matches!(kind, TransportKind::QuicLanDirect | TransportKind::WssLanDirect)
+}
+
+fn codec_to_u8(codec: VideoCodec) -> u8 {
+    match codec {
+        VideoCodec::Hevc => 1,
+        _ => 0,
+    }
+}
+
+fn codec_from_u8(raw: u8) -> VideoCodec {
+    match raw {
+        1 => VideoCodec::Hevc,
+        _ => VideoCodec::H264,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -193,6 +207,8 @@ impl HostRuntime {
         let drop_p_until_idr = Arc::new(AtomicBool::new(false));
         let flow_skip_pframe = Arc::new(AtomicBool::new(false));
         let target_bitrate_kbps = Arc::new(AtomicU32::new(flow.lock().unwrap().target_bitrate_kbps()));
+        let desired_codec = Arc::new(AtomicU8::new(codec_to_u8(VideoCodec::H264)));
+        let client_supports_hevc = Arc::new(AtomicBool::new(false));
         let ewma_rtt_ms = Arc::new(AtomicU64::new(0));
         let static_capture = Arc::new(AtomicBool::new(config.static_capture));
         let encoded_frames = Arc::new(AtomicU64::new(0));
@@ -360,6 +376,7 @@ impl HostRuntime {
             let drop_p_gate = Arc::clone(&drop_p_until_idr);
             let skip_p = Arc::clone(&flow_skip_pframe);
             let bitrate_atomic = Arc::clone(&target_bitrate_kbps);
+            let codec_atomic = Arc::clone(&desired_codec);
             let enc_count_atomic = Arc::clone(&encoded_frames);
             let skip_count_atomic = Arc::clone(&skipped_frames);
             let t = std::thread::Builder::new()
@@ -382,6 +399,7 @@ impl HostRuntime {
                         drop_p_gate,
                         skip_p,
                         bitrate_atomic,
+                        codec_atomic,
                         enc_count_atomic,
                         skip_count_atomic,
                     );
@@ -600,6 +618,9 @@ impl HostRuntime {
             let drop_p_gate = Arc::clone(&drop_p_until_idr);
             let skip_p = Arc::clone(&flow_skip_pframe);
             let bitrate_atomic = Arc::clone(&target_bitrate_kbps);
+            let codec_ev = Arc::clone(&desired_codec);
+            let supports_hevc_ev = Arc::clone(&client_supports_hevc);
+            let allow_hevc_pref = config.effective_encoder_preference() != crate::config::EncoderPreference::Software;
             let rtt_atomic = Arc::clone(&ewma_rtt_ms);
             let reconf_tx = ipc.capture_reconfigure_tx.clone();
             let start_instant = Instant::now();
@@ -666,8 +687,26 @@ impl HostRuntime {
                             }
                             last_connected_transport = Some(transport);
                         }
-                        SessionEvent::PeerAuthenticated { device_id, device_name, .. } => {
-                            info!(%device_id, %device_name, "client authenticated");
+                        SessionEvent::PeerAuthenticated {
+                            device_id,
+                            device_name,
+                            capabilities,
+                        } => {
+                            let hevc_ok = capabilities.supported_codecs.contains(&VideoCodec::Hevc);
+                            supports_hevc_ev.store(hevc_ok, Ordering::Release);
+                            let negotiated_codec = if hevc_ok && allow_hevc_pref {
+                                VideoCodec::Hevc
+                            } else {
+                                VideoCodec::H264
+                            };
+                            codec_ev.store(codec_to_u8(negotiated_codec), Ordering::Release);
+                            info!(
+                                %device_id,
+                                %device_name,
+                                ?negotiated_codec,
+                                client_hevc = hevc_ok,
+                                "client authenticated"
+                            );
                             ipc.device_audit.record_connect(&device_id, &device_name);
                             connected.store(false, Ordering::Release);
                             *pending_cursor_tx.lock().unwrap() = None;
@@ -821,6 +860,24 @@ impl HostRuntime {
                                 warn!(%err, "rejected invalid QUALITY_CONFIG");
                             } else {
                                 bitrate_atomic.store(f.target_bitrate_kbps(), Ordering::Release);
+                                let next_codec = match qc.prefer_codec {
+                                    VideoCodec::Hevc
+                                        if supports_hevc_ev.load(Ordering::Acquire)
+                                            && allow_hevc_pref =>
+                                    {
+                                        VideoCodec::Hevc
+                                    }
+                                    _ => VideoCodec::H264,
+                                };
+                                let prev_raw =
+                                    codec_ev.swap(codec_to_u8(next_codec), Ordering::AcqRel);
+                                if prev_raw != codec_to_u8(next_codec) {
+                                    info!(?next_codec, "switching encoder codec per QualityConfig");
+                                    media_epoch_ref.fetch_add(1, Ordering::AcqRel);
+                                    need_vcfg.store(true, Ordering::Release);
+                                    drop_p_gate.store(true, Ordering::Release);
+                                    idr_flag.store(true, Ordering::Release);
+                                }
                             }
                         }
                         SessionEvent::Input(input_ev) => {
@@ -1234,6 +1291,7 @@ fn run_encode_thread(
     drop_p_until_idr: Arc<AtomicBool>,
     skip_pframe_flag: Arc<AtomicBool>,
     target_bitrate_kbps: Arc<AtomicU32>,
+    desired_codec: Arc<AtomicU8>,
     encoded_frames: Arc<AtomicU64>,
     skipped_frames: Arc<AtomicU64>,
 ) {
@@ -1243,7 +1301,7 @@ fn run_encode_thread(
     let mut seen_epoch = media_epoch.load(Ordering::Acquire);
     let mut last_bitrate = init_bitrate_kbps;
     let mut target_fps = init_fps.max(1);
-    let mut last_enc_params: Option<(u16, u16, u8)> = None;
+    let mut last_enc_params: Option<(u16, u16, u8, VideoCodec)> = None;
 
     while let Some(frame) = cap_rx.pop_blocking() {
         if reconf_rx.has_changed().unwrap_or(false) {
@@ -1257,6 +1315,7 @@ fn run_encode_thread(
 
         let cur_gen = session_gen.load(Ordering::Acquire);
         let mut cur_epoch = media_epoch.load(Ordering::Acquire);
+        let target_codec = codec_from_u8(desired_codec.load(Ordering::Acquire));
         if cur_gen != seen_gen {
             seen_gen = cur_gen;
             seen_epoch = cur_epoch;
@@ -1276,10 +1335,19 @@ fn run_encode_thread(
             force_idr_flag.swap(false, Ordering::AcqRel) || need_vcfg.load(Ordering::Acquire);
         if encoder.is_none() {
             let br = target_bitrate_kbps.load(Ordering::Acquire);
-            match MfH264Encoder::new(frame.width, frame.height, target_fps, br, preference) {
+            match MfH264Encoder::new_with_codec(
+                frame.width,
+                frame.height,
+                target_fps,
+                br,
+                preference,
+                target_codec,
+            ) {
                 Ok(enc) => {
                     info!(
                         backend = enc.backend_name(),
+                        codec = ?enc.codec(),
+                        requested_codec = ?target_codec,
                         w = frame.width,
                         h = frame.height,
                         fps = enc.fps(),
@@ -1288,7 +1356,7 @@ fn run_encode_thread(
                     );
                     encoder = Some(enc);
                     last_bitrate = br;
-                    last_enc_params = Some((frame.width, frame.height, target_fps));
+                    last_enc_params = Some((frame.width, frame.height, target_fps, target_codec));
                     force_idr = true;
                     need_vcfg.store(true, Ordering::Release);
                 }
@@ -1303,7 +1371,8 @@ fn run_encode_thread(
             }
         }
 
-        let params_changed = last_enc_params != Some((frame.width, frame.height, target_fps));
+        let params_changed =
+            last_enc_params != Some((frame.width, frame.height, target_fps, target_codec));
         if params_changed {
             force_idr = true;
         }
@@ -1314,7 +1383,7 @@ fn run_encode_thread(
                 || enc_tx.len() >= PRE_ENCODE_BACKPRESSURE_DEPTH)
         {
             // Backpressure BEFORE encoding raw BGRA frames (RustDesk invariant): never evict an
-            // already-encoded H.264 P-frame mid-GOP, which would corrupt every subsequent P-frame!
+            // already-encoded P-frame mid-GOP, which would corrupt every subsequent P-frame!
             continue;
         }
 
@@ -1333,24 +1402,42 @@ fn run_encode_thread(
         };
 
         let cur_br = target_bitrate_kbps.load(Ordering::Acquire);
+        let requested_codec_changed =
+            last_enc_params.is_some_and(|(_, _, _, prev_codec)| prev_codec != target_codec);
         if params_changed
-            && (enc.dimensions() != (frame.width, frame.height) || enc.fps() != target_fps)
+            && (enc.dimensions() != (frame.width, frame.height)
+                || enc.fps() != target_fps
+                || requested_codec_changed)
         {
-            if let Err(err) = enc.reconfigure(frame.width, frame.height, target_fps, cur_br) {
+            if let Err(err) = enc.reconfigure_with_codec(
+                frame.width,
+                frame.height,
+                target_fps,
+                cur_br,
+                target_codec,
+            ) {
                 warn!(%err, "MfH264Encoder reconfigure failed");
                 if force_idr {
                     force_idr_flag.store(true, Ordering::Release);
                 }
                 continue;
             }
+            info!(
+                backend = enc.backend_name(),
+                codec = ?enc.codec(),
+                w = frame.width,
+                h = frame.height,
+                fps = enc.fps(),
+                "MfH264Encoder reconfigured"
+            );
             last_bitrate = cur_br;
-            last_enc_params = Some((frame.width, frame.height, target_fps));
+            last_enc_params = Some((frame.width, frame.height, target_fps, target_codec));
             cur_epoch = media_epoch.fetch_add(1, Ordering::AcqRel) + 1;
             seen_epoch = cur_epoch;
             need_vcfg.store(true, Ordering::Release);
             force_idr = true;
         } else {
-            last_enc_params = Some((frame.width, frame.height, target_fps));
+            last_enc_params = Some((frame.width, frame.height, target_fps, target_codec));
             if cur_br != last_bitrate && enc.set_bitrate(cur_br).is_ok() {
                 last_bitrate = cur_br;
             }
@@ -1373,14 +1460,11 @@ fn run_encode_thread(
                     force_idr_flag.store(true, Ordering::Release);
                 }
 
-                // Do NOT clear `need_vcfg` here: Async Media Sender Task clears it
-                // only after `session.send_video_config` succeeds for `cur_epoch`.
-                // Also re-arm `need_vcfg` whenever SPS/PPS extradata updates mid-epoch
-                // (for example on HW -> SW MFT fallback or `MF_E_TRANSFORM_STREAM_CHANGE`).
+                let active_codec = enc.codec();
                 let vcfg = if let Some(ext) = encoded.sps_pps_extradata {
                     need_vcfg.store(true, Ordering::Release);
                     Some(VideoConfig {
-                        codec: VideoCodec::H264,
+                        codec: active_codec,
                         width: frame.width,
                         height: frame.height,
                         fps: enc.fps(),
@@ -1390,7 +1474,7 @@ fn run_encode_thread(
                     && !enc.extradata().is_empty()
                 {
                     Some(VideoConfig {
-                        codec: VideoCodec::H264,
+                        codec: active_codec,
                         width: frame.width,
                         height: frame.height,
                         fps: enc.fps(),

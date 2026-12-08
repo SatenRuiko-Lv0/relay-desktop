@@ -1,0 +1,317 @@
+//! GPU-accelerated D3D11 `BGRA8 → NV12` color converter using `ID3D11VideoProcessor`
+//! and a 3-surface VRAM NV12 ring buffer feeding hardware Media Foundation MFTs directly via
+//! `MFCreateDXGISurfaceBuffer` (Sunshine / Moonlight zero-CPU-color-conversion pattern).
+
+#[cfg(windows)]
+mod win_impl {
+    use windows::core::Interface;
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Direct3D11::{
+        ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice,
+        ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
+        ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+        D3D11_CPU_ACCESS_WRITE, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD,
+        D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+        D3D11_USAGE_DYNAMIC, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+        D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
+        D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+        D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+    };
+    use windows::Win32::Media::MediaFoundation::{
+        IMFSample, MFCreateDXGISurfaceBuffer, MFCreateSample,
+    };
+
+    use crate::error::HostError;
+
+    const NV12_RING_LEN: usize = 3;
+
+    /// Hardware D3D11 `ID3D11VideoProcessor` converting `BGRA8` frames directly into a ring of
+    /// `DXGI_FORMAT_NV12` VRAM textures in BT.709 limited-range color space for zero-readback
+    /// hardware MFT encoding (`MFCreateDXGISurfaceBuffer`).
+    pub struct GpuBgraToNv12 {
+        context: ID3D11DeviceContext,
+        video_context: ID3D11VideoContext,
+        _video_device: ID3D11VideoDevice,
+        _enumerator: ID3D11VideoProcessorEnumerator,
+        processor: ID3D11VideoProcessor,
+        bgra_upload: ID3D11Texture2D,
+        bgra_input_view: ID3D11VideoProcessorInputView,
+        nv12_ring: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
+        ring_idx: usize,
+        width: u32,
+        height: u32,
+    }
+
+    impl GpuBgraToNv12 {
+        /// Creates a D3D11 GPU `BGRA8 → NV12` video processor bound to `device`.
+        ///
+        /// # Safety
+        /// `device` must be a valid, multithread-protected D3D11 device created with
+        /// `D3D11_CREATE_DEVICE_VIDEO_SUPPORT` and `D3D11_CREATE_DEVICE_BGRA_SUPPORT`.
+        pub(crate) unsafe fn new(
+            device: &ID3D11Device,
+            width: u16,
+            height: u16,
+            fps: u8,
+        ) -> Result<Self, HostError> {
+            let w = width as u32;
+            let h = height as u32;
+            let context = device
+                .GetImmediateContext()
+                .map_err(|e| HostError::Encode(format!("D3D11 GetImmediateContext failed: {e}")))?;
+            let video_device: ID3D11VideoDevice = device
+                .cast()
+                .map_err(|e| HostError::Encode(format!("ID3D11VideoDevice cast failed: {e}")))?;
+            let video_context: ID3D11VideoContext = context
+                .cast()
+                .map_err(|e| HostError::Encode(format!("ID3D11VideoContext cast failed: {e}")))?;
+
+            let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                InputFrameRate: DXGI_RATIONAL {
+                    Numerator: fps.max(1) as u32,
+                    Denominator: 1,
+                },
+                InputWidth: w,
+                InputHeight: h,
+                OutputFrameRate: DXGI_RATIONAL {
+                    Numerator: fps.max(1) as u32,
+                    Denominator: 1,
+                },
+                OutputWidth: w,
+                OutputHeight: h,
+                Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+            };
+
+            let enumerator = video_device
+                .CreateVideoProcessorEnumerator(&content_desc)
+                .map_err(|e| {
+                    HostError::Encode(format!("CreateVideoProcessorEnumerator failed: {e}"))
+                })?;
+            let processor = video_device
+                .CreateVideoProcessor(&enumerator, 0)
+                .map_err(|e| HostError::Encode(format!("CreateVideoProcessor failed: {e}")))?;
+
+            // Configure exact RGB full-range (0-255) -> BT.709 YCbCr limited-range (16-235) color space.
+            let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                _bitfield: 0, // Usage=0 (playback), RGB_Range=0 (Full 0-255), YCbCr_Matrix=0, Nominal_Range=0
+            };
+            // YCbCr_Matrix bit (bit 2 = 0x04 -> BT.709), Nominal_Range bits 4..5 = 1 (0x10 -> 16-235 studio).
+            let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                _bitfield: (1 << 2) | (1 << 4),
+            };
+            video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &in_cs);
+            video_context.VideoProcessorSetOutputColorSpace(&processor, &out_cs);
+            video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+
+            let rect = RECT {
+                left: 0,
+                top: 0,
+                right: w as i32,
+                bottom: h as i32,
+            };
+            video_context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&rect));
+            video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&rect));
+            video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&rect));
+
+            // Dynamic BGRA8 staging-upload texture (CPU write-discard -> GPU read).
+            let bgra_desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DYNAMIC,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut bgra_upload = None;
+            device
+                .CreateTexture2D(&bgra_desc, None, Some(&mut bgra_upload))
+                .map_err(|e| HostError::Encode(format!("CreateTexture2D(BGRA upload) failed: {e}")))?;
+            let bgra_upload = bgra_upload
+                .ok_or_else(|| HostError::Encode("CreateTexture2D(BGRA upload) returned None".into()))?;
+
+            let vpiv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPIV {
+                        MipSlice: 0,
+                        ArraySlice: 0,
+                    },
+                },
+            };
+            let mut bgra_input_view = None;
+            video_device
+                .CreateVideoProcessorInputView(
+                    &bgra_upload,
+                    &enumerator,
+                    &vpiv_desc,
+                    Some(&mut bgra_input_view),
+                )
+                .map_err(|e| {
+                    HostError::Encode(format!("CreateVideoProcessorInputView failed: {e}"))
+                })?;
+            let bgra_input_view = bgra_input_view.ok_or_else(|| {
+                HostError::Encode("CreateVideoProcessorInputView returned None".into())
+            })?;
+
+            // Ring of 3 GPU-local NV12 textures so async hardware MFT never races with our next Blt.
+            let nv12_desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let vpov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                },
+            };
+
+            let mut nv12_ring = Vec::with_capacity(NV12_RING_LEN);
+            for _ in 0..NV12_RING_LEN {
+                let mut nv12_tex = None;
+                device
+                    .CreateTexture2D(&nv12_desc, None, Some(&mut nv12_tex))
+                    .map_err(|e| HostError::Encode(format!("CreateTexture2D(NV12) failed: {e}")))?;
+                let nv12_tex = nv12_tex
+                    .ok_or_else(|| HostError::Encode("CreateTexture2D(NV12) returned None".into()))?;
+                let mut out_view = None;
+                video_device
+                    .CreateVideoProcessorOutputView(
+                        &nv12_tex,
+                        &enumerator,
+                        &vpov_desc,
+                        Some(&mut out_view),
+                    )
+                    .map_err(|e| {
+                        HostError::Encode(format!("CreateVideoProcessorOutputView failed: {e}"))
+                    })?;
+                let out_view = out_view.ok_or_else(|| {
+                    HostError::Encode("CreateVideoProcessorOutputView returned None".into())
+                })?;
+                nv12_ring.push((nv12_tex, out_view));
+            }
+
+            Ok(Self {
+                context,
+                video_context,
+                _video_device: video_device,
+                _enumerator: enumerator,
+                processor,
+                bgra_upload,
+                bgra_input_view,
+                nv12_ring,
+                ring_idx: 0,
+                width: w,
+                height: h,
+            })
+        }
+
+        /// Uploads BGRA bytes into the dynamic texture, runs GPU `VideoProcessorBlt` into the
+        /// next NV12 VRAM texture, and wraps it into an `IMFSample` via `MFCreateDXGISurfaceBuffer`.
+        ///
+        /// # Safety
+        /// `bgra` must contain at least `src_stride * self.height` bytes with `src_stride >= self.width * 4`,
+        /// and Media Foundation must already be initialized (`MFStartup`) on the current process.
+        pub(crate) unsafe fn convert_to_dxgi_sample(
+            &mut self,
+            bgra: &[u8],
+            src_stride: usize,
+            pts_100ns: i64,
+            duration_100ns: i64,
+        ) -> Result<IMFSample, HostError> {
+            let row_bytes = (self.width as usize) * 4;
+            let h = self.height as usize;
+
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context
+                .Map(&self.bgra_upload, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                .map_err(|e| HostError::Encode(format!("GPU BGRA Map(WRITE_DISCARD) failed: {e}")))?;
+
+            let dst_pitch = mapped.RowPitch as usize;
+            let dst_ptr = mapped.pData as *mut u8;
+            if dst_pitch == src_stride && dst_pitch == row_bytes {
+                std::ptr::copy_nonoverlapping(bgra.as_ptr(), dst_ptr, row_bytes * h);
+            } else {
+                for y in 0..h {
+                    std::ptr::copy_nonoverlapping(
+                        bgra.as_ptr().add(y * src_stride),
+                        dst_ptr.add(y * dst_pitch),
+                        row_bytes,
+                    );
+                }
+            }
+            self.context.Unmap(&self.bgra_upload, 0);
+
+            let slot = self.ring_idx % self.nv12_ring.len();
+            self.ring_idx = self.ring_idx.wrapping_add(1);
+            let (ref nv12_tex, ref nv12_out_view) = self.nv12_ring[slot];
+
+            let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
+                Enable: true.into(),
+                OutputIndex: 0,
+                InputFrameOrField: 0,
+                PastFrames: 0,
+                FutureFrames: 0,
+                ppPastSurfaces: std::ptr::null_mut(),
+                pInputSurface: std::mem::ManuallyDrop::new(Some(self.bgra_input_view.clone())),
+                ppFutureSurfaces: std::ptr::null_mut(),
+                ppPastSurfacesRight: std::ptr::null_mut(),
+                pInputSurfaceRight: std::mem::ManuallyDrop::new(None),
+                ppFutureSurfacesRight: std::ptr::null_mut(),
+            }];
+            let blt_res = self.video_context.VideoProcessorBlt(
+                &self.processor,
+                nv12_out_view,
+                0,
+                &streams,
+            );
+            // Explicitly drop the cloned `pInputSurface` COM reference so refcount never leaks.
+            std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurface);
+            std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurfaceRight);
+            blt_res.map_err(|e| HostError::Encode(format!("VideoProcessorBlt failed: {e}")))?;
+            self.context.Flush();
+
+            let sample = MFCreateSample()
+                .map_err(|e| HostError::Encode(format!("MFCreateSample(DXGI) failed: {e}")))?;
+            let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, nv12_tex, 0, false)
+                .map_err(|e| HostError::Encode(format!("MFCreateDXGISurfaceBuffer failed: {e}")))?;
+            sample
+                .AddBuffer(&buffer)
+                .map_err(|e| HostError::Encode(format!("AddBuffer(DXGI) failed: {e}")))?;
+            sample
+                .SetSampleTime(pts_100ns)
+                .map_err(|e| HostError::Encode(format!("SetSampleTime(DXGI) failed: {e}")))?;
+            sample
+                .SetSampleDuration(duration_100ns)
+                .map_err(|e| HostError::Encode(format!("SetSampleDuration(DXGI) failed: {e}")))?;
+            Ok(sample)
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use win_impl::GpuBgraToNv12;

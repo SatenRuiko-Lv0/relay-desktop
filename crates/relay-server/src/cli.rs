@@ -19,7 +19,7 @@ use crate::config::{
     generate_hex_token_256, generate_room_id, write_file_atomic, RelayConfig, DEFAULT_WSS_PATH,
 };
 use crate::hub::RelayHub;
-use crate::quic::run_quic_listener;
+use crate::quic::{bind_quic_endpoint_with_stun, run_quic_listener};
 use crate::wss::run_wss_listener;
 
 #[derive(Debug, Parser)]
@@ -249,8 +249,7 @@ pub async fn start_relay_server(
         .with_context(|| format!("failed to bind wss_listen {}", cfg.wss_listen))?;
     let wss_addr = wss_listener.local_addr()?;
 
-    let quic_endpoint = quinn::Endpoint::server(quic_cfg, cfg.quic_listen)
-        .with_context(|| format!("failed to bind quic_listen {}", cfg.quic_listen))?;
+    let quic_endpoint = bind_quic_endpoint_with_stun(quic_cfg, cfg.quic_listen)?;
     let quic_addr = quic_endpoint.local_addr()?;
 
     let admin_listener = TcpListener::bind(cfg.admin_listen)

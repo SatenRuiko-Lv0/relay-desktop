@@ -14,13 +14,15 @@ pub const RP_QUIC_ALPN: &[u8] = b"rp-quic-v1";
 pub const DEFAULT_WSS_PATH: &str = "/v1/connect";
 
 /// Default total fallback budget (ms) when QUIC is UDP-blocked in `TransportMode::Auto`.
-pub const DEFAULT_QUIC_FALLBACK_BUDGET_MS: u64 = 500;
+/// Sized to `1500ms` so cross-ocean VPS routes (250-500ms RTT) complete QUIC 1-RTT handshakes
+/// cleanly instead of prematurely falling back and pinning `PreferWss` for 10 minutes.
+pub const DEFAULT_QUIC_FALLBACK_BUDGET_MS: u64 = 1500;
 
 /// Default delay (ms) before hedging a parallel WSS dial while QUIC is still connecting.
-pub const DEFAULT_QUIC_HEDGE_DELAY_MS: u64 = 250;
+pub const DEFAULT_QUIC_HEDGE_DELAY_MS: u64 = 350;
 
 /// Default hard cutoff (ms) after which `AutoTransport` prefers a ready WSS connection over pending QUIC.
-pub const DEFAULT_QUIC_HARD_CUTOFF_MS: u64 = 400;
+pub const DEFAULT_QUIC_HARD_CUTOFF_MS: u64 = 1200;
 
 /// Default timeout (ms) allowed for a fallback WSS connection to complete even after QUIC is
 /// abandoned at [`DEFAULT_QUIC_FALLBACK_BUDGET_MS`].
@@ -225,6 +227,12 @@ pub trait Transport: Send + Sync {
     /// Returns local `LanCandidates` to advertise over the encrypted Control channel, if any.
     fn local_lan_candidates(&self) -> Option<LanCandidates> {
         None
+    }
+
+    /// Asynchronously discovers local direct P2P/LAN candidates (including optional self-hosted
+    /// STUN reflection via the configured relay QUIC UDP port) before advertising `LanCandidates`.
+    async fn discover_local_lan_candidates(&self) -> Option<LanCandidates> {
+        self.local_lan_candidates()
     }
 
     /// Waits until `self.kind()` differs from `current` and returns the new `TransportKind`.

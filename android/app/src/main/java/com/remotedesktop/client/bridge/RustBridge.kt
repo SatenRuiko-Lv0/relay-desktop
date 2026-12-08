@@ -1,5 +1,7 @@
 package com.remotedesktop.client.bridge
 
+import android.media.MediaCodecList
+import android.media.MediaFormat
 import android.os.Build
 import android.util.Log
 import com.remotedesktop.client.ui.RemoteDisplayInfo
@@ -1123,14 +1125,37 @@ class RustBridge internal constructor(
         }
     }
 
+    fun detectHardwareHevcSupport(): Boolean = runCatching {
+        val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+        list.codecInfos.any { info ->
+            if (info.isEncoder) return@any false
+            val supportsHevc = info.supportedTypes.any {
+                it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true)
+            }
+            if (!supportsHevc) return@any false
+            val isSoftware = if (Build.VERSION.SDK_INT >= 29) {
+                info.isSoftwareOnly
+            } else {
+                val lower = info.name.lowercase()
+                lower.startsWith("omx.google.") || lower.startsWith("c2.android.")
+            }
+            !isSoftware
+        }
+    }.getOrDefault(false)
+
     fun defaultCapabilities(
         width: Int = 1920,
         height: Int = 1080,
         refreshHz: Int = 60,
         dpi: Int = 320,
     ): FfiClientCapabilities {
+        val codecs = if (detectHardwareHevcSupport()) {
+            listOf(FfiVideoCodec.HEVC, FfiVideoCodec.H264)
+        } else {
+            listOf(FfiVideoCodec.H264)
+        }
         return FfiClientCapabilities(
-            supportedCodecs = listOf(FfiVideoCodec.H264),
+            supportedCodecs = codecs,
             screenWidth = width.coerceIn(1, 65535).toUShort(),
             screenHeight = height.coerceIn(1, 65535).toUShort(),
             refreshHz = refreshHz.coerceIn(1, 255).toUByte(),

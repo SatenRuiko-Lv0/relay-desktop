@@ -8,6 +8,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use base64::Engine as _;
 use bytes::Bytes;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::udp::{RecvMeta, Transmit};
@@ -15,6 +16,7 @@ use quinn::{AsyncUdpSocket, UdpPoller};
 use rand::RngCore;
 use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ECDSA_P256_SHA256};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use socket2::{Domain, Protocol, Socket, Type};
 use subtle::ConstantTimeEq;
 use tokio::net::UdpSocket;
 use tokio::sync::{oneshot, watch, Mutex, RwLock};
@@ -24,7 +26,7 @@ use tokio::time::Instant;
 use core_proto::frame::{MAX_LAN_ADDRS, MAX_LAN_ADDR_LEN};
 use core_proto::{
     decode_cleartext_for, encode_cleartext, encode_quic_record, Channel, EnvelopeKind, Frame,
-    FramePayload, FrameType, LanCandidates, LanProbe, LanProbeAck, RelayStatus,
+    FramePayload, FrameType, LanCandidates, LanProbe, LanProbeAck, RelayStatus, Role,
     MAX_WIRE_RECORD_LEN, RELAY_REPLY_MAGIC,
 };
 
@@ -39,6 +41,83 @@ use crate::traits::{
     TransportMessage, TransportMode, DEFAULT_LAN_PROBE_TIMEOUT_MS, DEFAULT_LAN_RTT_THRESHOLD_MS,
     RP_QUIC_ALPN,
 };
+
+/// Private self-hosted STUN request magic multiplexed on `relay-server`'s QUIC UDP port.
+/// First byte `0x00` satisfies RFC 9443 (`bits 7..6 == 00`), strictly disjoint from QUIC packets.
+pub const STUN_REQ_MAGIC: [u8; 4] = [0x00, b'R', b'P', b'S'];
+
+/// Private self-hosted STUN response magic returned by `relay-server`.
+pub const STUN_RESP_MAGIC: [u8; 4] = [0x01, b'R', b'P', b'S'];
+
+const CERT_PIN_PREFIX: &str = "sha256:";
+const DEFAULT_STUN_TIMEOUT: Duration = Duration::from_millis(600);
+const PUBLIC_HIT_LAN_TIEBREAK: Duration = Duration::from_millis(20);
+
+/// Encodes a 12-byte self-hosted STUN probe (`[0x00, b'R', b'P', b'S'] + txid[8]`).
+pub fn encode_stun_request(txid: [u8; 8]) -> [u8; 12] {
+    let mut out = [0u8; 12];
+    out[0..4].copy_from_slice(&STUN_REQ_MAGIC);
+    out[4..12].copy_from_slice(&txid);
+    out
+}
+
+/// Decodes a self-hosted STUN response matching `expected_txid`.
+pub fn decode_stun_response(pkt: &[u8], expected_txid: [u8; 8]) -> Option<SocketAddr> {
+    if pkt.len() < 19 || pkt[0..4] != STUN_RESP_MAGIC || pkt[4..12] != expected_txid {
+        return None;
+    }
+    let addr = match pkt[12] {
+        4 => {
+            let ip = Ipv4Addr::new(pkt[13], pkt[14], pkt[15], pkt[16]);
+            let port = u16::from_be_bytes([pkt[17], pkt[18]]);
+            SocketAddr::new(IpAddr::V4(ip), port)
+        }
+        6 if pkt.len() >= 31 => {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&pkt[13..29]);
+            let ip = Ipv6Addr::from(octets);
+            let port = u16::from_be_bytes([pkt[29], pkt[30]]);
+            SocketAddr::new(IpAddr::V6(ip), port)
+        }
+        _ => return None,
+    };
+    if addr.port() == 0 || addr.ip().is_unspecified() || addr.ip().is_multicast() {
+        return None;
+    }
+    Some(addr)
+}
+
+/// Encodes a 32-byte TLS leaf certificate SHA-256 fingerprint as a wire-compatible
+/// `LanCandidates.addrs` metadata entry (`sha256:<base64url_nopad>`, 50 chars <= 64).
+pub fn encode_cert_pin(sha256: &[u8; 32]) -> String {
+    format!(
+        "{CERT_PIN_PREFIX}{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha256)
+    )
+}
+
+/// Extracts an E2EE-authenticated TLS leaf certificate SHA-256 pin from `LanCandidates.addrs`.
+pub fn extract_cert_pin(addrs: &[String]) -> Option<[u8; 32]> {
+    for raw in addrs {
+        if let Some(encoded) = raw.strip_prefix(CERT_PIN_PREFIX) {
+            if let Ok(decoded) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded) {
+                if decoded.len() == 32 {
+                    let mut out = [0u8; 32];
+                    out.copy_from_slice(&decoded);
+                    return Some(out);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_global_unicast_ipv6(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xe000) == 0x2000,
+        IpAddr::V4(_) => false,
+    }
+}
 
 fn is_usable_lan_ip(ip: IpAddr, include_loopback: bool) -> bool {
     if ip.is_unspecified() || ip.is_multicast() {
@@ -227,11 +306,15 @@ fn enumerate_os_lan_ips(include_loopback: bool) -> Vec<(u8, IpAddr)> {
         ("192.168.1.1:80", 0u8),
         ("10.0.0.1:80", 1u8),
         ("172.16.0.1:80", 2u8),
+        ("[2400:3200::1]:80", 3u8),
+        ("[2606:4700:4700::1111]:80", 3u8),
     ];
     let mut ranked = Vec::new();
     for (target, tier) in probes {
         if let Some(ip) = probe_outbound_ip(target) {
-            if is_usable_lan_ip(ip, include_loopback) && is_private_lan_ip(ip) {
+            if is_usable_lan_ip(ip, include_loopback)
+                && (is_private_lan_ip(ip) || is_global_unicast_ipv6(ip))
+            {
                 ranked.push((tier, ip));
             }
         }
@@ -441,16 +524,19 @@ impl LanProber {
         ))
     }
 
-    /// Probes candidate LAN addresses in parallel using Mode A `LAN_PROBE` / `LAN_PROBE_ACK`.
+    /// Probes candidate addresses on pre-bound UDP sockets (preserving the exact NAT port mapping
+    /// for subsequent QUIC hole-punching). Returns `(LanProbeHit, winning_socket)` on success.
     ///
-    /// Returns `Ok(Some(hit))` iff a valid matching `LAN_PROBE_ACK` arrives within `timeout`
-    /// (default `150ms`) AND the measured RTT is strictly `< rtt_threshold` (default `< 5ms`).
-    pub async fn probe_candidates(
+    /// When a public WAN candidate responds while private RFC1918/ULA LAN candidates are also
+    /// present, waits up to `20ms` for a private LAN hit before committing the public WAN path.
+    pub async fn probe_candidates_on_sockets(
+        v4_sock: &mut Option<UdpSocket>,
+        v6_sock: &mut Option<UdpSocket>,
         addrs: &[String],
         probe_token: [u8; 16],
         timeout: Duration,
         rtt_threshold: Duration,
-    ) -> Result<Option<LanProbeHit>, TransportError> {
+    ) -> Result<Option<(LanProbeHit, UdpSocket)>, TransportError> {
         let mut targets = Vec::new();
         for raw in addrs.iter().take(MAX_LAN_ADDRS) {
             if let Ok(addr) = raw.parse::<SocketAddr>() {
@@ -461,24 +547,24 @@ impl LanProber {
             return Ok(None);
         }
 
+        let has_private_target = targets.iter().any(|a| is_private_lan_ip(a.ip()));
         let has_v4 = targets.iter().any(|a| a.is_ipv4());
         let has_v6 = targets.iter().any(|a| a.is_ipv6());
-        // Bind each address family independently so single-stack devices (e.g. IPv6 disabled)
-        // still probe reachable addresses on the other family without aborting.
-        let v4_sock = if has_v4 {
-            UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
+
+        let mut ephemeral_v4 = false;
+        let mut ephemeral_v6 = false;
+        if v4_sock.is_none() && has_v4 {
+            *v4_sock = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
                 .await
-                .ok()
-        } else {
-            None
-        };
-        let v6_sock = if has_v6 {
-            UdpSocket::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0))
+                .ok();
+            ephemeral_v4 = true;
+        }
+        if v6_sock.is_none() && has_v6 {
+            *v6_sock = UdpSocket::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0))
                 .await
-                .ok()
-        } else {
-            None
-        };
+                .ok();
+            ephemeral_v6 = true;
+        }
         if v4_sock.is_none() && v6_sock.is_none() {
             return Ok(None);
         }
@@ -487,7 +573,7 @@ impl LanProber {
         let deadline = started + timeout;
         const PROBE_RETRY_INTERVAL: Duration = Duration::from_millis(120);
 
-        let mut sent_attempts: Vec<(u64, Instant)> = Vec::with_capacity(8);
+        let mut sent_attempts: Vec<(u64, Instant)> = Vec::with_capacity(16);
         let send_burst = |sent_attempts: &mut Vec<(u64, Instant)>| -> Result<Vec<u8>, TransportError> {
             let probe_nonce = rand::rngs::OsRng.next_u64();
             let probe_frame = Frame::new(
@@ -507,17 +593,20 @@ impl LanProber {
         for addr in &targets {
             match addr {
                 SocketAddr::V4(_) => {
-                    if let Some(sock) = &v4_sock {
+                    if let Some(sock) = v4_sock.as_ref() {
                         let _ = sock.send_to(&first_packet, addr).await;
                     }
                 }
                 SocketAddr::V6(_) => {
-                    if let Some(sock) = &v6_sock {
+                    if let Some(sock) = v6_sock.as_ref() {
                         let _ = sock.send_to(&first_packet, addr).await;
                     }
                 }
             }
         }
+
+        let mut pending_public_hit: Option<(LanProbeHit, bool, Instant)> = None;
+        let mut winning_hit: Option<(LanProbeHit, bool)> = None;
 
         let recv_loop = async {
             let mut v4_buf = [0u8; 2048];
@@ -532,12 +621,21 @@ impl LanProber {
                 enum Step {
                     Packet(usize, SocketAddr, bool),
                     RetryTick,
+                    PublicCommit,
                 }
 
-                let step = match (&v4_sock, &v6_sock) {
+                let pub_deadline = pending_public_hit.map(|(_, _, dl)| dl);
+                let step = match (v4_sock.as_ref(), v6_sock.as_ref()) {
                     (Some(s4), Some(s6)) => {
                         tokio::select! {
-                            _ = retry_tick.tick() => Step::RetryTick,
+                            biased;
+                            _ = async {
+                                if let Some(dl) = pub_deadline {
+                                    tokio::time::sleep_until(dl).await;
+                                } else {
+                                    std::future::pending::<()>().await;
+                                }
+                            } => Step::PublicCommit,
                             r = s4.recv_from(&mut v4_buf) => {
                                 match r {
                                     Ok((n, p)) => Step::Packet(n, p, false),
@@ -552,11 +650,19 @@ impl LanProber {
                                     Err(e) => return Err(e.into()),
                                 }
                             }
+                            _ = retry_tick.tick() => Step::RetryTick,
                         }
                     }
                     (Some(s4), None) => {
                         tokio::select! {
-                            _ = retry_tick.tick() => Step::RetryTick,
+                            biased;
+                            _ = async {
+                                if let Some(dl) = pub_deadline {
+                                    tokio::time::sleep_until(dl).await;
+                                } else {
+                                    std::future::pending::<()>().await;
+                                }
+                            } => Step::PublicCommit,
                             r = s4.recv_from(&mut v4_buf) => {
                                 match r {
                                     Ok((n, p)) => Step::Packet(n, p, false),
@@ -564,11 +670,19 @@ impl LanProber {
                                     Err(e) => return Err(e.into()),
                                 }
                             }
+                            _ = retry_tick.tick() => Step::RetryTick,
                         }
                     }
                     (None, Some(s6)) => {
                         tokio::select! {
-                            _ = retry_tick.tick() => Step::RetryTick,
+                            biased;
+                            _ = async {
+                                if let Some(dl) = pub_deadline {
+                                    tokio::time::sleep_until(dl).await;
+                                } else {
+                                    std::future::pending::<()>().await;
+                                }
+                            } => Step::PublicCommit,
                             r = s6.recv_from(&mut v6_buf) => {
                                 match r {
                                     Ok((n, p)) => Step::Packet(n, p, true),
@@ -576,26 +690,36 @@ impl LanProber {
                                     Err(e) => return Err(e.into()),
                                 }
                             }
+                            _ = retry_tick.tick() => Step::RetryTick,
                         }
                     }
-                    (None, None) => return Ok(None),
+                    (None, None) => return Ok(()),
                 };
 
                 match step {
+                    Step::PublicCommit => {
+                        if let Some((hit, is_v6, _)) = pending_public_hit.take() {
+                            winning_hit = Some((hit, is_v6));
+                            return Ok(());
+                        }
+                    }
                     Step::RetryTick => {
                         if Instant::now() >= deadline {
-                            return Ok(None);
+                            if let Some((hit, is_v6, _)) = pending_public_hit.take() {
+                                winning_hit = Some((hit, is_v6));
+                            }
+                            return Ok(());
                         }
                         if let Ok(pkt) = send_burst(&mut sent_attempts) {
                             for addr in &targets {
                                 match addr {
                                     SocketAddr::V4(_) => {
-                                        if let Some(sock) = &v4_sock {
+                                        if let Some(sock) = v4_sock.as_ref() {
                                             let _ = sock.send_to(&pkt, addr).await;
                                         }
                                     }
                                     SocketAddr::V6(_) => {
-                                        if let Some(sock) = &v6_sock {
+                                        if let Some(sock) = v6_sock.as_ref() {
                                             let _ = sock.send_to(&pkt, addr).await;
                                         }
                                     }
@@ -622,7 +746,16 @@ impl LanProber {
                         {
                             let rtt = attempt_started.elapsed();
                             if rtt < rtt_threshold {
-                                return Ok(Some(LanProbeHit { peer_addr, rtt }));
+                                let hit = LanProbeHit { peer_addr, rtt };
+                                if is_private_lan_ip(peer_addr.ip()) || !has_private_target {
+                                    winning_hit = Some((hit, is_v6));
+                                    return Ok(());
+                                }
+                                if pending_public_hit.is_none() {
+                                    let commit_at =
+                                        (Instant::now() + PUBLIC_HIT_LAN_TIEBREAK).min(deadline);
+                                    pending_public_hit = Some((hit, is_v6, commit_at));
+                                }
                             }
                         }
                     }
@@ -631,9 +764,62 @@ impl LanProber {
         };
 
         match tokio::time::timeout_at(deadline, recv_loop).await {
-            Ok(res) => res,
-            Err(_) => Ok(None),
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                if winning_hit.is_none() {
+                    if let Some((hit, is_v6, _)) = pending_public_hit.take() {
+                        winning_hit = Some((hit, is_v6));
+                    }
+                }
+            }
         }
+
+        let Some((hit, is_v6)) = winning_hit else {
+            if ephemeral_v4 {
+                *v4_sock = None;
+            }
+            if ephemeral_v6 {
+                *v6_sock = None;
+            }
+            return Ok(None);
+        };
+        let winning_sock = if is_v6 {
+            v6_sock.take()
+        } else {
+            v4_sock.take()
+        };
+        if ephemeral_v4 {
+            *v4_sock = None;
+        }
+        if ephemeral_v6 {
+            *v6_sock = None;
+        }
+        Ok(winning_sock.map(|s| (hit, s)))
+    }
+
+    /// Probes candidate LAN addresses in parallel using Mode A `LAN_PROBE` / `LAN_PROBE_ACK`.
+    ///
+    /// Returns `Ok(Some(hit))` iff a valid matching `LAN_PROBE_ACK` arrives within `timeout`
+    /// (default `150ms`) AND the measured RTT is strictly `< rtt_threshold` (default `< 5ms`).
+    pub async fn probe_candidates(
+        addrs: &[String],
+        probe_token: [u8; 16],
+        timeout: Duration,
+        rtt_threshold: Duration,
+    ) -> Result<Option<LanProbeHit>, TransportError> {
+        let mut v4 = None;
+        let mut v6 = None;
+        let res = Self::probe_candidates_on_sockets(
+            &mut v4,
+            &mut v6,
+            addrs,
+            probe_token,
+            timeout,
+            rtt_threshold,
+        )
+        .await?;
+        Ok(res.map(|(hit, _sock)| hit))
     }
 
     /// Probes with canonical defaults (`150ms` timeout, `< 5ms` RTT threshold).
@@ -697,9 +883,52 @@ impl LanDirectCert {
 struct LanProbeDemuxSocket {
     inner: Arc<dyn AsyncUdpSocket>,
     expected_token: [u8; 16],
+    stun_waiter: std::sync::Mutex<Option<([u8; 8], oneshot::Sender<SocketAddr>)>>,
 }
 
 impl LanProbeDemuxSocket {
+    fn new(inner: Arc<dyn AsyncUdpSocket>, expected_token: [u8; 16]) -> Self {
+        Self {
+            inner,
+            expected_token,
+            stun_waiter: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn send_raw(&self, payload: &[u8], dst: SocketAddr) -> io::Result<()> {
+        self.inner.try_send(&Transmit {
+            destination: dst,
+            ecn: None,
+            contents: payload,
+            segment_size: None,
+            src_ip: None,
+        })
+    }
+
+    fn arm_stun_waiter(&self, txid: [u8; 8]) -> oneshot::Receiver<SocketAddr> {
+        let (tx, rx) = oneshot::channel();
+        *self.stun_waiter.lock().unwrap() = Some((txid, tx));
+        rx
+    }
+
+    fn clear_stun_waiter(&self, txid: [u8; 8]) {
+        let mut guard = self.stun_waiter.lock().unwrap();
+        if guard.as_ref().is_some_and(|(id, _)| *id == txid) {
+            *guard = None;
+        }
+    }
+
+    fn try_handle_stun_response(&self, slice: &[u8]) {
+        let mut guard = self.stun_waiter.lock().unwrap();
+        if let Some((expected_txid, _)) = guard.as_ref() {
+            if let Some(observed) = decode_stun_response(slice, *expected_txid) {
+                if let Some((_, tx)) = guard.take() {
+                    let _ = tx.send(observed);
+                }
+            }
+        }
+    }
+
     fn try_handle_probe(&self, slice: &[u8], peer_addr: SocketAddr, dst_ip: Option<IpAddr>) {
         let Ok(frame) = decode_cleartext_for(slice, Channel::Control, true, false) else {
             return;
@@ -764,9 +993,12 @@ impl AsyncUdpSocket for LanProbeDemuxSocket {
             let mut write_idx = 0usize;
             for i in 0..count {
                 let pkt_len = meta[i].len.min(bufs[i].len());
-                let is_probe = {
+                let is_non_quic = {
                     let slice = &bufs[i][..pkt_len];
-                    if slice.len() >= 2
+                    if slice.len() >= 19 && slice[0..4] == STUN_RESP_MAGIC {
+                        self.try_handle_stun_response(slice);
+                        true
+                    } else if slice.len() >= 2
                         && slice[0] == EnvelopeKind::CleartextHandshake as u8
                         && slice[1] == FrameType::LanProbe as u8
                     {
@@ -776,7 +1008,7 @@ impl AsyncUdpSocket for LanProbeDemuxSocket {
                         false
                     }
                 };
-                if !is_probe {
+                if !is_non_quic {
                     if write_idx != i {
                         let (left, right) = bufs.split_at_mut(i);
                         let copy_len = pkt_len.min(left[write_idx].len());
@@ -810,15 +1042,132 @@ impl AsyncUdpSocket for LanProbeDemuxSocket {
     }
 }
 
-/// Single-port LAN direct listener serving BOTH Mode A `LAN_PROBE`/`LAN_PROBE_ACK`
-/// and `QuicDirectMedia` (`ALPN = b"rp-quic-v1"`) on the same UDP port.
+fn bind_ipv6_only_udp() -> io::Result<std::net::UdpSocket> {
+    let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+    let _ = sock.set_only_v6(true);
+    sock.set_nonblocking(true)?;
+    let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
+    sock.bind(&addr.into())?;
+    Ok(sock.into())
+}
+
+async fn resolve_stun_targets(quic_addr: &str) -> (Option<SocketAddr>, Option<SocketAddr>) {
+    let trimmed = quic_addr.trim();
+    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+        return if sa.is_ipv4() {
+            (Some(sa), None)
+        } else {
+            (None, Some(sa))
+        };
+    }
+    let Ok(addrs) = tokio::net::lookup_host(trimmed).await else {
+        return (None, None);
+    };
+    let mut v4 = None;
+    let mut v6 = None;
+    for sa in addrs {
+        if sa.is_ipv4() && v4.is_none() {
+            v4 = Some(sa);
+        } else if sa.is_ipv6() && v6.is_none() {
+            v6 = Some(sa);
+        }
+    }
+    (v4, v6)
+}
+
+async fn run_stun_on_demux(
+    demux: &LanProbeDemuxSocket,
+    target: SocketAddr,
+    timeout: Duration,
+) -> Option<SocketAddr> {
+    let mut txid = [0u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut txid);
+    let req = encode_stun_request(txid);
+    let mut rx = demux.arm_stun_waiter(txid);
+    let _ = demux.send_raw(&req, target);
+
+    let retry_at = Instant::now() + Duration::from_millis(180);
+    let deadline = Instant::now() + timeout;
+    let mut retried = false;
+
+    loop {
+        tokio::select! {
+            biased;
+            res = &mut rx => {
+                return res.ok();
+            }
+            _ = tokio::time::sleep_until(retry_at), if !retried && retry_at < deadline => {
+                retried = true;
+                let _ = demux.send_raw(&req, target);
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                demux.clear_stun_waiter(txid);
+                return None;
+            }
+        }
+    }
+}
+
+async fn run_stun_on_udp_socket(
+    sock: &UdpSocket,
+    target: SocketAddr,
+    timeout: Duration,
+) -> Option<SocketAddr> {
+    let mut txid = [0u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut txid);
+    let req = encode_stun_request(txid);
+    let _ = sock.send_to(&req, target).await;
+
+    let retry_at = Instant::now() + Duration::from_millis(180);
+    let deadline = Instant::now() + timeout;
+    let mut retried = false;
+    let mut buf = [0u8; 256];
+
+    loop {
+        tokio::select! {
+            biased;
+            res = sock.recv_from(&mut buf) => {
+                match res {
+                    Ok((len, _)) => {
+                        if let Some(observed) = decode_stun_response(&buf[..len], txid) {
+                            return Some(observed);
+                        }
+                    }
+                    Err(e) if is_ignorable_udp_probe_error(&e) => continue,
+                    Err(_) => return None,
+                }
+            }
+            _ = tokio::time::sleep_until(retry_at), if !retried && retry_at < deadline => {
+                retried = true;
+                let _ = sock.send_to(&req, target).await;
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                return None;
+            }
+        }
+    }
+}
+
+struct SecondaryV6Listener {
+    endpoint: quinn::Endpoint,
+    demux: Arc<LanProbeDemuxSocket>,
+    local_addr: SocketAddr,
+}
+
+/// Single-port LAN / P2P direct listener serving Mode A `LAN_PROBE`/`LAN_PROBE_ACK`,
+/// self-hosted STUN reflection responses, NAT hole-punching bursts, and `QuicDirectMedia`
+/// (`ALPN = b"rp-quic-v1"`, BBR congestion control) on the exact same UDP socket.
 pub struct LanDirectListener {
     endpoint: quinn::Endpoint,
+    demux: Arc<LanProbeDemuxSocket>,
+    v6_listener: Option<SecondaryV6Listener>,
     local_addr: SocketAddr,
     extra_ips: Vec<IpAddr>,
     include_loopback: bool,
     probe_token: [u8; 16],
     cert_sha256: [u8; 32],
+    stun_reflexive: RwLock<Option<SocketAddr>>,
+    stun_reflexive_v6: RwLock<Option<SocketAddr>>,
 }
 
 impl LanDirectListener {
@@ -856,6 +1205,7 @@ impl LanDirectListener {
             .map_err(|e| TransportError::TlsVerification(format!("QUIC server TLS error: {e}")))?;
         let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
         let mut tcfg = quinn::TransportConfig::default();
+        tcfg.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
         tcfg.keep_alive_interval(Some(Duration::from_secs(3)));
         if let Ok(idle) = Duration::from_secs(12).try_into() {
             tcfg.max_idle_timeout(Some(idle));
@@ -871,16 +1221,38 @@ impl LanDirectListener {
         let runtime = quinn::default_runtime()
             .ok_or_else(|| TransportError::Quic("no active tokio runtime for LanDirectListener".into()))?;
         let wrapped = runtime.wrap_udp_socket(std_sock)?;
-        let demux = Arc::new(LanProbeDemuxSocket {
-            inner: wrapped,
-            expected_token: probe_token,
-        });
+        let demux = Arc::new(LanProbeDemuxSocket::new(wrapped, probe_token));
         let endpoint = quinn::Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),
-            Some(server_cfg),
-            demux,
-            runtime,
+            Some(server_cfg.clone()),
+            Arc::clone(&demux) as Arc<dyn AsyncUdpSocket>,
+            Arc::clone(&runtime),
         )?;
+
+        // When binding wildcard IPv4 (`0.0.0.0:0`), best-effort also open a companion IPv6-only
+        // listener (`[::]:0`) sharing the exact same cert + probe_token so native IPv6 WAN direct
+        // connections succeed with zero extra configuration.
+        let v6_listener = if bind_addr == SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0) {
+            bind_ipv6_only_udp().ok().and_then(|v6_std| {
+                let v6_local = v6_std.local_addr().ok()?;
+                let v6_wrapped = runtime.wrap_udp_socket(v6_std).ok()?;
+                let v6_demux = Arc::new(LanProbeDemuxSocket::new(v6_wrapped, probe_token));
+                let v6_ep = quinn::Endpoint::new_with_abstract_socket(
+                    quinn::EndpointConfig::default(),
+                    Some(server_cfg),
+                    Arc::clone(&v6_demux) as Arc<dyn AsyncUdpSocket>,
+                    runtime,
+                )
+                .ok()?;
+                Some(SecondaryV6Listener {
+                    endpoint: v6_ep,
+                    demux: v6_demux,
+                    local_addr: v6_local,
+                })
+            })
+        } else {
+            None
+        };
 
         let mut extra_ips = Vec::new();
         if !local_addr.ip().is_unspecified() {
@@ -889,16 +1261,24 @@ impl LanDirectListener {
 
         Ok(Self {
             endpoint,
+            demux,
+            v6_listener,
             local_addr,
             extra_ips,
             include_loopback,
             probe_token,
             cert_sha256: cert.sha256,
+            stun_reflexive: RwLock::new(None),
+            stun_reflexive_v6: RwLock::new(None),
         })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    pub fn v6_local_addr(&self) -> Option<SocketAddr> {
+        self.v6_listener.as_ref().map(|v6| v6.local_addr)
     }
 
     pub fn probe_token(&self) -> [u8; 16] {
@@ -909,7 +1289,82 @@ impl LanDirectListener {
         self.cert_sha256
     }
 
-    /// Returns `LanCandidates` advertising this listener's reachable addresses and `probe_token`.
+    /// Queries the self-hosted `relay-server` STUN reflector from THIS exact listening UDP socket
+    /// to discover the NAT-mapped public `IP:Port` for WAN UDP hole punching.
+    pub async fn discover_stun(&self, quic_addr: &str, timeout: Duration) -> Option<SocketAddr> {
+        let (v4_target, v6_target) = resolve_stun_targets(quic_addr).await;
+        let primary_obs = if let Some(target) = match self.local_addr {
+            SocketAddr::V4(_) => v4_target,
+            SocketAddr::V6(_) => v6_target,
+        } {
+            run_stun_on_demux(&self.demux, target, timeout).await
+        } else {
+            None
+        };
+        if let Some(obs) = primary_obs {
+            if is_usable_lan_ip(obs.ip(), self.include_loopback) {
+                *self.stun_reflexive.write().await = Some(obs);
+            }
+        }
+        if let (Some(v6), Some(target)) = (&self.v6_listener, v6_target) {
+            if let Some(obs6) = run_stun_on_demux(&v6.demux, target, timeout).await {
+                if is_usable_lan_ip(obs6.ip(), self.include_loopback) {
+                    *self.stun_reflexive_v6.write().await = Some(obs6);
+                }
+            }
+        }
+        primary_obs
+    }
+
+    /// Sends timed Mode A `LanProbe` hole-punching bursts FROM this listener's bound UDP socket(s)
+    /// toward the peer's advertised addresses so stateful NAT/firewall pinholes open bidirectionally.
+    pub async fn punch_candidates(&self, addrs: &[String], peer_probe_token: [u8; 16]) {
+        let targets: Vec<SocketAddr> = addrs
+            .iter()
+            .filter_map(|raw| raw.parse::<SocketAddr>().ok())
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let delays_ms = [0u64, 100, 120, 160];
+        for delay_ms in delays_ms {
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            let nonce = rand::rngs::OsRng.next_u64();
+            let Ok(frame) = Frame::new(
+                0,
+                0,
+                FramePayload::LanProbe(LanProbe {
+                    probe_nonce: nonce,
+                    probe_token: peer_probe_token,
+                }),
+            ) else {
+                return;
+            };
+            let Ok(pkt) = encode_cleartext(&frame) else {
+                return;
+            };
+            for &dst in &targets {
+                match dst {
+                    SocketAddr::V4(_) if self.local_addr.is_ipv4() => {
+                        let _ = self.demux.send_raw(&pkt, dst);
+                    }
+                    SocketAddr::V6(_) if self.local_addr.is_ipv6() => {
+                        let _ = self.demux.send_raw(&pkt, dst);
+                    }
+                    SocketAddr::V6(_) => {
+                        if let Some(ref v6) = self.v6_listener {
+                            let _ = v6.demux.send_raw(&pkt, dst);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Returns pure `SocketAddr` `LanCandidates` for direct callers and unit tests.
     pub fn candidates(&self) -> LanCandidates {
         let addrs = if self.local_addr.ip().is_unspecified() {
             let raw = enumerate_lan_candidates(
@@ -925,6 +1380,51 @@ impl LanDirectListener {
         };
         LanCandidates {
             addrs,
+            probe_token: self.probe_token,
+        }
+    }
+
+    /// Returns P2P-enriched `LanCandidates` combining LAN IPv4, optional Global IPv6,
+    /// STUN-reflected public WAN `IP:Port`, and the E2EE-authenticated `"sha256:..."` cert pin.
+    pub fn candidates_with_p2p(&self) -> LanCandidates {
+        let mut base = self.candidates().addrs;
+        let max_addr_slots = MAX_LAN_ADDRS.saturating_sub(1);
+        base.truncate(max_addr_slots);
+
+        let push_unique = |list: &mut Vec<String>, s: String| {
+            if list.len() < max_addr_slots
+                && s.len() <= MAX_LAN_ADDR_LEN
+                && !list.iter().any(|existing| existing == &s)
+            {
+                list.push(s);
+            }
+        };
+
+        if let Some(ref v6) = self.v6_listener {
+            let v6_all = enumerate_lan_candidates(v6.local_addr.port(), &[], self.include_loopback);
+            for raw in v6_all {
+                if let Ok(sa) = raw.parse::<SocketAddr>() {
+                    if sa.is_ipv6() && (is_global_unicast_ipv6(sa.ip()) || is_private_lan_ip(sa.ip())) {
+                        push_unique(&mut base, raw);
+                    }
+                }
+            }
+        }
+
+        if let Ok(guard) = self.stun_reflexive.try_read() {
+            if let Some(obs) = *guard {
+                push_unique(&mut base, obs.to_string());
+            }
+        }
+        if let Ok(guard) = self.stun_reflexive_v6.try_read() {
+            if let Some(obs) = *guard {
+                push_unique(&mut base, obs.to_string());
+            }
+        }
+
+        base.push(encode_cert_pin(&self.cert_sha256));
+        LanCandidates {
+            addrs: base,
             probe_token: self.probe_token,
         }
     }
@@ -947,13 +1447,14 @@ impl LanDirectListener {
         let mut pending: JoinSet<(u64, Option<QuicDirectMedia>)> = JoinSet::new();
         let mut evict_queue: VecDeque<(u64, oneshot::Sender<()>)> = VecDeque::new();
         let mut next_task_id: u64 = 0;
-        let mut endpoint_closed = false;
+        let mut v4_closed = false;
+        let mut v6_closed = self.v6_listener.is_none();
 
         loop {
-            if endpoint_closed && pending.is_empty() {
+            if v4_closed && v6_closed && pending.is_empty() {
                 return Err(TransportError::Closed);
             }
-            tokio::select! {
+            let accepted_incoming: Option<quinn::Incoming> = tokio::select! {
                 biased;
                 Some(res) = pending.join_next(), if !pending.is_empty() => {
                     if let Ok((done_id, maybe_direct)) = res {
@@ -963,115 +1464,136 @@ impl LanDirectListener {
                             return Ok(direct);
                         }
                     }
+                    continue;
                 }
-                accepted = self.endpoint.accept(), if !endpoint_closed => {
-                    let Some(incoming) = accepted else {
-                        endpoint_closed = true;
+                accepted = self.endpoint.accept(), if !v4_closed => {
+                    if accepted.is_none() {
+                        v4_closed = true;
                         continue;
-                    };
-                    while evict_queue.len() >= MAX_PENDING_INCOMING {
-                        if let Some((_old_id, evict_tx)) = evict_queue.pop_front() {
-                            let _ = evict_tx.send(());
-                        }
                     }
-                    let task_id = next_task_id;
-                    next_task_id = next_task_id.wrapping_add(1);
-                    let (evict_tx, evict_rx) = oneshot::channel::<()>();
-                    evict_queue.push_back((task_id, evict_tx));
+                    accepted
+                }
+                accepted6 = async {
+                    if let Some(ref v6) = self.v6_listener {
+                        v6.endpoint.accept().await
+                    } else {
+                        std::future::pending().await
+                    }
+                }, if !v6_closed => {
+                    if accepted6.is_none() {
+                        v6_closed = true;
+                        continue;
+                    }
+                    accepted6
+                }
+            };
+            let Some(incoming) = accepted_incoming else {
+                continue;
+            };
+            while evict_queue.len() >= MAX_PENDING_INCOMING {
+                if let Some((_old_id, evict_tx)) = evict_queue.pop_front() {
+                    let _ = evict_tx.send(());
+                }
+            }
+            let task_id = next_task_id;
+            next_task_id = next_task_id.wrapping_add(1);
+            let (evict_tx, evict_rx) = oneshot::channel::<()>();
+            evict_queue.push_back((task_id, evict_tx));
 
-                    let expected_token = self.probe_token;
-                    pending.spawn(async move {
-                        let conn_slot: Arc<std::sync::Mutex<Option<quinn::Connection>>> =
-                            Arc::new(std::sync::Mutex::new(None));
-                        let conn_slot_inner = Arc::clone(&conn_slot);
-                        let res = tokio::select! {
-                            biased;
-                            _ = evict_rx => {
-                                if let Some(conn) = conn_slot.lock().unwrap().take() {
-                                    conn.close(0u32.into(), b"lan_evicted");
-                                }
-                                return (task_id, None);
-                            }
-                            r = tokio::time::timeout(INCOMING_VALIDATION_TIMEOUT, async move {
-                                let Ok(conn) = incoming.await else {
-                                    return None;
-                                };
-                                *conn_slot_inner.lock().unwrap() = Some(conn.clone());
-                                let Ok((send, recv)) = conn.accept_bi().await else {
-                                    return None;
-                                };
-                                let mut state = QuicRecvState::new(recv);
-                                match state.read_record().await {
-                                    Ok(token)
-                                        if token.len() == 16
-                                            && bool::from(token.as_slice().ct_eq(&expected_token)) =>
+            let expected_token = self.probe_token;
+            pending.spawn(async move {
+                let conn_slot: Arc<std::sync::Mutex<Option<quinn::Connection>>> =
+                    Arc::new(std::sync::Mutex::new(None));
+                let conn_slot_inner = Arc::clone(&conn_slot);
+                let res = tokio::select! {
+                    biased;
+                    _ = evict_rx => {
+                        if let Some(conn) = conn_slot.lock().unwrap().take() {
+                            conn.close(0u32.into(), b"lan_evicted");
+                        }
+                        return (task_id, None);
+                    }
+                    r = tokio::time::timeout(INCOMING_VALIDATION_TIMEOUT, async move {
+                        let Ok(conn) = incoming.await else {
+                            return None;
+                        };
+                        *conn_slot_inner.lock().unwrap() = Some(conn.clone());
+                        let Ok((send, recv)) = conn.accept_bi().await else {
+                            return None;
+                        };
+                        let mut state = QuicRecvState::new(recv);
+                        match state.read_record().await {
+                            Ok(token)
+                                if token.len() == 16
+                                    && bool::from(token.as_slice().ct_eq(&expected_token)) =>
+                            {
+                                let ctrl_pair = if allow_control_upgrade {
+                                    match tokio::time::timeout(
+                                        LAN_CTRL_UPGRADE_TIMEOUT,
+                                        conn.accept_bi(),
+                                    )
+                                    .await
                                     {
-                                        let ctrl_pair = if allow_control_upgrade {
-                                            match tokio::time::timeout(
-                                                LAN_CTRL_UPGRADE_TIMEOUT,
-                                                conn.accept_bi(),
-                                            )
-                                            .await
-                                            {
-                                                Ok(Ok((mut ctrl_send, ctrl_recv))) => {
-                                                    let mut ctrl_state = QuicRecvState::new(ctrl_recv);
-                                                    let valid = matches!(
-                                                        tokio::time::timeout(
-                                                            LAN_CTRL_UPGRADE_TIMEOUT,
-                                                            ctrl_state.read_record(),
-                                                        )
-                                                        .await,
-                                                        Ok(Ok(rec))
-                                                            if rec.len() == 20
-                                                                && &rec[0..4] == LAN_CTRL_HELLO_MAGIC
-                                                                && bool::from(rec[4..20].ct_eq(&expected_token))
-                                                    );
-                                                    if valid {
-                                                        if let Ok(ok_framed) =
-                                                            encode_quic_record(LAN_CTRL_OK_MAGIC)
-                                                        {
-                                                            if ctrl_send.write_all(&ok_framed).await.is_ok() {
-                                                                Some((ctrl_send, ctrl_state))
-                                                            } else {
-                                                                None
-                                                            }
-                                                        } else {
-                                                            None
-                                                        }
+                                        Ok(Ok((mut ctrl_send, ctrl_recv))) => {
+                                            let mut ctrl_state = QuicRecvState::new(ctrl_recv);
+                                            let valid = matches!(
+                                                tokio::time::timeout(
+                                                    LAN_CTRL_UPGRADE_TIMEOUT,
+                                                    ctrl_state.read_record(),
+                                                )
+                                                .await,
+                                                Ok(Ok(rec))
+                                                    if rec.len() == 20
+                                                        && &rec[0..4] == LAN_CTRL_HELLO_MAGIC
+                                                        && bool::from(rec[4..20].ct_eq(&expected_token))
+                                            );
+                                            if valid {
+                                                if let Ok(ok_framed) =
+                                                    encode_quic_record(LAN_CTRL_OK_MAGIC)
+                                                {
+                                                    if ctrl_send.write_all(&ok_framed).await.is_ok() {
+                                                        Some((ctrl_send, ctrl_state))
                                                     } else {
                                                         None
                                                     }
+                                                } else {
+                                                    None
                                                 }
-                                                _ => None,
+                                            } else {
+                                                None
                                             }
-                                        } else {
-                                            None
-                                        };
-                                        Some(QuicDirectMedia::from_accepted_state_with_control(
-                                            conn, send, state, ctrl_pair,
-                                        ))
+                                        }
+                                        _ => None,
                                     }
-                                    _ => None,
-                                }
-                            }) => r,
-                        };
-                        match res {
-                            Ok(Some(direct)) => (task_id, Some(direct)),
-                            _ => {
-                                if let Some(conn) = conn_slot.lock().unwrap().take() {
-                                    conn.close(0u32.into(), b"lan_token_rejected");
-                                }
-                                (task_id, None)
+                                } else {
+                                    None
+                                };
+                                Some(QuicDirectMedia::from_accepted_state_with_control(
+                                    conn, send, state, ctrl_pair,
+                                ))
                             }
+                            _ => None,
                         }
-                    });
+                    }) => r,
+                };
+                match res {
+                    Ok(Some(direct)) => (task_id, Some(direct)),
+                    _ => {
+                        if let Some(conn) = conn_slot.lock().unwrap().take() {
+                            conn.close(0u32.into(), b"lan_token_rejected");
+                        }
+                        (task_id, None)
+                    }
                 }
-            }
+            });
         }
     }
 
     pub fn close(&self) {
         self.endpoint.close(0u32.into(), b"lan_listener_closed");
+        if let Some(ref v6) = self.v6_listener {
+            v6.endpoint.close(0u32.into(), b"lan_listener_closed");
+        }
     }
 }
 
@@ -1117,9 +1639,30 @@ impl QuicDirectMedia {
             .await
     }
 
-    /// Dials a direct LAN QUIC stream to `remote`, optionally permitting ephemeral self-signed
+    /// Dials a direct LAN/P2P QUIC stream to `remote`, optionally permitting ephemeral self-signed
     /// certificates strictly on private RFC1918 / ULA / loopback LAN IP addresses.
     pub async fn connect_with_options(
+        remote: SocketAddr,
+        server_name: &str,
+        tls_sha256: Option<[u8; 32]>,
+        allow_insecure_local: bool,
+        allow_private_self_signed: bool,
+    ) -> Result<Self, TransportError> {
+        Self::connect_with_socket(
+            None,
+            remote,
+            server_name,
+            tls_sha256,
+            allow_insecure_local,
+            allow_private_self_signed,
+        )
+        .await
+    }
+
+    /// Dials a direct LAN/P2P QUIC stream to `remote`, optionally reusing an already-bound
+    /// `std::net::UdpSocket` so NAT hole-punching port mappings are preserved end-to-end.
+    pub async fn connect_with_socket(
+        bound_socket: Option<std::net::UdpSocket>,
         remote: SocketAddr,
         server_name: &str,
         tls_sha256: Option<[u8; 32]>,
@@ -1157,18 +1700,27 @@ impl QuicDirectMedia {
             .map_err(|e| TransportError::TlsVerification(format!("QUIC TLS config error: {e}")))?;
         let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
         let mut tcfg = quinn::TransportConfig::default();
+        tcfg.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
         tcfg.keep_alive_interval(Some(Duration::from_secs(3)));
         if let Ok(idle) = Duration::from_secs(12).try_into() {
             tcfg.max_idle_timeout(Some(idle));
         }
         client_cfg.transport_config(Arc::new(tcfg));
 
-        let bind_addr: SocketAddr = if remote.is_ipv6() {
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+        let mut endpoint = if let Some(std_sock) = bound_socket {
+            let _ = std_sock.set_nonblocking(true);
+            let runtime = quinn::default_runtime().ok_or_else(|| {
+                TransportError::Quic("no active tokio runtime for QuicDirectMedia".into())
+            })?;
+            quinn::Endpoint::new(quinn::EndpointConfig::default(), None, std_sock, runtime)?
         } else {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+            let bind_addr: SocketAddr = if remote.is_ipv6() {
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+            } else {
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+            };
+            quinn::Endpoint::client(bind_addr)?
         };
-        let mut endpoint = quinn::Endpoint::client(bind_addr)?;
         endpoint.set_default_client_config(client_cfg);
 
         let (conn, send, recv) = tokio::time::timeout(LAN_DIRECT_CONNECT_TIMEOUT, async {
@@ -1549,6 +2101,8 @@ pub struct LanUpgradeConfig {
     pub upgrade_control: bool,
     pub server_name: Option<String>,
     pub local_candidates: Option<LanCandidates>,
+    pub relay_quic_addr: Option<String>,
+    pub include_loopback: bool,
 }
 
 impl Default for LanUpgradeConfig {
@@ -1562,6 +2116,143 @@ impl Default for LanUpgradeConfig {
             upgrade_control: false,
             server_name: None,
             local_candidates: None,
+            relay_quic_addr: None,
+            include_loopback: false,
+        }
+    }
+}
+
+/// Reusable client-side UDP sockets pre-bound for self-hosted STUN discovery, NAT hole-punch
+/// candidate advertisement, and zero-port-change QUIC dialing.
+struct ClientPunchState {
+    v4_sock: Mutex<Option<UdpSocket>>,
+    v6_sock: Mutex<Option<UdpSocket>>,
+    v4_port: u16,
+    v6_port: Option<u16>,
+    probe_token: [u8; 16],
+    include_loopback: bool,
+    stun_v4: RwLock<Option<SocketAddr>>,
+    stun_v6: RwLock<Option<SocketAddr>>,
+}
+
+impl ClientPunchState {
+    fn bind(include_loopback: bool) -> Option<Self> {
+        let std_v4 = std::net::UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
+            .ok()?;
+        std_v4.set_nonblocking(true).ok()?;
+        let v4_port = std_v4.local_addr().ok()?.port();
+        let v4_sock = UdpSocket::from_std(std_v4).ok()?;
+
+        let (v6_sock, v6_port) = match bind_ipv6_only_udp()
+            .ok()
+            .and_then(|s| {
+                let port = s.local_addr().ok()?.port();
+                UdpSocket::from_std(s).ok().map(|ts| (ts, port))
+            }) {
+            Some((ts, port)) => (Some(ts), Some(port)),
+            None => (None, None),
+        };
+
+        let mut probe_token = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut probe_token);
+
+        Some(Self {
+            v4_sock: Mutex::new(Some(v4_sock)),
+            v6_sock: Mutex::new(v6_sock),
+            v4_port,
+            v6_port,
+            probe_token,
+            include_loopback,
+            stun_v4: RwLock::new(None),
+            stun_v6: RwLock::new(None),
+        })
+    }
+
+    async fn discover_stun(&self, quic_addr: &str, timeout: Duration) {
+        let (v4_target, v6_target) = resolve_stun_targets(quic_addr).await;
+        if let Some(target) = v4_target {
+            let guard = self.v4_sock.lock().await;
+            if let Some(ref sock) = *guard {
+                if let Some(obs) = run_stun_on_udp_socket(sock, target, timeout).await {
+                    if is_usable_lan_ip(obs.ip(), self.include_loopback) {
+                        *self.stun_v4.write().await = Some(obs);
+                    }
+                }
+            }
+        }
+        if let Some(target) = v6_target {
+            let guard = self.v6_sock.lock().await;
+            if let Some(ref sock) = *guard {
+                if let Some(obs6) = run_stun_on_udp_socket(sock, target, timeout).await {
+                    if is_usable_lan_ip(obs6.ip(), self.include_loopback) {
+                        *self.stun_v6.write().await = Some(obs6);
+                    }
+                }
+            }
+        }
+    }
+
+    fn candidates(&self) -> LanCandidates {
+        let mut addrs = Vec::new();
+        let mut push_unique = |s: String| {
+            if addrs.len() < MAX_LAN_ADDRS
+                && s.len() <= MAX_LAN_ADDR_LEN
+                && !addrs.iter().any(|existing| existing == &s)
+            {
+                addrs.push(s);
+            }
+        };
+
+        if let Ok(guard) = self.stun_v4.try_read() {
+            if let Some(obs) = *guard {
+                push_unique(obs.to_string());
+            }
+        }
+        if let Ok(guard) = self.stun_v6.try_read() {
+            if let Some(obs6) = *guard {
+                push_unique(obs6.to_string());
+            }
+        }
+        if let Some(v6_port) = self.v6_port {
+            for raw in enumerate_lan_candidates(v6_port, &[], self.include_loopback) {
+                if let Ok(sa) = raw.parse::<SocketAddr>() {
+                    if sa.is_ipv6() && (is_global_unicast_ipv6(sa.ip()) || is_private_lan_ip(sa.ip())) {
+                        push_unique(raw);
+                    }
+                }
+            }
+        }
+        for raw in enumerate_lan_candidates(self.v4_port, &[], self.include_loopback) {
+            if let Ok(sa) = raw.parse::<SocketAddr>() {
+                if sa.is_ipv4() {
+                    push_unique(raw);
+                }
+            }
+        }
+        LanCandidates {
+            addrs,
+            probe_token: self.probe_token,
+        }
+    }
+
+    async fn take_sockets(&self) -> (Option<UdpSocket>, Option<UdpSocket>) {
+        let v4 = self.v4_sock.lock().await.take();
+        let v6 = self.v6_sock.lock().await.take();
+        (v4, v6)
+    }
+
+    async fn restore_sockets(&self, v4: Option<UdpSocket>, v6: Option<UdpSocket>) {
+        if let Some(s) = v4 {
+            let mut g = self.v4_sock.lock().await;
+            if g.is_none() {
+                *g = Some(s);
+            }
+        }
+        if let Some(s) = v6 {
+            let mut g = self.v6_sock.lock().await;
+            if g.is_none() {
+                *g = Some(s);
+            }
         }
     }
 }
@@ -1643,6 +2334,7 @@ pub struct LanTransport {
     state: Arc<LanMediaState>,
     upgrade_cfg: LanUpgradeConfig,
     listener: Option<Arc<LanDirectListener>>,
+    client_punch: Option<Arc<ClientPunchState>>,
     accept_task: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -1666,6 +2358,7 @@ impl LanTransport {
             state: Arc::new(LanMediaState::new()),
             upgrade_cfg,
             listener,
+            client_punch: None,
             accept_task: Mutex::new(None),
         }
     }
@@ -1691,6 +2384,15 @@ impl LanTransport {
             None
         };
 
+        let client_punch = if listener.is_none()
+            && config.role == Role::Client
+            && config.mode != TransportMode::ForceWss
+        {
+            ClientPunchState::bind(config.lan_include_loopback).map(Arc::new)
+        } else {
+            None
+        };
+
         let upgrade_cfg = LanUpgradeConfig {
             probe_timeout: Duration::from_millis(config.lan_probe_timeout_ms.max(10)),
             rtt_threshold: Duration::from_millis(config.lan_rtt_threshold_ms.max(1)),
@@ -1700,9 +2402,18 @@ impl LanTransport {
             upgrade_control: config.lan_upgrade_control,
             server_name: config.lan_direct_server_name.clone(),
             local_candidates: None,
+            relay_quic_addr: config.endpoint.quic_addr.clone(),
+            include_loopback: config.lan_include_loopback,
         };
 
-        Self::with_config(inner, upgrade_cfg, listener)
+        Self {
+            inner,
+            state: Arc::new(LanMediaState::new()),
+            upgrade_cfg,
+            listener,
+            client_punch,
+            accept_task: Mutex::new(None),
+        }
     }
 
     /// Switches `Channel::Media` to use the provided `QuicDirectMedia`.
@@ -1996,39 +2707,83 @@ impl Transport for LanTransport {
             return Ok(Some(self.kind()));
         }
 
+        // If we are the Host listener (`self.listener.is_some()`), immediately send timed UDP
+        // hole-punching bursts from our listening socket(s) toward the client's advertised
+        // candidates so stateful NAT/IPv6 firewalls open inbound pinholes for the client's QUIC dial.
+        let peer_cert_pin = extract_cert_pin(&candidates.addrs);
+        if let Some(ref listener) = self.listener {
+            tokio::select! {
+                biased;
+                _ = wait_upgrade_cancelled(&mut cancel_rx, epoch) => return Ok(None),
+                _ = listener.punch_candidates(&candidates.addrs, candidates.probe_token) => {}
+            }
+            if peer_cert_pin.is_none() && self.upgrade_cfg.tls_sha256.is_none() {
+                // Client is punch-only (not running a QUIC server listener); our background
+                // `accept_task` will accept its incoming QUIC connection through the opened pinhole.
+                return Ok(None);
+            }
+        }
+
+        let has_public_candidate = candidates.addrs.iter().any(|raw| {
+            raw.parse::<SocketAddr>()
+                .is_ok_and(|sa| !is_private_lan_ip(sa.ip()))
+        });
+        let (mut pre_v4, mut pre_v6) = if has_public_candidate {
+            if let Some(ref punch) = self.client_punch {
+                punch.take_sockets().await
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
         let probe_res = tokio::select! {
             biased;
-            _ = wait_upgrade_cancelled(&mut cancel_rx, epoch) => return Ok(None),
-            r = LanProber::probe_candidates(
+            _ = wait_upgrade_cancelled(&mut cancel_rx, epoch) => {
+                if let Some(ref punch) = self.client_punch {
+                    punch.restore_sockets(pre_v4, pre_v6).await;
+                }
+                return Ok(None);
+            }
+            r = LanProber::probe_candidates_on_sockets(
+                &mut pre_v4,
+                &mut pre_v6,
                 &candidates.addrs,
                 candidates.probe_token,
                 self.upgrade_cfg.probe_timeout,
                 self.upgrade_cfg.rtt_threshold,
-            ) => r?,
+            ) => r,
         };
-        let Some(hit) = probe_res else {
+        if let Some(ref punch) = self.client_punch {
+            punch.restore_sockets(pre_v4, pre_v6).await;
+        }
+        let Some((hit, winning_sock)) = probe_res? else {
             return Ok(None);
         };
 
+        let effective_tls_sha256 = self.upgrade_cfg.tls_sha256.or(peer_cert_pin);
         let server_name = self
             .upgrade_cfg
             .server_name
             .clone()
             .unwrap_or_else(|| hit.peer_addr.ip().to_string());
+        let bound_std_sock = winning_sock.into_std().ok();
 
         let direct = tokio::select! {
             biased;
             _ = wait_upgrade_cancelled(&mut cancel_rx, epoch) => return Ok(None),
-            r = QuicDirectMedia::connect_with_options(
+            r = QuicDirectMedia::connect_with_socket(
+                bound_std_sock,
                 hit.peer_addr,
                 &server_name,
-                self.upgrade_cfg.tls_sha256,
+                effective_tls_sha256,
                 self.upgrade_cfg.allow_insecure_local,
                 self.upgrade_cfg.allow_private_self_signed,
             ) => match r {
                 Ok(d) => d,
                 Err(err) => {
-                    tracing::debug!(peer = %hit.peer_addr, error = %err, "LAN direct QUIC dial declined; keeping relay Media");
+                    tracing::debug!(peer = %hit.peer_addr, error = %err, "Direct P2P/LAN QUIC dial declined; keeping relay Media");
                     return Ok(None);
                 }
             }
@@ -2094,9 +2849,26 @@ impl Transport for LanTransport {
     fn local_lan_candidates(&self) -> Option<LanCandidates> {
         self.listener
             .as_ref()
-            .map(|l| l.candidates())
+            .map(|l| l.candidates_with_p2p())
             .or_else(|| self.upgrade_cfg.local_candidates.clone())
+            .or_else(|| {
+                self.client_punch
+                    .as_ref()
+                    .map(|p| p.candidates())
+                    .filter(|c| !c.addrs.is_empty())
+            })
             .or_else(|| self.inner.local_lan_candidates())
+    }
+
+    async fn discover_local_lan_candidates(&self) -> Option<LanCandidates> {
+        if let Some(ref quic_addr) = self.upgrade_cfg.relay_quic_addr {
+            if let Some(ref listener) = self.listener {
+                let _ = listener.discover_stun(quic_addr, DEFAULT_STUN_TIMEOUT).await;
+            } else if let Some(ref punch) = self.client_punch {
+                punch.discover_stun(quic_addr, DEFAULT_STUN_TIMEOUT).await;
+            }
+        }
+        self.local_lan_candidates()
     }
 
     async fn wait_kind_change(&self, current: TransportKind) -> TransportKind {

@@ -105,6 +105,7 @@ pub fn build_quinn_server_config(
         .context("failed to build quinn QuicServerConfig")?;
     let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
     let mut transport = quinn::TransportConfig::default();
+    transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     transport.max_idle_timeout(Some(
         Duration::from_secs(30)
             .try_into()

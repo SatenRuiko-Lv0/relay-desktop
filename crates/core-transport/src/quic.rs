@@ -81,6 +81,7 @@ pub(crate) fn build_quic_endpoint(
         .map_err(|e| TransportError::TlsVerification(format!("QUIC TLS config error: {e}")))?;
 
     let mut transport_cfg = quinn::TransportConfig::default();
+    transport_cfg.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     transport_cfg.keep_alive_interval(Some(Duration::from_secs(5)));
     transport_cfg.max_idle_timeout(Some(
         Duration::from_secs(20)

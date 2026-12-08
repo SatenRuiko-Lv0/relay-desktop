@@ -465,14 +465,24 @@ async fn run_single_client_attempt(
         let _ = transport.send(Channel::Control, &enc).await;
     }
 
+    let mut initial_lan_cands: Option<core_proto::LanCandidates> = None;
+    let mut stun_cands_rx: Option<oneshot::Receiver<Option<core_proto::LanCandidates>>> = None;
     if config.enable_lan_probe && *current_mode != TransportMode::ForceWss {
         if let Some(cands) = transport.local_lan_candidates() {
-            if let Ok(enc) =
-                aead.build_and_encrypt(Channel::Control, FramePayload::LanCandidates(cands))
-            {
+            if let Ok(enc) = aead.build_and_encrypt(
+                Channel::Control,
+                FramePayload::LanCandidates(cands.clone()),
+            ) {
                 let _ = transport.send(Channel::Control, &enc).await;
             }
+            initial_lan_cands = Some(cands);
         }
+        let (tx, rx) = oneshot::channel();
+        let tr_stun = Arc::clone(&transport);
+        tokio::spawn(async move {
+            let _ = tx.send(tr_stun.discover_local_lan_candidates().await);
+        });
+        stun_cands_rx = Some(rx);
     }
 
     let mut saw_host_mode_b = false;
@@ -486,6 +496,8 @@ async fn run_single_client_attempt(
         state_tx,
         stats,
         &mut saw_host_mode_b,
+        initial_lan_cands,
+        stun_cands_rx,
     )
     .await;
 
@@ -705,6 +717,8 @@ async fn run_active_client_loop(
     state_tx: &watch::Sender<SessionState>,
     stats: &Arc<RwLock<SessionStats>>,
     saw_host_mode_b: &mut bool,
+    initial_lan_cands: Option<core_proto::LanCandidates>,
+    mut stun_cands_rx: Option<oneshot::Receiver<Option<core_proto::LanCandidates>>>,
 ) -> Result<LoopExit, ClientError> {
     let mut last_kind = transport.kind();
     let mut tracker = HeartbeatTracker::new(
@@ -850,6 +864,30 @@ async fn run_active_client_loop(
                         stats,
                     )
                     .await;
+                }
+            }
+
+            stun_res = async {
+                if let Some(rx) = stun_cands_rx.as_mut() {
+                    rx.await
+                } else {
+                    std::future::pending().await
+                }
+            }, if stun_cands_rx.is_some() => {
+                stun_cands_rx = None;
+                if let Ok(Some(cands)) = stun_res {
+                    if !is_lan_direct_kind(transport.kind())
+                        && initial_lan_cands.as_ref() != Some(&cands)
+                    {
+                        let _ = send_encrypted(
+                            transport.as_ref(),
+                            aead,
+                            Channel::Control,
+                            FramePayload::LanCandidates(cands),
+                            stats,
+                        )
+                        .await;
+                    }
                 }
             }
 

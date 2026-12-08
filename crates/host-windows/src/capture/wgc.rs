@@ -304,7 +304,7 @@ mod win_impl {
                     width: self.width,
                     height: self.height,
                     stride: dst_stride,
-                    bgra,
+                    bgra: std::sync::Arc::new(bgra),
                     dirty,
                     frame_hash,
                 };

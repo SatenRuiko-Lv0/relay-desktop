@@ -1,4 +1,8 @@
+use std::io::{self, IoSliceMut};
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -7,12 +11,166 @@ use core_proto::{
     encode_quic_record, Channel, RelayRegisterPacket, RelayReply, RelayStatus,
     MAX_RELAY_REGISTER_LEN, MAX_WIRE_RECORD_LEN, RELAY_REGISTER_HEADER_LEN, RELAY_REPLY_MAGIC,
 };
+use quinn::udp::{RecvMeta, Transmit};
+use quinn::{AsyncUdpSocket, UdpPoller};
 use tokio::sync::watch;
 use tracing::{debug, warn};
 
 use crate::hub::{RelayHub, RelayOutbound};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Private self-hosted STUN request magic multiplexed on the QUIC UDP port.
+/// First byte `0x00` has bits 7..6 == 00 (RFC 9443) so it can NEVER collide with QUIC packets.
+/// Format: `[0x00, b'R', b'P', b'S'] + txid[8]` (12 bytes).
+pub const STUN_REQ_MAGIC: [u8; 4] = [0x00, b'R', b'P', b'S'];
+
+/// Private self-hosted STUN response magic.
+/// Format: `[0x01, b'R', b'P', b'S'] + txid[8] + family(4|6) + ip(4|16) + port_be(2)`.
+pub const STUN_RESP_MAGIC: [u8; 4] = [0x01, b'R', b'P', b'S'];
+
+const STUN_REQ_LEN: usize = 12;
+
+fn encode_stun_reply(txid: &[u8], peer: SocketAddr) -> Vec<u8> {
+    let mut out = Vec::with_capacity(32);
+    out.extend_from_slice(&STUN_RESP_MAGIC);
+    out.extend_from_slice(txid);
+    match peer.ip() {
+        IpAddr::V4(v4) => {
+            out.push(4);
+            out.extend_from_slice(&v4.octets());
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                out.push(4);
+                out.extend_from_slice(&v4.octets());
+            } else {
+                out.push(6);
+                out.extend_from_slice(&v6.octets());
+            }
+        }
+    }
+    out.extend_from_slice(&peer.port().to_be_bytes());
+    out
+}
+
+/// Multiplexes private self-hosted STUN reflection packets (`STUN_REQ_MAGIC`) alongside QUIC
+/// traffic on the exact same UDP port so zero extra VPS firewall ports are needed.
+#[derive(Debug)]
+struct StunMuxUdpSocket {
+    inner: Arc<dyn AsyncUdpSocket>,
+}
+
+impl StunMuxUdpSocket {
+    fn handle_stun_request(&self, slice: &[u8], peer: SocketAddr, dst_ip: Option<IpAddr>) {
+        let reply = encode_stun_reply(&slice[4..12], peer);
+        let res = self.inner.try_send(&Transmit {
+            destination: peer,
+            ecn: None,
+            contents: &reply,
+            segment_size: None,
+            src_ip: dst_ip,
+        });
+        if res.is_err() && dst_ip.is_some() {
+            let _ = self.inner.try_send(&Transmit {
+                destination: peer,
+                ecn: None,
+                contents: &reply,
+                segment_size: None,
+                src_ip: None,
+            });
+        }
+    }
+}
+
+impl AsyncUdpSocket for StunMuxUdpSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        Arc::clone(&self.inner).create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
+        self.inner.try_send(transmit)
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut TaskContext,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        loop {
+            let count = match self.inner.poll_recv(cx, bufs, meta) {
+                Poll::Ready(Ok(n)) => n,
+                other => return other,
+            };
+            let mut write_idx = 0usize;
+            for i in 0..count {
+                let pkt_len = meta[i].len.min(bufs[i].len());
+                let is_stun = {
+                    let slice = &bufs[i][..pkt_len];
+                    if slice.len() == STUN_REQ_LEN && slice[0..4] == STUN_REQ_MAGIC {
+                        self.handle_stun_request(slice, meta[i].addr, meta[i].dst_ip);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !is_stun {
+                    if write_idx != i {
+                        let (left, right) = bufs.split_at_mut(i);
+                        let copy_len = pkt_len.min(left[write_idx].len());
+                        left[write_idx][..copy_len].copy_from_slice(&right[0][..copy_len]);
+                        meta[write_idx] = meta[i];
+                        meta[write_idx].len = copy_len;
+                    }
+                    write_idx += 1;
+                }
+            }
+            if write_idx > 0 {
+                return Poll::Ready(Ok(write_idx));
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_transmit_segments()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
+}
+
+/// Binds a QUIC server `quinn::Endpoint` whose UDP socket also reflects private STUN probes
+/// (`STUN_REQ_MAGIC` -> `STUN_RESP_MAGIC`) with zero extra VPS ports.
+pub fn bind_quic_endpoint_with_stun(
+    server_cfg: quinn::ServerConfig,
+    listen_addr: SocketAddr,
+) -> Result<quinn::Endpoint> {
+    let std_sock = std::net::UdpSocket::bind(listen_addr)
+        .with_context(|| format!("failed to bind quic_listen {listen_addr}"))?;
+    let runtime = quinn::default_runtime()
+        .ok_or_else(|| anyhow::anyhow!("no active tokio runtime for QUIC endpoint"))?;
+    let wrapped = runtime
+        .wrap_udp_socket(std_sock)
+        .with_context(|| format!("failed to wrap quic UDP socket {listen_addr}"))?;
+    let mux = Arc::new(StunMuxUdpSocket { inner: wrapped });
+    quinn::Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        Some(server_cfg),
+        mux,
+        runtime,
+    )
+    .with_context(|| format!("failed to create QUIC+STUN endpoint on {listen_addr}"))
+}
 
 pub async fn run_quic_listener(
     endpoint: quinn::Endpoint,

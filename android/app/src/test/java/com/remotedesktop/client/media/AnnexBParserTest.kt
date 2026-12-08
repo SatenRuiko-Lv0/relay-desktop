@@ -86,4 +86,28 @@ class AnnexBParserTest {
             withMissingPps,
         )
     }
+
+    @Test
+    fun `extractHevcParameterSets orders VPS SPS PPS for MediaCodec csd-0 and prepends missing`() {
+        val vps = byteArrayOf(0, 0, 0, 1, 0x40, 0x01, 0xAA.toByte(), 0xBB.toByte())
+        val sps = byteArrayOf(0, 0, 0, 1, 0x42, 0x01, 0xCC.toByte(), 0xDD.toByte())
+        val pps = byteArrayOf(0, 0, 0, 1, 0x44, 0x01, 0xEE.toByte())
+        // Deliberately scrambled + 3-byte start codes + AUD (type 35 = 0x46 0x01)
+        val scrambled = byteArrayOf(
+            0, 0, 0, 1, 0x46, 0x01, 0x50,
+            0, 0, 1, 0x44, 0x01, 0xEE.toByte(),
+            0, 0, 1, 0x40, 0x01, 0xAA.toByte(), 0xBB.toByte(),
+            0, 0, 1, 0x42, 0x01, 0xCC.toByte(), 0xDD.toByte(),
+        )
+        val csd0 = AnnexBParser.extractHevcParameterSets(scrambled)
+        assertNotNull(csd0)
+        assertArrayEquals(vps + sps + pps, csd0)
+
+        val strippedIdr = byteArrayOf(0, 0, 0, 1, 0x26, 0x01, 0x99.toByte(), 0x88.toByte())
+        val prepended = AnnexBParser.prependHevcParamsIfMissing(strippedIdr, csd0!!)
+        assertArrayEquals(vps + sps + pps + strippedIdr, prepended)
+
+        // Idempotent when already inline
+        assertArrayEquals(prepended, AnnexBParser.prependHevcParamsIfMissing(prepended, csd0))
+    }
 }

@@ -971,7 +971,7 @@ async fn auto_transport_udp_blackhole_500ms_fallback_and_cache() {
     };
     let cache = NetworkRouteCache::new(Duration::from_secs(600));
 
-    // 1. Auto mode falls back from UDP blackhole to WSS in <= 500ms.
+    // 1. Auto mode falls back from UDP blackhole to WSS within the cross-ocean QUIC budget (<= 1600ms).
     let mut cfg1 = TransportConnectConfig::new(Role::Client, "r-auto", 1, endpoint.clone());
     cfg1.mode = TransportMode::Auto;
     let t0 = Instant::now();
@@ -979,8 +979,8 @@ async fn auto_transport_udp_blackhole_500ms_fallback_and_cache() {
     let elapsed1 = t0.elapsed();
     assert_eq!(tr1.kind(), TransportKind::Wss);
     assert!(
-        elapsed1 <= Duration::from_millis(500),
-        "fallback took {elapsed1:?}, expected <= 500ms"
+        elapsed1 <= Duration::from_millis(1600),
+        "fallback took {elapsed1:?}, expected <= 1600ms"
     );
     assert!(udp_rx_count.load(Ordering::Relaxed) >= 1);
     tr1.close().await.unwrap();
@@ -2569,22 +2569,22 @@ async fn auto_transport_host_falls_back_within_budget_on_quic_phase_b_stall() {
         allow_insecure_local: false,
     };
 
-    // Case A: Default hedge (250ms) -> QUIC dial_control finishes in Phase 1 (<250ms),
+    // Case A: Default hedge (350ms) -> QUIC dial_control finishes in Phase 1 (<350ms),
     // enters Phase B (finish_control_registration) and stalls; must still hedge WSS and
-    // cut over within <= 800ms.
+    // cut over within <= 1800ms.
     let mut cfg_a = TransportConnectConfig::new(Role::Host, "room-phaseb-a", 0, endpoint.clone());
     cfg_a.mode = TransportMode::Auto;
     let t0 = Instant::now();
     let tr_a = tokio::time::timeout(
-        Duration::from_millis(800),
+        Duration::from_millis(1800),
         AutoTransport::connect(cfg_a, &NetworkRouteCache::default()),
     )
     .await
-    .expect("Role::Host AutoTransport must fall back to WSS <= 800ms on QUIC Phase B stall (Phase 1 entry)")
+    .expect("Role::Host AutoTransport must fall back to WSS <= 1800ms on QUIC Phase B stall (Phase 1 entry)")
     .unwrap();
     assert_eq!(tr_a.kind(), TransportKind::Wss);
     assert!(
-        t0.elapsed() <= Duration::from_millis(800),
+        t0.elapsed() <= Duration::from_millis(1800),
         "fallback took {:?}",
         t0.elapsed()
     );
@@ -3422,4 +3422,141 @@ async fn lan_transport_ctrl_commit_preserves_inflight_wss_drains_stale_media_and
 
     client_lan.close().await.unwrap();
     host_lan.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn relay_server_shared_quic_port_stun_reflection_and_quic_coexistence() {
+    let dir = std::env::temp_dir().join(format!(
+        "rp_stun_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("relay.toml");
+    let cfg = relay_server::cli::run_init(&relay_server::cli::InitArgs {
+        out: cfg_path.clone(),
+        listen: "127.0.0.1:0".parse().unwrap(),
+        quic_listen: Some("127.0.0.1:0".parse().unwrap()),
+        admin_listen: Some("127.0.0.1:0".parse().unwrap()),
+        public_host: Some("127.0.0.1".into()),
+        san: vec![],
+        allow_insecure_local: false,
+        force: true,
+    })
+    .unwrap();
+    let running = relay_server::cli::start_relay_server(cfg.clone(), Some(cfg_path))
+        .await
+        .unwrap();
+
+    // 1. LanDirectListener discovers its exact bound UDP SocketAddr via relay-server's shared QUIC port.
+    let listener = Arc::new(
+        LanDirectListener::bind("127.0.0.1:0".parse().unwrap(), true, None).unwrap(),
+    );
+    let observed = listener
+        .discover_stun(&running.quic_addr.to_string(), Duration::from_millis(800))
+        .await
+        .expect("relay-server must reflect STUN probe on shared QUIC UDP port");
+    assert_eq!(observed, listener.local_addr());
+
+    let p2p_cands = listener.candidates_with_p2p();
+    assert_eq!(
+        core_transport::extract_cert_pin(&p2p_cands.addrs),
+        Some(listener.cert_sha256())
+    );
+    assert!(
+        p2p_cands.addrs.iter().any(|a| a == &observed.to_string()),
+        "p2p candidates must include STUN-reflected addr: {:?}",
+        p2p_cands.addrs
+    );
+
+    // 2. Simultaneously, normal QUIC relay registration still succeeds on the exact same UDP port!
+    let mut endpoint = RelayEndpointConfig::from_uri(&cfg.to_cfg_uri().unwrap()).unwrap();
+    endpoint.wss_url = format!("wss://127.0.0.1:{}/v1/connect", running.wss_addr.port());
+    endpoint.quic_addr = Some(running.quic_addr.to_string());
+    let host_cfg = TransportConnectConfig::new(Role::Host, "stun-coexist", 0, endpoint);
+    let host_quic = QuicTransport::connect_control(host_cfg).await.unwrap();
+    assert_eq!(host_quic.kind(), TransportKind::Quic);
+
+    host_quic.close().await.unwrap();
+    listener.close();
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn p2p_cert_pin_mismatch_rejected_and_valid_pin_upgrades() {
+    let cert = generate_test_cert();
+    let tls_cfg = build_server_tls(&cert, vec![]);
+    let (wss_addr, wss_shutdown, _) = spawn_mock_wss_server(
+        Some(tls_cfg),
+        MockWssConfig {
+            expected_token: "tok-pin".into(),
+            expected_path: "/v1/connect".into(),
+            emit_notice_on_ctrl: None,
+            ctrl_echo: false,
+            media_echo: false,
+        },
+    )
+    .await;
+
+    let endpoint = RelayEndpointConfig {
+        wss_url: format!("wss://127.0.0.1:{}/v1/connect", wss_addr.port()),
+        quic_addr: None,
+        relay_token: "tok-pin".into(),
+        tls_sha256: Some(cert.sha256),
+        allow_insecure_local: false,
+    };
+    let client_cfg = TransportConnectConfig::new(Role::Client, "r-pin", 7, endpoint);
+    let client_inner = Arc::new(WssTransport::connect_control(client_cfg).await.unwrap());
+
+    let listener = Arc::new(
+        LanDirectListener::bind("127.0.0.1:0".parse().unwrap(), true, None).unwrap(),
+    );
+    let accept_listener = Arc::clone(&listener);
+    let accept_task = tokio::spawn(async move { accept_listener.accept_direct().await });
+
+    // Strict client: allow_insecure_local = false, allow_private_self_signed = false.
+    let client_lan = LanTransport::with_config(
+        client_inner,
+        core_transport::LanUpgradeConfig {
+            probe_timeout: Duration::from_millis(400),
+            rtt_threshold: Duration::from_millis(100),
+            tls_sha256: None,
+            allow_insecure_local: false,
+            allow_private_self_signed: false,
+            upgrade_control: false,
+            server_name: None,
+            local_candidates: None,
+            relay_quic_addr: None,
+            include_loopback: true,
+        },
+        None,
+    );
+
+    // 1. Tampered cert pin MUST be rejected!
+    let mut bad_cands = listener.candidates_with_p2p();
+    let bad_pin = core_transport::encode_cert_pin(&[0xEE; 32]);
+    if let Some(slot) = bad_cands.addrs.iter_mut().find(|a| a.starts_with("sha256:")) {
+        *slot = bad_pin;
+    }
+    assert_eq!(client_lan.try_lan_upgrade(bad_cands).await.unwrap(), None);
+
+    // 2. Genuine E2EE-delivered cert pin succeeds even with allow_private_self_signed = false!
+    let good_cands = listener.candidates_with_p2p();
+    let upgraded = client_lan.try_lan_upgrade(good_cands).await.unwrap();
+    assert_eq!(upgraded, Some(TransportKind::WssLanDirect));
+
+    let host_direct = tokio::time::timeout(Duration::from_secs(2), accept_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    host_direct.close().await;
+    client_lan.close().await.unwrap();
+    listener.close();
+    let _ = wss_shutdown.send(true);
 }
