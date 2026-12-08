@@ -1,10 +1,10 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use core_client::{HostAnnounceStatus, HostHandle, TrustStoreRepository};
-use core_proto::{DisplayConfig, RelayEndpointConfig};
+use core_proto::{DisplayConfig, MonitorInfo, MonitorList, RelayEndpointConfig};
 use qrcode::QrCode;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -14,6 +14,7 @@ use tokio::sync::{watch, Notify};
 use tracing::{debug, warn};
 
 use crate::autostart::{self, AutostartStatus};
+use crate::capture::{enumerate_monitors, CaptureBounds};
 use crate::config::{load_relay_endpoint, HostSettings, SharedDeviceAuditStore};
 use crate::control::{is_process_elevated, ControlDispatcher, InputRecord};
 use crate::display::{DisplayManager, DisplayState};
@@ -22,6 +23,15 @@ use crate::flow::HostFlowBridge;
 
 const MAX_HTTP_REQ_BYTES: usize = 128 * 1024;
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Live capture target parameters broadcast from session/IPC control to capture & encode threads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureTarget {
+    pub width: u16,
+    pub height: u16,
+    pub fps: u8,
+    pub monitor_index: u32,
+}
 
 /// Shared host state exposed to the localhost HTTP/IPC server, desktop GUI app, and WebUI.
 pub struct HostIpcState {
@@ -35,6 +45,7 @@ pub struct HostIpcState {
     pub announce_status_tx: watch::Sender<HostAnnounceStatus>,
     pub restart_notify: Arc<Notify>,
     pub exit_notify: Arc<Notify>,
+    pub monitor_list_notify: Arc<Notify>,
     pub ui_shell_alive: AtomicBool,
     pub active_sessions: AtomicUsize,
     pub tray_pid: Mutex<Option<u32>>,
@@ -44,7 +55,11 @@ pub struct HostIpcState {
     pub display_mgr: Arc<dyn DisplayManager>,
     pub dispatcher: Arc<ControlDispatcher>,
     pub flow: Arc<Mutex<HostFlowBridge>>,
-    pub capture_reconfigure_tx: watch::Sender<(u16, u16, u8)>,
+    pub capture_reconfigure_tx: watch::Sender<CaptureTarget>,
+    pub mock_capture: bool,
+    pub mock_monitors: Vec<MonitorInfo>,
+    pub active_monitor_index: AtomicU32,
+    pub clear_media_queues: Arc<dyn Fn() + Send + Sync>,
     pub media_epoch: Arc<AtomicU64>,
     pub need_video_config_flag: Arc<AtomicBool>,
     pub force_idr_flag: Arc<AtomicBool>,
@@ -87,6 +102,8 @@ struct UpdateDisplayReq {
     privacy_screen: Option<bool>,
     #[serde(default)]
     virtual_display: Option<bool>,
+    #[serde(default)]
+    monitor_index: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -141,6 +158,8 @@ pub struct HostStateSnapshot {
     pub flow_state: &'static str,
     pub bitrate_kbps: u32,
     pub display_config: DisplayState,
+    pub monitors: Vec<MonitorInfo>,
+    pub active_monitor_index: u32,
     pub quality_config: QualityConfigJson,
     pub clipboard_text: String,
     pub received_inputs: Vec<InputRecord>,
@@ -154,6 +173,92 @@ pub struct QualityConfigJson {
 }
 
 impl HostIpcState {
+    /// Returns the live ordered monitor list (using `mock_monitors` in mock mode when configured,
+    /// or a single mock monitor reflecting `display_mgr.current()`).
+    pub fn current_monitors(&self) -> Vec<MonitorInfo> {
+        if self.mock_capture {
+            if !self.mock_monitors.is_empty() {
+                return self.mock_monitors.clone();
+            }
+            let cur = self.display_mgr.current();
+            return vec![MonitorInfo {
+                index: 0,
+                name: "显示器 1".to_owned(),
+                left: 0,
+                top: 0,
+                width: cur.target_width.max(2) & !1,
+                height: cur.target_height.max(2) & !1,
+                is_primary: true,
+            }];
+        }
+        enumerate_monitors()
+    }
+
+    /// Returns a validated `MonitorList` snapshot containing all monitors and the active index.
+    pub fn current_monitor_list(&self) -> MonitorList {
+        let monitors = self.current_monitors();
+        let stored = self.active_monitor_index.load(Ordering::Acquire);
+        let active_index = if monitors.iter().any(|m| m.index == stored) {
+            stored
+        } else {
+            let fallback = monitors.first().map(|m| m.index).unwrap_or(0);
+            self.active_monitor_index.store(fallback, Ordering::Release);
+            fallback
+        };
+        MonitorList {
+            monitors,
+            active_index,
+        }
+    }
+
+    /// Hot-switches the actively captured monitor to `monitor_index`:
+    /// cancels active touches & held mouse buttons, updates `CaptureBounds` immediately, clears
+    /// stale queued frames, bumps `media_epoch` + `need_video_config_flag` + `force_idr_flag`,
+    /// reconfigures capture/encode threads, and notifies connected monitor-aware clients.
+    pub fn switch_monitor(&self, monitor_index: u32) -> Result<MonitorList, HostError> {
+        let monitors = self.current_monitors();
+        let Some(target) = monitors.iter().find(|m| m.index == monitor_index).cloned() else {
+            return Err(HostError::Display(format!(
+                "monitor_index {monitor_index} out of range (available: {})",
+                monitors.len()
+            )));
+        };
+
+        self.dispatcher.reset_session_caches();
+        let bounds = CaptureBounds::from_rect(
+            target.left,
+            target.top,
+            target.left.saturating_add(target.width as i32),
+            target.top.saturating_add(target.height as i32),
+        );
+        self.dispatcher.set_capture_bounds(bounds);
+        self.active_monitor_index
+            .store(target.index, Ordering::Release);
+        (self.clear_media_queues)();
+
+        let cur_fps = self.display_mgr.current().fps.max(1);
+        self.media_epoch.fetch_add(1, Ordering::AcqRel);
+        self.need_video_config_flag.store(true, Ordering::Release);
+        self.force_idr_flag.store(true, Ordering::Release);
+        let _ = self.capture_reconfigure_tx.send(CaptureTarget {
+            width: target.width,
+            height: target.height,
+            fps: cur_fps,
+            monitor_index: target.index,
+        });
+        self.announce_status_tx.send_modify(|st| {
+            st.width = target.width;
+            st.height = target.height;
+            st.fps = cur_fps;
+        });
+        self.monitor_list_notify.notify_one();
+
+        Ok(MonitorList {
+            monitors,
+            active_index: target.index,
+        })
+    }
+
     pub fn snapshot(&self) -> HostStateSnapshot {
         let (forced_idr_count, flow_state, bitrate_kbps, qc) = {
             let flow = self.flow.lock().unwrap();
@@ -177,6 +282,7 @@ impl HostIpcState {
             .as_ref()
             .and_then(|h| h.stats().active_transport)
             .map(|k| format!("{k:?}"));
+        let mon_list = self.current_monitor_list();
         HostStateSnapshot {
             room_id: self.room_id.clone(),
             host_name: self.host_name.read().unwrap().clone(),
@@ -199,6 +305,8 @@ impl HostIpcState {
             flow_state,
             bitrate_kbps,
             display_config: self.display_mgr.current(),
+            monitors: mon_list.monitors,
+            active_monitor_index: mon_list.active_index,
             quality_config: QualityConfigJson {
                 max_bitrate_kbps: qc.max_bitrate_kbps,
                 min_bitrate_kbps: qc.min_bitrate_kbps,
@@ -731,11 +839,13 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<HostIpcState>) -> Re
                     if let Ok(next) = state.display_mgr.apply_config(cfg) {
                         state.media_epoch.fetch_add(1, Ordering::AcqRel);
                         state.need_video_config_flag.store(true, Ordering::Release);
-                        let _ = state.capture_reconfigure_tx.send((
-                            next.target_width,
-                            next.target_height,
-                            next.fps,
-                        ));
+                        let cur_mon = state.active_monitor_index.load(Ordering::Acquire);
+                        let _ = state.capture_reconfigure_tx.send(CaptureTarget {
+                            width: next.target_width,
+                            height: next.target_height,
+                            fps: next.fps,
+                            monitor_index: cur_mon,
+                        });
                         state.announce_status_tx.send_modify(|st| {
                             st.fps = next.fps;
                         });
@@ -1058,17 +1168,13 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<HostIpcState>) -> Re
                     .await;
                 }
             };
-            let cur = state.display_mgr.current();
-            let cfg = DisplayConfig {
-                target_width: req_body.target_width.unwrap_or(cur.target_width),
-                target_height: req_body.target_height.unwrap_or(cur.target_height),
-                fps: req_body.fps.unwrap_or(cur.fps),
-                privacy_screen: req_body.privacy_screen.unwrap_or(cur.privacy_screen),
-                virtual_display: req_body.virtual_display.unwrap_or(cur.virtual_display),
-            };
-            let next = match state.display_mgr.apply_config(cfg) {
-                Ok(s) => s,
-                Err(err) => {
+            let has_display_fields = req_body.target_width.is_some()
+                || req_body.target_height.is_some()
+                || req_body.fps.is_some()
+                || req_body.privacy_screen.is_some()
+                || req_body.virtual_display.is_some();
+            if let Some(mon_idx) = req_body.monitor_index {
+                if let Err(err) = state.switch_monitor(mon_idx) {
                     return write_json(
                         &mut stream,
                         400,
@@ -1077,30 +1183,71 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<HostIpcState>) -> Re
                     )
                     .await;
                 }
+            }
+            let cur = state.display_mgr.current();
+            let next = if has_display_fields || req_body.monitor_index.is_none() {
+                let cfg = DisplayConfig {
+                    target_width: req_body.target_width.unwrap_or(cur.target_width),
+                    target_height: req_body.target_height.unwrap_or(cur.target_height),
+                    fps: req_body.fps.unwrap_or(cur.fps),
+                    privacy_screen: req_body.privacy_screen.unwrap_or(cur.privacy_screen),
+                    virtual_display: req_body.virtual_display.unwrap_or(cur.virtual_display),
+                };
+                match state.display_mgr.apply_config(cfg) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        return write_json(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            &json!({"ok": false, "error": err.to_string()}),
+                        )
+                        .await;
+                    }
+                }
+            } else {
+                cur
             };
             if next.target_width != cur.target_width
                 || next.target_height != cur.target_height
                 || next.fps != cur.fps
             {
+                let cur_mon = state.active_monitor_index.load(Ordering::Acquire);
+                let prev_target = *state.capture_reconfigure_tx.borrow();
+                let (w, h) = if req_body.target_width.is_some() || req_body.target_height.is_some()
+                {
+                    (next.target_width, next.target_height)
+                } else {
+                    (prev_target.width, prev_target.height)
+                };
                 state.media_epoch.fetch_add(1, Ordering::AcqRel);
                 state.need_video_config_flag.store(true, Ordering::Release);
-                let _ = state
-                    .capture_reconfigure_tx
-                    .send((next.target_width, next.target_height, next.fps));
+                let _ = state.capture_reconfigure_tx.send(CaptureTarget {
+                    width: w,
+                    height: h,
+                    fps: next.fps,
+                    monitor_index: cur_mon,
+                });
                 state.announce_status_tx.send_modify(|st| {
-                    st.width = next.target_width;
-                    st.height = next.target_height;
+                    st.width = w;
+                    st.height = h;
                     st.fps = next.fps;
                 });
                 state.force_idr_flag.store(true, Ordering::Release);
             }
+            let mon_list = state.current_monitor_list();
             let dc_val = serde_json::to_value(next)
                 .map_err(|e| HostError::Ipc(format!("serialize display_config failed: {e}")))?;
             write_json(
                 &mut stream,
                 200,
                 "OK",
-                &json!({"ok": true, "display_config": dc_val}),
+                &json!({
+                    "ok": true,
+                    "display_config": dc_val,
+                    "monitors": mon_list.monitors,
+                    "active_monitor_index": mon_list.active_index,
+                }),
             )
             .await
         }

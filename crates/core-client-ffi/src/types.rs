@@ -1,8 +1,8 @@
 use core_client::{ClientCredential, OnlineHostEntry, SessionState, SessionStats};
 use core_proto::{
     AudioCodec, AudioConfig, ClientCapabilities, CursorImage, CursorState, DisplayConfig,
-    IdrReason, MouseButton, PairingBundle, QualityConfig, RelayEndpointConfig, TouchPhase,
-    TouchPoint, VideoCodec, VideoConfig,
+    IdrReason, MonitorInfo, MonitorList, MouseButton, PairingBundle, QualityConfig,
+    RelayEndpointConfig, TouchPhase, TouchPoint, VideoCodec, VideoConfig,
 };
 use core_transport::{TransportKind, TransportMode};
 
@@ -516,6 +516,46 @@ impl TryFrom<FfiDisplayConfig> for DisplayConfig {
         };
         cfg.validate()?;
         Ok(cfg)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiMonitorInfo {
+    pub index: u32,
+    pub name: String,
+    pub left: i32,
+    pub top: i32,
+    pub width: u16,
+    pub height: u16,
+    pub is_primary: bool,
+}
+
+impl From<MonitorInfo> for FfiMonitorInfo {
+    fn from(value: MonitorInfo) -> Self {
+        Self {
+            index: value.index,
+            name: value.name,
+            left: value.left,
+            top: value.top,
+            width: value.width,
+            height: value.height,
+            is_primary: value.is_primary,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, uniffi::Record)]
+pub struct FfiMonitorList {
+    pub monitors: Vec<FfiMonitorInfo>,
+    pub active_index: u32,
+}
+
+impl From<MonitorList> for FfiMonitorList {
+    fn from(value: MonitorList) -> Self {
+        Self {
+            monitors: value.monitors.into_iter().map(Into::into).collect(),
+            active_index: value.active_index,
+        }
     }
 }
 

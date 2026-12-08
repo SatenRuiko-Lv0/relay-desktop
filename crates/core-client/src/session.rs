@@ -8,9 +8,9 @@ use core_proto::{
     decode_cleartext_for, decrypt_record, encrypt_record, AudioConfig, AudioFrame, AuthRejectCode,
     Channel, ClientCapabilities, ClipboardSync, CursorImage, CursorState, Direction,
     DisplayConfig, EnvelopeKind, Frame, FramePayload, IdrReason, KeyEvent, MediaAck,
-    MouseButtonEvent, MouseMoveAbs, MouseMoveRel, MouseWheel, NonceCounter, QualityConfig,
-    RelayReply, RelayStatus, ReplayGuard, RequestIdr, SessionKeys, TouchEvent, TrustedDevice,
-    UnicodeText, VideoConfig, VideoFrame,
+    MouseButtonEvent, MouseMoveAbs, MouseMoveRel, MouseWheel, MonitorList, NonceCounter,
+    QualityConfig, RelayReply, RelayStatus, ReplayGuard, RequestIdr, RequestMonitors, SessionKeys,
+    SwitchMonitor, TouchEvent, TrustedDevice, UnicodeText, VideoConfig, VideoFrame,
 };
 use core_transport::{SendMetrics, TransportKind, TransportMessage, TransportMode};
 
@@ -52,6 +52,10 @@ impl AeadSession {
 
     pub fn local_dir(&self) -> Direction {
         self.local_dir
+    }
+
+    pub fn media_last_seen_nonce(&self) -> Option<u64> {
+        self.media_rx_guard.last_seen_nonce()
     }
 
     pub fn next_timestamp_us(&self) -> u64 {
@@ -167,7 +171,7 @@ impl MediaSendCipher {
     pub(crate) fn build_and_encrypt(
         &mut self,
         payload: FramePayload,
-    ) -> Result<Vec<u8>, ClientError> {
+    ) -> Result<(u32, Vec<u8>), ClientError> {
         let ft = payload.frame_type();
         if ft.expected_channel() != Some(Channel::Media) {
             return Err(ClientError::ChannelMismatch {
@@ -179,13 +183,26 @@ impl MediaSendCipher {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let ts = self.session_epoch.elapsed().as_micros() as u64;
         let frame = Frame::new(seq, ts, payload)?;
-        Ok(encrypt_record(
+        let record = encrypt_record(
             &self.key,
             Channel::Media,
             self.local_dir,
             &mut self.nonce,
             &frame,
-        )?)
+        )?;
+        Ok((seq, record))
+    }
+}
+
+/// Delivers a critical lifecycle/config/IDR event without silently dropping it during transient
+/// input or frame bursts, while still bounding wait time so callers that drop/ignore `event_rx`
+/// cannot deadlock the session loop.
+pub(crate) async fn send_critical_event(tx: &mpsc::Sender<SessionEvent>, ev: SessionEvent) {
+    match tx.try_send(ev) {
+        Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+        Err(mpsc::error::TrySendError::Full(ev)) => {
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(50), tx.send(ev)).await;
+        }
     }
 }
 
@@ -262,6 +279,7 @@ pub struct SessionStats {
     pub last_rtt_ms: u64,
     pub min_rtt_ms: u64,
     pub last_media_send_stall_ms: u64,
+    pub last_sent_video_seq: u32,
     pub last_decoded_video_seq: u32,
     pub client_decode_ms: u16,
     pub client_recv_queue_depth: u16,
@@ -333,6 +351,9 @@ pub enum SessionEvent {
     Input(InputEvent),
     DisplayConfig(DisplayConfig),
     QualityConfig(QualityConfig),
+    MonitorList(MonitorList),
+    SwitchMonitor(SwitchMonitor),
+    MonitorsRequested,
     MediaAck(MediaAck),
     IdrRequested {
         reason: IdrReason,
@@ -449,6 +470,27 @@ impl SessionHandle {
     ) -> Result<SendMetrics, ClientError> {
         self.send_payload(Channel::Control, FramePayload::QualityConfig(cfg))
             .await
+    }
+
+    pub async fn send_monitor_list(&self, list: MonitorList) -> Result<SendMetrics, ClientError> {
+        self.send_payload(Channel::Control, FramePayload::MonitorList(list))
+            .await
+    }
+
+    pub async fn switch_monitor(&self, monitor_index: u32) -> Result<SendMetrics, ClientError> {
+        self.send_payload(
+            Channel::Control,
+            FramePayload::SwitchMonitor(SwitchMonitor { monitor_index }),
+        )
+        .await
+    }
+
+    pub async fn request_monitors(&self) -> Result<SendMetrics, ClientError> {
+        self.send_payload(
+            Channel::Control,
+            FramePayload::RequestMonitors(RequestMonitors {}),
+        )
+        .await
     }
 
     pub async fn send_media_ack(&self, ack: MediaAck) -> Result<SendMetrics, ClientError> {

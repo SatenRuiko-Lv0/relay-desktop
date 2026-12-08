@@ -4780,3 +4780,937 @@ async fn rogue_peer_forged_rr_over_wss_and_quic_cannot_spoof_session_replaced() 
     let _ = wss_task.await;
     let _ = quic_task.await;
 }
+
+#[tokio::test]
+async fn client_ignores_unknown_mode_b_control_frame_and_rejects_replay() {
+    use core_proto::{encrypt_record_with_nonce, FRAME_HEADER_LEN};
+    use core_transport::{
+        SendMetrics, StallMetrics, StallTracker, Transport, TransportConnectConfig,
+        TransportConnector, TransportError, TransportMessage,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Mutex as AsyncMutex;
+
+    struct DirectPairTransport {
+        ctrl_tx: mpsc::Sender<TransportMessage>,
+        ctrl_rx: AsyncMutex<mpsc::Receiver<TransportMessage>>,
+        media_rx: AsyncMutex<mpsc::Receiver<TransportMessage>>,
+        media_open: AtomicBool,
+        closed: AtomicBool,
+        stall: StallTracker,
+    }
+
+    #[async_trait::async_trait]
+    impl Transport for DirectPairTransport {
+        fn kind(&self) -> TransportKind {
+            TransportKind::Wss
+        }
+        fn conn_id(&self) -> u64 {
+            1
+        }
+        fn initial_control_status(&self) -> core_proto::RelayStatus {
+            core_proto::RelayStatus::PeerPaired
+        }
+        fn is_media_open(&self) -> bool {
+            self.media_open.load(Ordering::Acquire)
+        }
+        async fn send(&self, ch: Channel, rec: &[u8]) -> Result<SendMetrics, TransportError> {
+            if self.closed.load(Ordering::Acquire) {
+                return Err(TransportError::Closed);
+            }
+            if ch == Channel::Control {
+                self.ctrl_tx
+                    .send(TransportMessage::WireRecord(bytes::Bytes::copy_from_slice(
+                        rec,
+                    )))
+                    .await
+                    .map_err(|_| TransportError::Closed)?;
+            }
+            Ok(SendMetrics { send_stall_ms: 0 })
+        }
+        async fn recv(&self, ch: Channel) -> Result<TransportMessage, TransportError> {
+            match ch {
+                Channel::Control => self
+                    .ctrl_rx
+                    .lock()
+                    .await
+                    .recv()
+                    .await
+                    .ok_or(TransportError::Closed),
+                Channel::Media => self
+                    .media_rx
+                    .lock()
+                    .await
+                    .recv()
+                    .await
+                    .ok_or(TransportError::Closed),
+            }
+        }
+        async fn open_media(&self) -> Result<(), TransportError> {
+            self.media_open.store(true, Ordering::Release);
+            Ok(())
+        }
+        async fn close_media(&self) -> Result<(), TransportError> {
+            self.media_open.store(false, Ordering::Release);
+            Ok(())
+        }
+        fn stall_metrics(&self, _ch: Channel) -> StallMetrics {
+            self.stall.snapshot()
+        }
+        fn take_media_peak_stall_ms(&self) -> u64 {
+            0
+        }
+        async fn close(&self) -> Result<(), TransportError> {
+            self.closed.store(true, Ordering::Release);
+            Ok(())
+        }
+    }
+
+    struct SingleConnector(AsyncMutex<Option<Box<dyn Transport>>>);
+    #[async_trait::async_trait]
+    impl TransportConnector for SingleConnector {
+        async fn connect_control(
+            &self,
+            _cfg: TransportConnectConfig,
+        ) -> Result<Box<dyn Transport>, TransportError> {
+            self.0
+                .lock()
+                .await
+                .take()
+                .ok_or(TransportError::Closed)
+        }
+    }
+
+    let (endpoint, _) = make_endpoint_with_cert("tok-cli-unk");
+    let host_id = IdentityKeypair::generate();
+    let client_id = IdentityKeypair::generate();
+    let (store, cred) = seed_paired_trust(&host_id, &client_id, "room-cli-unk", endpoint);
+
+    let (h2c_ctrl_tx, h2c_ctrl_rx) = mpsc::channel(32);
+    let (c2h_ctrl_tx, mut c2h_ctrl_rx) = mpsc::channel(32);
+    let (_h2c_media_tx, h2c_media_rx) = mpsc::channel(32);
+    let cli_tr = Box::new(DirectPairTransport {
+        ctrl_tx: c2h_ctrl_tx,
+        ctrl_rx: AsyncMutex::new(h2c_ctrl_rx),
+        media_rx: AsyncMutex::new(h2c_media_rx),
+        media_open: AtomicBool::new(false),
+        closed: AtomicBool::new(false),
+        stall: StallTracker::default(),
+    });
+    let conn = Arc::new(SingleConnector(AsyncMutex::new(Some(cli_tr))));
+    let (cli_handle, mut cli_events, cli_task) =
+        ClientSession::connect(cred, client_id, conn, fast_session_config()).unwrap();
+
+    // Perform raw Host-side E2EE auth.
+    let Some(TransportMessage::WireRecord(hello_bytes)) = c2h_ctrl_rx.recv().await else {
+        panic!("expected AuthHello");
+    };
+    let FramePayload::AuthHello(hello) =
+        core_client::decode_pre_auth_control(&hello_bytes).unwrap().payload
+    else {
+        panic!("expected AuthHello payload");
+    };
+    let (h_hs, chal) =
+        HostAuthHandshake::process_hello(&host_id, "room-cli-unk", &store, &hello).unwrap();
+    let chal_wire =
+        encode_cleartext(&Frame::new(1, 0, FramePayload::AuthChallenge(chal)).unwrap()).unwrap();
+    h2c_ctrl_tx
+        .send(TransportMessage::WireRecord(chal_wire.into()))
+        .await
+        .unwrap();
+    let Some(TransportMessage::WireRecord(confirm_bytes)) = c2h_ctrl_rx.recv().await else {
+        panic!("expected AuthConfirm");
+    };
+    let FramePayload::AuthConfirm(confirm) =
+        core_client::decode_pre_auth_control(&confirm_bytes).unwrap().payload
+    else {
+        panic!("expected AuthConfirm payload");
+    };
+    let keys = h_hs.process_confirm(&confirm).unwrap();
+
+    wait_for_event(&mut cli_events, Duration::from_secs(2), |e| {
+        matches!(e, SessionEvent::Authenticated { .. })
+    })
+    .await;
+
+    // 1. Send authenticated unknown FrameType 0x7E with nonce 0 -> Client MUST ignore gracefully.
+    let mut pt = [0u8; FRAME_HEADER_LEN + 2];
+    pt[0] = 0x7E;
+    pt[4..8].copy_from_slice(&1u32.to_be_bytes());
+    pt[16..20].copy_from_slice(&2u32.to_be_bytes());
+    pt[FRAME_HEADER_LEN..].copy_from_slice(&[0xCA, 0xFE]);
+    let enc_unk = encrypt_record_with_nonce(
+        keys.key_for(Channel::Control, Direction::HostToClient),
+        Channel::Control,
+        Direction::HostToClient,
+        0,
+        &pt,
+    )
+    .unwrap();
+    h2c_ctrl_tx
+        .send(TransportMessage::WireRecord(enc_unk.clone().into()))
+        .await
+        .unwrap();
+
+    // 2. Follow with valid ClipboardSync at nonce 1 -> Client stays connected and delivers it!
+    let mut host_aead = AeadSession::new(keys, Direction::HostToClient);
+    let _ = host_aead.build_and_encrypt(
+        Channel::Control,
+        FramePayload::PingPong(PingPong {
+            is_pong: false,
+            timestamp_us: 1,
+        }),
+    );
+    let clip_wire = host_aead
+        .build_and_encrypt(
+            Channel::Control,
+            FramePayload::ClipboardSync(ClipboardSync {
+                seq_hash: 77,
+                text: "still-alive".into(),
+            }),
+        )
+        .unwrap();
+    h2c_ctrl_tx
+        .send(TransportMessage::WireRecord(clip_wire.into()))
+        .await
+        .unwrap();
+
+    wait_for_event(&mut cli_events, Duration::from_secs(2), |e| {
+        matches!(e, SessionEvent::Clipboard(c) if c.text == "still-alive")
+    })
+    .await;
+
+    // 3. Replaying the exact 0x7E wire record (nonce 0) MUST trigger ProtocolViolation!
+    h2c_ctrl_tx
+        .send(TransportMessage::WireRecord(enc_unk.into()))
+        .await
+        .unwrap();
+    wait_for_event(&mut cli_events, Duration::from_secs(2), |e| {
+        matches!(
+            e,
+            SessionEvent::ProtocolViolation {
+                channel: Channel::Control,
+                ..
+            }
+        )
+    })
+    .await;
+
+    let _ = cli_handle.disconnect().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), cli_task).await;
+}
+
+#[tokio::test]
+async fn client_disconnect_cancels_peer_wait_and_switch_mode_interrupts_reconnect_backoff() {
+    use core_proto::{RelayReply, RelayStatus};
+    use core_transport::{
+        SendMetrics, StallMetrics, StallTracker, Transport, TransportConnectConfig,
+        TransportConnector, TransportError, TransportMessage,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct WaitingTransport {
+        sent_waiting: AtomicBool,
+        closed: Arc<AtomicBool>,
+        stall: StallTracker,
+    }
+    #[async_trait::async_trait]
+    impl Transport for WaitingTransport {
+        fn kind(&self) -> TransportKind {
+            TransportKind::Wss
+        }
+        fn conn_id(&self) -> u64 {
+            2
+        }
+        fn initial_control_status(&self) -> core_proto::RelayStatus {
+            core_proto::RelayStatus::RegisteredWaiting
+        }
+        fn is_media_open(&self) -> bool {
+            false
+        }
+        async fn send(&self, _ch: Channel, _rec: &[u8]) -> Result<SendMetrics, TransportError> {
+            Ok(SendMetrics { send_stall_ms: 0 })
+        }
+        async fn recv(&self, _ch: Channel) -> Result<TransportMessage, TransportError> {
+            if !self.sent_waiting.swap(true, Ordering::AcqRel) {
+                return Ok(TransportMessage::RelayNotice(RelayReply {
+                    status: RelayStatus::RegisteredWaiting,
+                    reason: "waiting forever".into(),
+                }));
+            }
+            std::future::pending().await
+        }
+        async fn open_media(&self) -> Result<(), TransportError> {
+            Ok(())
+        }
+        async fn close_media(&self) -> Result<(), TransportError> {
+            Ok(())
+        }
+        fn stall_metrics(&self, _ch: Channel) -> StallMetrics {
+            self.stall.snapshot()
+        }
+        fn take_media_peak_stall_ms(&self) -> u64 {
+            0
+        }
+        async fn close(&self) -> Result<(), TransportError> {
+            self.closed.store(true, Ordering::Release);
+            Ok(())
+        }
+    }
+    struct WaitingConnector(Arc<AtomicBool>);
+    #[async_trait::async_trait]
+    impl TransportConnector for WaitingConnector {
+        async fn connect_control(
+            &self,
+            _cfg: TransportConnectConfig,
+        ) -> Result<Box<dyn Transport>, TransportError> {
+            Ok(Box::new(WaitingTransport {
+                sent_waiting: AtomicBool::new(false),
+                closed: Arc::clone(&self.0),
+                stall: StallTracker::default(),
+            }))
+        }
+    }
+
+    let (endpoint, _) = make_endpoint_with_cert("tok-cancel");
+    let host_id = IdentityKeypair::generate();
+    let client_id = IdentityKeypair::generate();
+    let (_store, cred) = seed_paired_trust(&host_id, &client_id, "room-cancel", endpoint);
+
+    // Part A: disconnect() cancels immediately during wait_for_peer_paired & closes transport.
+    let closed_flag = Arc::new(AtomicBool::new(false));
+    let mut cfg = fast_session_config();
+    cfg.peer_wait_timeout = Duration::from_secs(30);
+    let (h, mut ev, task) = ClientSession::connect(
+        cred.clone(),
+        client_id.clone(),
+        Arc::new(WaitingConnector(Arc::clone(&closed_flag))),
+        cfg,
+    )
+    .unwrap();
+    wait_for_event(&mut ev, Duration::from_secs(2), |e| {
+        matches!(e, SessionEvent::StateChanged(SessionState::WaitingForPeer))
+    })
+    .await;
+    let t0 = Instant::now();
+    h.disconnect().await.unwrap();
+    tokio::time::timeout(Duration::from_millis(400), task)
+        .await
+        .expect("disconnect() must cancel wait_for_peer_paired promptly")
+        .unwrap();
+    assert!(t0.elapsed() < Duration::from_millis(400));
+    assert!(closed_flag.load(Ordering::Acquire));
+
+    // Part B: SwitchTransportMode interrupts a long 10s Reconnecting backoff immediately!
+    struct CountingFailConnector(Arc<AtomicUsize>, Arc<tokio::sync::Notify>);
+    #[async_trait::async_trait]
+    impl TransportConnector for CountingFailConnector {
+        async fn connect_control(
+            &self,
+            _cfg: TransportConnectConfig,
+        ) -> Result<Box<dyn Transport>, TransportError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            self.1.notify_waiters();
+            Err(TransportError::WebSocket("offline".into()))
+        }
+    }
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let mut slow_cfg = fast_session_config();
+    slow_cfg.reconnect.initial_delay = Duration::from_secs(10);
+    slow_cfg.reconnect.max_delay = Duration::from_secs(10);
+    slow_cfg.transport_mode = TransportMode::Auto;
+    let (h2, mut ev2, task2) = ClientSession::connect(
+        cred,
+        client_id,
+        Arc::new(CountingFailConnector(
+            Arc::clone(&attempts),
+            Arc::clone(&notify),
+        )),
+        slow_cfg,
+    )
+    .unwrap();
+    wait_for_event(&mut ev2, Duration::from_secs(2), |e| {
+        matches!(
+            e,
+            SessionEvent::StateChanged(SessionState::Reconnecting { .. })
+        )
+    })
+    .await;
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+    let t_sw = Instant::now();
+    h2.switch_transport_mode(TransportMode::ForceWss)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_millis(500), async {
+        while attempts.load(Ordering::SeqCst) < 2 {
+            notify.notified().await;
+        }
+    })
+    .await
+    .expect("SwitchTransportMode must interrupt 10s Reconnecting backoff immediately");
+    assert!(t_sw.elapsed() < Duration::from_millis(500));
+
+    h2.disconnect().await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), task2).await;
+}
+
+#[tokio::test]
+async fn client_lan_fallback_ignores_stale_lower_nonce_relay_media_and_requests_recovery_idr() {
+    use core_transport::{
+        SendMetrics, StallMetrics, StallTracker, Transport, TransportConnectConfig,
+        TransportConnector, TransportError, TransportMessage,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::{watch, Mutex as AsyncMutex};
+
+    struct SwitchableKindTransport {
+        kind_rx: watch::Receiver<TransportKind>,
+        ctrl_tx: mpsc::Sender<TransportMessage>,
+        ctrl_rx: AsyncMutex<mpsc::Receiver<TransportMessage>>,
+        media_rx: AsyncMutex<mpsc::Receiver<TransportMessage>>,
+        media_open: AtomicBool,
+        closed: AtomicBool,
+        stall: StallTracker,
+    }
+    #[async_trait::async_trait]
+    impl Transport for SwitchableKindTransport {
+        fn kind(&self) -> TransportKind {
+            *self.kind_rx.borrow()
+        }
+        fn conn_id(&self) -> u64 {
+            3
+        }
+        fn initial_control_status(&self) -> core_proto::RelayStatus {
+            core_proto::RelayStatus::PeerPaired
+        }
+        async fn wait_kind_change(&self, current: TransportKind) -> TransportKind {
+            let mut rx = self.kind_rx.clone();
+            loop {
+                let k = *rx.borrow_and_update();
+                if k != current {
+                    return k;
+                }
+                if rx.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
+        fn is_media_open(&self) -> bool {
+            self.media_open.load(Ordering::Acquire)
+        }
+        async fn send(&self, ch: Channel, rec: &[u8]) -> Result<SendMetrics, TransportError> {
+            if self.closed.load(Ordering::Acquire) {
+                return Err(TransportError::Closed);
+            }
+            if ch == Channel::Control {
+                let _ = self
+                    .ctrl_tx
+                    .send(TransportMessage::WireRecord(bytes::Bytes::copy_from_slice(
+                        rec,
+                    )))
+                    .await;
+            }
+            Ok(SendMetrics { send_stall_ms: 0 })
+        }
+        async fn recv(&self, ch: Channel) -> Result<TransportMessage, TransportError> {
+            match ch {
+                Channel::Control => self
+                    .ctrl_rx
+                    .lock()
+                    .await
+                    .recv()
+                    .await
+                    .ok_or(TransportError::Closed),
+                Channel::Media => self
+                    .media_rx
+                    .lock()
+                    .await
+                    .recv()
+                    .await
+                    .ok_or(TransportError::Closed),
+            }
+        }
+        async fn open_media(&self) -> Result<(), TransportError> {
+            self.media_open.store(true, Ordering::Release);
+            Ok(())
+        }
+        async fn close_media(&self) -> Result<(), TransportError> {
+            self.media_open.store(false, Ordering::Release);
+            Ok(())
+        }
+        fn stall_metrics(&self, _ch: Channel) -> StallMetrics {
+            self.stall.snapshot()
+        }
+        fn take_media_peak_stall_ms(&self) -> u64 {
+            0
+        }
+        async fn close(&self) -> Result<(), TransportError> {
+            self.closed.store(true, Ordering::Release);
+            Ok(())
+        }
+    }
+    struct OnceConn(AsyncMutex<Option<Box<dyn Transport>>>);
+    #[async_trait::async_trait]
+    impl TransportConnector for OnceConn {
+        async fn connect_control(
+            &self,
+            _cfg: TransportConnectConfig,
+        ) -> Result<Box<dyn Transport>, TransportError> {
+            self.0.lock().await.take().ok_or(TransportError::Closed)
+        }
+    }
+
+    let (endpoint, _) = make_endpoint_with_cert("tok-fb-nonce");
+    let host_id = IdentityKeypair::generate();
+    let client_id = IdentityKeypair::generate();
+    let (store, cred) = seed_paired_trust(&host_id, &client_id, "room-fb-nonce", endpoint);
+
+    let (kind_tx, kind_rx) = watch::channel(TransportKind::WssLanDirect);
+    let (h2c_ctrl_tx, h2c_ctrl_rx) = mpsc::channel(32);
+    let (c2h_ctrl_tx, mut c2h_ctrl_rx) = mpsc::channel(32);
+    let (h2c_media_tx, h2c_media_rx) = mpsc::channel(32);
+
+    let tr = Box::new(SwitchableKindTransport {
+        kind_rx,
+        ctrl_tx: c2h_ctrl_tx,
+        ctrl_rx: AsyncMutex::new(h2c_ctrl_rx),
+        media_rx: AsyncMutex::new(h2c_media_rx),
+        media_open: AtomicBool::new(false),
+        closed: AtomicBool::new(false),
+        stall: StallTracker::default(),
+    });
+    let (cli_handle, mut cli_events, cli_task) = ClientSession::connect(
+        cred,
+        client_id,
+        Arc::new(OnceConn(AsyncMutex::new(Some(tr)))),
+        fast_session_config(),
+    )
+    .unwrap();
+
+    // Complete Host-side E2EE auth
+    let Some(TransportMessage::WireRecord(hb)) = c2h_ctrl_rx.recv().await else {
+        panic!("expected hello");
+    };
+    let FramePayload::AuthHello(hello) =
+        core_client::decode_pre_auth_control(&hb).unwrap().payload
+    else {
+        panic!("hello");
+    };
+    let (h_hs, chal) =
+        HostAuthHandshake::process_hello(&host_id, "room-fb-nonce", &store, &hello).unwrap();
+    h2c_ctrl_tx
+        .send(TransportMessage::WireRecord(
+            encode_cleartext(&Frame::new(1, 0, FramePayload::AuthChallenge(chal)).unwrap())
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let Some(TransportMessage::WireRecord(cb)) = c2h_ctrl_rx.recv().await else {
+        panic!("expected confirm");
+    };
+    let FramePayload::AuthConfirm(confirm) =
+        core_client::decode_pre_auth_control(&cb).unwrap().payload
+    else {
+        panic!("confirm");
+    };
+    let keys = h_hs.process_confirm(&confirm).unwrap();
+    let mut host_aead = AeadSession::new(keys, Direction::HostToClient);
+
+    wait_for_event(&mut cli_events, Duration::from_secs(2), |e| {
+        matches!(
+            e,
+            SessionEvent::StateChanged(SessionState::Connected {
+                transport: TransportKind::WssLanDirect
+            })
+        )
+    })
+    .await;
+
+    // Encrypt 3 media frames (nonces 0, 1, 2) and send 0, 2 (keeping stale nonce 1 buffered!).
+    let m0 = host_aead
+        .build_and_encrypt(
+            Channel::Media,
+            FramePayload::VideoFrame(VideoFrame {
+                is_idr: true,
+                data: vec![0, 0, 0, 1, 0x65, 0],
+            }),
+        )
+        .unwrap();
+    let m1_stale = host_aead
+        .build_and_encrypt(
+            Channel::Media,
+            FramePayload::VideoFrame(VideoFrame {
+                is_idr: false,
+                data: vec![0, 0, 0, 1, 0x41, 1],
+            }),
+        )
+        .unwrap();
+    let m2 = host_aead
+        .build_and_encrypt(
+            Channel::Media,
+            FramePayload::VideoFrame(VideoFrame {
+                is_idr: false,
+                data: vec![0, 0, 0, 1, 0x41, 2],
+            }),
+        )
+        .unwrap();
+    let m3_fresh = host_aead
+        .build_and_encrypt(
+            Channel::Media,
+            FramePayload::VideoFrame(VideoFrame {
+                is_idr: true,
+                data: vec![0, 0, 0, 1, 0x65, 3],
+            }),
+        )
+        .unwrap();
+
+    h2c_media_tx
+        .send(TransportMessage::WireRecord(m0.into()))
+        .await
+        .unwrap();
+    h2c_media_tx
+        .send(TransportMessage::WireRecord(m2.into()))
+        .await
+        .unwrap();
+    wait_for_event(&mut cli_events, Duration::from_secs(2), |e| {
+        matches!(e, SessionEvent::VideoFrame { frame, .. } if frame.data.last() == Some(&2))
+    })
+    .await;
+
+    // Drain initial client control frames (RequestIdr + RequestMonitors) before fallback.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    while let Ok(TransportMessage::WireRecord(rec)) = c2h_ctrl_rx.try_recv() {
+        let _ = host_aead.decrypt_and_validate(Channel::Control, &rec);
+    }
+
+    // Trigger LAN -> WSS fallback!
+    kind_tx.send(TransportKind::Wss).unwrap();
+    wait_for_event(&mut cli_events, Duration::from_secs(2), |e| {
+        matches!(
+            e,
+            SessionEvent::StateChanged(SessionState::Connected {
+                transport: TransportKind::Wss
+            })
+        )
+    })
+    .await;
+
+    // Verify automatic RequestIdr(Recovery) is emitted on fallback.
+    let got_recovery_idr = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(TransportMessage::WireRecord(rec)) = c2h_ctrl_rx.recv().await {
+            if let Ok(frame) = host_aead.decrypt_and_validate(Channel::Control, &rec) {
+                if matches!(
+                    frame.payload,
+                    FramePayload::RequestIdr(r) if r.reason == IdrReason::Recovery
+                ) {
+                    return true;
+                }
+            }
+        }
+        false
+    })
+    .await
+    .unwrap();
+    assert!(got_recovery_idr, "fallback must auto-send RequestIdr(Recovery)");
+
+    // Inject stale lower-nonce m1_stale (nonce 1 <= floor 2), followed by m3_fresh (nonce 3).
+    // Client MUST drop m1_stale silently (ZERO ProtocolViolation) and deliver m3_fresh!
+    h2c_media_tx
+        .send(TransportMessage::WireRecord(m1_stale.into()))
+        .await
+        .unwrap();
+    h2c_media_tx
+        .send(TransportMessage::WireRecord(m3_fresh.into()))
+        .await
+        .unwrap();
+
+    let got_fresh = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(ev) = cli_events.recv().await {
+            match ev {
+                ev @ SessionEvent::ProtocolViolation { .. } => {
+                    panic!("stale lower-nonce frame after LAN->WSS fallback caused fatal ProtocolViolation: {ev:?}");
+                }
+                SessionEvent::VideoFrame { frame, .. } if frame.data.last() == Some(&3) => {
+                    return true;
+                }
+                SessionEvent::VideoFrame { frame, .. } if frame.data.last() == Some(&1) => {
+                    panic!("stale pre-upgrade frame must not be delivered");
+                }
+                _ => {}
+            }
+        }
+        false
+    })
+    .await
+    .unwrap();
+    assert!(got_fresh);
+
+    cli_handle.disconnect().await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), cli_task).await;
+}
+
+#[tokio::test]
+async fn host_does_not_send_unprompted_monitor_list_and_directory_announcer_reconnects_on_ack_stall()
+{
+    use core_client::{run_host_directory_announcer_with_timeouts, HostAnnounceStatus};
+    use core_proto::RequestMonitors;
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+    use tokio::sync::watch;
+    use tokio_rustls::TlsAcceptor;
+    use tokio_tungstenite::tungstenite::Message;
+
+    // Part A: HostSessionManager does NOT emit unprompted MonitorList (0x42) to v0.2.7 peer.
+    let (endpoint, _) = make_endpoint_with_cert("tok-noup-mon");
+    let host_id = IdentityKeypair::generate();
+    let client_id = IdentityKeypair::generate();
+    let (store, cred) = seed_paired_trust(&host_id, &client_id, "room-noup-mon", endpoint);
+    let sb = MockSwitchboard::new();
+    let (host_handle, mut host_events, _ht) = HostSessionManager::start(
+        "room-noup-mon",
+        host_id.clone(),
+        Arc::new(InMemoryTrustStoreRepo::with_store(store)),
+        sb.host_acceptor(),
+        fast_session_config(),
+    )
+    .unwrap();
+
+    use core_transport::TransportConnector;
+    let raw_conn = sb
+        .client_connector("tok-noup-mon")
+        .connect_control(core_transport::TransportConnectConfig::new(
+            core_proto::Role::Client,
+            "room-noup-mon",
+            7001,
+            cred.relay_config.clone(),
+        ))
+        .await
+        .unwrap();
+    let (chs, hello) = ClientAuthHandshake::start(
+        &client_id,
+        "room-noup-mon".into(),
+        SessionConfig::default().capabilities,
+        Some(host_id.public_bytes()),
+    )
+    .unwrap();
+    raw_conn
+        .send(
+            Channel::Control,
+            &encode_cleartext(&Frame::new(1, 0, FramePayload::AuthHello(hello)).unwrap()).unwrap(),
+        )
+        .await
+        .unwrap();
+    let core_transport::TransportMessage::WireRecord(chal_bytes) =
+        raw_conn.recv(Channel::Control).await.unwrap()
+    else {
+        panic!("expected challenge");
+    };
+    let FramePayload::AuthChallenge(chal) =
+        core_client::decode_pre_auth_control(&chal_bytes).unwrap().payload
+    else {
+        panic!("expected challenge");
+    };
+    let (confirm, keys) = chs.process_challenge(&chal, &cred.trust_secret).unwrap();
+    raw_conn
+        .send(
+            Channel::Control,
+            &encode_cleartext(&Frame::new(2, 0, FramePayload::AuthConfirm(confirm)).unwrap())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    wait_for_event(&mut host_events, Duration::from_secs(2), |e| {
+        matches!(e, SessionEvent::PeerAuthenticated { .. })
+    })
+    .await;
+
+    let mut client_aead = AeadSession::new(keys, Direction::ClientToHost);
+    // Ensure no MonitorList arrives for 150ms when client never sent RequestMonitors (0x44).
+    let unprompted = tokio::time::timeout(Duration::from_millis(150), async {
+        while let Ok(core_transport::TransportMessage::WireRecord(rec)) =
+            raw_conn.recv(Channel::Control).await
+        {
+            if let Ok(frame) = client_aead.decrypt_and_validate(Channel::Control, &rec) {
+                if matches!(frame.payload, FramePayload::MonitorList(_)) {
+                    return true;
+                }
+            }
+        }
+        false
+    })
+    .await;
+    assert_ne!(unprompted, Ok(true), "Host must not send unprompted MonitorList");
+
+    // Once client explicitly sends RequestMonitors (0x44), Host emits MonitorsRequested.
+    let req_wire = client_aead
+        .build_and_encrypt(Channel::Control, FramePayload::RequestMonitors(RequestMonitors {}))
+        .unwrap();
+    raw_conn.send(Channel::Control, &req_wire).await.unwrap();
+    wait_for_event(&mut host_events, Duration::from_secs(2), |e| {
+        matches!(e, SessionEvent::MonitorsRequested)
+    })
+    .await;
+
+    let _ = raw_conn.close().await;
+    host_handle.shutdown().await;
+    sb.close_acceptor();
+
+    // Part B: Stalled directory keepalive ACK triggers timeout + automatic reconnect.
+    let kp = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let params = CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+    let cert = params.self_signed(&kp).unwrap();
+    let cert_der = rustls::pki_types::CertificateDer::from(cert.der().to_vec());
+    let sha: [u8; 32] = Sha256::digest(cert_der.as_ref()).into();
+    let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+        rustls::pki_types::PrivatePkcs8KeyDer::from(kp.serialize_der()),
+    );
+    let srv_tls = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .unwrap(),
+    );
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let conn_count = Arc::new(AtomicUsize::new(0));
+    let conn_notify = Arc::new(tokio::sync::Notify::new());
+    let cc = Arc::clone(&conn_count);
+    let cn = Arc::clone(&conn_notify);
+    let srv_task = tokio::spawn(async move {
+        let acceptor = TlsAcceptor::from(srv_tls);
+        while let Ok((stream, _)) = tcp.accept().await {
+            let acc = acceptor.clone();
+            let idx = cc.fetch_add(1, Ordering::SeqCst);
+            cn.notify_waiters();
+            tokio::spawn(async move {
+                let Ok(tls) = acc.accept(stream).await else { return; };
+                let Ok(mut ws) = tokio_tungstenite::accept_async(tls).await else { return; };
+                // ACK the initial announce_host.
+                if let Some(Ok(Message::Text(_))) = ws.next().await {
+                    let _ = ws.send(Message::Text(r#"{"ok":true}"#.into())).await;
+                }
+                if idx == 0 {
+                    // Silently swallow keepalive without replying -> must hit io_timeout!
+                    while let Some(Ok(_)) = ws.next().await {}
+                } else {
+                    while let Some(Ok(Message::Text(_))) = ws.next().await {
+                        let _ = ws.send(Message::Text(r#"{"ok":true}"#.into())).await;
+                    }
+                }
+            });
+        }
+    });
+
+    let dir_ep = RelayEndpointConfig {
+        wss_url: format!("wss://127.0.0.1:{}/v1/connect", addr.port()),
+        quic_addr: None,
+        relay_token: "tok-dir-stall".into(),
+        tls_sha256: Some(sha),
+        allow_insecure_local: false,
+    };
+    let (_st_tx, st_rx) = watch::channel(HostAnnounceStatus {
+        room_id: "room-dir-stall".into(),
+        host_name: "TestHost".into(),
+        host_id_pub: host_id.public_bytes(),
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        in_session: false,
+        active_client_name: None,
+    });
+    let (shut_tx, shut_rx) = watch::channel(false);
+    let ann_task = tokio::spawn(run_host_directory_announcer_with_timeouts(
+        dir_ep,
+        st_rx,
+        shut_rx,
+        Duration::from_secs(2),
+        Duration::from_millis(120),
+        Duration::from_millis(60),
+        Duration::from_millis(30),
+    ));
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while conn_count.load(Ordering::SeqCst) < 2 {
+            conn_notify.notified().await;
+        }
+    })
+    .await
+    .expect("directory announcer must timeout stalled keepalive ACK and reconnect");
+
+    let _ = shut_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), ann_task).await;
+    srv_task.abort();
+}
+
+#[tokio::test]
+async fn critical_session_events_survive_512_event_burst_when_consumer_drains() {
+    let (endpoint, _) = make_endpoint_with_cert("tok-burst");
+    let host_id = IdentityKeypair::generate();
+    let client_id = IdentityKeypair::generate();
+    let (store, cred) = seed_paired_trust(&host_id, &client_id, "room-burst", endpoint);
+    let sb = MockSwitchboard::new();
+
+    let (host_handle, mut host_events, _ht) = HostSessionManager::start(
+        "room-burst",
+        host_id.clone(),
+        Arc::new(InMemoryTrustStoreRepo::with_store(store)),
+        sb.host_acceptor(),
+        fast_session_config(),
+    )
+    .unwrap();
+    let (client_handle, mut client_events, client_task) = ClientSession::connect(
+        cred,
+        client_id,
+        sb.client_connector("tok-burst"),
+        fast_session_config(),
+    )
+    .unwrap();
+
+    wait_for_event(&mut host_events, Duration::from_secs(2), |e| {
+        matches!(e, SessionEvent::PeerAuthenticated { .. })
+    })
+    .await;
+    wait_for_event(&mut client_events, Duration::from_secs(2), |e| {
+        matches!(e, SessionEvent::StateChanged(SessionState::Connected { .. }))
+    })
+    .await;
+
+    // Start sending a 600-event burst of non-critical MouseMoveRel events followed immediately
+    // by a critical RequestIdr while consumer pauses briefly then drains.
+    let burst_client = client_handle.clone();
+    let send_task = tokio::spawn(async move {
+        for i in 0..600i32 {
+            let _ = burst_client
+                .send_mouse_move_rel(MouseMoveRel { dx: i % 5, dy: 1 })
+                .await;
+        }
+        burst_client.request_idr(IdrReason::Recovery).await.unwrap();
+    });
+
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    let got_idr = tokio::time::timeout(Duration::from_secs(4), async {
+        while let Some(ev) = host_events.recv().await {
+            if matches!(ev, SessionEvent::IdrRequested { reason: IdrReason::Recovery }) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap();
+    send_task.await.unwrap();
+    assert!(got_idr, "critical IdrRequested must survive >512 input event burst");
+
+    client_handle.disconnect().await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), client_task).await;
+    host_handle.shutdown().await;
+    sb.close_acceptor();
+}

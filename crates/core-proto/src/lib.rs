@@ -23,10 +23,10 @@ pub use frame::{
     AudioCodec, AudioConfig, AudioFrame, AuthChallenge, AuthConfirm, AuthHello, AuthReject,
     ClientCapabilities, ClipboardSync, CursorImage, CursorState, DisplayConfig, Frame, FrameHeader,
     FramePayload, FrameType, IdrReason, KeyEvent, LanCandidates, LanProbe, LanProbeAck, MediaAck,
-    MouseButton, MouseButtonEvent, MouseMoveAbs, MouseMoveRel, MouseWheel, PairRequest,
-    PairResponse, PingPong, QualityConfig, RequestIdr, TouchEvent, TouchPhase, TouchPoint,
-    UnicodeText, VideoCodec, VideoConfig, VideoFrame, FLAG_PING_PONG_IS_PONG, FLAG_VIDEO_IDR,
-    FRAME_HEADER_LEN, MAX_FRAME_PAYLOAD_LEN,
+    MouseButton, MouseButtonEvent, MouseMoveAbs, MouseMoveRel, MouseWheel, MonitorInfo,
+    MonitorList, PairRequest, PairResponse, PingPong, QualityConfig, RequestIdr, RequestMonitors,
+    SwitchMonitor, TouchEvent, TouchPhase, TouchPoint, UnicodeText, VideoCodec, VideoConfig,
+    VideoFrame, FLAG_PING_PONG_IS_PONG, FLAG_VIDEO_IDR, FRAME_HEADER_LEN, MAX_FRAME_PAYLOAD_LEN,
 };
 pub use pairing::{
     generate_pairing_code, handle_vps_key_enroll, validate_pairing_code, ClientPairingHandshake,

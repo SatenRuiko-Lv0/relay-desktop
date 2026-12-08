@@ -1628,3 +1628,446 @@ async fn sim_net_50ms_rtt_session_replaced_emits_video_config_and_idr_first() {
     let _ = sim.join_handle.await;
     relay.shutdown().await;
 }
+
+#[tokio::test]
+async fn static_desktop_dxgi_timeout_delivers_video_config_and_idr_on_connect_request_and_reconnect()
+{
+    let relay = RunningTestRelay::start().await;
+    let ep = relay.endpoint_config();
+    let tmp = TempDir::new().unwrap();
+
+    let host = HostRuntime::start(HostConfig {
+        ipc_listen: "127.0.0.1:0".parse().unwrap(),
+        relay_cfg: Some(ep.to_uri().unwrap()),
+        data_dir: tmp.path().to_path_buf(),
+        mock_capture: true,
+        static_capture: true,
+        mock_timeout_after_first: true,
+        capture_mode: CaptureMode::Mock,
+        encoder_preference: EncoderPreference::Software,
+        input_mode: InputMode::DryRun,
+        transport_mode: TransportMode::ForceWss,
+        lan_probe: false,
+        width: 320,
+        height: 180,
+        fps: 30,
+        ..HostConfig::default()
+    })
+    .await
+    .unwrap();
+    let ipc = host.ipc_addr();
+
+    let (_, pair_resp) = http_json(ipc, "POST", "/host/pairing/create", Some(&json!({}))).await;
+    let store = Arc::new(InMemoryCredentialStore::new());
+    let cid = store.load_or_create_identity().unwrap();
+    let connector = Arc::new(DefaultTransportConnector::new(Arc::new(
+        NetworkRouteCache::default(),
+    )));
+    let client_cfg = SessionConfig {
+        transport_mode: TransportMode::ForceWss,
+        enable_lan_probe: false,
+        ..SessionConfig::default()
+    };
+    let cred = pair_from_bundle_uri(
+        pair_resp["pair_uri"].as_str().unwrap(),
+        &cid,
+        "StaticTimeoutClient",
+        Arc::clone(&connector) as Arc<dyn core_transport::TransportConnector>,
+        store.as_ref(),
+        &client_cfg,
+    )
+    .await
+    .unwrap();
+
+    // 1. Initial connect when MockCapturer returns 1 frame then Ok(None) forever.
+    let (h1, mut ev1, t1) = ClientSession::connect(
+        cred.clone(),
+        cid.clone(),
+        Arc::clone(&connector) as Arc<dyn core_transport::TransportConnector>,
+        client_cfg.clone(),
+    )
+    .unwrap();
+
+    async fn wait_vcfg_idr(rx: &mut tokio::sync::mpsc::Receiver<SessionEvent>, label: &'static str) {
+        let mut saw_cfg = false;
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    SessionEvent::VideoConfig(vc) => {
+                        assert!(!vc.extradata.is_empty(), "{label}: VideoConfig extradata empty");
+                        saw_cfg = true;
+                    }
+                    SessionEvent::VideoFrame { frame, .. } if frame.is_idr && saw_cfg => {
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            panic!("{label}: event channel closed before VideoConfig + IDR");
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{label}: timed out waiting for VideoConfig + IDR"));
+    }
+
+    wait_vcfg_idr(&mut ev1, "initial-static-timeout").await;
+
+    // Drain any queued initial frames, wait 120ms so MockCapturer is definitely in WAIT_TIMEOUT.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    while ev1.try_recv().is_ok() {}
+
+    // 2. Explicit RequestIdr on a totally still desktop must re-encode last_frame into IDR.
+    h1.request_idr(IdrReason::Recovery).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while let Some(ev) = ev1.recv().await {
+            if let SessionEvent::VideoFrame { frame, .. } = ev {
+                if frame.is_idr {
+                    return;
+                }
+            }
+        }
+        panic!("channel closed before forced IDR on static desktop");
+    })
+    .await
+    .expect("forced IDR must arrive even while DXGI returns WAIT_TIMEOUT");
+
+    h1.disconnect().await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), t1).await;
+
+    // 3. Reconnect to the same still desktop (capturer still returning Ok(None)!) -> must immediately
+    //    re-emit cached last_frame as fresh VideoConfig + IDR (zero black screen!).
+    let (h2, mut ev2, t2) = ClientSession::connect(
+        cred,
+        cid,
+        connector as Arc<dyn core_transport::TransportConnector>,
+        client_cfg,
+    )
+    .unwrap();
+    wait_vcfg_idr(&mut ev2, "reconnect-static-timeout").await;
+
+    h2.disconnect().await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), t2).await;
+    host.shutdown().await;
+    relay.shutdown().await;
+}
+
+#[tokio::test]
+async fn rapid_five_cycle_reconnect_and_lan_upgrade_emits_fresh_video_config_and_idr() {
+    let relay = RunningTestRelay::start().await;
+    let mut ep = relay.endpoint_config();
+    // Force initial relay link onto WSS while keeping TransportMode::Auto so LAN probing is active.
+    ep.quic_addr = None;
+    let tmp = TempDir::new().unwrap();
+
+    let host = HostRuntime::start(HostConfig {
+        ipc_listen: "127.0.0.1:0".parse().unwrap(),
+        relay_cfg: Some(ep.to_uri().unwrap()),
+        data_dir: tmp.path().to_path_buf(),
+        mock_capture: true,
+        static_capture: true,
+        mock_timeout_after_first: true,
+        capture_mode: CaptureMode::Mock,
+        encoder_preference: EncoderPreference::Software,
+        input_mode: InputMode::DryRun,
+        transport_mode: TransportMode::Auto,
+        lan_probe: true,
+        lan_listen: Some("127.0.0.1:0".parse().unwrap()),
+        lan_include_loopback: true,
+        width: 320,
+        height: 180,
+        fps: 30,
+        ..HostConfig::default()
+    })
+    .await
+    .unwrap();
+    let ipc = host.ipc_addr();
+
+    let (_, pair_resp) = http_json(ipc, "POST", "/host/pairing/create", Some(&json!({}))).await;
+    let store = Arc::new(InMemoryCredentialStore::new());
+    let cid = store.load_or_create_identity().unwrap();
+    let connector = Arc::new(DefaultTransportConnector::new(Arc::new(
+        NetworkRouteCache::default(),
+    )));
+    let client_cfg = SessionConfig {
+        transport_mode: TransportMode::Auto,
+        enable_lan_probe: true,
+        ..SessionConfig::default()
+    };
+    let cred = pair_from_bundle_uri(
+        pair_resp["pair_uri"].as_str().unwrap(),
+        &cid,
+        "RapidLanClient",
+        Arc::clone(&connector) as Arc<dyn core_transport::TransportConnector>,
+        store.as_ref(),
+        &client_cfg,
+    )
+    .await
+    .unwrap();
+
+    // 5 rapid reconnect cycles, with cycles 0 & 2 disconnecting early before receiving first frame.
+    for cycle in 0..5usize {
+        let (h, mut ev, task) = ClientSession::connect(
+            cred.clone(),
+            cid.clone(),
+            Arc::clone(&connector) as Arc<dyn core_transport::TransportConnector>,
+            client_cfg.clone(),
+        )
+        .unwrap();
+
+        if cycle == 0 || cycle == 2 {
+            tokio::time::sleep(Duration::from_millis(35)).await;
+        } else {
+            let mut got_cfg = false;
+            tokio::time::timeout(Duration::from_secs(8), async {
+                while let Some(e) = ev.recv().await {
+                    match e {
+                        SessionEvent::VideoConfig(vc) if !vc.extradata.is_empty() => {
+                            got_cfg = true;
+                        }
+                        SessionEvent::VideoFrame { frame, .. } if frame.is_idr && got_cfg => {
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                panic!("cycle {cycle}: event stream ended before VideoConfig+IDR");
+            })
+            .await
+            .unwrap_or_else(|_| panic!("cycle {cycle}: timed out waiting for VideoConfig+IDR"));
+        }
+
+        h.disconnect().await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+    }
+
+    // Final cycle: observe WSS -> WssLanDirect upgrade and confirm fresh VideoConfig + IDR arrives!
+    let (hf, mut evf, taskf) = ClientSession::connect(
+        cred,
+        cid,
+        connector as Arc<dyn core_transport::TransportConnector>,
+        client_cfg,
+    )
+    .unwrap();
+    let mut upgraded_to_lan = false;
+    let mut post_upgrade_vcfg = false;
+    let mut post_upgrade_idr = false;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(e) = evf.recv().await {
+            match e {
+                SessionEvent::StateChanged(SessionState::Connected {
+                    transport: core_transport::TransportKind::WssLanDirect,
+                }) => {
+                    upgraded_to_lan = true;
+                    post_upgrade_vcfg = false;
+                    post_upgrade_idr = false;
+                }
+                SessionEvent::VideoConfig(vc) if upgraded_to_lan && !vc.extradata.is_empty() => {
+                    post_upgrade_vcfg = true;
+                }
+                SessionEvent::VideoFrame { frame, .. }
+                    if upgraded_to_lan && post_upgrade_vcfg && frame.is_idr =>
+                {
+                    post_upgrade_idr = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for LAN direct upgrade + fresh VideoConfig + IDR");
+    assert!(upgraded_to_lan && post_upgrade_vcfg && post_upgrade_idr);
+
+    hf.disconnect().await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), taskf).await;
+    host.shutdown().await;
+    relay.shutdown().await;
+}
+
+#[tokio::test]
+async fn multi_monitor_enumeration_hot_switch_and_ipc_roundtrip() {
+    use core_proto::MonitorInfo;
+
+    let relay = RunningTestRelay::start().await;
+    let ep = relay.endpoint_config();
+    let tmp = TempDir::new().unwrap();
+
+    let mock_monitors = vec![
+        MonitorInfo {
+            index: 0,
+            name: "显示器 1".into(),
+            left: 0,
+            top: 0,
+            width: 320,
+            height: 180,
+            is_primary: true,
+        },
+        MonitorInfo {
+            index: 1,
+            name: "副屏 2".into(),
+            left: -1920,
+            top: 0,
+            width: 480,
+            height: 270,
+            is_primary: false,
+        },
+    ];
+
+    let host = HostRuntime::start(HostConfig {
+        ipc_listen: "127.0.0.1:0".parse().unwrap(),
+        relay_cfg: Some(ep.to_uri().unwrap()),
+        data_dir: tmp.path().to_path_buf(),
+        mock_capture: true,
+        static_capture: true,
+        mock_timeout_after_first: true,
+        capture_mode: CaptureMode::Mock,
+        encoder_preference: EncoderPreference::Software,
+        input_mode: InputMode::DryRun,
+        transport_mode: TransportMode::ForceWss,
+        lan_probe: false,
+        width: 320,
+        height: 180,
+        fps: 30,
+        mock_monitors,
+        ..HostConfig::default()
+    })
+    .await
+    .unwrap();
+    let ipc = host.ipc_addr();
+
+    // 1. /host/state exposes monitor list & active_monitor_index == 0.
+    let (code, st0) = http_json(ipc, "GET", "/host/state", None).await;
+    assert_eq!(code, 200);
+    assert_eq!(st0["active_monitor_index"], 0);
+    assert_eq!(st0["monitors"].as_array().unwrap().len(), 2);
+    assert_eq!(st0["monitors"][1]["left"], -1920);
+
+    let (_, pair_resp) = http_json(ipc, "POST", "/host/pairing/create", Some(&json!({}))).await;
+    let store = Arc::new(InMemoryCredentialStore::new());
+    let cid = store.load_or_create_identity().unwrap();
+    let connector = Arc::new(DefaultTransportConnector::new(Arc::new(
+        NetworkRouteCache::default(),
+    )));
+    let client_cfg = SessionConfig {
+        transport_mode: TransportMode::ForceWss,
+        enable_lan_probe: false,
+        ..SessionConfig::default()
+    };
+    let cred = pair_from_bundle_uri(
+        pair_resp["pair_uri"].as_str().unwrap(),
+        &cid,
+        "MultiMonClient",
+        Arc::clone(&connector) as Arc<dyn core_transport::TransportConnector>,
+        store.as_ref(),
+        &client_cfg,
+    )
+    .await
+    .unwrap();
+
+    let (client_handle, mut ev, client_task) = ClientSession::connect(
+        cred,
+        cid,
+        connector as Arc<dyn core_transport::TransportConnector>,
+        client_cfg,
+    )
+    .unwrap();
+
+    // Expect initial MonitorList (active_index=0) + 320x180 VideoConfig + IDR.
+    let mut got_mon0 = false;
+    let mut got_cfg0 = false;
+    let mut got_idr0 = false;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !(got_mon0 && got_cfg0 && got_idr0) {
+            if let Some(e) = ev.recv().await {
+                match e {
+                    SessionEvent::MonitorList(ml)
+                        if ml.active_index == 0 && ml.monitors.len() == 2 =>
+                    {
+                        assert_eq!(ml.monitors[1].left, -1920);
+                        got_mon0 = true;
+                    }
+                    SessionEvent::VideoConfig(vc) if vc.width == 320 && vc.height == 180 => {
+                        got_cfg0 = true;
+                    }
+                    SessionEvent::VideoFrame { frame, .. } if got_cfg0 && frame.is_idr => {
+                        got_idr0 = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await
+    .expect("expected initial MonitorList + 320x180 VideoConfig + IDR");
+
+    // 2. Live switch 0 -> 1 via E2EE SwitchMonitor (0x43).
+    client_handle.switch_monitor(1).await.unwrap();
+    let mut got_mon1 = false;
+    let mut got_cfg1 = false;
+    let mut got_idr1 = false;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !(got_mon1 && got_cfg1 && got_idr1) {
+            if let Some(e) = ev.recv().await {
+                match e {
+                    SessionEvent::MonitorList(ml) if ml.active_index == 1 => {
+                        got_mon1 = true;
+                    }
+                    SessionEvent::VideoConfig(vc) if vc.width == 480 && vc.height == 270 => {
+                        assert!(!vc.extradata.is_empty());
+                        got_cfg1 = true;
+                    }
+                    SessionEvent::VideoFrame { frame, .. } if got_cfg1 && frame.is_idr => {
+                        got_idr1 = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await
+    .expect("expected Monitor 1 (480x270) MonitorList + VideoConfig + IDR after switch_monitor(1)");
+
+    let (_, st1) = http_json(ipc, "GET", "/host/state", None).await;
+    assert_eq!(st1["active_monitor_index"], 1);
+
+    // 3. Live switch 1 -> 0 via localhost IPC POST /host/display.
+    let (dcode, _) = http_json(
+        ipc,
+        "POST",
+        "/host/display",
+        Some(&json!({ "monitor_index": 0 })),
+    )
+    .await;
+    assert_eq!(dcode, 200);
+
+    let mut back_mon0 = false;
+    let mut back_cfg0 = false;
+    let mut back_idr0 = false;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !(back_mon0 && back_cfg0 && back_idr0) {
+            if let Some(e) = ev.recv().await {
+                match e {
+                    SessionEvent::MonitorList(ml) if ml.active_index == 0 => {
+                        back_mon0 = true;
+                    }
+                    SessionEvent::VideoConfig(vc) if vc.width == 320 && vc.height == 180 => {
+                        back_cfg0 = true;
+                    }
+                    SessionEvent::VideoFrame { frame, .. } if back_cfg0 && frame.is_idr => {
+                        back_idr0 = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await
+    .expect("expected Monitor 0 (320x180) update after POST /host/display");
+
+    let (_, st2) = http_json(ipc, "GET", "/host/state", None).await;
+    assert_eq!(st2["active_monitor_index"], 0);
+
+    client_handle.disconnect().await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), client_task).await;
+    host.shutdown().await;
+    relay.shutdown().await;
+}

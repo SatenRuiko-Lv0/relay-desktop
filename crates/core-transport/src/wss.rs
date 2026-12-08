@@ -249,6 +249,12 @@ async fn connect_tcp_verified_addrs(
     }
 
     tcp.set_nodelay(true)?;
+    // Enable OS TCP keepalive (idle 20s, interval 5s) so NAT/firewalls do not silently drop
+    // long-lived idle WSS control/standby sockets without alerting the host or client.
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(20))
+        .with_interval(Duration::from_secs(5));
+    let _ = socket2::SockRef::from(&tcp).set_tcp_keepalive(&ka);
     Ok(tcp)
 }
 
@@ -791,6 +797,33 @@ impl Transport for WssTransport {
 
     fn take_media_peak_stall_ms(&self) -> u64 {
         self.media_stall.take_peak_ms()
+    }
+
+    async fn send_keepalive(&self) -> Result<(), TransportError> {
+        let mut closed_rx = self.ctrl_closed_tx.subscribe();
+        if *closed_rx.borrow() {
+            return Err(TransportError::Closed);
+        }
+        let mut guard = tokio::select! {
+            biased;
+            res = closed_rx.changed() => {
+                let _ = res;
+                return Err(TransportError::Closed);
+            }
+            g = self.ctrl_tx.lock() => g,
+        };
+        if *closed_rx.borrow() {
+            return Err(TransportError::Closed);
+        }
+        let sink = guard.as_mut().ok_or(TransportError::Closed)?;
+        match tokio::time::timeout(Duration::from_secs(5), sink.send(Message::Ping(Bytes::new()))).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(TransportError::WebSocket(e.to_string())),
+            Err(_) => Err(TransportError::Timeout {
+                stage: "wss_keepalive_ping",
+                timeout_ms: 5_000,
+            }),
+        }
     }
 
     async fn close(&self) -> Result<(), TransportError> {

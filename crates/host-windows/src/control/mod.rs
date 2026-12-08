@@ -258,11 +258,20 @@ impl ControlDispatcher {
     }
 
     pub fn reset_session_caches(&self) {
+        self.mouse_key.release_all_buttons();
         self.touch.lock().unwrap().reset_contacts();
         self.cursor.lock().unwrap().reset_session_cache();
         let mut cur = self.virtual_cursor.lock().unwrap();
         cur.0 = 32768;
         cur.1 = 32768;
+    }
+
+    pub fn active_touch_count(&self) -> usize {
+        self.touch.lock().unwrap().active_count()
+    }
+
+    pub fn pressed_mouse_buttons_mask(&self) -> u8 {
+        self.mouse_key.pressed_buttons_mask()
     }
 }
 
@@ -363,5 +372,34 @@ mod tests {
             .unwrap();
         assert_eq!(cs_max.x, 65535);
         assert_eq!(cs_max.y, 0);
+    }
+
+    #[test]
+    fn reset_session_caches_clears_active_touches_and_pressed_mouse_buttons() {
+        let d = ControlDispatcher::new(true);
+        d.dispatch_input(&InputEvent::MouseButton(MouseButtonEvent {
+            button: MouseButton::Left,
+            pressed: true,
+        }))
+        .unwrap();
+        d.dispatch_input(&InputEvent::MouseButton(MouseButtonEvent {
+            button: MouseButton::Right,
+            pressed: true,
+        }))
+        .unwrap();
+        d.dispatch_input(&InputEvent::TouchEvent(TouchEvent {
+            points: vec![
+                TouchPoint { id: 0, phase: TouchPhase::Down, x: 1000, y: 2000 },
+                TouchPoint { id: 1, phase: TouchPhase::Down, x: 4000, y: 5000 },
+            ],
+        }))
+        .unwrap();
+
+        assert_ne!(d.pressed_mouse_buttons_mask(), 0);
+        assert_eq!(d.active_touch_count(), 2);
+
+        d.reset_session_caches();
+        assert_eq!(d.pressed_mouse_buttons_mask(), 0);
+        assert_eq!(d.active_touch_count(), 0);
     }
 }

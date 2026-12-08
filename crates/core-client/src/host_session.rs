@@ -24,8 +24,9 @@ use crate::error::ClientError;
 use crate::heartbeat::HeartbeatTracker;
 use crate::pairing::{current_unix_ms, current_unix_sec, wait_for_peer_paired, HostPairingManager};
 use crate::session::{
-    decode_pre_auth_control, extract_media_wire_record, extract_wire_record, AeadSession,
-    InputEvent, SessionCommand, SessionEvent, SessionHandle, SessionState, SessionStats,
+    decode_pre_auth_control, extract_media_wire_record, extract_wire_record, send_critical_event,
+    AeadSession, InputEvent, SessionCommand, SessionEvent, SessionHandle, SessionState,
+    SessionStats,
 };
 
 /// Acceptor abstraction yielding Control-registered incoming client connections for Host.
@@ -94,6 +95,14 @@ impl Transport for PairedHostTransport {
 
     fn local_lan_candidates(&self) -> Option<LanCandidates> {
         self.inner.local_lan_candidates()
+    }
+
+    async fn wait_kind_change(&self, current: TransportKind) -> TransportKind {
+        self.inner.wait_kind_change(current).await
+    }
+
+    async fn send_keepalive(&self) -> Result<(), TransportError> {
+        self.inner.send_keepalive().await
     }
 
     async fn close(&self) -> Result<(), TransportError> {
@@ -227,8 +236,23 @@ impl HostTransportAcceptor for RelayHostAcceptor {
             };
 
             if transport.initial_control_status() == RelayStatus::RegisteredWaiting {
+                let mut keepalive = tokio::time::interval(Duration::from_secs(20));
+                keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                keepalive.tick().await; // consume immediate tick
                 let paired = loop {
-                    match transport.recv(Channel::Control).await {
+                    let msg_res = tokio::select! {
+                        biased;
+                        r = transport.recv(Channel::Control) => r,
+                        _ = keepalive.tick() => {
+                            if transport.send_keepalive().await.is_err() {
+                                let _ = transport.close().await;
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                                break false;
+                            }
+                            continue;
+                        }
+                    };
+                    match msg_res {
                         Ok(TransportMessage::RelayNotice(rr)) => match rr.status {
                             RelayStatus::PeerPaired => break true,
                             RelayStatus::RegisteredWaiting | RelayStatus::MediaBound => continue,
@@ -397,14 +421,19 @@ impl HostHandle {
                     reason: "device has been revoked by host".into(),
                 }))
                 .await;
-            let _ = self.shared.event_tx.try_send(SessionEvent::DeviceRevoked {
-                device_id: device_id.to_owned(),
-            });
+            send_critical_event(
+                &self.shared.event_tx,
+                SessionEvent::DeviceRevoked {
+                    device_id: device_id.to_owned(),
+                },
+            )
+            .await;
             let _ = self.shared.state_tx.send(SessionState::Disconnected);
-            let _ = self
-                .shared
-                .event_tx
-                .try_send(SessionEvent::StateChanged(SessionState::Disconnected));
+            send_critical_event(
+                &self.shared.event_tx,
+                SessionEvent::StateChanged(SessionState::Disconnected),
+            )
+            .await;
         }
 
         Ok(existed)
@@ -426,10 +455,11 @@ impl HostHandle {
         if let Some(client) = active {
             let _ = client.signal_tx.send(ActiveControlSignal::Shutdown).await;
             let _ = self.shared.state_tx.send(SessionState::Disconnected);
-            let _ = self
-                .shared
-                .event_tx
-                .try_send(SessionEvent::StateChanged(SessionState::Disconnected));
+            send_critical_event(
+                &self.shared.event_tx,
+                SessionEvent::StateChanged(SessionState::Disconnected),
+            )
+            .await;
             true
         } else {
             false
@@ -477,10 +507,11 @@ impl HostHandle {
                 }))
                 .await;
             let _ = self.shared.state_tx.send(SessionState::Disconnected);
-            let _ = self
-                .shared
-                .event_tx
-                .try_send(SessionEvent::StateChanged(SessionState::Disconnected));
+            send_critical_event(
+                &self.shared.event_tx,
+                SessionEvent::StateChanged(SessionState::Disconnected),
+            )
+            .await;
         }
         Ok(removed)
     }
@@ -512,7 +543,7 @@ impl HostSessionManager {
         let room_id = room_id.into();
         let (cmd_tx, cmd_rx) = mpsc::channel(128);
         let (fence_tx, fence_rx) = mpsc::channel(32);
-        let (event_tx, event_rx) = mpsc::channel(256);
+        let (event_tx, event_rx) = mpsc::channel(512);
         let (state_tx, state_rx) = watch::channel(SessionState::Disconnected);
         let stats = Arc::new(RwLock::new(SessionStats::default()));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -585,7 +616,11 @@ async fn run_host_manager(
                                 let _ = c.signal_tx.send(ActiveControlSignal::Shutdown).await;
                             }
                             let _ = shared_router.state_tx.send(SessionState::Disconnected);
-                            let _ = shared_router.event_tx.try_send(SessionEvent::StateChanged(SessionState::Disconnected));
+                            send_critical_event(
+                                &shared_router.event_tx,
+                                SessionEvent::StateChanged(SessionState::Disconnected),
+                            )
+                            .await;
                             break;
                         }
                         other => {
@@ -1083,19 +1118,25 @@ async fn handle_pending_host_connection(
                 .signal_tx
                 .send(ActiveControlSignal::Replace)
                 .await;
-            let _ = shared.event_tx.try_send(SessionEvent::SessionReplaced {
-                old_device_id: old_id,
-                new_device_id: device_id.clone(),
-            });
+            send_critical_event(
+                &shared.event_tx,
+                SessionEvent::SessionReplaced {
+                    old_device_id: old_id,
+                    new_device_id: device_id.clone(),
+                },
+            )
+            .await;
         }
 
         // Open Media channel for the newly authenticated session while `active_client` is `None`.
         if transport.open_media().await.is_err() {
             if had_prev_client && shared.latest_auth_uid.load(Ordering::Acquire) == session_uid {
                 let _ = shared.state_tx.send(SessionState::Disconnected);
-                let _ = shared
-                    .event_tx
-                    .try_send(SessionEvent::StateChanged(SessionState::Disconnected));
+                send_critical_event(
+                    &shared.event_tx,
+                    SessionEvent::StateChanged(SessionState::Disconnected),
+                )
+                .await;
             }
             let _ = transport.close().await;
             return;
@@ -1161,16 +1202,20 @@ async fn handle_pending_host_connection(
         let _ = shared
             .state_tx
             .send(SessionState::Connected { transport: kind });
-        let _ = shared
-            .event_tx
-            .try_send(SessionEvent::StateChanged(SessionState::Connected {
-                transport: kind,
-            }));
-        let _ = shared.event_tx.try_send(SessionEvent::PeerAuthenticated {
-            device_id: device_id.clone(),
-            device_name,
-            capabilities,
-        });
+        send_critical_event(
+            &shared.event_tx,
+            SessionEvent::StateChanged(SessionState::Connected { transport: kind }),
+        )
+        .await;
+        send_critical_event(
+            &shared.event_tx,
+            SessionEvent::PeerAuthenticated {
+                device_id: device_id.clone(),
+                device_name,
+                capabilities,
+            },
+        )
+        .await;
 
         if shared.config.enable_lan_probe && shared.config.transport_mode != TransportMode::ForceWss
         {
@@ -1212,9 +1257,11 @@ async fn handle_pending_host_connection(
                 s.active_transport = None;
             }
             let _ = shared.state_tx.send(SessionState::Disconnected);
-            let _ = shared
-                .event_tx
-                .try_send(SessionEvent::StateChanged(SessionState::Disconnected));
+            send_critical_event(
+                &shared.event_tx,
+                SessionEvent::StateChanged(SessionState::Disconnected),
+            )
+            .await;
         }
 
         if exit == HostLoopExit::PeerDisconnectedOnControl
@@ -1259,6 +1306,9 @@ async fn run_active_host_loop(
     let mut last_kind = transport.kind();
     let mut sent_first_idr = false;
 
+    let lan_notify = Arc::new(Notify::new());
+    let mut lan_upgrade_task: Option<JoinHandle<()>> = None;
+
     const MEDIA_TX_QUEUE_CAP: usize = 16;
     let (media_tx, mut media_rx) =
         mpsc::channel::<(FramePayload, oneshot::Sender<Result<SendMetrics, ClientError>>)>(
@@ -1269,6 +1319,8 @@ async fn run_active_host_loop(
     let mut media_cipher = aead.take_media_sender();
     let media_transport = Arc::clone(&transport);
     let media_stats = Arc::clone(&shared.stats);
+    let media_lan_notify = Arc::clone(&lan_notify);
+    let mut media_last_kind = last_kind;
     let media_writer_task = tokio::spawn(async move {
         loop {
             let item = tokio::select! {
@@ -1286,7 +1338,7 @@ async fn run_active_host_loop(
             };
             let (payload, reply) = item;
             let is_video = matches!(payload, FramePayload::VideoFrame(_));
-            let enc = match media_cipher.build_and_encrypt(payload) {
+            let (wire_seq, enc) = match media_cipher.build_and_encrypt(payload) {
                 Ok(e) => e,
                 Err(e) => {
                     let _ = reply.send(Err(e));
@@ -1305,6 +1357,11 @@ async fn run_active_host_loop(
                 }
                 r = media_transport.send(Channel::Media, &enc) => r,
             };
+            let cur_kind = media_transport.kind();
+            if cur_kind != media_last_kind {
+                media_last_kind = cur_kind;
+                media_lan_notify.notify_one();
+            }
             match send_res {
                 Ok(metrics) => {
                     {
@@ -1313,6 +1370,7 @@ async fn run_active_host_loop(
                         s.last_media_send_stall_ms = metrics.send_stall_ms;
                         if is_video {
                             s.tx_video_frames = s.tx_video_frames.saturating_add(1);
+                            s.last_sent_video_seq = wire_seq;
                         }
                     }
                     let _ = reply.send(Ok(metrics));
@@ -1332,9 +1390,6 @@ async fn run_active_host_loop(
             }
         }
     });
-
-    let lan_notify = Arc::new(Notify::new());
-    let mut lan_upgrade_task: Option<JoinHandle<()>> = None;
 
     let exit = loop {
         tokio::select! {
@@ -1361,7 +1416,11 @@ async fn run_active_host_loop(
             }
 
             _ = lan_notify.notified() => {
-                sync_host_transport_kind(shared, transport.as_ref(), &mut last_kind);
+                sync_host_transport_kind(shared, transport.as_ref(), &mut last_kind).await;
+            }
+
+            _ = transport.wait_kind_change(last_kind) => {
+                sync_host_transport_kind(shared, transport.as_ref(), &mut last_kind).await;
             }
 
             maybe_media_err = media_fatal_rx.recv() => {
@@ -1386,7 +1445,7 @@ async fn run_active_host_loop(
                     SessionCommand::SwitchTransportMode(_) => {}
                     SessionCommand::SendControl { payload, reply } => {
                         let res = host_send_encrypted(transport.as_ref(), aead, Channel::Control, payload, &shared.stats).await;
-                        sync_host_transport_kind(shared, transport.as_ref(), &mut last_kind);
+                        sync_host_transport_kind(shared, transport.as_ref(), &mut last_kind).await;
                         let is_err = res.is_err();
                         let _ = reply.send(res);
                         if is_err { break HostLoopExit::Other; }
@@ -1471,10 +1530,11 @@ async fn run_active_host_loop(
                 {
                     break HostLoopExit::Other;
                 }
-                sync_host_transport_kind(shared, transport.as_ref(), &mut last_kind);
+                sync_host_transport_kind(shared, transport.as_ref(), &mut last_kind).await;
             }
 
             media_res = transport.recv(Channel::Media) => {
+                sync_host_transport_kind(shared, transport.as_ref(), &mut last_kind).await;
                 let msg = match media_res {
                     Ok(m) => m,
                     Err(_) => {
@@ -1514,7 +1574,7 @@ async fn run_active_host_loop(
             }
 
             _ = hb_ticker.tick() => {
-                sync_host_transport_kind(shared, transport.as_ref(), &mut last_kind);
+                sync_host_transport_kind(shared, transport.as_ref(), &mut last_kind).await;
                 let now = Instant::now();
                 if tracker.is_timed_out(now).is_some() {
                     break HostLoopExit::Other;
@@ -1542,7 +1602,7 @@ async fn run_active_host_loop(
     exit
 }
 
-fn sync_host_transport_kind(
+async fn sync_host_transport_kind(
     shared: &Arc<HostShared>,
     transport: &dyn Transport,
     last_kind: &mut TransportKind,
@@ -1559,11 +1619,13 @@ fn sync_host_transport_kind(
             .send(SessionState::Connected {
                 transport: current_kind,
             });
-        let _ = shared
-            .event_tx
-            .try_send(SessionEvent::StateChanged(SessionState::Connected {
+        send_critical_event(
+            &shared.event_tx,
+            SessionEvent::StateChanged(SessionState::Connected {
                 transport: current_kind,
-            }));
+            }),
+        )
+        .await;
     }
 }
 
@@ -1634,9 +1696,11 @@ async fn dispatch_host_control_frame(
             let _ = shared.event_tx.try_send(SessionEvent::MediaAck(ack));
         }
         FramePayload::RequestIdr(req) => {
-            let _ = shared
-                .event_tx
-                .try_send(SessionEvent::IdrRequested { reason: req.reason });
+            send_critical_event(
+                &shared.event_tx,
+                SessionEvent::IdrRequested { reason: req.reason },
+            )
+            .await;
         }
         FramePayload::MouseMoveRel(ev) => {
             let _ = shared
@@ -1677,10 +1741,16 @@ async fn dispatch_host_control_frame(
             let _ = shared.event_tx.try_send(SessionEvent::Clipboard(cb));
         }
         FramePayload::DisplayConfig(dc) => {
-            let _ = shared.event_tx.try_send(SessionEvent::DisplayConfig(dc));
+            send_critical_event(&shared.event_tx, SessionEvent::DisplayConfig(dc)).await;
         }
         FramePayload::QualityConfig(qc) => {
-            let _ = shared.event_tx.try_send(SessionEvent::QualityConfig(qc));
+            send_critical_event(&shared.event_tx, SessionEvent::QualityConfig(qc)).await;
+        }
+        FramePayload::SwitchMonitor(sm) => {
+            send_critical_event(&shared.event_tx, SessionEvent::SwitchMonitor(sm)).await;
+        }
+        FramePayload::RequestMonitors(_) => {
+            send_critical_event(&shared.event_tx, SessionEvent::MonitorsRequested).await;
         }
         FramePayload::LanCandidates(cands) => {
             if shared.config.enable_lan_probe

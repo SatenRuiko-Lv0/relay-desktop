@@ -54,6 +54,12 @@ pub const MAX_REASON_LEN: usize = 512;
 /// Maximum permitted `ClientCapabilities.supported_codecs` count.
 pub const MAX_SUPPORTED_CODECS: usize = 8;
 
+/// Maximum permitted `MONITOR_LIST` entries.
+pub const MAX_MONITORS: usize = 16;
+
+/// Maximum permitted `MonitorInfo.name` length in bytes.
+pub const MAX_MONITOR_NAME_LEN: usize = 128;
+
 /// Minimum permitted bitrate in `QUALITY_CONFIG` (kbps).
 pub const MIN_BITRATE_KBPS: u32 = 100;
 
@@ -149,6 +155,9 @@ pub enum FrameType {
 
     DisplayConfig = 0x40,
     QualityConfig = 0x41,
+    MonitorList = 0x42,
+    SwitchMonitor = 0x43,
+    RequestMonitors = 0x44,
 }
 
 impl FrameType {
@@ -230,6 +239,9 @@ impl TryFrom<u8> for FrameType {
             0x32 => Ok(Self::ClipboardSync),
             0x40 => Ok(Self::DisplayConfig),
             0x41 => Ok(Self::QualityConfig),
+            0x42 => Ok(Self::MonitorList),
+            0x43 => Ok(Self::SwitchMonitor),
+            0x44 => Ok(Self::RequestMonitors),
             other => Err(ProtoError::InvalidFrameType(other)),
         }
     }
@@ -921,6 +933,83 @@ impl QualityConfig {
     }
 }
 
+/// Descriptor for a single host display advertised inside `MONITOR_LIST` (`0x42`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorInfo {
+    pub index: u32,
+    pub name: String,
+    pub left: i32,
+    pub top: i32,
+    pub width: u16,
+    pub height: u16,
+    pub is_primary: bool,
+}
+
+impl MonitorInfo {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.name.is_empty() || self.name.len() > MAX_MONITOR_NAME_LEN {
+            return Err(ProtoError::InvalidPayload(format!(
+                "MonitorInfo name len {} must be in 1..={MAX_MONITOR_NAME_LEN}",
+                self.name.len()
+            )));
+        }
+        if !(1..=MAX_VIDEO_DIM).contains(&self.width)
+            || !(1..=MAX_VIDEO_DIM).contains(&self.height)
+        {
+            return Err(ProtoError::InvalidPayload(format!(
+                "MonitorInfo dimensions {}x{} out of range 1..={MAX_VIDEO_DIM}",
+                self.width, self.height
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// `MONITOR_LIST` (`0x42`) payload (Host -> Client).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MonitorList {
+    pub monitors: Vec<MonitorInfo>,
+    pub active_index: u32,
+}
+
+impl MonitorList {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.monitors.len() > MAX_MONITORS {
+            return Err(ProtoError::InvalidPayload(format!(
+                "MONITOR_LIST count {} exceeds {MAX_MONITORS}",
+                self.monitors.len()
+            )));
+        }
+        for m in &self.monitors {
+            m.validate()?;
+        }
+        if self.monitors.is_empty() {
+            if self.active_index != 0 {
+                return Err(ProtoError::InvalidPayload(format!(
+                    "MONITOR_LIST active_index {} must be 0 when monitors is empty",
+                    self.active_index
+                )));
+            }
+        } else if !self.monitors.iter().any(|m| m.index == self.active_index) {
+            return Err(ProtoError::InvalidPayload(format!(
+                "MONITOR_LIST active_index {} not present in monitors",
+                self.active_index
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// `SWITCH_MONITOR` (`0x43`) payload (Client -> Host).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwitchMonitor {
+    pub monitor_index: u32,
+}
+
+/// `REQUEST_MONITORS` (`0x44`) payload (Client -> Host).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RequestMonitors {}
+
 /// Typed enumeration of all canonical protocol payloads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FramePayload {
@@ -952,6 +1041,9 @@ pub enum FramePayload {
     ClipboardSync(ClipboardSync),
     DisplayConfig(DisplayConfig),
     QualityConfig(QualityConfig),
+    MonitorList(MonitorList),
+    SwitchMonitor(SwitchMonitor),
+    RequestMonitors(RequestMonitors),
 }
 
 impl FramePayload {
@@ -986,6 +1078,9 @@ impl FramePayload {
             Self::ClipboardSync(_) => FrameType::ClipboardSync,
             Self::DisplayConfig(_) => FrameType::DisplayConfig,
             Self::QualityConfig(_) => FrameType::QualityConfig,
+            Self::MonitorList(_) => FrameType::MonitorList,
+            Self::SwitchMonitor(_) => FrameType::SwitchMonitor,
+            Self::RequestMonitors(_) => FrameType::RequestMonitors,
         }
     }
 
@@ -1028,6 +1123,8 @@ impl FramePayload {
             Self::ClipboardSync(v) => v.validate(),
             Self::DisplayConfig(v) => v.validate(),
             Self::QualityConfig(v) => v.validate(),
+            Self::MonitorList(v) => v.validate(),
+            Self::SwitchMonitor(_) | Self::RequestMonitors(_) => Ok(()),
         }
     }
 
@@ -1065,6 +1162,9 @@ impl FramePayload {
             Self::ClipboardSync(v) => postcard::to_allocvec(v)?,
             Self::DisplayConfig(v) => postcard::to_allocvec(v)?,
             Self::QualityConfig(v) => postcard::to_allocvec(v)?,
+            Self::MonitorList(v) => postcard::to_allocvec(v)?,
+            Self::SwitchMonitor(v) => postcard::to_allocvec(v)?,
+            Self::RequestMonitors(v) => postcard::to_allocvec(v)?,
         };
         if bytes.len() > MAX_FRAME_PAYLOAD_LEN {
             return Err(ProtoError::OversizedPayload {
@@ -1117,6 +1217,9 @@ impl FramePayload {
             FrameType::ClipboardSync => Self::ClipboardSync(decode_exact_postcard(payload)?),
             FrameType::DisplayConfig => Self::DisplayConfig(decode_exact_postcard(payload)?),
             FrameType::QualityConfig => Self::QualityConfig(decode_exact_postcard(payload)?),
+            FrameType::MonitorList => Self::MonitorList(decode_exact_postcard(payload)?),
+            FrameType::SwitchMonitor => Self::SwitchMonitor(decode_exact_postcard(payload)?),
+            FrameType::RequestMonitors => Self::RequestMonitors(decode_exact_postcard(payload)?),
         };
         decoded.validate()?;
         Ok(decoded)

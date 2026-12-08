@@ -26,9 +26,9 @@ use crate::pairing::{
     validate_ffi_relay_config,
 };
 use crate::types::{
-    FfiClientCapabilities, FfiDisplayConfig, FfiIdrReason, FfiMouseButton, FfiOnlineHost,
-    FfiPairedHost, FfiQualityConfig, FfiRelayConfig, FfiSavedRelayConfig, FfiSessionState,
-    FfiSessionStats, FfiTouchPoint, FfiTransportMode,
+    FfiClientCapabilities, FfiDisplayConfig, FfiIdrReason, FfiMonitorList, FfiMouseButton,
+    FfiOnlineHost, FfiPairedHost, FfiQualityConfig, FfiRelayConfig, FfiSavedRelayConfig,
+    FfiSessionState, FfiSessionStats, FfiTouchPoint, FfiTransportMode,
 };
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -52,12 +52,15 @@ fn shutdown_active_session(mut active: ActiveSession) {
             .is_err()
         {
             active.session_task.abort();
+            let _ = tokio::time::timeout(Duration::from_millis(50), &mut active.session_task).await;
         }
         if tokio::time::timeout(Duration::from_millis(150), &mut active.forwarder_task)
             .await
             .is_err()
         {
             active.forwarder_task.abort();
+            let _ =
+                tokio::time::timeout(Duration::from_millis(50), &mut active.forwarder_task).await;
         }
     });
 }
@@ -70,6 +73,7 @@ fn abort_or_close_session(handle: SessionHandle, mut session_task: JoinHandle<()
             .is_err()
         {
             session_task.abort();
+            let _ = tokio::time::timeout(Duration::from_millis(50), &mut session_task).await;
         }
     });
 }
@@ -87,6 +91,7 @@ pub struct SessionController {
     active: Mutex<Option<ActiveSession>>,
     lifecycle_gen: Arc<AtomicU64>,
     last_state: Arc<RwLock<FfiSessionState>>,
+    last_monitors: Arc<RwLock<FfiMonitorList>>,
     last_room_id: RwLock<Option<String>>,
     rate_tracker: Arc<Mutex<RateTracker>>,
 }
@@ -122,6 +127,7 @@ impl SessionController {
             active: Mutex::new(None),
             lifecycle_gen: Arc::new(AtomicU64::new(0)),
             last_state: Arc::new(RwLock::new(FfiSessionState::Disconnected)),
+            last_monitors: Arc::new(RwLock::new(FfiMonitorList::default())),
             last_room_id: RwLock::new(None),
             rate_tracker: Arc::new(Mutex::new(RateTracker::new())),
         }))
@@ -133,9 +139,11 @@ impl SessionController {
         identity: core_proto::IdentityKeypair,
     ) -> Result<(), FfiError> {
         let my_gen = self.lifecycle_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.dispatcher.purge_before_gen(my_gen);
         if let Some(prev_active) = self.active.lock().unwrap().take() {
             shutdown_active_session(prev_active);
         }
+        self.dispatcher.purge_before_gen(my_gen);
 
         if self.lifecycle_gen.load(Ordering::SeqCst) != my_gen {
             return Err(FfiError::Transport {
@@ -144,6 +152,7 @@ impl SessionController {
         }
 
         *self.last_room_id.write().unwrap() = Some(cred.room_id.clone());
+        *self.last_monitors.write().unwrap() = FfiMonitorList::default();
         self.rate_tracker.lock().unwrap().reset();
 
         let cfg = self.config.read().unwrap().clone();
@@ -188,6 +197,7 @@ impl SessionController {
             event_rx,
             Arc::clone(&self.dispatcher),
             Arc::clone(&self.last_state),
+            Arc::clone(&self.last_monitors),
             Arc::clone(&self.rate_tracker),
             Arc::clone(&self.lifecycle_gen),
             my_gen,
@@ -510,6 +520,12 @@ impl SessionController {
         self.set_transport_mode(mode)
     }
 
+    /// Clears any cached transport route decisions (e.g. `PreferWss`) after a network handover
+    /// such as Wi-Fi <-> 5G or before an explicit user reconnect.
+    pub fn clear_route_cache(&self) {
+        self.connector.clear_route_cache();
+    }
+
     /// Returns the currently configured transport mode.
     pub fn transport_mode(&self) -> FfiTransportMode {
         self.config.read().unwrap().transport_mode.into()
@@ -645,10 +661,13 @@ impl SessionController {
     /// Disconnects any active session cleanly without deadlocking if invoked from a callback.
     pub fn disconnect(&self) {
         let my_gen = self.lifecycle_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.dispatcher.purge_before_gen(my_gen);
         let taken = self.active.lock().unwrap().take();
         if let Some(active) = taken {
             shutdown_active_session(active);
         }
+        self.dispatcher.purge_before_gen(my_gen);
+        *self.last_monitors.write().unwrap() = FfiMonitorList::default();
 
         let needs_emit = {
             let mut state_guard = self.last_state.write().unwrap();
@@ -807,5 +826,23 @@ impl SessionController {
         let handle = self.require_connected_handle()?;
         let idr_reason: core_proto::IdrReason = reason.into();
         self.send_with_timeout(async move { handle.request_idr(idr_reason).await })
+    }
+
+    /// Returns the most recently received host monitor list snapshot (empty when disconnected
+    /// or connected to a legacy host).
+    pub fn monitor_list(&self) -> FfiMonitorList {
+        self.last_monitors.read().unwrap().clone()
+    }
+
+    /// Requests a fresh `MONITOR_LIST` snapshot from the connected host (e.g. after monitor hot-plug).
+    pub fn request_monitor_list(&self) -> Result<(), FfiError> {
+        let handle = self.require_connected_handle()?;
+        self.send_with_timeout(async move { handle.request_monitors().await })
+    }
+
+    /// Live-switches the actively captured host monitor to `monitor_index` (`0` = primary).
+    pub fn switch_monitor(&self, monitor_index: u32) -> Result<(), FfiError> {
+        let handle = self.require_connected_handle()?;
+        self.send_with_timeout(async move { handle.switch_monitor(monitor_index).await })
     }
 }

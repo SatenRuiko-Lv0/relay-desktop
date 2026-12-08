@@ -1432,3 +1432,141 @@ fn additional_wire_and_flow_edge_cases() {
     assert_eq!(fc.target_bitrate_kbps(), 4_000);
     assert!(fc.set_bitrate_bounds(50, 4_000).is_err());
 }
+
+#[test]
+fn multi_monitor_frames_roundtrip_validation_cleartext_rejection_and_display_config_compat() {
+    assert_eq!(FrameType::MonitorList as u8, 0x42);
+    assert_eq!(FrameType::SwitchMonitor as u8, 0x43);
+    assert_eq!(FrameType::RequestMonitors as u8, 0x44);
+
+    let list = MonitorList {
+        monitors: vec![
+            MonitorInfo {
+                index: 0,
+                name: "显示器 1".into(),
+                left: 0,
+                top: 0,
+                width: 2560,
+                height: 1600,
+                is_primary: true,
+            },
+            MonitorInfo {
+                index: 1,
+                name: "Dell U2723QE".into(),
+                left: -1920,
+                top: -200,
+                width: 1920,
+                height: 1080,
+                is_primary: false,
+            },
+        ],
+        active_index: 1,
+    };
+
+    // Mode B AEAD roundtrip for MonitorList (0x42), SwitchMonitor (0x43), RequestMonitors (0x44)
+    let key_h2c = [0x42u8; 32];
+    let key_c2h = [0x43u8; 32];
+    let mut tx_h = NonceCounter::new();
+    let mut rx_c = ReplayGuard::new();
+    let f_list = Frame::new(10, 123_456, FramePayload::MonitorList(list.clone())).unwrap();
+    let enc_list = encrypt_record(&key_h2c, Channel::Control, Direction::HostToClient, &mut tx_h, &f_list).unwrap();
+    let dec_list = decrypt_record(&key_h2c, Channel::Control, Direction::HostToClient, &mut rx_c, &enc_list).unwrap();
+    assert_eq!(dec_list, f_list);
+
+    let mut tx_c = NonceCounter::new();
+    let mut rx_h = ReplayGuard::new();
+    for (seq, payload) in [
+        (1u32, FramePayload::RequestMonitors(RequestMonitors {})),
+        (2u32, FramePayload::SwitchMonitor(SwitchMonitor { monitor_index: 1 })),
+    ] {
+        let f = Frame::new(seq, seq as u64 * 1000, payload).unwrap();
+        let enc = encrypt_record(&key_c2h, Channel::Control, Direction::ClientToHost, &mut tx_c, &f).unwrap();
+        let dec = decrypt_record(&key_c2h, Channel::Control, Direction::ClientToHost, &mut rx_h, &enc).unwrap();
+        assert_eq!(dec, f);
+    }
+
+    // Mode A cleartext MUST reject post-auth monitor frames.
+    for payload in [
+        FramePayload::MonitorList(list.clone()),
+        FramePayload::SwitchMonitor(SwitchMonitor { monitor_index: 0 }),
+        FramePayload::RequestMonitors(RequestMonitors {}),
+    ] {
+        let f = Frame::new(1, 0, payload).unwrap();
+        assert!(encode_cleartext(&f).is_err());
+    }
+
+    // Empty monitor list allowed only with active_index == 0
+    assert!(MonitorList { monitors: vec![], active_index: 0 }.validate().is_ok());
+    assert!(MonitorList { monitors: vec![], active_index: 1 }.validate().is_err());
+
+    // Invalid active_index, > MAX_MONITORS, empty/oversized name, invalid dims rejected
+    let mut bad_active = list.clone();
+    bad_active.active_index = 99;
+    assert!(bad_active.validate().is_err());
+
+    let too_many = MonitorList {
+        monitors: (0..=core_proto::frame::MAX_MONITORS as u32)
+            .map(|i| MonitorInfo {
+                index: i,
+                name: format!("M{i}"),
+                left: 0,
+                top: 0,
+                width: 1920,
+                height: 1080,
+                is_primary: i == 0,
+            })
+            .collect(),
+        active_index: 0,
+    };
+    assert!(too_many.validate().is_err());
+
+    assert!(MonitorInfo {
+        index: 0,
+        name: String::new(),
+        left: 0,
+        top: 0,
+        width: 1920,
+        height: 1080,
+        is_primary: true,
+    }
+    .validate()
+    .is_err());
+    assert!(MonitorInfo {
+        index: 0,
+        name: "x".repeat(core_proto::frame::MAX_MONITOR_NAME_LEN + 1),
+        left: 0,
+        top: 0,
+        width: 1920,
+        height: 1080,
+        is_primary: true,
+    }
+    .validate()
+    .is_err());
+    assert!(MonitorInfo {
+        index: 0,
+        name: "M0".into(),
+        left: 0,
+        top: 0,
+        width: 0,
+        height: 1080,
+        is_primary: true,
+    }
+    .validate()
+    .is_err());
+
+    // DisplayConfig (0x40) positional postcard wire layout stays strictly v0.2.7 byte-compatible.
+    let dc = DisplayConfig {
+        target_width: 1920,
+        target_height: 1080,
+        fps: 60,
+        privacy_screen: true,
+        virtual_display: false,
+    };
+    let dc_frame = Frame::new(7, 42, FramePayload::DisplayConfig(dc)).unwrap();
+    let wire = dc_frame.encode_plaintext().unwrap();
+    assert_eq!(wire[0], 0x40);
+    // Postcard exact encoding of (1920u16, 1080u16, 60u8, true, false):
+    // 1920 = [0x80, 0x0F], 1080 = [0xB8, 0x08], 60 = [0x3C], true = [0x01], false = [0x00]
+    assert_eq!(&wire[FRAME_HEADER_LEN..], &[0x80, 0x0F, 0xB8, 0x08, 0x3C, 0x01, 0x00]);
+    assert_eq!(Frame::decode_plaintext(&wire).unwrap(), dc_frame);
+}

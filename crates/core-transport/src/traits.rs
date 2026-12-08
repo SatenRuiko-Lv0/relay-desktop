@@ -227,6 +227,16 @@ pub trait Transport: Send + Sync {
         None
     }
 
+    /// Waits until `self.kind()` differs from `current` and returns the new `TransportKind`.
+    async fn wait_kind_change(&self, _current: TransportKind) -> TransportKind {
+        std::future::pending().await
+    }
+
+    /// Sends a lightweight transport-layer keepalive probe on `Channel::Control` (no-op by default).
+    async fn send_keepalive(&self) -> Result<(), TransportError> {
+        Ok(())
+    }
+
     /// Gracefully shuts down both `Control` and `Media` channels.
     async fn close(&self) -> Result<(), TransportError>;
 }
@@ -238,4 +248,7 @@ pub trait TransportConnector: Send + Sync {
         &self,
         config: TransportConnectConfig,
     ) -> Result<Box<dyn Transport>, TransportError>;
+
+    /// Clears any cached route decisions (e.g. `PreferWss`) on network handover or explicit reconnect.
+    fn clear_route_cache(&self) {}
 }

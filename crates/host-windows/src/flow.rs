@@ -117,6 +117,18 @@ impl HostFlowBridge {
         self.last_send_stall_ms = send_stall_ms;
     }
 
+    /// Records a sent video frame using the exact wire `seq_id` assigned by `MediaSendCipher`
+    /// so `in_flight_frames()` matches `MediaAck.last_decoded_seq` even across interleaved
+    /// `VideoConfig` and audio frames (which also advance `MediaSendCipher::next_seq`).
+    pub fn record_sent_video_frame_with_seq(&mut self, wire_seq: u32, send_stall_ms: u64) {
+        if wire_seq > self.last_sent_video_seq {
+            self.last_sent_video_seq = wire_seq;
+        } else {
+            self.last_sent_video_seq = self.last_sent_video_seq.saturating_add(1);
+        }
+        self.last_send_stall_ms = send_stall_ms;
+    }
+
     pub fn last_send_stall_ms(&self) -> u64 {
         self.last_send_stall_ms
     }
@@ -239,5 +251,43 @@ mod tests {
         assert_eq!(bridge.state_label(), FlowStateLabel::Yellow);
         assert!(d_rec.force_idr);
         assert!(!d_rec.should_skip_pframe);
+    }
+
+    #[test]
+    fn flow_bridge_exits_red_immediately_with_zero_idle_stall_and_tracks_wire_seq() {
+        let cfg = FlowConfig {
+            min_bitrate_kbps: 1500,
+            max_bitrate_kbps: 12000,
+            initial_bitrate_kbps: 8000,
+            yellow_cut_cooldown_ms: 500,
+            green_ramp_cooldown_ms: 1000,
+            drain_timeout_ms: 2000,
+        };
+        let mut bridge = HostFlowBridge::new(cfg).unwrap();
+
+        // Simulate interleaved VideoConfig/audio advancing wire seq_id (10, 15, 22).
+        bridge.record_sent_video_frame_with_seq(10, 95);
+        bridge.record_sent_video_frame_with_seq(15, 95);
+        bridge.record_sent_video_frame_with_seq(22, 95);
+        assert_eq!(bridge.in_flight_frames(), 22);
+
+        // Single stall >= 80ms enters Red.
+        let d_red = bridge.evaluate_tick(95, 20, 100);
+        assert_eq!(d_red.tier, FlowTier::Red);
+        assert_eq!(bridge.state_label(), FlowStateLabel::Red);
+
+        // Client ACKs wire seq 21 (only 1 frame left in flight). Passing idle send_stall_ms = 0
+        // MUST exit Red immediately (50ms elapsed, far below 2000ms drain_timeout_ms)!
+        bridge.on_media_ack(MediaAck {
+            last_decoded_seq: 21,
+            decode_ms: 3,
+            recv_queue_depth: 0,
+        });
+        assert_eq!(bridge.in_flight_frames(), 1);
+        let d_exit = bridge.evaluate_tick(0, 20, 150);
+        assert_eq!(d_exit.tier, FlowTier::Yellow);
+        assert_eq!(bridge.state_label(), FlowStateLabel::Yellow);
+        assert!(d_exit.force_idr);
+        assert!(!d_exit.should_skip_pframe);
     }
 }

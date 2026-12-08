@@ -71,6 +71,42 @@ fn probe_outbound_ip(target: &str) -> Option<IpAddr> {
 }
 
 #[cfg(windows)]
+fn is_virtual_adapter_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "vethernet",
+        "wsl",
+        "hyper-v",
+        "vmware",
+        "virtualbox",
+        "vbox",
+        "docker",
+        "tailscale",
+        "zerotier",
+        "clash",
+        "mihomo",
+        "sing-box",
+        "wintun",
+        "wireguard",
+        "tap-windows",
+        "radmin",
+        "hamachi",
+        "npcap",
+        "loopback",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+#[cfg(windows)]
+unsafe fn pwstr_to_string(ptr: windows::core::PWSTR) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    ptr.to_string().unwrap_or_default()
+}
+
+#[cfg(windows)]
 fn enumerate_os_lan_ips(include_loopback: bool) -> Vec<(u8, IpAddr)> {
     use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
     use windows::Win32::NetworkManagement::IpHelper::{
@@ -124,7 +160,12 @@ fn enumerate_os_lan_ips(include_loopback: bool) -> Vec<(u8, IpAddr)> {
         let a = unsafe { &*adapter };
         if a.OperStatus == IfOperStatusUp {
             let if_type = a.IfType;
-            let is_physical_lan = if_type == IFTYPE_ETHERNET_CSMACD || if_type == IFTYPE_IEEE80211;
+            let friendly = unsafe { pwstr_to_string(a.FriendlyName) };
+            let description = unsafe { pwstr_to_string(a.Description) };
+            let is_virtual_switch =
+                is_virtual_adapter_name(&friendly) || is_virtual_adapter_name(&description);
+            let is_physical_lan = !is_virtual_switch
+                && (if_type == IFTYPE_ETHERNET_CSMACD || if_type == IFTYPE_IEEE80211);
             let is_tunnel_or_virtual = if_type == IFTYPE_TUNNEL || if_type == IFTYPE_PROP_VIRTUAL;
 
             let mut unicast = a.FirstUnicastAddress;
@@ -150,6 +191,10 @@ fn enumerate_os_lan_ips(include_loopback: bool) -> Vec<(u8, IpAddr)> {
                             let tier = if is_tunnel_or_virtual || is_host_route {
                                 // Deprioritize VPN/TUN /32 host-route adapters (e.g. vgate0, Clash TUN)
                                 6
+                            } else if is_virtual_switch {
+                                // Deprioritize Hyper-V/WSL/VMware/VirtualBox/Docker virtual switches
+                                // behind real Wi-Fi/Ethernet interfaces.
+                                5
                             } else if is_physical_lan {
                                 match ip {
                                     IpAddr::V4(v4) if v4.octets()[0] == 192 && v4.octets()[1] == 168 => 0,
@@ -254,6 +299,42 @@ pub fn enumerate_lan_candidates(
     }
 
     out
+}
+
+/// Returns `true` for per-destination / single-NIC transient UDP probe errors that must not
+/// abort probing the remaining candidate addresses.
+pub fn is_ignorable_udp_probe_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::AddrNotAvailable
+            | io::ErrorKind::PermissionDenied
+            | io::ErrorKind::WouldBlock
+    ) || matches!(err.raw_os_error(), Some(10013 | 10051 | 10054 | 10061 | 10065))
+}
+
+/// Filters candidate `ip:port` strings so an IPv4-only listener never advertises unreachable IPv6
+/// addresses (and an IPv6-only listener bound to a specific IPv6 family stays consistent).
+pub fn filter_candidates_for_bind_addr(addrs: Vec<String>, local_addr: SocketAddr) -> Vec<String> {
+    if local_addr.is_ipv4() {
+        addrs
+            .into_iter()
+            .filter(|raw| raw.parse::<SocketAddr>().is_ok_and(|sa| sa.is_ipv4()))
+            .collect()
+    } else if local_addr.ip().is_unspecified() {
+        addrs
+            .into_iter()
+            .filter(|raw| raw.parse::<SocketAddr>().is_ok())
+            .collect()
+    } else {
+        addrs
+            .into_iter()
+            .filter(|raw| raw.parse::<SocketAddr>().is_ok_and(|sa| sa.is_ipv6()))
+            .collect()
+    }
 }
 
 /// Successful LAN UDP probe measurement.
@@ -382,16 +463,25 @@ impl LanProber {
 
         let has_v4 = targets.iter().any(|a| a.is_ipv4());
         let has_v6 = targets.iter().any(|a| a.is_ipv6());
+        // Bind each address family independently so single-stack devices (e.g. IPv6 disabled)
+        // still probe reachable addresses on the other family without aborting.
         let v4_sock = if has_v4 {
-            Some(UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)).await?)
+            UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
+                .await
+                .ok()
         } else {
             None
         };
         let v6_sock = if has_v6 {
-            Some(UdpSocket::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)).await?)
+            UdpSocket::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0))
+                .await
+                .ok()
         } else {
             None
         };
+        if v4_sock.is_none() && v6_sock.is_none() {
+            return Ok(None);
+        }
 
         let started = Instant::now();
         let deadline = started + timeout;
@@ -451,14 +541,14 @@ impl LanProber {
                             r = s4.recv_from(&mut v4_buf) => {
                                 match r {
                                     Ok((n, p)) => Step::Packet(n, p, false),
-                                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
+                                    Err(e) if is_ignorable_udp_probe_error(&e) => continue,
                                     Err(e) => return Err(e.into()),
                                 }
                             }
                             r = s6.recv_from(&mut v6_buf) => {
                                 match r {
                                     Ok((n, p)) => Step::Packet(n, p, true),
-                                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
+                                    Err(e) if is_ignorable_udp_probe_error(&e) => continue,
                                     Err(e) => return Err(e.into()),
                                 }
                             }
@@ -470,7 +560,7 @@ impl LanProber {
                             r = s4.recv_from(&mut v4_buf) => {
                                 match r {
                                     Ok((n, p)) => Step::Packet(n, p, false),
-                                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
+                                    Err(e) if is_ignorable_udp_probe_error(&e) => continue,
                                     Err(e) => return Err(e.into()),
                                 }
                             }
@@ -482,7 +572,7 @@ impl LanProber {
                             r = s6.recv_from(&mut v6_buf) => {
                                 match r {
                                     Ok((n, p)) => Step::Packet(n, p, true),
-                                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
+                                    Err(e) if is_ignorable_udp_probe_error(&e) => continue,
                                     Err(e) => return Err(e.into()),
                                 }
                             }
@@ -822,11 +912,12 @@ impl LanDirectListener {
     /// Returns `LanCandidates` advertising this listener's reachable addresses and `probe_token`.
     pub fn candidates(&self) -> LanCandidates {
         let addrs = if self.local_addr.ip().is_unspecified() {
-            enumerate_lan_candidates(
+            let raw = enumerate_lan_candidates(
                 self.local_addr.port(),
                 &self.extra_ips,
                 self.include_loopback,
-            )
+            );
+            filter_candidates_for_bind_addr(raw, self.local_addr)
         } else if is_usable_lan_ip(self.local_addr.ip(), self.include_loopback) {
             vec![self.local_addr.to_string()]
         } else {
@@ -984,9 +1075,15 @@ impl LanDirectListener {
     }
 }
 
+impl Drop for LanDirectListener {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 const LAN_DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_millis(1_500);
 const LAN_DIRECT_TOKEN_SEND_TIMEOUT: Duration = Duration::from_millis(500);
-const LAN_CTRL_UPGRADE_TIMEOUT: Duration = Duration::from_millis(350);
+const LAN_CTRL_UPGRADE_TIMEOUT: Duration = Duration::from_millis(750);
 const LAN_CTRL_HELLO_MAGIC: &[u8; 4] = b"CTRL";
 const LAN_CTRL_OK_MAGIC: &[u8; 4] = b"COK!";
 
@@ -1000,6 +1097,8 @@ pub struct QuicDirectMedia {
     ctrl_tx: Mutex<Option<quinn::SendStream>>,
     ctrl_rx: Mutex<Option<QuicRecvState>>,
     ctrl_active: AtomicBool,
+    ctrl_tx_committed: AtomicBool,
+    ctrl_rx_committed: AtomicBool,
     closed_tx: watch::Sender<bool>,
     _closed_rx: watch::Receiver<bool>,
     stall: Arc<StallTracker>,
@@ -1120,6 +1219,8 @@ impl QuicDirectMedia {
             ctrl_tx: Mutex::new(None),
             ctrl_rx: Mutex::new(None),
             ctrl_active: AtomicBool::new(false),
+            ctrl_tx_committed: AtomicBool::new(false),
+            ctrl_rx_committed: AtomicBool::new(false),
             closed_tx,
             _closed_rx,
             stall: Arc::new(StallTracker::new()),
@@ -1156,6 +1257,12 @@ impl QuicDirectMedia {
             ctrl_tx: Mutex::new(ctrl_send),
             ctrl_rx: Mutex::new(ctrl_recv),
             ctrl_active: AtomicBool::new(has_ctrl),
+            // Host waits to receive the client's first frame on Stream 1 before sending on
+            // Stream 1 or discarding in-flight WSS Control records. This avoids split-brain
+            // black holes if the client timed out waiting for `COK!` and preserves pre-upgrade
+            // relay frames (e.g. `MouseButton(UP)`).
+            ctrl_tx_committed: AtomicBool::new(false),
+            ctrl_rx_committed: AtomicBool::new(false),
             closed_tx,
             _closed_rx,
             stall: Arc::new(StallTracker::new()),
@@ -1166,6 +1273,25 @@ impl QuicDirectMedia {
     /// Returns `true` when Stream 1 (`Channel::Control`) was negotiated over this direct LAN QUIC link.
     pub fn has_control(&self) -> bool {
         self.ctrl_active.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn can_send_control(&self) -> bool {
+        self.ctrl_active.load(Ordering::Acquire) && self.ctrl_tx_committed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn is_control_rx_committed(&self) -> bool {
+        self.ctrl_rx_committed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_control_rx_committed(&self) {
+        self.ctrl_rx_committed.store(true, Ordering::Release);
+        self.ctrl_tx_committed.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn disable_control(&self) {
+        self.ctrl_active.store(false, Ordering::Release);
+        self.ctrl_tx_committed.store(false, Ordering::Release);
+        self.ctrl_rx_committed.store(false, Ordering::Release);
     }
 
     /// Client-side negotiation of Stream 1 (`Channel::Control`) over direct LAN QUIC.
@@ -1195,6 +1321,10 @@ impl QuicDirectMedia {
         if let Ok(Some((send, state))) = res {
             *self.ctrl_tx.lock().await = Some(send);
             *self.ctrl_rx.lock().await = Some(state);
+            self.ctrl_tx_committed.store(true, Ordering::Release);
+            // Keep `ctrl_rx_committed = false` until the first host frame arrives on Stream 1
+            // so in-flight pre-upgrade relay frames from the host are delivered in order.
+            self.ctrl_rx_committed.store(false, Ordering::Release);
             self.ctrl_active.store(true, Ordering::Release);
             true
         } else {
@@ -1381,7 +1511,7 @@ impl QuicDirectMedia {
                 recv.stop(0u32.into());
             }
         }
-        self.ctrl_active.store(false, Ordering::Release);
+        self.disable_control();
         let ctrl_contended = self.ctrl_tx.try_lock().is_err();
         if let Ok(mut guard) =
             tokio::time::timeout(Duration::from_millis(80), self.ctrl_tx.lock()).await
@@ -1640,7 +1770,7 @@ impl Transport for LanTransport {
                 }
             }
         } else if let Some(direct) = maybe_direct {
-            if direct.has_control() {
+            if direct.can_send_control() {
                 match direct.send_control(record).await {
                     Ok(metrics) => return Ok(metrics),
                     Err(err) => {
@@ -1656,9 +1786,11 @@ impl Transport for LanTransport {
     async fn recv(&self, channel: Channel) -> Result<TransportMessage, TransportError> {
         let mut notify_rx = self.state.media_notify_tx.subscribe();
         if channel == Channel::Media {
+            let mut inner_media_dead = false;
             loop {
                 let maybe_direct = self.state.direct_media.read().await.clone();
                 if let Some(direct) = maybe_direct {
+                    let drain_inner = !inner_media_dead && self.inner.is_media_open();
                     tokio::select! {
                         biased;
                         res = notify_rx.changed() => {
@@ -1676,6 +1808,18 @@ impl Transport for LanTransport {
                                         continue;
                                     }
                                     return Err(err);
+                                }
+                            }
+                        }
+                        r = self.inner.recv(Channel::Media), if drain_inner => {
+                            match r {
+                                // Drain & discard stale pre-upgrade relay media records while direct
+                                // LAN QUIC is active so they cannot stall socket buffers or trigger
+                                // `ReplayNonce` on a future LAN -> relay fallback.
+                                Ok(_) => continue,
+                                Err(_) => {
+                                    inner_media_dead = true;
+                                    continue;
                                 }
                             }
                         }
@@ -1709,8 +1853,18 @@ impl Transport for LanTransport {
                     }
                     r = direct.recv_control() => {
                         match r {
-                            Ok(msg) => return Ok(msg),
+                            Ok(msg) => {
+                                direct.mark_control_rx_committed();
+                                return Ok(msg);
+                            }
                             Err(err) => {
+                                if !direct.is_control_rx_committed() && !inner_ctrl_dead {
+                                    // Peer never committed direct Control (e.g. timed out waiting
+                                    // for `COK!`); stay cleanly on relay Control while preserving
+                                    // direct LAN Media.
+                                    direct.disable_control();
+                                    continue;
+                                }
                                 self.revert_to_relay_media().await;
                                 return Err(err);
                             }
@@ -1719,8 +1873,14 @@ impl Transport for LanTransport {
                     r = self.inner.recv(Channel::Control), if !inner_ctrl_dead => {
                         match r {
                             Ok(msg @ TransportMessage::RelayNotice(_)) => return Ok(msg),
-                            // Discard stale pre-upgrade relay WireRecords so ReplayGuard never sees old nonces.
-                            Ok(TransportMessage::WireRecord(_)) => continue,
+                            Ok(msg @ TransportMessage::WireRecord(_)) => {
+                                if direct.is_control_rx_committed() {
+                                    // Discard stale pre-upgrade relay records once peer is active
+                                    // on direct Stream 1 so ReplayGuard never sees lower nonces.
+                                    continue;
+                                }
+                                return Ok(msg);
+                            }
                             Err(_) => {
                                 inner_ctrl_dead = true;
                                 continue;
@@ -1939,6 +2099,23 @@ impl Transport for LanTransport {
             .or_else(|| self.inner.local_lan_candidates())
     }
 
+    async fn wait_kind_change(&self, current: TransportKind) -> TransportKind {
+        let mut notify_rx = self.state.media_notify_tx.subscribe();
+        loop {
+            let now = self.kind();
+            if now != current {
+                return now;
+            }
+            if notify_rx.changed().await.is_err() {
+                return self.kind();
+            }
+        }
+    }
+
+    async fn send_keepalive(&self) -> Result<(), TransportError> {
+        self.inner.send_keepalive().await
+    }
+
     async fn close(&self) -> Result<(), TransportError> {
         self.state.transport_closed.store(true, Ordering::Release);
         self.state.cancel_in_flight_upgrades();
@@ -1950,5 +2127,17 @@ impl Transport for LanTransport {
             listener.close();
         }
         self.inner.close().await
+    }
+}
+
+impl Drop for LanTransport {
+    fn drop(&mut self) {
+        self.state.transport_closed.store(true, Ordering::Release);
+        self.state.cancel_in_flight_upgrades();
+        if let Ok(mut guard) = self.accept_task.try_lock() {
+            if let Some(task) = guard.take() {
+                task.abort();
+            }
+        }
     }
 }

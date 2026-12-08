@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
 
 use core_proto::{KeyEvent, MouseButton, MouseButtonEvent, MouseMoveAbs, MouseMoveRel, MouseWheel};
@@ -22,8 +22,27 @@ pub fn is_process_elevated() -> bool {
 pub struct MouseKeyHandler {
     dry_run: bool,
     blocked_inputs: AtomicU64,
+    pressed_buttons: AtomicU8,
     capture_bounds: Arc<RwLock<CaptureBounds>>,
 }
+
+const fn mouse_button_bit(button: MouseButton) -> u8 {
+    match button {
+        MouseButton::Left => 1 << 0,
+        MouseButton::Right => 1 << 1,
+        MouseButton::Middle => 1 << 2,
+        MouseButton::X1 => 1 << 3,
+        MouseButton::X2 => 1 << 4,
+    }
+}
+
+const ALL_MOUSE_BUTTONS: [MouseButton; 5] = [
+    MouseButton::Left,
+    MouseButton::Right,
+    MouseButton::Middle,
+    MouseButton::X1,
+    MouseButton::X2,
+];
 
 impl MouseKeyHandler {
     pub fn new(dry_run: bool) -> Self {
@@ -37,7 +56,29 @@ impl MouseKeyHandler {
         Self {
             dry_run,
             blocked_inputs: AtomicU64::new(0),
+            pressed_buttons: AtomicU8::new(0),
             capture_bounds,
+        }
+    }
+
+    pub fn pressed_buttons_mask(&self) -> u8 {
+        self.pressed_buttons.load(Ordering::Acquire)
+    }
+
+    /// Releases any mouse buttons currently held down by this remote session so disconnects or
+    /// live monitor switches never leave a stuck OS mouse button.
+    pub fn release_all_buttons(&self) {
+        let mask = self.pressed_buttons.swap(0, Ordering::AcqRel);
+        if mask == 0 || self.dry_run {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            for btn in ALL_MOUSE_BUTTONS {
+                if (mask & mouse_button_bit(btn)) != 0 {
+                    let _ = win_impl::send_mouse_button(btn, false, &self.blocked_inputs);
+                }
+            }
         }
     }
 
@@ -73,6 +114,12 @@ impl MouseKeyHandler {
     }
 
     pub fn handle_mouse_button(&self, ev: MouseButtonEvent) -> Result<(), HostError> {
+        let bit = mouse_button_bit(ev.button);
+        if ev.pressed {
+            self.pressed_buttons.fetch_or(bit, Ordering::AcqRel);
+        } else {
+            self.pressed_buttons.fetch_and(!bit, Ordering::AcqRel);
+        }
         if self.dry_run {
             return Ok(());
         }

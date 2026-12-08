@@ -557,6 +557,7 @@ dependencies = [
  "bytes",
  "core-proto",
  "core-transport",
+ "futures-util",
  "hex",
  "postcard",
  "quinn",
@@ -570,6 +571,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
+ "tokio-tungstenite",
  "tracing",
  "zeroize",
 ]
@@ -670,6 +672,7 @@ dependencies = [
  "ring",
  "rustls",
  "sha2",
+ "socket2",
  "subtle",
  "thiserror 2.0.21",
  "tokio",

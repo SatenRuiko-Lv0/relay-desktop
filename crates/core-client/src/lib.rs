@@ -19,8 +19,9 @@ pub use config::{
     InMemoryCredentialStore, InMemoryTrustStoreRepo, SessionConfig, TrustStoreRepository,
 };
 pub use directory::{
-    discover_online_hosts, enroll_with_vps_key, run_host_directory_announcer, HostAnnounceStatus,
-    OnlineHostEntry, VPS_DIRECTORY_PATH,
+    discover_online_hosts, enroll_with_vps_key, run_host_directory_announcer,
+    run_host_directory_announcer_with_timeouts, HostAnnounceStatus, OnlineHostEntry,
+    VPS_DIRECTORY_PATH,
 };
 pub use error::ClientError;
 pub use heartbeat::{

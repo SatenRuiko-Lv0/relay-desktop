@@ -715,4 +715,8 @@ impl TransportConnector for DefaultTransportConnector {
     ) -> Result<Box<dyn Transport>, TransportError> {
         AutoTransport::connect(config, &self.cache).await
     }
+
+    fn clear_route_cache(&self) {
+        self.cache.clear();
+    }
 }

@@ -74,6 +74,66 @@ impl<T> BoundedDropOldestChannel<T> {
         self.push_returning_evicted(item).map(|_| ())
     }
 
+    /// Pushes an item while preserving priority items (e.g. IDR keyframes or `VideoConfig`
+    /// packets) ahead of stale non-priority items (P-frames) when the queue is full:
+    /// - If `item` is priority: evicts the oldest non-priority item if any, otherwise evicts the
+    ///   oldest priority item so the freshest keyframe wins.
+    /// - If `item` is non-priority: evicts the oldest non-priority item if any and enqueues `item`;
+    ///   if every queued slot holds a priority item, drops and returns `item` itself (`Ok(Some(item))`)
+    ///   so a P-frame never evicts a pending IDR or `VideoConfig`!
+    ///
+    /// Returns `Err(item)` if the channel has been closed.
+    pub fn push_preserving_priority<F>(&self, item: T, is_priority: F) -> Result<Option<T>, T>
+    where
+        F: Fn(&T) -> bool,
+    {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(item);
+        }
+        let item_is_prio = is_priority(&item);
+        let evicted;
+        {
+            let mut q = self.queue.lock().unwrap();
+            if self.closed.load(Ordering::Acquire) {
+                return Err(item);
+            }
+            if q.len() >= self.cap {
+                if let Some(pos) = q.iter().position(|existing| !is_priority(existing)) {
+                    evicted = q.remove(pos);
+                    self.dropped_count.fetch_add(1, Ordering::Relaxed);
+                    q.push_back(item);
+                } else if item_is_prio {
+                    evicted = q.pop_front();
+                    self.dropped_count.fetch_add(1, Ordering::Relaxed);
+                    q.push_back(item);
+                } else {
+                    self.dropped_count.fetch_add(1, Ordering::Relaxed);
+                    return Ok(Some(item));
+                }
+            } else {
+                evicted = None;
+                q.push_back(item);
+            }
+            self.pushed_count.fetch_add(1, Ordering::Relaxed);
+            let depth = q.len();
+            self.max_observed_depth.fetch_max(depth, Ordering::Relaxed);
+        }
+        self.notify.notify_one();
+        self.condvar.notify_one();
+        Ok(evicted)
+    }
+
+    /// Drops all currently queued items without closing the channel (used on disconnect or live
+    /// monitor switch to prevent stale frames from crossing session/display boundaries).
+    pub fn clear(&self) {
+        let mut q = self.queue.lock().unwrap();
+        let dropped = q.len() as u64;
+        if dropped > 0 {
+            q.clear();
+            self.dropped_count.fetch_add(dropped, Ordering::Relaxed);
+        }
+    }
+
     /// Non-blocking pop from the front of the queue.
     pub fn try_pop(&self) -> Option<T> {
         self.queue.lock().unwrap().pop_front()
@@ -310,5 +370,65 @@ mod tests {
         assert_eq!(ch.try_pop(), Some(4));
         ch.close();
         assert_eq!(ch.push_returning_evicted(5), Err(5));
+    }
+
+    #[test]
+    fn bounded_channel_push_preserving_priority_protects_idr_and_video_config() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct Pkt {
+            id: u32,
+            priority: bool,
+        }
+        let ch = BoundedDropOldestChannel::new(PIPELINE_CHANNEL_CAP);
+
+        // Enqueue an IDR (priority) followed by a P-frame.
+        assert_eq!(
+            ch.push_preserving_priority(Pkt { id: 1, priority: true }, |p| p.priority),
+            Ok(None)
+        );
+        assert_eq!(
+            ch.push_preserving_priority(Pkt { id: 2, priority: false }, |p| p.priority),
+            Ok(None)
+        );
+
+        // Flood with P-frames: oldest P-frame must be evicted while IDR(1) stays preserved!
+        for seq in 3..=10u32 {
+            let ev = ch
+                .push_preserving_priority(Pkt { id: seq, priority: false }, |p| p.priority)
+                .unwrap();
+            assert_eq!(ev, Some(Pkt { id: seq - 1, priority: false }));
+        }
+        assert_eq!(ch.len(), 2);
+
+        // A second priority item (VideoConfig/IDR 11) evicts the remaining P-frame (10), keeping IDR(1) & IDR(11).
+        let ev_p = ch
+            .push_preserving_priority(Pkt { id: 11, priority: true }, |p| p.priority)
+            .unwrap();
+        assert_eq!(ev_p, Some(Pkt { id: 10, priority: false }));
+
+        // When all slots hold priority items, an incoming P-frame is dropped itself instead of evicting an IDR!
+        let dropped_self = ch
+            .push_preserving_priority(Pkt { id: 12, priority: false }, |p| p.priority)
+            .unwrap();
+        assert_eq!(dropped_self, Some(Pkt { id: 12, priority: false }));
+
+        // When all slots hold priority items, a newer priority item evicts the oldest priority item.
+        let ev_old_idr = ch
+            .push_preserving_priority(Pkt { id: 13, priority: true }, |p| p.priority)
+            .unwrap();
+        assert_eq!(ev_old_idr, Some(Pkt { id: 1, priority: true }));
+
+        assert_eq!(ch.try_pop(), Some(Pkt { id: 11, priority: true }));
+        assert_eq!(ch.try_pop(), Some(Pkt { id: 13, priority: true }));
+
+        // clear() drops queued items without closing the channel.
+        ch.push_preserving_priority(Pkt { id: 20, priority: true }, |p| p.priority)
+            .unwrap();
+        ch.clear();
+        assert!(ch.is_empty());
+        assert!(!ch.is_closed());
+        ch.push_preserving_priority(Pkt { id: 21, priority: false }, |p| p.priority)
+            .unwrap();
+        assert_eq!(ch.try_pop(), Some(Pkt { id: 21, priority: false }));
     }
 }

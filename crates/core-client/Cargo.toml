@@ -21,9 +21,11 @@ zeroize.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
+futures-util.workspace = true
 quinn.workspace = true
 rcgen.workspace = true
 relay-server = { path = "../relay-server" }
 rustls.workspace = true
 sha2.workspace = true
 tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true

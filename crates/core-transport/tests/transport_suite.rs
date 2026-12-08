@@ -3094,3 +3094,332 @@ async fn lan_private_self_signed_and_dual_stream_control_upgrade() {
     host_lan.close().await.unwrap();
     let _ = wss_shutdown.send(true);
 }
+
+#[test]
+fn lan_probe_error_classifier_bind_family_filter_and_route_cache_clear() {
+    use core_transport::{
+        filter_candidates_for_bind_addr, is_ignorable_udp_probe_error, DefaultTransportConnector,
+        TransportConnector,
+    };
+    use std::io::{Error, ErrorKind};
+
+    for kind in [
+        ErrorKind::ConnectionReset,
+        ErrorKind::ConnectionRefused,
+        ErrorKind::NetworkUnreachable,
+        ErrorKind::HostUnreachable,
+        ErrorKind::AddrNotAvailable,
+        ErrorKind::PermissionDenied,
+        ErrorKind::WouldBlock,
+    ] {
+        assert!(
+            is_ignorable_udp_probe_error(&Error::new(kind, "transient")),
+            "expected {kind:?} to be ignorable"
+        );
+    }
+    assert!(!is_ignorable_udp_probe_error(&Error::new(
+        ErrorKind::InvalidInput,
+        "fatal"
+    )));
+
+    let mixed = vec![
+        "192.168.1.10:5000".to_owned(),
+        "[fe80::1]:5000".to_owned(),
+        "[fd00::2]:5000".to_owned(),
+        "10.0.0.5:5000".to_owned(),
+        "not-an-addr".to_owned(),
+    ];
+    let v4_filtered =
+        filter_candidates_for_bind_addr(mixed.clone(), "0.0.0.0:5000".parse().unwrap());
+    assert_eq!(
+        v4_filtered,
+        vec!["192.168.1.10:5000".to_owned(), "10.0.0.5:5000".to_owned()]
+    );
+    let v6_filtered = filter_candidates_for_bind_addr(mixed, "[::]:5000".parse().unwrap());
+    assert_eq!(v6_filtered.len(), 4);
+
+    // DefaultTransportConnector::clear_route_cache clears cached PreferWss routes.
+    let cache = Arc::new(NetworkRouteCache::new(Duration::from_secs(600)));
+    let key = RouteCacheKey {
+        wss_url: "wss://relay.example.com:443/v1/connect".into(),
+        quic_addr: Some("1.2.3.4:443".into()),
+    };
+    let now = Instant::now();
+    cache.record_quic_blocked(&key, now);
+    assert!(cache.should_skip_quic(&key, now));
+    let connector = DefaultTransportConnector::new(Arc::clone(&cache));
+    connector.clear_route_cache();
+    assert!(!cache.should_skip_quic(&key, now));
+}
+
+#[tokio::test]
+async fn lan_direct_listener_v4_only_and_lan_transport_drop_cleanup() {
+    let listener = LanDirectListener::bind("127.0.0.1:0".parse().unwrap(), true, None).unwrap();
+    let cands = listener.candidates();
+    assert!(!cands.addrs.is_empty());
+    for addr in &cands.addrs {
+        let sa: SocketAddr = addr.parse().unwrap();
+        assert!(sa.is_ipv4(), "IPv4-only listener must not advertise IPv6: {addr}");
+    }
+    let bound_addr = listener.local_addr();
+    // Dropping listener without calling close() must release cleanly via Drop.
+    drop(listener);
+
+    // Dropping LanTransport without calling close() must cancel/abort its accept_task.
+    let cert = generate_test_cert();
+    let tls_cfg = build_server_tls(&cert, vec![]);
+    let (wss_addr, wss_shutdown, _) = spawn_mock_wss_server(
+        Some(tls_cfg),
+        MockWssConfig {
+            expected_token: "tok-drop".into(),
+            expected_path: "/v1/connect".into(),
+            emit_notice_on_ctrl: None,
+            ctrl_echo: false,
+            media_echo: false,
+        },
+    )
+    .await;
+    let endpoint = RelayEndpointConfig {
+        wss_url: format!("wss://127.0.0.1:{}/v1/connect", wss_addr.port()),
+        quic_addr: None,
+        relay_token: "tok-drop".into(),
+        tls_sha256: Some(cert.sha256),
+        allow_insecure_local: false,
+    };
+    let mut host_cfg = TransportConnectConfig::new(Role::Host, "r-drop", 7, endpoint);
+    host_cfg.lan_listen_addr = Some("127.0.0.1:0".parse().unwrap());
+    host_cfg.lan_include_loopback = true;
+    host_cfg.lan_allow_private_self_signed = true;
+    let host_wss = Arc::new(WssTransport::connect_control(host_cfg.clone()).await.unwrap());
+    let host_lan = LanTransport::from_connect_config(host_wss, &host_cfg);
+    host_lan.open_media().await.unwrap();
+    let _lan_cands = host_lan.local_lan_candidates().unwrap();
+    drop(host_lan);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let _rebind = UdpSocket::bind(SocketAddr::new(bound_addr.ip(), 0)).await.unwrap();
+    let _ = wss_shutdown.send(true);
+}
+
+#[tokio::test]
+async fn lan_transport_ctrl_commit_preserves_inflight_wss_drains_stale_media_and_notifies_kind() {
+    use core_transport::{SendMetrics, StallMetrics, StallTracker};
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::Mutex as AsyncMutex;
+
+    struct InMemRelaySide {
+        ctrl_tx: mpsc::Sender<TransportMessage>,
+        ctrl_rx: AsyncMutex<mpsc::Receiver<TransportMessage>>,
+        media_tx: mpsc::Sender<TransportMessage>,
+        media_rx: AsyncMutex<mpsc::Receiver<TransportMessage>>,
+        media_open: AtomicBool,
+        closed: AtomicBool,
+        stall: StallTracker,
+    }
+
+    #[async_trait::async_trait]
+    impl Transport for InMemRelaySide {
+        fn kind(&self) -> TransportKind {
+            TransportKind::Wss
+        }
+        fn conn_id(&self) -> u64 {
+            1
+        }
+        fn initial_control_status(&self) -> RelayStatus {
+            RelayStatus::PeerPaired
+        }
+        fn is_media_open(&self) -> bool {
+            self.media_open.load(Ordering::Acquire)
+        }
+        async fn send(&self, ch: Channel, record: &[u8]) -> Result<SendMetrics, TransportError> {
+            if self.closed.load(Ordering::Acquire) {
+                return Err(TransportError::Closed);
+            }
+            let msg = TransportMessage::WireRecord(Bytes::copy_from_slice(record));
+            let tx = match ch {
+                Channel::Control => &self.ctrl_tx,
+                Channel::Media => &self.media_tx,
+            };
+            tx.send(msg).await.map_err(|_| TransportError::Closed)?;
+            Ok(SendMetrics { send_stall_ms: 0 })
+        }
+        async fn recv(&self, ch: Channel) -> Result<TransportMessage, TransportError> {
+            match ch {
+                Channel::Control => self
+                    .ctrl_rx
+                    .lock()
+                    .await
+                    .recv()
+                    .await
+                    .ok_or(TransportError::Closed),
+                Channel::Media => self
+                    .media_rx
+                    .lock()
+                    .await
+                    .recv()
+                    .await
+                    .ok_or(TransportError::Closed),
+            }
+        }
+        async fn open_media(&self) -> Result<(), TransportError> {
+            self.media_open.store(true, Ordering::Release);
+            Ok(())
+        }
+        async fn close_media(&self) -> Result<(), TransportError> {
+            self.media_open.store(false, Ordering::Release);
+            Ok(())
+        }
+        fn stall_metrics(&self, _ch: Channel) -> StallMetrics {
+            self.stall.snapshot()
+        }
+        fn take_media_peak_stall_ms(&self) -> u64 {
+            0
+        }
+        async fn close(&self) -> Result<(), TransportError> {
+            self.closed.store(true, Ordering::Release);
+            Ok(())
+        }
+    }
+
+    let (h2c_ctrl_tx, h2c_ctrl_rx) = mpsc::channel(32);
+    let (c2h_ctrl_tx, c2h_ctrl_rx) = mpsc::channel(32);
+    let (h2c_media_tx, h2c_media_rx) = mpsc::channel(32);
+    let (c2h_media_tx, c2h_media_rx) = mpsc::channel(32);
+
+    let host_inner = Arc::new(InMemRelaySide {
+        ctrl_tx: h2c_ctrl_tx.clone(),
+        ctrl_rx: AsyncMutex::new(c2h_ctrl_rx),
+        media_tx: h2c_media_tx.clone(),
+        media_rx: AsyncMutex::new(c2h_media_rx),
+        media_open: AtomicBool::new(false),
+        closed: AtomicBool::new(false),
+        stall: StallTracker::default(),
+    });
+    let client_inner = Arc::new(InMemRelaySide {
+        ctrl_tx: c2h_ctrl_tx.clone(),
+        ctrl_rx: AsyncMutex::new(h2c_ctrl_rx),
+        media_tx: c2h_media_tx,
+        media_rx: AsyncMutex::new(h2c_media_rx),
+        media_open: AtomicBool::new(false),
+        closed: AtomicBool::new(false),
+        stall: StallTracker::default(),
+    });
+
+    let ep = RelayEndpointConfig {
+        wss_url: "wss://127.0.0.1:443/v1/connect".into(),
+        quic_addr: None,
+        relay_token: "tok".into(),
+        tls_sha256: None,
+        allow_insecure_local: true,
+    };
+    let mut h_cfg = TransportConnectConfig::new(Role::Host, "r-commit", 1, ep.clone());
+    h_cfg.lan_listen_addr = Some("127.0.0.1:0".parse().unwrap());
+    h_cfg.lan_include_loopback = true;
+    h_cfg.lan_allow_private_self_signed = true;
+    h_cfg.lan_upgrade_control = true;
+    let host_lan = Arc::new(LanTransport::from_connect_config(host_inner, &h_cfg));
+
+    let mut c_cfg = TransportConnectConfig::new(Role::Client, "r-commit", 1, ep);
+    c_cfg.lan_allow_private_self_signed = true;
+    c_cfg.lan_upgrade_control = true;
+    let client_lan = Arc::new(LanTransport::from_connect_config(client_inner, &c_cfg));
+
+    host_lan.open_media().await.unwrap();
+    client_lan.open_media().await.unwrap();
+
+    // Start waiting for kind change on Host before Client upgrades.
+    let h_watch = Arc::clone(&host_lan);
+    let h_kind_task =
+        tokio::spawn(async move { h_watch.wait_kind_change(TransportKind::Wss).await });
+
+    let cands = host_lan.local_lan_candidates().unwrap();
+    let upgraded = client_lan.try_lan_upgrade(cands).await.unwrap();
+    assert_eq!(upgraded, Some(TransportKind::WssLanDirect));
+
+    let new_host_kind = tokio::time::timeout(Duration::from_secs(2), h_kind_task)
+        .await
+        .expect("Host wait_kind_change must wake immediately on LAN accept")
+        .unwrap();
+    assert_eq!(new_host_kind, TransportKind::WssLanDirect);
+
+    // 1. Before Client sends any direct control record, inject an in-flight WSS MouseButton(UP)
+    //    toward Host -> uncommitted Host MUST deliver it instead of dropping it!
+    c2h_ctrl_tx
+        .send(TransportMessage::WireRecord(Bytes::from_static(
+            b"inflight-mouse-up",
+        )))
+        .await
+        .unwrap();
+    let got_inflight = tokio::time::timeout(Duration::from_secs(2), host_lan.recv(Channel::Control))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        got_inflight,
+        TransportMessage::WireRecord(Bytes::from_static(b"inflight-mouse-up"))
+    );
+
+    // 2. Host -> Client control before Client commits still flows via WSS without loss.
+    host_lan
+        .send(Channel::Control, b"host-before-commit")
+        .await
+        .unwrap();
+    let got_h_pre = tokio::time::timeout(Duration::from_secs(2), client_lan.recv(Channel::Control))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        got_h_pre,
+        TransportMessage::WireRecord(Bytes::from_static(b"host-before-commit"))
+    );
+
+    // 3. Stale pre-upgrade relay media queued on inner WSS is drained while direct LAN is active.
+    h2c_media_tx
+        .send(TransportMessage::WireRecord(Bytes::from_static(
+            b"stale-pre-upgrade-media",
+        )))
+        .await
+        .unwrap();
+    let c_media = Arc::clone(&client_lan);
+    let recv_task = tokio::spawn(async move { c_media.recv(Channel::Media).await });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    host_lan
+        .send(Channel::Media, b"fresh-direct-media")
+        .await
+        .unwrap();
+    let got_media = tokio::time::timeout(Duration::from_secs(2), recv_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        got_media,
+        TransportMessage::WireRecord(Bytes::from_static(b"fresh-direct-media"))
+    );
+
+    // 4. Client sends first direct Stream 1 record -> Host commits both rx & tx to Stream 1.
+    client_lan
+        .send(Channel::Control, b"client-commit-ctrl")
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), host_lan.recv(Channel::Control))
+            .await
+            .unwrap()
+            .unwrap(),
+        TransportMessage::WireRecord(Bytes::from_static(b"client-commit-ctrl"))
+    );
+    host_lan
+        .send(Channel::Control, b"host-post-commit-direct")
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), client_lan.recv(Channel::Control))
+            .await
+            .unwrap()
+            .unwrap(),
+        TransportMessage::WireRecord(Bytes::from_static(b"host-post-commit-direct"))
+    );
+
+    client_lan.close().await.unwrap();
+    host_lan.close().await.unwrap();
+}

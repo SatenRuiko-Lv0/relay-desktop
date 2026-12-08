@@ -421,6 +421,7 @@ struct RecordedEvents {
     cursor_states: Vec<FfiCursorState>,
     cursor_images: Vec<FfiCursorImage>,
     clipboards: Vec<(u64, String)>,
+    monitor_lists: Vec<core_client_ffi::FfiMonitorList>,
     stats: Vec<FfiSessionStats>,
     errors: Vec<FfiError>,
 }
@@ -467,6 +468,7 @@ impl RecordingListener {
             cursor_states: g.cursor_states.clone(),
             cursor_images: g.cursor_images.clone(),
             clipboards: g.clipboards.clone(),
+            monitor_lists: g.monitor_lists.clone(),
             stats: g.stats.clone(),
             errors: g.errors.clone(),
         }
@@ -513,6 +515,11 @@ impl SessionListener for ListenerAdapter {
 
     fn on_clipboard(&self, seq_hash: u64, text: String) {
         self.0.inner.lock().unwrap().clipboards.push((seq_hash, text));
+        self.0.cvar.notify_all();
+    }
+
+    fn on_monitor_list(&self, list: core_client_ffi::FfiMonitorList) {
+        self.0.inner.lock().unwrap().monitor_lists.push(list);
         self.0.cvar.notify_all();
     }
 
@@ -1133,6 +1140,7 @@ fn reentrant_session_listener_does_not_deadlock_or_panic() {
         fn on_cursor_state(&self, _state: FfiCursorState) {}
         fn on_cursor_image(&self, _image: FfiCursorImage) {}
         fn on_clipboard(&self, _seq_hash: u64, _text: String) {}
+        fn on_monitor_list(&self, _list: core_client_ffi::FfiMonitorList) {}
         fn on_stats(&self, _stats: FfiSessionStats) {}
         fn on_error(&self, _error: FfiError) {}
     }
@@ -1250,6 +1258,7 @@ fn callback_dispatcher_preserves_critical_events_under_non_idr_backpressure() {
         fn on_cursor_state(&self, _state: FfiCursorState) {}
         fn on_cursor_image(&self, _image: FfiCursorImage) {}
         fn on_clipboard(&self, _seq_hash: u64, _text: String) {}
+        fn on_monitor_list(&self, _list: core_client_ffi::FfiMonitorList) {}
         fn on_stats(&self, _stats: FfiSessionStats) {}
         fn on_error(&self, _error: FfiError) {}
     }
@@ -1865,6 +1874,7 @@ fn callback_dispatcher_coalesces_cursor_state_while_preserving_cursor_image() {
             self.cursor_images.lock().unwrap().push(image);
         }
         fn on_clipboard(&self, _seq_hash: u64, _text: String) {}
+        fn on_monitor_list(&self, _list: core_client_ffi::FfiMonitorList) {}
         fn on_stats(&self, _stats: FfiSessionStats) {}
         fn on_error(&self, _error: FfiError) {}
     }
@@ -2726,6 +2736,258 @@ fn execute_pair_with_code_retries_transient_errors_and_fails_immediately_on_fata
     assert!(matches!(err_code, FfiError::PairingFailed { .. }));
     assert_eq!(conn_wrong_code.calls.load(Ordering::SeqCst), 1);
 
+    rt.block_on(async {
+        sb.close_acceptor();
+        host_handle.shutdown().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), host_task).await;
+    });
+}
+
+#[test]
+fn callback_dispatcher_purges_stale_generation_and_caps_idr_queue() {
+    struct GatedListener {
+        gate: (Mutex<bool>, Condvar),
+        entered: (Mutex<bool>, Condvar),
+        frames: Mutex<Vec<u32>>,
+        configs: Mutex<Vec<u16>>,
+    }
+
+    impl SessionListener for GatedListener {
+        fn on_state_changed(&self, _state: FfiSessionState) {
+            {
+                let mut e = self.entered.0.lock().unwrap();
+                *e = true;
+                self.entered.1.notify_all();
+            }
+            let mut g = self.gate.0.lock().unwrap();
+            while !*g {
+                g = self.gate.1.wait(g).unwrap();
+            }
+        }
+        fn on_video_config(&self, config: FfiVideoConfig) {
+            self.configs.lock().unwrap().push(config.width);
+        }
+        fn on_video_frame(&self, frame: FfiVideoFrame) {
+            self.frames.lock().unwrap().push(frame.seq_id);
+        }
+        fn on_audio_config(&self, _config: FfiAudioConfig) {}
+        fn on_audio_frame(&self, _frame: FfiAudioFrame) {}
+        fn on_cursor_state(&self, _state: FfiCursorState) {}
+        fn on_cursor_image(&self, _image: FfiCursorImage) {}
+        fn on_clipboard(&self, _seq_hash: u64, _text: String) {}
+        fn on_monitor_list(&self, _list: core_client_ffi::FfiMonitorList) {}
+        fn on_stats(&self, _stats: FfiSessionStats) {}
+        fn on_error(&self, _error: FfiError) {}
+    }
+
+    let listener = Arc::new(GatedListener {
+        gate: (Mutex::new(false), Condvar::new()),
+        entered: (Mutex::new(false), Condvar::new()),
+        frames: Mutex::new(Vec::new()),
+        configs: Mutex::new(Vec::new()),
+    });
+    let dispatcher = CallbackDispatcher::spawn(listener.clone()).unwrap();
+
+    // Park the callback thread inside on_state_changed so queued items accumulate deterministically.
+    dispatcher.push_for_gen(1, CallbackItem::StateChanged(FfiSessionState::Connecting));
+    {
+        let mut e = listener.entered.0.lock().unwrap();
+        while !*e {
+            e = listener.entered.1.wait(e).unwrap();
+        }
+    }
+
+    // Enqueue stale generation-1 VideoConfig and IDR frames.
+    dispatcher.push_for_gen(
+        1,
+        CallbackItem::VideoConfig(FfiVideoConfig {
+            codec: FfiVideoCodec::H264,
+            width: 111,
+            height: 111,
+            fps: 30,
+            extradata: vec![1, 2, 3],
+        }),
+    );
+    dispatcher.push_for_gen(
+        1,
+        CallbackItem::VideoFrame(FfiVideoFrame {
+            seq_id: 999,
+            timestamp_us: 0,
+            is_idr: true,
+            data: vec![0, 0, 0, 1, 0x65],
+        }),
+    );
+
+    // Purge all generation < 2 callbacks and reject any late generation-1 push.
+    dispatcher.purge_before_gen(2);
+    dispatcher.push_for_gen(
+        1,
+        CallbackItem::VideoFrame(FfiVideoFrame {
+            seq_id: 1000,
+            timestamp_us: 0,
+            is_idr: true,
+            data: vec![0, 0, 0, 1, 0x65],
+        }),
+    );
+
+    // Push generation-2 VideoConfig + 25 IDRs -> IDR queue MUST cap to latest 16!
+    dispatcher.push_for_gen(
+        2,
+        CallbackItem::VideoConfig(FfiVideoConfig {
+            codec: FfiVideoCodec::H264,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            extradata: vec![4, 5, 6],
+        }),
+    );
+    for seq in 1..=25u32 {
+        dispatcher.push_for_gen(
+            2,
+            CallbackItem::VideoFrame(FfiVideoFrame {
+                seq_id: seq,
+                timestamp_us: seq as u64,
+                is_idr: true,
+                data: vec![0, 0, 0, 1, 0x65],
+            }),
+        );
+    }
+
+    {
+        let mut g = listener.gate.0.lock().unwrap();
+        *g = true;
+        listener.gate.1.notify_all();
+    }
+    drop(dispatcher);
+
+    let configs = listener.configs.lock().unwrap().clone();
+    assert_eq!(configs, vec![1920], "stale gen-1 VideoConfig must be purged");
+    let frames = listener.frames.lock().unwrap().clone();
+    assert_eq!(frames.len(), 16, "IDR queue must cap at MAX_IDR_VIDEO_QUEUE=16");
+    assert_eq!(frames, (10..=25u32).collect::<Vec<_>>());
+}
+
+#[test]
+fn controller_monitor_list_switch_and_clear_route_cache_roundtrip() {
+    use core_proto::{MonitorInfo, MonitorList};
+
+    let endpoint = make_test_endpoint("tok-mon-ffi");
+    let sb = LoopbackSwitchboard::new("tok-mon-ffi");
+    let host_identity = IdentityKeypair::generate();
+    let host_trust_repo = Arc::new(InMemoryTrustStoreRepo::new());
+
+    let rt = bridge::runtime().unwrap();
+    let (host_handle, mut host_events, host_task) = {
+        let _g = rt.enter();
+        HostSessionManager::start(
+            "room-mon-ffi",
+            host_identity,
+            host_trust_repo,
+            sb.acceptor(),
+            fast_session_config(),
+        )
+        .unwrap()
+    };
+
+    let (pair_uri, _) = host_handle.create_pairing_session(endpoint).unwrap();
+    let listener = RecordingListener::new();
+    let ctrl = SessionController::new_with_connector(
+        Arc::new(InMemoryCredentialStore::new()),
+        sb.connector(),
+        fast_session_config(),
+        Box::new(ListenerAdapter(listener.clone())),
+    )
+    .unwrap();
+    ctrl.clear_route_cache();
+    assert!(ctrl.monitor_list().monitors.is_empty());
+    assert_eq!(ctrl.monitor_list().active_index, 0);
+
+    ctrl.pair_with_bundle(pair_uri, "MonPhone".into()).unwrap();
+    ctrl.connect("room-mon-ffi".into()).unwrap();
+
+    // Host automatically receives MonitorsRequested after connect.
+    let got_req = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = host_events.recv().await {
+                if matches!(ev, SessionEvent::MonitorsRequested) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false)
+    });
+    assert!(got_req, "expected automatic MonitorsRequested on connect");
+
+    let sample_list = MonitorList {
+        monitors: vec![
+            MonitorInfo {
+                index: 0,
+                name: "显示器 1".into(),
+                left: 0,
+                top: 0,
+                width: 2560,
+                height: 1600,
+                is_primary: true,
+            },
+            MonitorInfo {
+                index: 1,
+                name: "副屏 2".into(),
+                left: -1920,
+                top: 0,
+                width: 1920,
+                height: 1080,
+                is_primary: false,
+            },
+        ],
+        active_index: 0,
+    };
+    rt.block_on(host_handle.session().send_monitor_list(sample_list))
+        .unwrap();
+
+    assert!(listener.wait_until(Duration::from_secs(5), |ev| {
+        ev.monitor_lists.iter().any(|l| l.monitors.len() == 2)
+    }));
+    let cached = ctrl.monitor_list();
+    assert_eq!(cached.active_index, 0);
+    assert_eq!(cached.monitors.len(), 2);
+    assert_eq!(cached.monitors[1].left, -1920);
+    assert_eq!(cached.monitors[1].name, "副屏 2");
+
+    // Client requests switch_monitor(1) -> Host receives SwitchMonitor { monitor_index: 1 }.
+    ctrl.switch_monitor(1).unwrap();
+    let switched_idx = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = host_events.recv().await {
+                if let SessionEvent::SwitchMonitor(sw) = ev {
+                    return Some(sw.monitor_index);
+                }
+            }
+            None
+        })
+        .await
+        .unwrap_or(None)
+    });
+    assert_eq!(switched_idx, Some(1));
+
+    ctrl.request_monitor_list().unwrap();
+    let got_req_2 = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = host_events.recv().await {
+                if matches!(ev, SessionEvent::MonitorsRequested) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false)
+    });
+    assert!(got_req_2);
+
+    ctrl.disconnect();
+    assert!(ctrl.monitor_list().monitors.is_empty());
     rt.block_on(async {
         sb.close_acceptor();
         host_handle.shutdown().await;

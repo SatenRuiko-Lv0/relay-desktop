@@ -14,8 +14,8 @@ pub use error::{FfiAuthRejectCode, FfiError};
 pub use pairing::{parse_pairing_bundle, parse_relay_config, parse_transport_mode};
 pub use types::{
     FfiAudioCodec, FfiAudioConfig, FfiAudioFrame, FfiClientCapabilities, FfiCursorImage,
-    FfiCursorState, FfiDisplayConfig, FfiIdrReason, FfiMouseButton, FfiOnlineHost, FfiPairedHost,
-    FfiPairingBundle, FfiQualityConfig, FfiRelayConfig, FfiSavedRelayConfig, FfiSessionState,
-    FfiSessionStats, FfiTouchPhase, FfiTouchPoint, FfiTransportKind, FfiTransportMode,
-    FfiVideoCodec, FfiVideoConfig, FfiVideoFrame,
+    FfiCursorState, FfiDisplayConfig, FfiIdrReason, FfiMonitorInfo, FfiMonitorList, FfiMouseButton,
+    FfiOnlineHost, FfiPairedHost, FfiPairingBundle, FfiQualityConfig, FfiRelayConfig,
+    FfiSavedRelayConfig, FfiSessionState, FfiSessionStats, FfiTouchPhase, FfiTouchPoint,
+    FfiTransportKind, FfiTransportMode, FfiVideoCodec, FfiVideoConfig, FfiVideoFrame,
 };

@@ -1,6 +1,6 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::capture::{CapturedFrame, ScreenCapturer};
+use crate::capture::{CaptureBounds, CapturedFrame, ScreenCapturer};
 use crate::error::HostError;
 use crate::pipeline::hash_frame_bytes;
 
@@ -12,6 +12,10 @@ pub struct MockCapturer {
     fps: u8,
     seq: u64,
     static_mode: bool,
+    timeout_after_first: bool,
+    emitted_once: bool,
+    bounds: CaptureBounds,
+    monitor_tag: u32,
     last_hash: Option<u64>,
     pixel_override: Option<[u8; 4]>,
     last_timestamp_us: u64,
@@ -38,6 +42,10 @@ impl MockCapturer {
             fps,
             seq: 0,
             static_mode: false,
+            timeout_after_first: false,
+            emitted_once: false,
+            bounds: CaptureBounds::from_dimensions(width, height),
+            monitor_tag: 0,
             last_hash: None,
             pixel_override: None,
             last_timestamp_us: 0,
@@ -46,6 +54,19 @@ impl MockCapturer {
 
     pub fn set_static_mode(&mut self, static_mode: bool) {
         self.static_mode = static_mode;
+    }
+
+    pub fn set_timeout_after_first(&mut self, enabled: bool) {
+        self.timeout_after_first = enabled;
+    }
+
+    pub fn set_capture_bounds(&mut self, bounds: CaptureBounds) {
+        self.bounds = bounds;
+    }
+
+    pub fn set_monitor_tag(&mut self, tag: u32) {
+        self.monitor_tag = tag;
+        self.last_hash = None;
     }
 
     pub fn set_pixel_override(&mut self, bgra: Option<[u8; 4]>) {
@@ -138,6 +159,17 @@ impl MockCapturer {
             }
         }
 
+        if self.monitor_tag > 0 {
+            let tint = ((self.monitor_tag.wrapping_mul(67)) & 0xFF) as u8;
+            let bar_h = h.min(16);
+            for y in 0..bar_h {
+                for x in 0..w.min(64) {
+                    let off = y * stride + x * 4;
+                    bgra[off..off + 4].copy_from_slice(&[tint, 255u8.saturating_sub(tint), 220, 255]);
+                }
+            }
+        }
+
         if let Some(px) = self.pixel_override {
             bgra[0..4].copy_from_slice(&px);
         }
@@ -186,12 +218,21 @@ impl ScreenCapturer for MockCapturer {
         self.fps
     }
 
+    fn capture_bounds(&self) -> CaptureBounds {
+        self.bounds
+    }
+
     fn capture_next(&mut self) -> Result<Option<CapturedFrame>, HostError> {
+        if self.timeout_after_first && self.emitted_once {
+            return Ok(None);
+        }
         let now_us = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_micros() as u64;
-        self.capture_at_timestamp(now_us).map(Some)
+        let frame = self.capture_at_timestamp(now_us)?;
+        self.emitted_once = true;
+        Ok(Some(frame))
     }
 
     fn set_target_mode(&mut self, width: u16, height: u16, fps: u8) -> Result<(), HostError> {
@@ -202,7 +243,10 @@ impl ScreenCapturer for MockCapturer {
         self.width = w;
         self.height = h;
         self.fps = f;
+        self.bounds.width = w as i32;
+        self.bounds.height = h as i32;
         self.last_hash = None;
+        self.emitted_once = false;
         Ok(())
     }
 

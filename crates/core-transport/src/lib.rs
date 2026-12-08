@@ -13,8 +13,9 @@ pub mod wss;
 pub use auto::{AutoTransport, DefaultTransportConnector, NetworkRouteCache, RouteCacheKey};
 pub use error::TransportError;
 pub use lan::{
-    enumerate_lan_candidates, LanDirectCert, LanDirectListener, LanMediaOverlay, LanProbeHit,
-    LanProber, LanResponderHandle, LanTransport, LanUpgradeConfig, QuicDirectMedia,
+    enumerate_lan_candidates, filter_candidates_for_bind_addr, is_ignorable_udp_probe_error,
+    LanDirectCert, LanDirectListener, LanMediaOverlay, LanProbeHit, LanProber, LanResponderHandle,
+    LanTransport, LanUpgradeConfig, QuicDirectMedia,
 };
 pub use quic::QuicTransport;
 pub use tls::{

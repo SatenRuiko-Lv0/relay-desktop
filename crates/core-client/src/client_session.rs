@@ -8,7 +8,7 @@ use tokio::time::Instant;
 
 use core_proto::{
     encode_cleartext, Channel, ClientAuthHandshake, Direction, Frame, FramePayload, IdrReason,
-    IdentityKeypair, PingPong, RelayStatus, RequestIdr, Role,
+    IdentityKeypair, PingPong, RelayStatus, RequestIdr, RequestMonitors, Role,
 };
 use core_transport::{
     SendMetrics, Transport, TransportConnectConfig, TransportConnector, TransportMode,
@@ -20,8 +20,8 @@ use crate::heartbeat::HeartbeatTracker;
 use crate::pairing::wait_for_peer_paired;
 use crate::reconnect::ReconnectBackoff;
 use crate::session::{
-    decode_pre_auth_control, extract_media_wire_record, extract_wire_record, AeadSession,
-    SessionCommand, SessionEvent, SessionHandle, SessionState, SessionStats,
+    decode_pre_auth_control, extract_media_wire_record, extract_wire_record, send_critical_event,
+    AeadSession, SessionCommand, SessionEvent, SessionHandle, SessionState, SessionStats,
 };
 
 /// Client-side E2EE session engine managing:
@@ -44,7 +44,7 @@ impl ClientSession {
         config.capabilities.validate()?;
 
         let (cmd_tx, cmd_rx) = mpsc::channel(128);
-        let (event_tx, event_rx) = mpsc::channel(256);
+        let (event_tx, event_rx) = mpsc::channel(512);
         let (state_tx, state_rx) = watch::channel(SessionState::Disconnected);
         let stats = Arc::new(RwLock::new(SessionStats::default()));
 
@@ -69,14 +69,23 @@ impl ClientSession {
     }
 }
 
-fn set_state(
+async fn set_state(
     state_tx: &watch::Sender<SessionState>,
     event_tx: &mpsc::Sender<SessionEvent>,
     new_state: SessionState,
 ) {
     let _ = state_tx.send(new_state.clone());
-    let _ = event_tx.try_send(SessionEvent::StateChanged(new_state));
+    send_critical_event(event_tx, SessionEvent::StateChanged(new_state)).await;
 }
+
+const fn is_lan_direct_kind(kind: core_transport::TransportKind) -> bool {
+    matches!(
+        kind,
+        core_transport::TransportKind::WssLanDirect | core_transport::TransportKind::QuicLanDirect
+    )
+}
+
+const LAN_FALLBACK_REPLAY_GRACE: Duration = Duration::from_secs(2);
 
 #[allow(clippy::too_many_arguments)]
 async fn run_client_engine(
@@ -95,7 +104,7 @@ async fn run_client_engine(
     let mut reconnect_count: u32 = 0;
 
     loop {
-        set_state(&state_tx, &event_tx, SessionState::Connecting);
+        set_state(&state_tx, &event_tx, SessionState::Connecting).await;
         let conn_id: u64 = rand::thread_rng().gen_range(1..=u64::MAX);
         let mut tcfg = TransportConnectConfig::new(
             Role::Client,
@@ -132,13 +141,14 @@ async fn run_client_engine(
 
         match outcome {
             AttemptOutcome::UserDisconnected => {
-                set_state(&state_tx, &event_tx, SessionState::Disconnected);
+                set_state(&state_tx, &event_tx, SessionState::Disconnected).await;
                 break;
             }
             AttemptOutcome::EstablishedThenFailed(err) => {
                 ever_connected = true;
                 if handle_attempt_error(
                     err,
+                    &mut current_mode,
                     &mut backoff,
                     &mut cmd_rx,
                     &event_tx,
@@ -153,6 +163,7 @@ async fn run_client_engine(
             AttemptOutcome::FailedBeforeConnect(err) => {
                 if handle_attempt_error(
                     err,
+                    &mut current_mode,
                     &mut backoff,
                     &mut cmd_rx,
                     &event_tx,
@@ -182,6 +193,7 @@ enum AttemptOutcome {
 
 async fn handle_attempt_error(
     err: ClientError,
+    current_mode: &mut TransportMode,
     backoff: &mut ReconnectBackoff,
     cmd_rx: &mut mpsc::Receiver<SessionCommand>,
     event_tx: &mpsc::Sender<SessionEvent>,
@@ -196,7 +208,7 @@ async fn handle_attempt_error(
     if err.is_fatal_auth_or_kick() {
         match &err {
             ClientError::ReplacedByNewSession => {
-                set_state(state_tx, event_tx, SessionState::Replaced);
+                set_state(state_tx, event_tx, SessionState::Replaced).await;
             }
             ClientError::AuthRejected { code, reason } => {
                 set_state(
@@ -206,7 +218,8 @@ async fn handle_attempt_error(
                         code: *code,
                         reason: reason.clone(),
                     },
-                );
+                )
+                .await;
             }
             _ => {
                 set_state(
@@ -215,7 +228,8 @@ async fn handle_attempt_error(
                     SessionState::Failed {
                         reason: err.to_string(),
                     },
-                );
+                )
+                .await;
             }
         }
         return true;
@@ -228,7 +242,8 @@ async fn handle_attempt_error(
             SessionState::Failed {
                 reason: err.to_string(),
             },
-        );
+        )
+        .await;
         return true;
     };
 
@@ -239,7 +254,8 @@ async fn handle_attempt_error(
             attempt: backoff.attempt(),
             next_retry_ms: delay.as_millis() as u64,
         },
-    );
+    )
+    .await;
 
     let sleep = tokio::time::sleep(delay);
     tokio::pin!(sleep);
@@ -250,14 +266,20 @@ async fn handle_attempt_error(
             cmd = cmd_rx.recv() => {
                 match cmd {
                     Some(SessionCommand::Disconnect) | None => {
-                        set_state(state_tx, event_tx, SessionState::Disconnected);
+                        set_state(state_tx, event_tx, SessionState::Disconnected).await;
                         return true;
                     }
                     Some(SessionCommand::SendControl { reply, .. })
                     | Some(SessionCommand::SendMedia { reply, .. }) => {
                         let _ = reply.send(Err(ClientError::NotConnected));
                     }
-                    Some(SessionCommand::SwitchTransportMode(_)) => {}
+                    Some(SessionCommand::SwitchTransportMode(new_mode)) => {
+                        if *current_mode != new_mode {
+                            *current_mode = new_mode;
+                            backoff.reset();
+                            return false;
+                        }
+                    }
                 }
             }
         }
@@ -301,42 +323,90 @@ async fn run_single_client_attempt(
     let transport: Arc<dyn Transport> = Arc::from(transport);
 
     if transport.initial_control_status() == RelayStatus::RegisteredWaiting {
-        set_state(state_tx, event_tx, SessionState::WaitingForPeer);
-        if let Err(e) = wait_for_peer_paired(transport.as_ref(), config.peer_wait_timeout).await {
-            let _ = transport.close().await;
-            return AttemptOutcome::FailedBeforeConnect(e);
+        set_state(state_tx, event_tx, SessionState::WaitingForPeer).await;
+        let wait_outcome = tokio::select! {
+            biased;
+            cmd = drain_disconnect_while_connecting(cmd_rx) => Err(cmd),
+            res = wait_for_peer_paired(transport.as_ref(), config.peer_wait_timeout) => Ok(res),
+        };
+        match wait_outcome {
+            Err(Some(TransportModeOrDisconnect::Mode(m))) => {
+                *current_mode = m;
+                let _ = transport.close().await;
+                return AttemptOutcome::ModeSwitchRequested;
+            }
+            Err(_) => {
+                let _ = transport.close().await;
+                return AttemptOutcome::UserDisconnected;
+            }
+            Ok(Err(e)) => {
+                let _ = transport.close().await;
+                return AttemptOutcome::FailedBeforeConnect(e);
+            }
+            Ok(Ok(())) => {}
         }
     }
 
     // 2-RTT E2EE Handshake in Mode A on Channel::Control.
-    set_state(state_tx, event_tx, SessionState::Authenticating);
-    let auth_res = perform_client_e2ee_auth(
-        transport.as_ref(),
-        credential,
-        identity,
-        config,
-        event_tx,
-    )
-    .await;
+    set_state(state_tx, event_tx, SessionState::Authenticating).await;
+    let auth_outcome = tokio::select! {
+        biased;
+        cmd = drain_disconnect_while_connecting(cmd_rx) => Err(cmd),
+        res = perform_client_e2ee_auth(
+            transport.as_ref(),
+            credential,
+            identity,
+            config,
+            event_tx,
+        ) => Ok(res),
+    };
 
-    let mut aead = match auth_res {
-        Ok(a) => a,
-        Err(e) => {
+    let mut aead = match auth_outcome {
+        Err(Some(TransportModeOrDisconnect::Mode(m))) => {
+            *current_mode = m;
+            let _ = transport.close().await;
+            return AttemptOutcome::ModeSwitchRequested;
+        }
+        Err(_) => {
+            let _ = transport.close().await;
+            return AttemptOutcome::UserDisconnected;
+        }
+        Ok(Ok(a)) => a,
+        Ok(Err(e)) => {
             let _ = transport.close().await;
             return AttemptOutcome::FailedBeforeConnect(e);
         }
     };
 
     // Open Media ONLY AFTER AuthConfirm succeeds.
-    if let Err(e) = transport.open_media().await {
-        if let Some(auth_err) =
-            drain_control_auth_reject(transport.as_ref(), &mut aead, true, event_tx).await
-        {
+    let media_outcome = tokio::select! {
+        biased;
+        cmd = drain_disconnect_while_connecting(cmd_rx) => Err(cmd),
+        res = transport.open_media() => Ok(res),
+    };
+    match media_outcome {
+        Err(Some(TransportModeOrDisconnect::Mode(m))) => {
+            *current_mode = m;
+            let _ = transport.close_media().await;
             let _ = transport.close().await;
-            return AttemptOutcome::FailedBeforeConnect(auth_err);
+            return AttemptOutcome::ModeSwitchRequested;
         }
-        let _ = transport.close().await;
-        return AttemptOutcome::FailedBeforeConnect(e.into());
+        Err(_) => {
+            let _ = transport.close_media().await;
+            let _ = transport.close().await;
+            return AttemptOutcome::UserDisconnected;
+        }
+        Ok(Err(e)) => {
+            if let Some(auth_err) =
+                drain_control_auth_reject(transport.as_ref(), &mut aead, true, event_tx).await
+            {
+                let _ = transport.close().await;
+                return AttemptOutcome::FailedBeforeConnect(auth_err);
+            }
+            let _ = transport.close().await;
+            return AttemptOutcome::FailedBeforeConnect(e.into());
+        }
+        Ok(Ok(())) => {}
     }
 
     backoff.reset();
@@ -356,10 +426,15 @@ async fn run_single_client_attempt(
         SessionState::Connected {
             transport: active_kind,
         },
-    );
-    let _ = event_tx.try_send(SessionEvent::Authenticated {
-        host_id_pub: credential.host_id_pub,
-    });
+    )
+    .await;
+    send_critical_event(
+        event_tx,
+        SessionEvent::Authenticated {
+            host_id_pub: credential.host_id_pub,
+        },
+    )
+    .await;
 
     // Request IDR automatically on initial connect and reconnect recovery.
     let idr_reason = if is_reconnect {
@@ -381,6 +456,13 @@ async fn run_single_client_attempt(
             let _ = transport.close().await;
             return AttemptOutcome::EstablishedThenFailed(e.into());
         }
+    }
+
+    if let Ok(enc) = aead.build_and_encrypt(
+        Channel::Control,
+        FramePayload::RequestMonitors(RequestMonitors {}),
+    ) {
+        let _ = transport.send(Channel::Control, &enc).await;
     }
 
     if config.enable_lan_probe && *current_mode != TransportMode::ForceWss {
@@ -574,16 +656,26 @@ enum LoopExit {
     SwitchMode,
 }
 
-fn sync_client_transport_kind(
+async fn sync_client_transport_kind(
     transport: &dyn Transport,
     last_kind: &mut core_transport::TransportKind,
     state_tx: &watch::Sender<SessionState>,
     event_tx: &mpsc::Sender<SessionEvent>,
     stats: &Arc<RwLock<SessionStats>>,
-) {
+    aead: &AeadSession,
+    fallback_replay_floor: &mut Option<(u64, Instant)>,
+) -> bool {
     let current_kind = transport.kind();
     if current_kind != *last_kind {
+        let prev_kind = *last_kind;
         *last_kind = current_kind;
+        if is_lan_direct_kind(prev_kind) && !is_lan_direct_kind(current_kind) {
+            if let Some(floor) = aead.media_last_seen_nonce() {
+                *fallback_replay_floor = Some((floor, Instant::now() + LAN_FALLBACK_REPLAY_GRACE));
+            }
+        } else if is_lan_direct_kind(current_kind) {
+            *fallback_replay_floor = None;
+        }
         {
             let mut s = stats.write().unwrap();
             s.active_transport = Some(current_kind);
@@ -594,7 +686,11 @@ fn sync_client_transport_kind(
             SessionState::Connected {
                 transport: current_kind,
             },
-        );
+        )
+        .await;
+        true
+    } else {
+        false
     }
 }
 
@@ -622,6 +718,9 @@ async fn run_active_client_loop(
     let mut hb_ticker = tokio::time::interval(tick_period);
     hb_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+    let lan_notify = Arc::new(Notify::new());
+    let mut lan_upgrade_task: Option<JoinHandle<()>> = None;
+
     const MEDIA_TX_QUEUE_CAP: usize = 16;
     let (media_tx, mut media_rx) =
         mpsc::channel::<(FramePayload, oneshot::Sender<Result<SendMetrics, ClientError>>)>(
@@ -632,6 +731,8 @@ async fn run_active_client_loop(
     let mut media_cipher = aead.take_media_sender();
     let media_transport = Arc::clone(&transport);
     let media_stats = Arc::clone(stats);
+    let media_lan_notify = Arc::clone(&lan_notify);
+    let mut media_last_kind = last_kind;
     let media_writer_task = tokio::spawn(async move {
         loop {
             let item = tokio::select! {
@@ -649,7 +750,7 @@ async fn run_active_client_loop(
             };
             let (payload, reply) = item;
             let is_video = matches!(payload, FramePayload::VideoFrame(_));
-            let enc = match media_cipher.build_and_encrypt(payload) {
+            let (wire_seq, enc) = match media_cipher.build_and_encrypt(payload) {
                 Ok(e) => e,
                 Err(e) => {
                     let _ = reply.send(Err(ClientError::Transport(e.to_string())));
@@ -668,6 +769,11 @@ async fn run_active_client_loop(
                 }
                 r = media_transport.send(Channel::Media, &enc) => r,
             };
+            let cur_kind = media_transport.kind();
+            if cur_kind != media_last_kind {
+                media_last_kind = cur_kind;
+                media_lan_notify.notify_one();
+            }
             match send_res {
                 Ok(metrics) => {
                     {
@@ -676,6 +782,7 @@ async fn run_active_client_loop(
                         s.last_media_send_stall_ms = metrics.send_stall_ms;
                         if is_video {
                             s.tx_video_frames = s.tx_video_frames.saturating_add(1);
+                            s.last_sent_video_seq = wire_seq;
                         }
                     }
                     let _ = reply.send(Ok(metrics));
@@ -690,17 +797,25 @@ async fn run_active_client_loop(
         }
     });
 
-    let lan_notify = Arc::new(Notify::new());
-    let mut lan_upgrade_task: Option<JoinHandle<()>> = None;
+    let mut fallback_replay_floor: Option<(u64, Instant)> = None;
 
     let res = loop {
         tokio::select! {
             biased;
 
             _ = lan_notify.notified() => {
-                sync_client_transport_kind(transport.as_ref(), &mut last_kind, state_tx, event_tx, stats);
-                // Request a fresh IDR immediately after switching onto direct LAN QUIC so the
-                // decoder snaps to 0-artifact 60fps and Host immediately syncs its active transport.
+                let _ = sync_client_transport_kind(
+                    transport.as_ref(),
+                    &mut last_kind,
+                    state_tx,
+                    event_tx,
+                    stats,
+                    aead,
+                    &mut fallback_replay_floor,
+                )
+                .await;
+                // Request a fresh IDR immediately after switching onto direct LAN QUIC or falling
+                // back to relay so Host emits a fresh VideoConfig + IDR on the active transport.
                 let _ = send_encrypted(
                     transport.as_ref(),
                     aead,
@@ -711,6 +826,31 @@ async fn run_active_client_loop(
                     stats,
                 )
                 .await;
+            }
+
+            _ = transport.wait_kind_change(last_kind) => {
+                if sync_client_transport_kind(
+                    transport.as_ref(),
+                    &mut last_kind,
+                    state_tx,
+                    event_tx,
+                    stats,
+                    aead,
+                    &mut fallback_replay_floor,
+                )
+                .await
+                {
+                    let _ = send_encrypted(
+                        transport.as_ref(),
+                        aead,
+                        Channel::Control,
+                        FramePayload::RequestIdr(RequestIdr {
+                            reason: IdrReason::Recovery,
+                        }),
+                        stats,
+                    )
+                    .await;
+                }
             }
 
             maybe_err = media_fatal_rx.recv() => {
@@ -796,6 +936,13 @@ async fn run_active_client_loop(
                         });
                         break Err(err);
                     }
+                    Err(ClientError::Proto(core_proto::ProtoError::InvalidFrameType(ft))) => {
+                        tracing::warn!(
+                            frame_type = ft,
+                            "ignoring unknown post-auth Mode B control frame type on client"
+                        );
+                        continue;
+                    }
                     Err(e) => {
                         let _ = event_tx.try_send(SessionEvent::ProtocolViolation {
                             channel: Channel::Control,
@@ -823,7 +970,28 @@ async fn run_active_client_loop(
                     Ok(None) => {}
                     Err(e) => break Err(e),
                 }
-                sync_client_transport_kind(transport.as_ref(), &mut last_kind, state_tx, event_tx, stats);
+                if sync_client_transport_kind(
+                    transport.as_ref(),
+                    &mut last_kind,
+                    state_tx,
+                    event_tx,
+                    stats,
+                    aead,
+                    &mut fallback_replay_floor,
+                )
+                .await
+                {
+                    let _ = send_encrypted(
+                        transport.as_ref(),
+                        aead,
+                        Channel::Control,
+                        FramePayload::RequestIdr(RequestIdr {
+                            reason: IdrReason::Recovery,
+                        }),
+                        stats,
+                    )
+                    .await;
+                }
             }
 
             media_res = transport.recv(Channel::Media) => {
@@ -831,6 +999,28 @@ async fn run_active_client_loop(
                     Ok(m) => m,
                     Err(e) => break Err(e.into()),
                 };
+                if sync_client_transport_kind(
+                    transport.as_ref(),
+                    &mut last_kind,
+                    state_tx,
+                    event_tx,
+                    stats,
+                    aead,
+                    &mut fallback_replay_floor,
+                )
+                .await
+                {
+                    let _ = send_encrypted(
+                        transport.as_ref(),
+                        aead,
+                        Channel::Control,
+                        FramePayload::RequestIdr(RequestIdr {
+                            reason: IdrReason::Recovery,
+                        }),
+                        stats,
+                    )
+                    .await;
+                }
                 let bytes = match extract_media_wire_record(msg) {
                     Ok(b) => b,
                     Err(e) => {
@@ -849,7 +1039,20 @@ async fn run_active_client_loop(
                 let frame = match aead.decrypt_and_validate(Channel::Media, &bytes) {
                     Ok(f) => {
                         *saw_host_mode_b = true;
+                        // FIFO relay stream delivered a fresh post-fallback nonce; close grace window.
+                        if fallback_replay_floor.is_some() {
+                            fallback_replay_floor = None;
+                        }
                         f
+                    }
+                    Err(ClientError::Proto(core_proto::ProtoError::ReplayNonce { nonce, .. }))
+                        if fallback_replay_floor
+                            .is_some_and(|(floor, deadline)| nonce <= floor && Instant::now() <= deadline) =>
+                    {
+                        // Strictly discard stale lower-nonce pre-upgrade relay media packet that
+                        // was already in flight before LAN direct reverted back to relay.
+                        tracing::debug!(nonce, "discarded stale pre-upgrade relay media packet after LAN fallback");
+                        continue;
                     }
                     Err(e) => {
                         let _ = event_tx.try_send(SessionEvent::ProtocolViolation {
@@ -859,11 +1062,32 @@ async fn run_active_client_loop(
                         break Err(e);
                     }
                 };
-                dispatch_client_media_frame(frame, event_tx, stats);
+                dispatch_client_media_frame(frame, event_tx, stats).await;
             }
 
             _ = hb_ticker.tick() => {
-                sync_client_transport_kind(transport.as_ref(), &mut last_kind, state_tx, event_tx, stats);
+                if sync_client_transport_kind(
+                    transport.as_ref(),
+                    &mut last_kind,
+                    state_tx,
+                    event_tx,
+                    stats,
+                    aead,
+                    &mut fallback_replay_floor,
+                )
+                .await
+                {
+                    let _ = send_encrypted(
+                        transport.as_ref(),
+                        aead,
+                        Channel::Control,
+                        FramePayload::RequestIdr(RequestIdr {
+                            reason: IdrReason::Recovery,
+                        }),
+                        stats,
+                    )
+                    .await;
+                }
                 let now = Instant::now();
                 if let Some(elapsed_ms) = tracker.is_timed_out(now) {
                     break Err(ClientError::HeartbeatTimeout { elapsed_ms });
@@ -998,6 +1222,9 @@ async fn dispatch_client_control_frame(
         FramePayload::QualityConfig(qc) => {
             let _ = event_tx.try_send(SessionEvent::QualityConfig(qc));
         }
+        FramePayload::MonitorList(ml) => {
+            send_critical_event(event_tx, SessionEvent::MonitorList(ml)).await;
+        }
         _ => {
             // Unexpected pre-auth or host-only frame on authenticated Client Control channel.
             let msg = format!(
@@ -1015,29 +1242,35 @@ async fn dispatch_client_control_frame(
     Ok(None)
 }
 
-fn dispatch_client_media_frame(
+async fn dispatch_client_media_frame(
     frame: Frame,
     event_tx: &mpsc::Sender<SessionEvent>,
     stats: &Arc<RwLock<SessionStats>>,
 ) {
     match frame.payload {
         FramePayload::VideoConfig(vc) => {
-            let _ = event_tx.try_send(SessionEvent::VideoConfig(vc));
+            send_critical_event(event_tx, SessionEvent::VideoConfig(vc)).await;
         }
         FramePayload::VideoFrame(vf) => {
+            let is_idr = vf.is_idr;
             {
                 let mut s = stats.write().unwrap();
                 s.rx_video_frames = s.rx_video_frames.saturating_add(1);
                 s.last_decoded_video_seq = frame.header.seq_id;
             }
-            let _ = event_tx.try_send(SessionEvent::VideoFrame {
+            let ev = SessionEvent::VideoFrame {
                 seq_id: frame.header.seq_id,
                 timestamp_us: frame.header.timestamp_us,
                 frame: vf,
-            });
+            };
+            if is_idr {
+                send_critical_event(event_tx, ev).await;
+            } else {
+                let _ = event_tx.try_send(ev);
+            }
         }
         FramePayload::AudioConfig(ac) => {
-            let _ = event_tx.try_send(SessionEvent::AudioConfig(ac));
+            send_critical_event(event_tx, SessionEvent::AudioConfig(ac)).await;
         }
         FramePayload::AudioFrame(af) => {
             let _ = event_tx.try_send(SessionEvent::AudioFrame {

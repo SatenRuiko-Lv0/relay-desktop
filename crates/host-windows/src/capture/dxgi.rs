@@ -7,7 +7,7 @@ mod win_impl {
 
     use windows::core::Interface;
     use windows::Win32::Foundation::{E_ACCESSDENIED, HMODULE};
-    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+    use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN};
     use windows::Win32::Graphics::Direct3D11::{
         D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BOX,
         D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
@@ -15,14 +15,19 @@ mod win_impl {
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
     use windows::Win32::Graphics::Dxgi::{
-        IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST,
-        DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+        CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIFactory1, IDXGIOutput1,
+        IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT,
+        DXGI_OUTDUPL_FRAME_INFO,
     };
 
     use super::*;
+    use crate::capture::enumerate_win32_monitors;
     use crate::pipeline::hash_frame_bytes;
 
+    const MAX_INITIAL_EMPTY_PRESENT_SKIPS: u8 = 5;
+
     pub struct DxgiCapturer {
+        monitor_index: u32,
         device: ID3D11Device,
         context: ID3D11DeviceContext,
         duplication: IDXGIOutputDuplication,
@@ -33,38 +38,26 @@ mod win_impl {
         fps: u8,
         seq: u64,
         last_hash: Option<u64>,
+        has_desktop_image: bool,
+        empty_present_skips: u8,
     }
 
     impl DxgiCapturer {
         pub fn new(fps: u8) -> Result<Self, HostError> {
+            Self::new_for_monitor(0, fps)
+        }
+
+        pub fn new_for_monitor(monitor_index: u32, fps: u8) -> Result<Self, HostError> {
             if fps == 0 {
                 return Err(HostError::Capture("DxgiCapturer fps must be > 0".into()));
             }
             unsafe {
-                let mut device = None;
-                let mut context = None;
-                D3D11CreateDevice(
-                    None,
-                    D3D_DRIVER_TYPE_HARDWARE,
-                    HMODULE::default(),
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                    None,
-                    D3D11_SDK_VERSION,
-                    Some(&mut device),
-                    None,
-                    Some(&mut context),
-                )
-                .map_err(|e| HostError::Capture(format!("D3D11CreateDevice failed: {e}")))?;
-
-                let device =
-                    device.ok_or_else(|| HostError::Capture("D3D11CreateDevice returned None".into()))?;
-                let context = context
-                    .ok_or_else(|| HostError::Capture("D3D11CreateDevice context None".into()))?;
-
-                let (duplication, bounds, width, height) = create_duplication(&device)?;
+                let (device, context, duplication, bounds, width, height) =
+                    create_device_and_duplication(monitor_index)?;
                 let staging = create_staging_texture(&device, width as u32, height as u32)?;
 
                 Ok(Self {
+                    monitor_index,
                     device,
                     context,
                     duplication,
@@ -75,80 +68,205 @@ mod win_impl {
                     fps,
                     seq: 0,
                     last_hash: None,
+                    has_desktop_image: false,
+                    empty_present_skips: 0,
                 })
             }
         }
 
         fn recreate(&mut self) -> Result<(), HostError> {
             unsafe {
-                let (dupl, bounds, w, h) = create_duplication(&self.device)?;
-                if w != self.width || h != self.height {
-                    self.staging = create_staging_texture(&self.device, w as u32, h as u32)?;
-                    self.width = w;
-                    self.height = h;
-                }
+                let created = create_device_and_duplication(self.monitor_index).or_else(|err| {
+                    if self.monitor_index != 0 {
+                        tracing::warn!(
+                            monitor_index = self.monitor_index,
+                            %err,
+                            "DXGI recreate failed for secondary monitor; falling back to primary (0)"
+                        );
+                        self.monitor_index = 0;
+                        create_device_and_duplication(0)
+                    } else {
+                        Err(err)
+                    }
+                })?;
+                let (device, context, dupl, bounds, w, h) = created;
+                self.staging = create_staging_texture(&device, w as u32, h as u32)?;
+                self.device = device;
+                self.context = context;
+                self.width = w;
+                self.height = h;
                 self.bounds = bounds;
                 self.duplication = dupl;
                 self.last_hash = None;
+                self.has_desktop_image = false;
+                self.empty_present_skips = 0;
                 Ok(())
             }
         }
     }
 
-    unsafe fn create_duplication(
-        device: &ID3D11Device,
-    ) -> Result<(IDXGIOutputDuplication, CaptureBounds, u16, u16), HostError> {
+    unsafe fn create_d3d11_on_adapter(
+        adapter: Option<&IDXGIAdapter>,
+    ) -> Result<(ID3D11Device, ID3D11DeviceContext), HostError> {
+        let mut device = None;
+        let mut context = None;
+        let driver_type = if adapter.is_some() {
+            D3D_DRIVER_TYPE_UNKNOWN
+        } else {
+            D3D_DRIVER_TYPE_HARDWARE
+        };
+        D3D11CreateDevice(
+            adapter,
+            driver_type,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )
+        .map_err(|e| HostError::Capture(format!("D3D11CreateDevice failed: {e}")))?;
+
+        let device =
+            device.ok_or_else(|| HostError::Capture("D3D11CreateDevice returned None".into()))?;
+        let context =
+            context.ok_or_else(|| HostError::Capture("D3D11CreateDevice context None".into()))?;
+        Ok((device, context))
+    }
+
+    /// Locates the DXGI output matching `monitor_index` across **all** DXGI adapters (supporting
+    /// hybrid-GPU iGPU+dGPU laptops where secondary displays attach to a different adapter),
+    /// creates the `ID3D11Device` directly on that owning adapter, and calls `DuplicateOutput`.
+    unsafe fn create_device_and_duplication(
+        monitor_index: u32,
+    ) -> Result<
+        (
+            ID3D11Device,
+            ID3D11DeviceContext,
+            IDXGIOutputDuplication,
+            CaptureBounds,
+            u16,
+            u16,
+        ),
+        HostError,
+    > {
+        let win_monitors = enumerate_win32_monitors();
+        let target_monitor = win_monitors
+            .iter()
+            .find(|m| m.info.index == monitor_index)
+            .cloned();
+        if target_monitor.is_none() && monitor_index != 0 {
+            return Err(HostError::Capture(format!(
+                "monitor index {monitor_index} out of range (found {} monitors)",
+                win_monitors.len()
+            )));
+        }
+
+        if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
+            let mut matched: Option<(
+                IDXGIAdapter,
+                windows::Win32::Graphics::Dxgi::IDXGIOutput,
+                windows::Win32::Graphics::Dxgi::DXGI_OUTPUT_DESC,
+            )> = None;
+            let mut rect_matched = None;
+            let mut primary_fallback = None;
+            let mut first_attached = None;
+
+            let mut a_idx = 0u32;
+            while let Ok(adapter1) = factory.EnumAdapters1(a_idx) {
+                if let Ok(adapter) = adapter1.cast::<IDXGIAdapter>() {
+                    let mut o_idx = 0u32;
+                    while let Ok(out) = adapter.EnumOutputs(o_idx) {
+                        if let Ok(desc) = out.GetDesc() {
+                            if desc.AttachedToDesktop.as_bool() {
+                                let rc = desc.DesktopCoordinates;
+                                if let Some(ref target) = target_monitor {
+                                    if desc.Monitor == target.hmonitor {
+                                        matched = Some((adapter.clone(), out, desc));
+                                        break;
+                                    }
+                                    if rect_matched.is_none()
+                                        && rc.left == target.info.left
+                                        && rc.top == target.info.top
+                                    {
+                                        rect_matched = Some((adapter.clone(), out.clone(), desc));
+                                    }
+                                } else if rc.left == 0 && rc.top == 0 && primary_fallback.is_none()
+                                {
+                                    primary_fallback = Some((adapter.clone(), out.clone(), desc));
+                                }
+                                if first_attached.is_none() {
+                                    first_attached = Some((adapter.clone(), out, desc));
+                                }
+                            }
+                        }
+                        o_idx += 1;
+                    }
+                }
+                if matched.is_some() {
+                    break;
+                }
+                a_idx += 1;
+            }
+
+            let chosen = if target_monitor.is_some() {
+                matched.or(rect_matched)
+            } else {
+                primary_fallback.or(first_attached)
+            };
+
+            if let Some((adapter, output, desc)) = chosen {
+                let (device, context) = create_d3d11_on_adapter(Some(&adapter))?;
+                let rc = desc.DesktopCoordinates;
+                let bounds = CaptureBounds::from_rect(rc.left, rc.top, rc.right, rc.bottom);
+                let width = ((bounds.width.max(2) as u16) & !1).max(2);
+                let height = ((bounds.height.max(2) as u16) & !1).max(2);
+                let output1: IDXGIOutput1 = output
+                    .cast()
+                    .map_err(|e| HostError::Capture(format!("IDXGIOutput1 cast failed: {e}")))?;
+                let dupl = output1.DuplicateOutput(&device).map_err(|e| {
+                    if e.code() == E_ACCESSDENIED {
+                        HostError::AccessDenied(format!("IDXGIOutput1::DuplicateOutput denied: {e}"))
+                    } else if e.code() == DXGI_ERROR_ACCESS_LOST {
+                        HostError::AccessLost(format!(
+                            "IDXGIOutput1::DuplicateOutput access lost: {e}"
+                        ))
+                    } else {
+                        HostError::Capture(format!("IDXGIOutput1::DuplicateOutput failed: {e}"))
+                    }
+                })?;
+                return Ok((device, context, dupl, bounds, width, height));
+            }
+            if monitor_index != 0 {
+                return Err(HostError::Capture(format!(
+                    "no attached DXGI output matched monitor index {monitor_index}"
+                )));
+            }
+        }
+
+        // Fallback: default hardware adapter EnumOutputs(0) for primary display.
+        let (device, context) = create_d3d11_on_adapter(None)?;
         let dxgi_device: IDXGIDevice = device
             .cast()
             .map_err(|e| HostError::Capture(format!("IDXGIDevice cast failed: {e}")))?;
         let adapter = dxgi_device
             .GetAdapter()
             .map_err(|e| HostError::Capture(format!("GetAdapter failed: {e}")))?;
-
-        // Prefer the Windows primary display (DesktopCoordinates top-left == (0, 0)),
-        // falling back cleanly to EnumOutputs(0) if no output starts at origin.
-        let mut chosen_output = None;
-        let mut fallback_output = None;
-        let mut idx = 0u32;
-        while let Ok(out) = adapter.EnumOutputs(idx) {
-            if let Ok(desc) = out.GetDesc() {
-                if desc.AttachedToDesktop.as_bool() {
-                    let rc = desc.DesktopCoordinates;
-                    if rc.left == 0 && rc.top == 0 {
-                        chosen_output = Some((out, desc));
-                        break;
-                    }
-                    if fallback_output.is_none() {
-                        fallback_output = Some((out, desc));
-                    }
-                }
-            }
-            idx += 1;
-        }
-        let (output, desc) = match chosen_output.or(fallback_output) {
-            Some(pair) => pair,
-            None => {
-                let out = adapter
-                    .EnumOutputs(0)
-                    .map_err(|e| HostError::Capture(format!("EnumOutputs(0) failed: {e}")))?;
-                let desc = out
-                    .GetDesc()
-                    .map_err(|e| HostError::Capture(format!("IDXGIOutput::GetDesc failed: {e}")))?;
-                (out, desc)
-            }
-        };
-
+        let out = adapter
+            .EnumOutputs(0)
+            .map_err(|e| HostError::Capture(format!("EnumOutputs(0) failed: {e}")))?;
+        let desc = out
+            .GetDesc()
+            .map_err(|e| HostError::Capture(format!("IDXGIOutput::GetDesc failed: {e}")))?;
         let rc = desc.DesktopCoordinates;
         let bounds = CaptureBounds::from_rect(rc.left, rc.top, rc.right, rc.bottom);
-        let raw_w = bounds.width.max(2) as u16;
-        let raw_h = bounds.height.max(2) as u16;
-        let width = raw_w & !1;
-        let height = raw_h & !1;
-
-        let output1: IDXGIOutput1 = output
+        let width = ((bounds.width.max(2) as u16) & !1).max(2);
+        let height = ((bounds.height.max(2) as u16) & !1).max(2);
+        let output1: IDXGIOutput1 = out
             .cast()
             .map_err(|e| HostError::Capture(format!("IDXGIOutput1 cast failed: {e}")))?;
-        let dupl = output1.DuplicateOutput(device).map_err(|e| {
+        let dupl = output1.DuplicateOutput(&device).map_err(|e| {
             if e.code() == E_ACCESSDENIED {
                 HostError::AccessDenied(format!("IDXGIOutput1::DuplicateOutput denied: {e}"))
             } else if e.code() == DXGI_ERROR_ACCESS_LOST {
@@ -157,7 +275,7 @@ mod win_impl {
                 HostError::Capture(format!("IDXGIOutput1::DuplicateOutput failed: {e}"))
             }
         })?;
-        Ok((dupl, bounds, width, height))
+        Ok((device, context, dupl, bounds, width, height))
     }
 
     unsafe fn create_staging_texture(
@@ -230,6 +348,21 @@ mod win_impl {
                 }
 
                 let res = (|| -> Result<Option<CapturedFrame>, HostError> {
+                    // Skip pure pointer/metadata updates (`LastPresentTime == 0 && AccumulatedFrames == 0`):
+                    // - Before the first desktop present, the DXGI surface can be uninitialized all-black.
+                    // - After the first desktop present, skipping avoids a redundant 16+ MB GPU copy & hash
+                    //   (cached `last_frame` in `run_capture_thread` serves forced IDRs immediately).
+                    if frame_info.LastPresentTime == 0 && frame_info.AccumulatedFrames == 0 {
+                        if self.has_desktop_image {
+                            return Ok(None);
+                        }
+                        if self.empty_present_skips < MAX_INITIAL_EMPTY_PRESENT_SKIPS {
+                            self.empty_present_skips += 1;
+                            return Ok(None);
+                        }
+                    } else {
+                        self.has_desktop_image = true;
+                    }
                     let Some(res) = resource else {
                         return Ok(None);
                     };
@@ -313,6 +446,10 @@ pub struct DxgiCapturer;
 #[cfg(not(windows))]
 impl DxgiCapturer {
     pub fn new(_fps: u8) -> Result<Self, HostError> {
+        Err(HostError::Capture("DxgiCapturer requires Windows".into()))
+    }
+
+    pub fn new_for_monitor(_monitor_index: u32, _fps: u8) -> Result<Self, HostError> {
         Err(HostError::Capture("DxgiCapturer requires Windows".into()))
     }
 }

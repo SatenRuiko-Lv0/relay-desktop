@@ -20,8 +20,10 @@ use core_client::{
     HostAnnounceStatus, HostHandle, HostSessionManager, HostTransportAcceptor, RelayHostAcceptor,
     SessionConfig, SessionEvent, SessionState, TrustStoreRepository,
 };
-use core_proto::{FlowConfig, RelayEndpointConfig, VideoCodec, VideoConfig, VideoFrame};
-use core_transport::{DefaultTransportConnector, NetworkRouteCache, TransportMode};
+use core_proto::{
+    CursorState, FlowConfig, MonitorInfo, RelayEndpointConfig, VideoCodec, VideoConfig, VideoFrame,
+};
+use core_transport::{DefaultTransportConnector, NetworkRouteCache, TransportKind, TransportMode};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinHandle;
@@ -36,13 +38,15 @@ use crate::display::{DisplayManager, Win32DisplayManager};
 use crate::encode::{MfH264Encoder, VideoEncoder};
 use crate::error::HostError;
 use crate::flow::HostFlowBridge;
-use crate::ipc::{run_ipc_server, HostIpcState};
+use crate::ipc::{run_ipc_server, CaptureTarget, HostIpcState};
 use crate::pipeline::{BoundedDropOldestChannel, StaticFrameFilter, PIPELINE_CHANNEL_CAP};
 
 #[derive(Debug, Clone)]
 struct MediaPacket {
     session_gen: u64,
     media_epoch: u64,
+    width: u16,
+    height: u16,
     video_config: Option<VideoConfig>,
     video_frame: VideoFrame,
 }
@@ -140,12 +144,31 @@ impl HostRuntime {
         let dispatcher = Arc::new(ControlDispatcher::new(dry_run_input));
         let flow = Arc::new(Mutex::new(HostFlowBridge::new(FlowConfig::default())?));
 
+        let init_target = if config.mock_capture && !config.mock_monitors.is_empty() {
+            let m0 = &config.mock_monitors[0];
+            dispatcher.set_capture_bounds(CaptureBounds::from_rect(
+                m0.left,
+                m0.top,
+                m0.left.saturating_add(m0.width as i32),
+                m0.top.saturating_add(m0.height as i32),
+            ));
+            CaptureTarget {
+                width: m0.width,
+                height: m0.height,
+                fps: init_disp.fps,
+                monitor_index: m0.index,
+            }
+        } else {
+            CaptureTarget {
+                width: init_disp.target_width,
+                height: init_disp.target_height,
+                fps: init_disp.fps,
+                monitor_index: 0,
+            }
+        };
+
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let (capture_reconfigure_tx, capture_reconfigure_rx) = watch::channel((
-            init_disp.target_width,
-            init_disp.target_height,
-            init_disp.fps,
-        ));
+        let (capture_reconfigure_tx, capture_reconfigure_rx) = watch::channel(init_target);
         let encode_reconfigure_rx = capture_reconfigure_tx.subscribe();
 
         let cap_to_enc = BoundedDropOldestChannel::new(PIPELINE_CHANNEL_CAP);
@@ -214,6 +237,14 @@ impl HostRuntime {
         let device_audit = Arc::new(SharedDeviceAuditStore::load(&config.data_dir));
         let restart_notify = Arc::new(Notify::new());
         let exit_notify = Arc::new(Notify::new());
+        let monitor_list_notify = Arc::new(Notify::new());
+        let client_supports_monitors = Arc::new(AtomicBool::new(false));
+        let cap_clear_ref = Arc::clone(&cap_to_enc);
+        let enc_clear_ref = Arc::clone(&enc_to_tx);
+        let clear_media_queues: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            cap_clear_ref.clear();
+            enc_clear_ref.clear();
+        });
 
         let ipc_state = Arc::new(HostIpcState {
             room_id: room_id.clone(),
@@ -226,6 +257,7 @@ impl HostRuntime {
             announce_status_tx: announce_status_tx.clone(),
             restart_notify: Arc::clone(&restart_notify),
             exit_notify: Arc::clone(&exit_notify),
+            monitor_list_notify: Arc::clone(&monitor_list_notify),
             ui_shell_alive: AtomicBool::new(config.ui_shell_alive_init),
             active_sessions: AtomicUsize::new(0),
             tray_pid: Mutex::new(None),
@@ -236,6 +268,10 @@ impl HostRuntime {
             dispatcher: Arc::clone(&dispatcher),
             flow: Arc::clone(&flow),
             capture_reconfigure_tx,
+            mock_capture: config.mock_capture,
+            mock_monitors: config.mock_monitors.clone(),
+            active_monitor_index: AtomicU32::new(init_target.monitor_index),
+            clear_media_queues: Arc::clone(&clear_media_queues),
             media_epoch: Arc::clone(&media_epoch),
             need_video_config_flag: Arc::clone(&need_video_config_flag),
             force_idr_flag: Arc::clone(&force_idr_flag),
@@ -259,12 +295,15 @@ impl HostRuntime {
         // 1. OS Capture Thread -> cap_to_enc (BoundedDropOldestChannel(2))
         {
             let cap_mode = config.effective_capture_mode();
-            let cap_w = init_disp.target_width;
-            let cap_h = init_disp.target_height;
-            let cap_fps = init_disp.fps;
+            let mock_monitors = config.mock_monitors.clone();
+            let mock_timeout_after_first = config.mock_timeout_after_first;
             let cap_tx = Arc::clone(&cap_to_enc);
             let cap_bounds = dispatcher.capture_bounds_handle();
             let connected = Arc::clone(&session_connected);
+            let sess_gen = Arc::clone(&session_generation);
+            let cap_media_epoch = Arc::clone(&media_epoch);
+            let need_vcfg = Arc::clone(&need_video_config_flag);
+            let idr_flag = Arc::clone(&force_idr_flag);
             let static_cap = Arc::clone(&static_capture);
             let mut reconf_rx = capture_reconfigure_rx;
             let shut_rx = shutdown_rx.clone();
@@ -272,13 +311,17 @@ impl HostRuntime {
                 .name("host-capture".into())
                 .spawn(move || {
                     run_capture_thread(
-                        cap_w,
-                        cap_h,
-                        cap_fps,
+                        init_target,
                         cap_mode,
+                        mock_monitors,
+                        mock_timeout_after_first,
                         cap_tx,
                         cap_bounds,
                         connected,
+                        sess_gen,
+                        cap_media_epoch,
+                        need_vcfg,
+                        idr_flag,
                         static_cap,
                         &mut reconf_rx,
                         shut_rx,
@@ -353,6 +396,8 @@ impl HostRuntime {
                 let mut flow_tick = tokio::time::interval(Duration::from_millis(100));
                 flow_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut last_known_vcfg: Option<VideoConfig> = None;
+                let mut last_sent_vcfg: Option<VideoConfig> = None;
+                let mut last_session_gen: Option<u64> = None;
                 let mut sent_vcfg_epoch: Option<u64> = None;
                 let mut sent_idr_epoch: Option<u64> = None;
 
@@ -374,8 +419,10 @@ impl HostRuntime {
                                 let now_ms = start_instant.elapsed().as_millis() as u64;
                                 let rtt = rtt_atomic.load(Ordering::Acquire);
                                 let mut f = flow_ref.lock().unwrap();
-                                let last_stall = f.last_send_stall_ms();
-                                let decision = f.evaluate_tick(last_stall, rtt, now_ms);
+                                // Pass `0` stall on idle drain ticks so stale `last_send_stall_ms >= 80`
+                                // never locks FlowController in `Red` for the full 2000ms drain timeout
+                                // after `in_flight_frames` has already drained!
+                                let decision = f.evaluate_tick(0, rtt, now_ms);
                                 skip_p.store(decision.should_skip_pframe, Ordering::Release);
                                 bitrate_atomic.store(decision.target_bitrate_kbps, Ordering::Release);
                                 if decision.force_idr || f.take_pending_force_idr() {
@@ -391,25 +438,56 @@ impl HostRuntime {
                     {
                         continue;
                     }
+                    if last_session_gen != Some(pkt.session_gen) {
+                        last_session_gen = Some(pkt.session_gen);
+                        last_known_vcfg = None;
+                        last_sent_vcfg = None;
+                    }
+                    // Never reuse a cached VideoConfig across resolution / monitor dimension changes.
+                    if last_known_vcfg
+                        .as_ref()
+                        .is_some_and(|vc| vc.width != pkt.width || vc.height != pkt.height)
+                    {
+                        last_known_vcfg = None;
+                    }
                     if let Some(ref vc) = pkt.video_config {
-                        if !vc.extradata.is_empty() {
+                        if !vc.extradata.is_empty()
+                            && vc.width == pkt.width
+                            && vc.height == pkt.height
+                        {
                             last_known_vcfg = Some(vc.clone());
                         }
                     }
 
-                    // Enforce strict per-epoch VideoConfig -> IDR -> P-frames invariant.
+                    // Enforce strict per-epoch VideoConfig -> IDR -> P-frames invariant, AND always
+                    // emit a fresh VideoConfig when mid-epoch SPS/PPS changes (e.g. HW -> SW MFT fallback).
+                    let mid_epoch_vcfg_changed = pkt.video_config.as_ref().is_some_and(|vc| {
+                        !vc.extradata.is_empty() && last_sent_vcfg.as_ref() != Some(vc)
+                    });
                     if sent_vcfg_epoch != Some(pkt.media_epoch)
                         || need_vcfg.load(Ordering::Acquire)
+                        || mid_epoch_vcfg_changed
                     {
                         if !pkt.video_frame.is_idr {
                             idr_flag.store(true, Ordering::Release);
+                            if mid_epoch_vcfg_changed {
+                                need_vcfg.store(true, Ordering::Release);
+                            }
                             continue;
                         }
                         let vc = pkt
                             .video_config
                             .clone()
-                            .filter(|v| !v.extradata.is_empty())
-                            .or_else(|| last_known_vcfg.clone());
+                            .filter(|v| {
+                                !v.extradata.is_empty()
+                                    && v.width == pkt.width
+                                    && v.height == pkt.height
+                            })
+                            .or_else(|| {
+                                last_known_vcfg
+                                    .clone()
+                                    .filter(|v| v.width == pkt.width && v.height == pkt.height)
+                            });
                         let Some(vcfg) = vc else {
                             need_vcfg.store(true, Ordering::Release);
                             idr_flag.store(true, Ordering::Release);
@@ -421,9 +499,10 @@ impl HostRuntime {
                         {
                             continue;
                         }
-                        match session.send_video_config(vcfg).await {
+                        match session.send_video_config(vcfg.clone()).await {
                             Ok(_) => {
                                 sent_vcfg_epoch = Some(pkt.media_epoch);
+                                last_sent_vcfg = Some(vcfg);
                                 if media_epoch_ref.load(Ordering::Acquire) == pkt.media_epoch {
                                     need_vcfg.store(false, Ordering::Release);
                                 }
@@ -455,10 +534,11 @@ impl HostRuntime {
                             if is_idr {
                                 sent_idr_epoch = Some(pkt.media_epoch);
                             }
+                            let wire_seq = session.stats().last_sent_video_seq;
                             let now_ms = start_instant.elapsed().as_millis() as u64;
                             let rtt = rtt_atomic.load(Ordering::Acquire);
                             let mut f = flow_ref.lock().unwrap();
-                            f.record_sent_video_frame(metrics.send_stall_ms);
+                            f.record_sent_video_frame_with_seq(wire_seq, metrics.send_stall_ms);
                             let decision = f.evaluate_tick(metrics.send_stall_ms, rtt, now_ms);
                             skip_p.store(decision.should_skip_pframe, Ordering::Release);
                             bitrate_atomic.store(decision.target_bitrate_kbps, Ordering::Release);
@@ -469,6 +549,7 @@ impl HostRuntime {
                         Err(err) => {
                             debug!(%err, "send_video_frame stopped");
                             if is_idr && sent_idr_epoch != Some(pkt.media_epoch) {
+                                need_vcfg.store(true, Ordering::Release);
                                 idr_flag.store(true, Ordering::Release);
                             }
                         }
@@ -480,6 +561,12 @@ impl HostRuntime {
         // 4. Async Session Event Dispatcher Task
         if let (Some(handle), Some(mut rx)) = (host_handle.clone(), event_rx) {
             let sess_poll = handle.session().clone();
+            let pending_cursor_state: Arc<Mutex<Option<CursorState>>> = Arc::new(Mutex::new(None));
+            let cursor_notify = Arc::new(Notify::new());
+            let pending_cursor_tx = Arc::clone(&pending_cursor_state);
+            let cursor_notify_tx = Arc::clone(&cursor_notify);
+            let supports_monitors_ev = Arc::clone(&client_supports_monitors);
+            let clear_queues_ev = Arc::clone(&clear_media_queues);
             let ipc = Arc::clone(&ipc_state);
             let disp_mgr = Arc::clone(&display_mgr);
             let ctrl = Arc::clone(&dispatcher);
@@ -497,6 +584,7 @@ impl HostRuntime {
             let mut shut_rx = shutdown_rx.clone();
 
             async_tasks.push(tokio::spawn(async move {
+                let mut last_connected_transport: Option<TransportKind> = None;
                 loop {
                     let ev = tokio::select! {
                         biased;
@@ -520,9 +608,13 @@ impl HostRuntime {
                         SessionEvent::SessionReplaced { old_device_id, new_device_id } => {
                             info!(%old_device_id, %new_device_id, "session replaced by incoming client");
                             ctrl.reset_session_caches();
+                            *pending_cursor_tx.lock().unwrap() = None;
+                            supports_monitors_ev.store(false, Ordering::Release);
+                            last_connected_transport = None;
                             sess_gen.fetch_add(1, Ordering::AcqRel);
                             media_epoch_ref.fetch_add(1, Ordering::AcqRel);
                             connected.store(false, Ordering::Release);
+                            clear_queues_ev();
                             ipc.active_sessions.store(0, Ordering::Release);
                             need_vcfg.store(true, Ordering::Release);
                             idr_flag.store(true, Ordering::Release);
@@ -531,12 +623,31 @@ impl HostRuntime {
                                 st.active_client_name = None;
                             });
                         }
+                        SessionEvent::StateChanged(SessionState::Connected { transport }) => {
+                            if connected.load(Ordering::Acquire)
+                                && last_connected_transport.is_some_and(|prev| prev != transport)
+                            {
+                                info!(
+                                    prev = ?last_connected_transport,
+                                    next = ?transport,
+                                    "active transport transitioned; triggering fresh VideoConfig + IDR"
+                                );
+                                media_epoch_ref.fetch_add(1, Ordering::AcqRel);
+                                need_vcfg.store(true, Ordering::Release);
+                                idr_flag.store(true, Ordering::Release);
+                            }
+                            last_connected_transport = Some(transport);
+                        }
                         SessionEvent::PeerAuthenticated { device_id, device_name, .. } => {
                             info!(%device_id, %device_name, "client authenticated");
                             ipc.device_audit.record_connect(&device_id, &device_name);
                             connected.store(false, Ordering::Release);
+                            *pending_cursor_tx.lock().unwrap() = None;
+                            supports_monitors_ev.store(false, Ordering::Release);
+                            last_connected_transport = handle.stats().active_transport;
                             sess_gen.fetch_add(1, Ordering::AcqRel);
                             media_epoch_ref.fetch_add(1, Ordering::AcqRel);
+                            clear_queues_ev();
                             ctrl.reset_session_caches();
                             {
                                 let mut f = flow_ref.lock().unwrap();
@@ -557,24 +668,41 @@ impl HostRuntime {
                         | SessionEvent::StateChanged(SessionState::Failed { .. })
                         | SessionEvent::DeviceRevoked { .. } => {
                             ctrl.reset_session_caches();
+                            *pending_cursor_tx.lock().unwrap() = None;
+                            supports_monitors_ev.store(false, Ordering::Release);
+                            last_connected_transport = None;
                             sess_gen.fetch_add(1, Ordering::AcqRel);
                             media_epoch_ref.fetch_add(1, Ordering::AcqRel);
                             ipc.active_sessions.store(0, Ordering::Release);
                             connected.store(false, Ordering::Release);
+                            clear_queues_ev();
                             need_vcfg.store(true, Ordering::Release);
                             idr_flag.store(true, Ordering::Release);
                             if let Err(err) = disp_mgr.restore() {
                                 warn!(%err, "failed to restore display on disconnect");
+                                ipc.announce_status_tx.send_modify(|st| {
+                                    st.in_session = false;
+                                    st.active_client_name = None;
+                                });
                             } else {
                                 let restored = disp_mgr.current();
-                                let _ = reconf_tx.send((
-                                    restored.target_width,
-                                    restored.target_height,
-                                    restored.fps,
-                                ));
+                                let mon_list = ipc.current_monitor_list();
+                                let (w, h) = mon_list
+                                    .monitors
+                                    .iter()
+                                    .find(|m| m.index == mon_list.active_index)
+                                    .filter(|m| m.index != 0)
+                                    .map(|m| (m.width, m.height))
+                                    .unwrap_or((restored.target_width, restored.target_height));
+                                let _ = reconf_tx.send(CaptureTarget {
+                                    width: w,
+                                    height: h,
+                                    fps: restored.fps,
+                                    monitor_index: mon_list.active_index,
+                                });
                                 ipc.announce_status_tx.send_modify(|st| {
-                                    st.width = restored.target_width;
-                                    st.height = restored.target_height;
+                                    st.width = w;
+                                    st.height = h;
                                     st.fps = restored.fps;
                                     st.in_session = false;
                                     st.active_client_name = None;
@@ -586,8 +714,9 @@ impl HostRuntime {
                             let rtt = rtt_atomic.load(Ordering::Acquire);
                             let mut f = flow_ref.lock().unwrap();
                             f.on_media_ack(ack);
-                            let last_stall = f.last_send_stall_ms();
-                            let decision = f.evaluate_tick(last_stall, rtt, now_ms);
+                            // Pass `0` stall on ACK ticks so stale `last_send_stall_ms >= 80`
+                            // never blocks exiting `Red` once `in_flight_frames` drains.
+                            let decision = f.evaluate_tick(0, rtt, now_ms);
                             skip_p.store(decision.should_skip_pframe, Ordering::Release);
                             bitrate_atomic.store(decision.target_bitrate_kbps, Ordering::Release);
                             if decision.force_idr || f.take_pending_force_idr() {
@@ -600,6 +729,29 @@ impl HostRuntime {
                             flow_ref.lock().unwrap().on_idr_requested(reason);
                             idr_flag.store(true, Ordering::Release);
                         }
+                        SessionEvent::MonitorsRequested => {
+                            supports_monitors_ev.store(true, Ordering::Release);
+                            let list = ipc.current_monitor_list();
+                            let _ = handle.session().send_monitor_list(list).await;
+                        }
+                        SessionEvent::SwitchMonitor(sm) => {
+                            supports_monitors_ev.store(true, Ordering::Release);
+                            match ipc.switch_monitor(sm.monitor_index) {
+                                Ok(list) => {
+                                    info!(
+                                        monitor_index = list.active_index,
+                                        total = list.monitors.len(),
+                                        "live-switched capture monitor"
+                                    );
+                                    let _ = handle.session().send_monitor_list(list).await;
+                                }
+                                Err(err) => {
+                                    warn!(%err, requested = sm.monitor_index, "rejected SwitchMonitor");
+                                    let list = ipc.current_monitor_list();
+                                    let _ = handle.session().send_monitor_list(list).await;
+                                }
+                            }
+                        }
                         SessionEvent::DisplayConfig(dc) => {
                             let prev = disp_mgr.current();
                             match disp_mgr.apply_config(dc) {
@@ -608,13 +760,16 @@ impl HostRuntime {
                                         || next.target_height != prev.target_height
                                         || next.fps != prev.fps
                                     {
+                                        let cur_mon =
+                                            ipc.active_monitor_index.load(Ordering::Acquire);
                                         media_epoch_ref.fetch_add(1, Ordering::AcqRel);
                                         need_vcfg.store(true, Ordering::Release);
-                                        let _ = reconf_tx.send((
-                                            next.target_width,
-                                            next.target_height,
-                                            next.fps,
-                                        ));
+                                        let _ = reconf_tx.send(CaptureTarget {
+                                            width: next.target_width,
+                                            height: next.target_height,
+                                            fps: next.fps,
+                                            monitor_index: cur_mon,
+                                        });
                                         ipc.announce_status_tx.send_modify(|st| {
                                             st.width = next.target_width;
                                             st.height = next.target_height;
@@ -639,7 +794,11 @@ impl HostRuntime {
                         SessionEvent::Input(input_ev) => {
                             match ctrl.dispatch_input(&input_ev) {
                                 Ok(Some(cursor_state)) => {
-                                    let _ = handle.session().send_cursor_state(cursor_state).await;
+                                    // Coalesce cursor feedback off the event-dispatcher loop so
+                                    // high-rate mouse moves never head-of-line block `IdrRequested`
+                                    // or `MouseButton(UP)` draining.
+                                    *pending_cursor_tx.lock().unwrap() = Some(cursor_state);
+                                    cursor_notify_tx.notify_one();
                                 }
                                 Ok(None) => {}
                                 Err(err) => {
@@ -660,9 +819,12 @@ impl HostRuntime {
                 }
             }));
 
-            // 5. Cursor Shape & Local Clipboard Poller Task
+            // 5. Cursor Feedback, Cursor Shape, Monitor-List Push & Local Clipboard Poller Task
             let ctrl_poll = Arc::clone(&dispatcher);
             let connected_poll = Arc::clone(&session_connected);
+            let ipc_poll = Arc::clone(&ipc_state);
+            let supports_monitors_poll = Arc::clone(&client_supports_monitors);
+            let mon_notify_poll = Arc::clone(&monitor_list_notify);
             let mut shut_poll = shutdown_rx.clone();
             async_tasks.push(tokio::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_millis(40));
@@ -674,9 +836,29 @@ impl HostRuntime {
                         res = shut_poll.changed() => {
                             if res.is_err() || *shut_poll.borrow() { break; }
                         }
+                        _ = mon_notify_poll.notified() => {
+                            if connected_poll.load(Ordering::Acquire)
+                                && supports_monitors_poll.load(Ordering::Acquire)
+                            {
+                                let list = ipc_poll.current_monitor_list();
+                                let _ = sess_poll.send_monitor_list(list).await;
+                            }
+                        }
+                        _ = cursor_notify.notified() => {
+                            if connected_poll.load(Ordering::Acquire) {
+                                let maybe_cs = pending_cursor_state.lock().unwrap().take();
+                                if let Some(cs) = maybe_cs {
+                                    let _ = sess_poll.send_cursor_state(cs).await;
+                                }
+                            }
+                        }
                         _ = tick.tick() => {
                             if !connected_poll.load(Ordering::Acquire) {
                                 continue;
+                            }
+                            let maybe_cs = pending_cursor_state.lock().unwrap().take();
+                            if let Some(cs) = maybe_cs {
+                                let _ = sess_poll.send_cursor_state(cs).await;
                             }
                             ctrl_poll.refresh_active_touches();
                             if let Some(cur) = ctrl_poll.poll_cursor_shape() {
@@ -764,46 +946,120 @@ impl HostRuntime {
 
 #[allow(clippy::too_many_arguments)]
 fn run_capture_thread(
-    init_w: u16,
-    init_h: u16,
-    init_fps: u8,
+    init_target: CaptureTarget,
     mode: crate::config::CaptureMode,
+    mock_monitors: Vec<MonitorInfo>,
+    mock_timeout_after_first: bool,
     cap_tx: Arc<BoundedDropOldestChannel<CapturedFrame>>,
     capture_bounds: Arc<RwLock<CaptureBounds>>,
     connected: Arc<AtomicBool>,
+    session_gen: Arc<AtomicU64>,
+    media_epoch: Arc<AtomicU64>,
+    need_vcfg: Arc<AtomicBool>,
+    force_idr_flag: Arc<AtomicBool>,
     static_capture: Arc<AtomicBool>,
-    reconf_rx: &mut watch::Receiver<(u16, u16, u8)>,
+    reconf_rx: &mut watch::Receiver<CaptureTarget>,
     shutdown_rx: watch::Receiver<bool>,
 ) {
+    const STATIC_IDR_RESEND_COOLDOWN: Duration = Duration::from_millis(40);
+    const INITIAL_FRAME_REINIT_TIMEOUT: Duration = Duration::from_millis(400);
+
     let mut capturer: Option<AutoCapturer> = None;
-    let mut target = (init_w.max(2) & !1, init_h.max(2) & !1, init_fps.max(1));
+    let mut target = CaptureTarget {
+        width: (init_target.width.max(2) & !1).max(2),
+        height: (init_target.height.max(2) & !1).max(2),
+        fps: init_target.fps.max(1),
+        monitor_index: init_target.monitor_index,
+    };
     let mut last_static = static_capture.load(Ordering::Acquire);
     let mut last_bounds = *capture_bounds.read().unwrap();
+    let mut last_frame: Option<CapturedFrame> = None;
+    let mut last_resend_at: Option<Instant> = None;
+    let mut no_frame_since: Option<Instant> = None;
+    let mut seen_gen = session_gen.load(Ordering::Acquire);
+    let mut seen_epoch = media_epoch.load(Ordering::Acquire);
+    let mut resend_seq: u64 = 0;
 
     while !*shutdown_rx.borrow() {
         if reconf_rx.has_changed().unwrap_or(false) {
-            let next = *reconf_rx.borrow_and_update();
-            target = (next.0.max(2) & !1, next.1.max(2) & !1, next.2.max(1));
-            if let Some(ref mut c) = capturer {
-                let _ = c.set_target_mode(target.0, target.1, target.2);
+            let next_raw = *reconf_rx.borrow_and_update();
+            let next = CaptureTarget {
+                width: (next_raw.width.max(2) & !1).max(2),
+                height: (next_raw.height.max(2) & !1).max(2),
+                fps: next_raw.fps.max(1),
+                monitor_index: next_raw.monitor_index,
+            };
+            let monitor_changed = next.monitor_index != target.monitor_index;
+            let dims_changed = next.width != target.width || next.height != target.height;
+            target = next;
+            if monitor_changed {
+                // Invalidate cached frame immediately so the previous monitor's frame is NEVER
+                // re-emitted as the newly selected monitor.
+                last_frame = None;
+                last_resend_at = None;
+                no_frame_since = None;
+                capturer = None;
+                cap_tx.clear();
+            } else {
+                if dims_changed {
+                    last_frame = None;
+                    last_resend_at = None;
+                }
+                if let Some(ref mut c) = capturer {
+                    let _ = c.set_target_mode(target.width, target.height, target.fps);
+                }
             }
         }
 
         if !connected.load(Ordering::Acquire) {
-            std::thread::sleep(Duration::from_millis(20));
+            last_resend_at = None;
+            no_frame_since = None;
+            std::thread::sleep(Duration::from_millis(15));
             continue;
         }
 
         if capturer.is_none() {
-            match AutoCapturer::new(target.0, target.1, target.2, mode) {
+            let init_res = if mode == crate::config::CaptureMode::Mock {
+                let bounds = mock_monitors
+                    .iter()
+                    .find(|m| m.index == target.monitor_index)
+                    .map(|m| {
+                        CaptureBounds::from_rect(
+                            m.left,
+                            m.top,
+                            m.left.saturating_add(m.width as i32),
+                            m.top.saturating_add(m.height as i32),
+                        )
+                    })
+                    .unwrap_or_else(|| CaptureBounds::from_dimensions(target.width, target.height));
+                AutoCapturer::new_mock_with_options(
+                    target.width,
+                    target.height,
+                    target.fps,
+                    bounds,
+                    target.monitor_index,
+                    mock_timeout_after_first,
+                )
+            } else {
+                AutoCapturer::new_for_monitor(
+                    target.width,
+                    target.height,
+                    target.fps,
+                    mode,
+                    target.monitor_index,
+                )
+            };
+            match init_res {
                 Ok(mut c) => {
                     last_static = static_capture.load(Ordering::Acquire);
                     c.set_static_mode(last_static);
                     let bounds = c.capture_bounds();
                     *capture_bounds.write().unwrap() = bounds;
                     last_bounds = bounds;
+                    no_frame_since = Some(Instant::now());
                     info!(
                         capturer = c.name(),
+                        monitor_index = target.monitor_index,
                         dims = ?c.dimensions(),
                         ?bounds,
                         "capture initialized"
@@ -811,7 +1067,7 @@ fn run_capture_thread(
                     capturer = Some(c);
                 }
                 Err(err) => {
-                    warn!(%err, "capture init unavailable; retrying");
+                    warn!(monitor_index = target.monitor_index, %err, "capture init unavailable; retrying");
                     std::thread::sleep(Duration::from_millis(250));
                     continue;
                 }
@@ -819,7 +1075,7 @@ fn run_capture_thread(
         }
 
         let tick_start = Instant::now();
-        let fps = target.2.max(1) as u64;
+        let fps = target.fps.max(1) as u64;
         let frame_period = Duration::from_micros((1_000_000 / fps).max(1_000));
 
         if let Some(ref mut c) = capturer {
@@ -836,11 +1092,62 @@ fn run_capture_thread(
                         last_bounds = bounds;
                         info!(?bounds, "capture bounds updated");
                     }
+                    resend_seq = frame.seq;
+                    last_frame = Some(frame.clone());
+                    last_resend_at = None;
+                    no_frame_since = None;
+                    seen_gen = session_gen.load(Ordering::Acquire);
+                    seen_epoch = media_epoch.load(Ordering::Acquire);
                     if cap_tx.push(frame).is_err() {
                         break;
                     }
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    // Static desktop (DXGI_ERROR_WAIT_TIMEOUT / unchanged WGC pool):
+                    // Immediately re-emit the last captured frame whenever a client connects,
+                    // reconnects, switches transport (WSS <-> LAN QUIC), or requests an IDR!
+                    let cur_gen = session_gen.load(Ordering::Acquire);
+                    let cur_epoch = media_epoch.load(Ordering::Acquire);
+                    let boundary_changed = cur_gen != seen_gen || cur_epoch != seen_epoch;
+                    let wants_keyframe = boundary_changed
+                        || force_idr_flag.load(Ordering::Acquire)
+                        || need_vcfg.load(Ordering::Acquire);
+                    if wants_keyframe {
+                        let cooldown_elapsed = boundary_changed
+                            || last_resend_at
+                                .is_none_or(|t| t.elapsed() >= STATIC_IDR_RESEND_COOLDOWN);
+                        if cooldown_elapsed {
+                            if let Some(ref cached) = last_frame {
+                                resend_seq = resend_seq.saturating_add(1);
+                                let mut replay = cached.clone();
+                                replay.seq = resend_seq;
+                                replay.timestamp_us = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_micros()
+                                    as u64;
+                                seen_gen = cur_gen;
+                                seen_epoch = cur_epoch;
+                                last_resend_at = Some(Instant::now());
+                                if cap_tx.push(replay).is_err() {
+                                    break;
+                                }
+                            } else if let Some(since) = no_frame_since {
+                                if since.elapsed() >= INITIAL_FRAME_REINIT_TIMEOUT {
+                                    debug!(
+                                        monitor_index = target.monitor_index,
+                                        "no initial capture frame within timeout; recreating capturer"
+                                    );
+                                    capturer = None;
+                                    no_frame_since = Some(Instant::now());
+                                    continue;
+                                }
+                            } else {
+                                no_frame_since = Some(Instant::now());
+                            }
+                        }
+                    }
+                }
                 Err(err) => {
                     warn!(%err, "capture_next error; reinitializing");
                     capturer = None;
@@ -869,7 +1176,7 @@ fn run_encode_thread(
     connected: Arc<AtomicBool>,
     session_gen: Arc<AtomicU64>,
     media_epoch: Arc<AtomicU64>,
-    mut reconf_rx: watch::Receiver<(u16, u16, u8)>,
+    mut reconf_rx: watch::Receiver<CaptureTarget>,
     need_vcfg: Arc<AtomicBool>,
     force_idr_flag: Arc<AtomicBool>,
     skip_pframe_flag: Arc<AtomicBool>,
@@ -887,8 +1194,8 @@ fn run_encode_thread(
 
     while let Some(frame) = cap_rx.pop_blocking() {
         if reconf_rx.has_changed().unwrap_or(false) {
-            let (_, _, next_fps) = *reconf_rx.borrow_and_update();
-            target_fps = next_fps.max(1);
+            let next = *reconf_rx.borrow_and_update();
+            target_fps = next.fps.max(1);
         }
 
         if !connected.load(Ordering::Acquire) {
@@ -903,16 +1210,17 @@ fn run_encode_thread(
             filter.reset();
             need_vcfg.store(true, Ordering::Release);
             force_idr_flag.store(true, Ordering::Release);
-            let (_, _, next_fps) = *reconf_rx.borrow_and_update();
-            target_fps = next_fps.max(1);
+            let next = *reconf_rx.borrow_and_update();
+            target_fps = next.fps.max(1);
         } else if cur_epoch != seen_epoch {
             seen_epoch = cur_epoch;
             filter.reset();
-            let (_, _, next_fps) = *reconf_rx.borrow_and_update();
-            target_fps = next_fps.max(1);
+            let next = *reconf_rx.borrow_and_update();
+            target_fps = next.fps.max(1);
         }
 
-        let mut force_idr = force_idr_flag.swap(false, Ordering::AcqRel);
+        let mut force_idr =
+            force_idr_flag.swap(false, Ordering::AcqRel) || need_vcfg.load(Ordering::Acquire);
         if encoder.is_none() {
             let br = target_bitrate_kbps.load(Ordering::Acquire);
             match MfH264Encoder::new(frame.width, frame.height, target_fps, br, preference) {
@@ -1000,9 +1308,18 @@ fn run_encode_thread(
                     continue;
                 }
 
+                // If an async HW encoder emitted a buffered P-frame despite `force_idr`, keep
+                // `force_idr_flag` armed so the very next frame (or static cache resend) retries.
+                if force_idr && !encoded.is_idr {
+                    force_idr_flag.store(true, Ordering::Release);
+                }
+
                 // Do NOT clear `need_vcfg` here: Async Media Sender Task clears it
                 // only after `session.send_video_config` succeeds for `cur_epoch`.
+                // Also re-arm `need_vcfg` whenever SPS/PPS extradata updates mid-epoch
+                // (for example on HW -> SW MFT fallback or `MF_E_TRANSFORM_STREAM_CHANGE`).
                 let vcfg = if let Some(ext) = encoded.sps_pps_extradata {
+                    need_vcfg.store(true, Ordering::Release);
                     Some(VideoConfig {
                         codec: VideoCodec::H264,
                         width: frame.width,
@@ -1010,7 +1327,9 @@ fn run_encode_thread(
                         fps: enc.fps(),
                         extradata: ext,
                     })
-                } else if need_vcfg.load(Ordering::Acquire) && !enc.extradata().is_empty() {
+                } else if (need_vcfg.load(Ordering::Acquire) || encoded.is_idr)
+                    && !enc.extradata().is_empty()
+                {
                     Some(VideoConfig {
                         codec: VideoCodec::H264,
                         width: frame.width,
@@ -1025,19 +1344,27 @@ fn run_encode_thread(
                 let pkt = MediaPacket {
                     session_gen: cur_gen,
                     media_epoch: cur_epoch,
+                    width: frame.width,
+                    height: frame.height,
                     video_config: vcfg,
                     video_frame: VideoFrame {
                         is_idr: encoded.is_idr,
                         data: encoded.data,
                     },
                 };
-                match enc_tx.push_returning_evicted(pkt) {
+                match enc_tx.push_preserving_priority(pkt, |p| {
+                    p.video_frame.is_idr || p.video_config.is_some()
+                }) {
                     Ok(Some(evicted)) => {
-                        if (evicted.video_frame.is_idr || evicted.video_config.is_some())
-                            && evicted.session_gen == session_gen.load(Ordering::Acquire)
-                            && evicted.media_epoch == media_epoch.load(Ordering::Acquire)
-                        {
-                            force_idr_flag.store(true, Ordering::Release);
+                        let same_epoch = evicted.session_gen == session_gen.load(Ordering::Acquire)
+                            && evicted.media_epoch == media_epoch.load(Ordering::Acquire);
+                        if same_epoch {
+                            if evicted.video_config.is_some() {
+                                need_vcfg.store(true, Ordering::Release);
+                                force_idr_flag.store(true, Ordering::Release);
+                            } else if evicted.video_frame.is_idr {
+                                force_idr_flag.store(true, Ordering::Release);
+                            }
                         }
                     }
                     Ok(None) => {}

@@ -30,6 +30,7 @@ mod win_impl {
     use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 
     use super::*;
+    use crate::capture::enumerate_win32_monitors;
     use crate::pipeline::hash_frame_bytes;
 
     pub struct WgcCapturer {
@@ -48,6 +49,10 @@ mod win_impl {
 
     impl WgcCapturer {
         pub fn new(fps: u8) -> Result<Self, HostError> {
+            Self::new_for_monitor(0, fps)
+        }
+
+        pub fn new_for_monitor(monitor_index: u32, fps: u8) -> Result<Self, HostError> {
             if fps == 0 {
                 return Err(HostError::Capture("WgcCapturer fps must be > 0".into()));
             }
@@ -91,7 +96,19 @@ mod win_impl {
                     .cast()
                     .map_err(|e| HostError::Capture(format!("IDirect3DDevice cast failed: {e}")))?;
 
-                let hmonitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+                let win_monitors = enumerate_win32_monitors();
+                let hmonitor = if let Some(entry) =
+                    win_monitors.iter().find(|m| m.info.index == monitor_index)
+                {
+                    entry.hmonitor
+                } else if monitor_index == 0 {
+                    MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+                } else {
+                    return Err(HostError::Capture(format!(
+                        "WgcCapturer monitor index {monitor_index} out of range (found {} monitors)",
+                        win_monitors.len()
+                    )));
+                };
                 let mut monitor_info = MONITORINFO {
                     cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                     ..Default::default()
@@ -307,6 +324,10 @@ pub struct WgcCapturer;
 #[cfg(not(windows))]
 impl WgcCapturer {
     pub fn new(_fps: u8) -> Result<Self, HostError> {
+        Err(HostError::Capture("WgcCapturer requires Windows".into()))
+    }
+
+    pub fn new_for_monitor(_monitor_index: u32, _fps: u8) -> Result<Self, HostError> {
         Err(HostError::Capture("WgcCapturer requires Windows".into()))
     }
 }

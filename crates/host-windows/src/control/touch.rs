@@ -193,6 +193,10 @@ impl TouchHandler {
         self.error_count
     }
 
+    pub fn active_count(&self) -> usize {
+        self.tracker.active_count()
+    }
+
     pub fn reset_contacts(&mut self) {
         let cancel_batch = self.tracker.cancel_all();
         if self.dry_run || self.injection_unavailable || cancel_batch.is_empty() {
@@ -623,5 +627,45 @@ mod tests {
         assert_eq!(b4[1].action, ResolvedTouchAction::Up);
         assert_eq!((b4[1].px, b4[1].py), (2559, 1599));
         assert_eq!(tracker.active_count(), 0);
+    }
+
+    #[test]
+    fn touch_tracker_maps_negative_offset_secondary_monitors_accurately() {
+        let mut tracker = TouchContactTracker::default();
+        let left_sec = CaptureBounds::from_rect(-1920, 0, 0, 1080);
+        let b = tracker.prepare_batch(
+            &TouchEvent {
+                points: vec![
+                    TouchPoint { id: 0, phase: TouchPhase::Down, x: 0, y: 0 },
+                    TouchPoint { id: 1, phase: TouchPhase::Down, x: 32768, y: 32768 },
+                    TouchPoint { id: 2, phase: TouchPhase::Down, x: 65535, y: 65535 },
+                ],
+            },
+            left_sec,
+        );
+        assert_eq!((b[0].px, b[0].py), (-1920, 0));
+        assert_eq!((b[1].px, b[1].py), (-960, 540));
+        assert_eq!((b[2].px, b[2].py), (-1, 1079));
+        assert_eq!(CaptureBounds::pixel_to_synthetic_pointer(b[0].px, b[0].py, -1920, 0), (0, 0));
+        assert_eq!(CaptureBounds::pixel_to_synthetic_pointer(b[1].px, b[1].py, -1920, 0), (960, 540));
+        assert_eq!(CaptureBounds::pixel_to_synthetic_pointer(b[2].px, b[2].py, -1920, 0), (1919, 1079));
+
+        let canceled = tracker.cancel_all();
+        assert_eq!(canceled.len(), 3);
+        assert!(canceled.iter().all(|c| c.action == ResolvedTouchAction::Cancel));
+        assert_eq!(tracker.active_count(), 0);
+
+        let top_left_sec = CaptureBounds::from_rect(-1920, -1080, 0, 0);
+        let b2 = tracker.prepare_batch(
+            &TouchEvent {
+                points: vec![TouchPoint { id: 0, phase: TouchPhase::Down, x: 32768, y: 32768 }],
+            },
+            top_left_sec,
+        );
+        assert_eq!((b2[0].px, b2[0].py), (-960, -540));
+        assert_eq!(
+            CaptureBounds::pixel_to_synthetic_pointer(b2[0].px, b2[0].py, -1920, -1080),
+            (960, 540)
+        );
     }
 }

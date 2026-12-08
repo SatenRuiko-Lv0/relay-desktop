@@ -60,6 +60,12 @@ pub struct HostConfig {
     /// Allow clients sharing the same personal VPS `relay_token` to enroll & connect directly
     /// without a 5-minute pairing code (blocked/revoked devices remain strictly rejected).
     pub allow_vps_key_connect: bool,
+    /// Optional simulated monitor list used when `mock_capture == true` (for deterministic
+    /// multi-monitor enumeration & hot-switch testing without multiple physical displays).
+    pub mock_monitors: Vec<core_proto::MonitorInfo>,
+    /// When `true` in `mock_capture` mode, `MockCapturer::capture_next` yields the first frame
+    /// and returns `Ok(None)` thereafter (simulating DXGI `WAIT_TIMEOUT` on a totally still desktop).
+    pub mock_timeout_after_first: bool,
 }
 
 impl Default for HostConfig {
@@ -84,6 +90,8 @@ impl Default for HostConfig {
             allow_empty_token_for_test: false,
             host_name: default_host_name(),
             allow_vps_key_connect: true,
+            mock_monitors: Vec::new(),
+            mock_timeout_after_first: false,
         }
     }
 }

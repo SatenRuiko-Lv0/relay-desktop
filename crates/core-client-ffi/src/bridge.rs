@@ -12,11 +12,12 @@ use core_client::{SessionEvent, SessionStats};
 
 use crate::error::FfiError;
 use crate::types::{
-    FfiAudioConfig, FfiAudioFrame, FfiCursorImage, FfiCursorState, FfiSessionState,
+    FfiAudioConfig, FfiAudioFrame, FfiCursorImage, FfiCursorState, FfiMonitorList, FfiSessionState,
     FfiSessionStats, FfiVideoConfig, FfiVideoFrame,
 };
 
 const MAX_NON_IDR_VIDEO_QUEUE: usize = 64;
+const MAX_IDR_VIDEO_QUEUE: usize = 16;
 const MAX_AUDIO_QUEUE: usize = 128;
 
 static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
@@ -65,6 +66,7 @@ pub trait SessionListener: Send + Sync {
     fn on_cursor_state(&self, state: FfiCursorState);
     fn on_cursor_image(&self, image: FfiCursorImage);
     fn on_clipboard(&self, seq_hash: u64, text: String);
+    fn on_monitor_list(&self, list: FfiMonitorList);
     fn on_stats(&self, stats: FfiSessionStats);
     fn on_error(&self, error: FfiError);
 }
@@ -79,14 +81,22 @@ pub enum CallbackItem {
     CursorState(FfiCursorState),
     CursorImage(FfiCursorImage),
     Clipboard { seq_hash: u64, text: String },
+    MonitorList(FfiMonitorList),
     Stats(FfiSessionStats),
     Error(FfiError),
 }
 
+struct QueuedCallback {
+    session_gen: u64,
+    item: CallbackItem,
+}
+
 struct CallbackQueueInner {
-    queue: VecDeque<CallbackItem>,
+    queue: VecDeque<QueuedCallback>,
     non_idr_video_count: usize,
+    idr_video_count: usize,
     audio_count: usize,
+    min_session_gen: u64,
     closed: bool,
 }
 
@@ -112,7 +122,9 @@ impl CallbackDispatcher {
             mutex: Mutex::new(CallbackQueueInner {
                 queue: VecDeque::with_capacity(64),
                 non_idr_video_count: 0,
+                idr_video_count: 0,
                 audio_count: 0,
+                min_session_gen: 0,
                 closed: false,
             }),
             cvar: Condvar::new(),
@@ -136,9 +148,45 @@ impl CallbackDispatcher {
         })
     }
 
+    /// Purges all queued callbacks tagged with a previous session generation (`1..min_gen`)
+    /// so stale frames/configs/states from a disconnected session never leak into a new session.
+    pub fn purge_before_gen(&self, min_gen: u64) {
+        let mut inner = self.state.mutex.lock().unwrap();
+        if min_gen > inner.min_session_gen {
+            inner.min_session_gen = min_gen;
+        }
+        let mut kept = VecDeque::with_capacity(inner.queue.len());
+        let mut non_idr = 0usize;
+        let mut idr = 0usize;
+        let mut audio = 0usize;
+        while let Some(entry) = inner.queue.pop_front() {
+            if entry.session_gen != 0 && entry.session_gen < inner.min_session_gen {
+                continue;
+            }
+            match &entry.item {
+                CallbackItem::VideoFrame(vf) if vf.is_idr => idr += 1,
+                CallbackItem::VideoFrame(_) => non_idr += 1,
+                CallbackItem::AudioFrame(_) => audio += 1,
+                _ => {}
+            }
+            kept.push_back(entry);
+        }
+        inner.queue = kept;
+        inner.non_idr_video_count = non_idr;
+        inner.idr_video_count = idr;
+        inner.audio_count = audio;
+    }
+
     pub fn push(&self, item: CallbackItem) {
+        self.push_for_gen(0, item);
+    }
+
+    pub fn push_for_gen(&self, session_gen: u64, item: CallbackItem) {
         let mut inner = self.state.mutex.lock().unwrap();
         if inner.closed {
+            return;
+        }
+        if session_gen != 0 && session_gen < inner.min_session_gen {
             return;
         }
 
@@ -148,7 +196,7 @@ impl CallbackDispatcher {
                     if let Some(pos) = inner
                         .queue
                         .iter()
-                        .position(|ev| matches!(ev, CallbackItem::VideoFrame(f) if !f.is_idr))
+                        .position(|ev| matches!(&ev.item, CallbackItem::VideoFrame(f) if !f.is_idr))
                     {
                         inner.queue.remove(pos);
                         inner.non_idr_video_count = inner.non_idr_video_count.saturating_sub(1);
@@ -158,12 +206,27 @@ impl CallbackDispatcher {
                 }
                 inner.non_idr_video_count = inner.non_idr_video_count.saturating_add(1);
             }
+            CallbackItem::VideoFrame(_) => {
+                while inner.idr_video_count >= MAX_IDR_VIDEO_QUEUE {
+                    if let Some(pos) = inner
+                        .queue
+                        .iter()
+                        .position(|ev| matches!(&ev.item, CallbackItem::VideoFrame(f) if f.is_idr))
+                    {
+                        inner.queue.remove(pos);
+                        inner.idr_video_count = inner.idr_video_count.saturating_sub(1);
+                    } else {
+                        break;
+                    }
+                }
+                inner.idr_video_count = inner.idr_video_count.saturating_add(1);
+            }
             CallbackItem::AudioFrame(_) => {
                 while inner.audio_count >= MAX_AUDIO_QUEUE {
                     if let Some(pos) = inner
                         .queue
                         .iter()
-                        .position(|ev| matches!(ev, CallbackItem::AudioFrame(_)))
+                        .position(|ev| matches!(&ev.item, CallbackItem::AudioFrame(_)))
                     {
                         inner.queue.remove(pos);
                         inner.audio_count = inner.audio_count.saturating_sub(1);
@@ -177,7 +240,16 @@ impl CallbackDispatcher {
                 if let Some(pos) = inner
                     .queue
                     .iter()
-                    .position(|ev| matches!(ev, CallbackItem::Stats(_)))
+                    .position(|ev| matches!(&ev.item, CallbackItem::Stats(_)))
+                {
+                    inner.queue.remove(pos);
+                }
+            }
+            CallbackItem::MonitorList(_) => {
+                if let Some(pos) = inner
+                    .queue
+                    .iter()
+                    .position(|ev| matches!(&ev.item, CallbackItem::MonitorList(_)))
                 {
                     inner.queue.remove(pos);
                 }
@@ -186,7 +258,7 @@ impl CallbackDispatcher {
                 if let Some(pos) = inner
                     .queue
                     .iter()
-                    .position(|ev| matches!(ev, CallbackItem::CursorState(_)))
+                    .position(|ev| matches!(&ev.item, CallbackItem::CursorState(_)))
                 {
                     inner.queue.remove(pos);
                 }
@@ -194,7 +266,7 @@ impl CallbackDispatcher {
             _ => {}
         }
 
-        inner.queue.push_back(item);
+        inner.queue.push_back(QueuedCallback { session_gen, item });
         self.state.cvar.notify_one();
     }
 }
@@ -219,17 +291,23 @@ fn run_callback_loop(state: Arc<CallbackQueueState>, listener: Arc<dyn SessionLi
         let item = {
             let mut inner = state.mutex.lock().unwrap();
             loop {
-                if let Some(ev) = inner.queue.pop_front() {
-                    match &ev {
+                if let Some(entry) = inner.queue.pop_front() {
+                    match &entry.item {
                         CallbackItem::VideoFrame(vf) if !vf.is_idr => {
                             inner.non_idr_video_count = inner.non_idr_video_count.saturating_sub(1);
+                        }
+                        CallbackItem::VideoFrame(_) => {
+                            inner.idr_video_count = inner.idr_video_count.saturating_sub(1);
                         }
                         CallbackItem::AudioFrame(_) => {
                             inner.audio_count = inner.audio_count.saturating_sub(1);
                         }
                         _ => {}
                     }
-                    break Some(ev);
+                    if entry.session_gen != 0 && entry.session_gen < inner.min_session_gen {
+                        continue;
+                    }
+                    break Some(entry.item);
                 }
                 if inner.closed {
                     break None;
@@ -251,6 +329,7 @@ fn run_callback_loop(state: Arc<CallbackQueueState>, listener: Arc<dyn SessionLi
             CallbackItem::CursorState(cs) => listener.on_cursor_state(cs),
             CallbackItem::CursorImage(img) => listener.on_cursor_image(img),
             CallbackItem::Clipboard { seq_hash, text } => listener.on_clipboard(seq_hash, text),
+            CallbackItem::MonitorList(list) => listener.on_monitor_list(list),
             CallbackItem::Stats(stats) => listener.on_stats(stats),
             CallbackItem::Error(err) => listener.on_error(err),
         }
@@ -321,6 +400,7 @@ pub async fn forward_session_events(
     mut event_rx: mpsc::Receiver<SessionEvent>,
     dispatcher: Arc<CallbackDispatcher>,
     last_state: Arc<RwLock<FfiSessionState>>,
+    last_monitors: Arc<RwLock<FfiMonitorList>>,
     rate_tracker: Arc<Mutex<RateTracker>>,
     lifecycle_gen: Arc<AtomicU64>,
     session_gen: u64,
@@ -339,63 +419,83 @@ pub async fn forward_session_events(
                     }
                     *guard = ffi_state.clone();
                 }
-                dispatcher.push(CallbackItem::StateChanged(ffi_state));
+                dispatcher.push_for_gen(session_gen, CallbackItem::StateChanged(ffi_state));
             }
             SessionEvent::AuthRejected { code, reason } => {
-                dispatcher.push(CallbackItem::Error(FfiError::AuthRejected {
-                    code: code.into(),
-                    reason,
-                }));
+                dispatcher.push_for_gen(
+                    session_gen,
+                    CallbackItem::Error(FfiError::AuthRejected {
+                        code: code.into(),
+                        reason,
+                    }),
+                );
             }
             SessionEvent::ProtocolViolation { channel, error } => {
-                dispatcher.push(CallbackItem::Error(FfiError::Protocol {
-                    reason: format!("{channel:?}: {error}"),
-                }));
+                dispatcher.push_for_gen(
+                    session_gen,
+                    CallbackItem::Error(FfiError::Protocol {
+                        reason: format!("{channel:?}: {error}"),
+                    }),
+                );
             }
             SessionEvent::VideoConfig(vc) => {
-                dispatcher.push(CallbackItem::VideoConfig(vc.into()));
+                dispatcher.push_for_gen(session_gen, CallbackItem::VideoConfig(vc.into()));
             }
             SessionEvent::VideoFrame {
                 seq_id,
                 timestamp_us,
                 frame,
             } => {
-                dispatcher.push(CallbackItem::VideoFrame(FfiVideoFrame {
-                    seq_id,
-                    timestamp_us,
-                    is_idr: frame.is_idr,
-                    data: frame.data,
-                }));
+                dispatcher.push_for_gen(
+                    session_gen,
+                    CallbackItem::VideoFrame(FfiVideoFrame {
+                        seq_id,
+                        timestamp_us,
+                        is_idr: frame.is_idr,
+                        data: frame.data,
+                    }),
+                );
             }
             SessionEvent::AudioConfig(ac) => {
-                dispatcher.push(CallbackItem::AudioConfig(ac.into()));
+                dispatcher.push_for_gen(session_gen, CallbackItem::AudioConfig(ac.into()));
             }
             SessionEvent::AudioFrame {
                 seq_id,
                 timestamp_us,
                 frame,
             } => {
-                dispatcher.push(CallbackItem::AudioFrame(FfiAudioFrame {
-                    seq_id,
-                    timestamp_us,
-                    data: frame.data,
-                }));
+                dispatcher.push_for_gen(
+                    session_gen,
+                    CallbackItem::AudioFrame(FfiAudioFrame {
+                        seq_id,
+                        timestamp_us,
+                        data: frame.data,
+                    }),
+                );
             }
             SessionEvent::CursorState(cs) => {
-                dispatcher.push(CallbackItem::CursorState(cs.into()));
+                dispatcher.push_for_gen(session_gen, CallbackItem::CursorState(cs.into()));
             }
             SessionEvent::CursorImage(ci) => {
-                dispatcher.push(CallbackItem::CursorImage(ci.into()));
+                dispatcher.push_for_gen(session_gen, CallbackItem::CursorImage(ci.into()));
             }
             SessionEvent::Clipboard(cb) => {
-                dispatcher.push(CallbackItem::Clipboard {
-                    seq_hash: cb.seq_hash,
-                    text: cb.text,
-                });
+                dispatcher.push_for_gen(
+                    session_gen,
+                    CallbackItem::Clipboard {
+                        seq_hash: cb.seq_hash,
+                        text: cb.text,
+                    },
+                );
+            }
+            SessionEvent::MonitorList(ml) => {
+                let ffi_list: FfiMonitorList = ml.into();
+                *last_monitors.write().unwrap() = ffi_list.clone();
+                dispatcher.push_for_gen(session_gen, CallbackItem::MonitorList(ffi_list));
             }
             SessionEvent::StatsUpdated(raw) => {
                 let computed = rate_tracker.lock().unwrap().compute(&raw);
-                dispatcher.push(CallbackItem::Stats(computed));
+                dispatcher.push_for_gen(session_gen, CallbackItem::Stats(computed));
             }
             SessionEvent::Authenticated { .. }
             | SessionEvent::PeerAuthenticated { .. }
@@ -405,6 +505,8 @@ pub async fn forward_session_events(
             | SessionEvent::Input(_)
             | SessionEvent::DisplayConfig(_)
             | SessionEvent::QualityConfig(_)
+            | SessionEvent::SwitchMonitor(_)
+            | SessionEvent::MonitorsRequested
             | SessionEvent::MediaAck(_)
             | SessionEvent::IdrRequested { .. } => {}
         }

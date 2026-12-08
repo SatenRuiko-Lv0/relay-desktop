@@ -16,6 +16,7 @@ use crate::pairing::pair_with_bundle;
 pub const VPS_DIRECTORY_PATH: &str = "/v1/directory";
 
 const DIRECTORY_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+const DIRECTORY_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const DIRECTORY_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
 const DIRECTORY_RECONNECT_DELAY: Duration = Duration::from_secs(2);
 const DIRECTORY_AUTH_RETRY_DELAY: Duration = Duration::from_secs(5);
@@ -154,11 +155,34 @@ fn build_announce_json(relay_token: &str, st: &HostAnnounceStatus) -> String {
 }
 
 /// Long-running Host task that announces this machine to the personal VPS `/v1/directory`,
-/// streams live status changes (display size, active client), and auto-reconnects on drops.
+/// streams live status changes (display size, active client), enforces bounded send/ack
+/// liveness timeouts (reconnecting before relay's 70s eviction), and auto-reconnects on drops.
 pub async fn run_host_directory_announcer(
+    endpoint: RelayEndpointConfig,
+    status_rx: watch::Receiver<HostAnnounceStatus>,
+    shutdown_rx: watch::Receiver<bool>,
+) {
+    run_host_directory_announcer_with_timeouts(
+        endpoint,
+        status_rx,
+        shutdown_rx,
+        DIRECTORY_CONNECT_TIMEOUT,
+        DIRECTORY_IO_TIMEOUT,
+        DIRECTORY_KEEPALIVE_INTERVAL,
+        DIRECTORY_RECONNECT_DELAY,
+    )
+    .await;
+}
+
+/// Configurable variant of [`run_host_directory_announcer`] allowing deterministic liveness tests.
+pub async fn run_host_directory_announcer_with_timeouts(
     endpoint: RelayEndpointConfig,
     mut status_rx: watch::Receiver<HostAnnounceStatus>,
     mut shutdown_rx: watch::Receiver<bool>,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+    keepalive_interval: Duration,
+    reconnect_delay: Duration,
 ) {
     loop {
         if *shutdown_rx.borrow() {
@@ -173,14 +197,14 @@ pub async fn run_host_directory_announcer(
                 }
                 continue;
             }
-            r = WssTextChannel::connect(&endpoint, VPS_DIRECTORY_PATH, DIRECTORY_CONNECT_TIMEOUT) => r,
+            r = WssTextChannel::connect(&endpoint, VPS_DIRECTORY_PATH, connect_timeout) => r,
         };
 
         let mut ch = match conn_res {
             Ok(c) => c,
             Err(err) => {
                 tracing::debug!(error = %err, "vps directory connect failed; retrying");
-                if sleep_or_shutdown(DIRECTORY_RECONNECT_DELAY, &mut shutdown_rx).await {
+                if sleep_or_shutdown(reconnect_delay, &mut shutdown_rx).await {
                     return;
                 }
                 continue;
@@ -191,15 +215,18 @@ pub async fn run_host_directory_announcer(
             let st = status_rx.borrow_and_update();
             build_announce_json(&endpoint.relay_token, &st)
         };
-        if ch.send_text(init_payload).await.is_err() {
+        if !matches!(
+            tokio::time::timeout(io_timeout, ch.send_text(init_payload)).await,
+            Ok(Ok(()))
+        ) {
             ch.close().await;
-            if sleep_or_shutdown(DIRECTORY_RECONNECT_DELAY, &mut shutdown_rx).await {
+            if sleep_or_shutdown(reconnect_delay, &mut shutdown_rx).await {
                 return;
             }
             continue;
         }
 
-        let ack_raw = tokio::time::timeout(DIRECTORY_CONNECT_TIMEOUT, ch.recv_text()).await;
+        let ack_raw = tokio::time::timeout(io_timeout, ch.recv_text()).await;
         match ack_raw {
             Ok(Ok(Some(txt))) => {
                 if let Ok(ack) = serde_json::from_str::<AnnounceAckResponse>(&txt) {
@@ -208,9 +235,9 @@ pub async fn run_host_directory_announcer(
                         tracing::warn!(error = %msg, "vps directory announce rejected");
                         ch.close().await;
                         let delay = if msg.contains("relay_token") {
-                            DIRECTORY_AUTH_RETRY_DELAY
+                            DIRECTORY_AUTH_RETRY_DELAY.min(reconnect_delay.max(Duration::from_millis(100)) * 3)
                         } else {
-                            DIRECTORY_RECONNECT_DELAY
+                            reconnect_delay
                         };
                         if sleep_or_shutdown(delay, &mut shutdown_rx).await {
                             return;
@@ -221,7 +248,7 @@ pub async fn run_host_directory_announcer(
             }
             _ => {
                 ch.close().await;
-                if sleep_or_shutdown(DIRECTORY_RECONNECT_DELAY, &mut shutdown_rx).await {
+                if sleep_or_shutdown(reconnect_delay, &mut shutdown_rx).await {
                     return;
                 }
                 continue;
@@ -229,11 +256,18 @@ pub async fn run_host_directory_announcer(
         }
 
         tracing::info!("announced host online to personal VPS directory");
-        let mut keepalive = tokio::time::interval(DIRECTORY_KEEPALIVE_INTERVAL);
+        let mut keepalive = tokio::time::interval(keepalive_interval);
         keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         keepalive.tick().await; // consume immediate tick
+        let mut awaiting_ack_deadline: Option<tokio::time::Instant> = None;
 
         loop {
+            let ack_sleep = async {
+                match awaiting_ack_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 biased;
                 res = shutdown_rx.changed() => {
@@ -241,6 +275,10 @@ pub async fn run_host_directory_announcer(
                         ch.close().await;
                         return;
                     }
+                }
+                _ = ack_sleep => {
+                    tracing::warn!("vps directory keepalive ack timed out; reconnecting");
+                    break;
                 }
                 changed = status_rx.changed() => {
                     if changed.is_err() {
@@ -251,22 +289,38 @@ pub async fn run_host_directory_announcer(
                         let st = status_rx.borrow_and_update();
                         build_announce_json(&endpoint.relay_token, &st)
                     };
-                    if ch.send_text(payload).await.is_err() {
+                    if !matches!(
+                        tokio::time::timeout(io_timeout, ch.send_text(payload)).await,
+                        Ok(Ok(()))
+                    ) {
                         break;
                     }
+                    awaiting_ack_deadline.get_or_insert_with(|| tokio::time::Instant::now() + io_timeout);
                 }
                 _ = keepalive.tick() => {
                     let payload = {
                         let st = status_rx.borrow();
                         build_announce_json(&endpoint.relay_token, &st)
                     };
-                    if ch.send_text(payload).await.is_err() {
+                    if !matches!(
+                        tokio::time::timeout(io_timeout, ch.send_text(payload)).await,
+                        Ok(Ok(()))
+                    ) {
                         break;
                     }
+                    awaiting_ack_deadline.get_or_insert_with(|| tokio::time::Instant::now() + io_timeout);
                 }
                 incoming = ch.recv_text() => {
                     match incoming {
-                        Ok(Some(_ack)) => {}
+                        Ok(Some(txt)) => {
+                            awaiting_ack_deadline = None;
+                            if let Ok(ack) = serde_json::from_str::<AnnounceAckResponse>(&txt) {
+                                if !ack.ok {
+                                    tracing::warn!(error = ?ack.error, "vps directory update rejected; reconnecting");
+                                    break;
+                                }
+                            }
+                        }
                         Ok(None) | Err(_) => break,
                     }
                 }
@@ -274,7 +328,7 @@ pub async fn run_host_directory_announcer(
         }
 
         ch.close().await;
-        if sleep_or_shutdown(DIRECTORY_RECONNECT_DELAY, &mut shutdown_rx).await {
+        if sleep_or_shutdown(reconnect_delay, &mut shutdown_rx).await {
             return;
         }
     }

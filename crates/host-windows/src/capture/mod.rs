@@ -2,6 +2,9 @@ pub mod dxgi;
 pub mod mock;
 pub mod wgc;
 
+use core_proto::frame::{MAX_MONITORS, MAX_MONITOR_NAME_LEN, MAX_VIDEO_DIM};
+use core_proto::MonitorInfo;
+
 use crate::config::CaptureMode;
 use crate::error::HostError;
 use crate::pipeline::hash_frame_bytes;
@@ -208,49 +211,312 @@ pub trait ScreenCapturer: Send {
     fn set_static_mode(&mut self, _static_mode: bool) {}
 }
 
+/// Normalizes and sorts raw monitor descriptors deterministically:
+/// primary monitor is ALWAYS assigned `index = 0`, followed by remaining monitors sorted by
+/// `(left, top, name)`, clamped to `MAX_MONITORS`.
+pub fn normalize_and_sort_monitors(
+    mut entries: Vec<(String, i32, i32, i32, i32, bool)>,
+) -> Vec<MonitorInfo> {
+    entries.sort_by(|a, b| {
+        b.5.cmp(&a.5)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    entries
+        .into_iter()
+        .take(MAX_MONITORS)
+        .enumerate()
+        .map(|(idx, (raw_name, left, top, right, bottom, is_primary))| {
+            let w = ((right - left).clamp(2, MAX_VIDEO_DIM as i32) as u16) & !1;
+            let h = ((bottom - top).clamp(2, MAX_VIDEO_DIM as i32) as u16) & !1;
+            let trimmed = raw_name.trim();
+            let is_generic = trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("generic pnp monitor")
+                || trimmed.eq_ignore_ascii_case("generic non-pnp monitor")
+                || trimmed.eq_ignore_ascii_case("generic monitor")
+                || trimmed == "通用即插即用监视器"
+                || trimmed == "通用非即插即用监视器";
+            let mut name = if is_generic {
+                format!("显示器 {}", idx + 1)
+            } else {
+                trimmed.to_owned()
+            };
+            while name.len() > MAX_MONITOR_NAME_LEN {
+                name.pop();
+            }
+            if name.is_empty() {
+                name = format!("显示器 {}", idx + 1);
+            }
+            MonitorInfo {
+                index: idx as u32,
+                name,
+                left,
+                top,
+                width: w.max(2),
+                height: h.max(2),
+                is_primary,
+            }
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone)]
+pub(crate) struct Win32MonitorEntry {
+    pub info: MonitorInfo,
+    pub hmonitor: windows::Win32::Graphics::Gdi::HMONITOR,
+}
+
+#[cfg(windows)]
+pub(crate) fn enumerate_win32_monitors() -> Vec<Win32MonitorEntry> {
+    use windows::core::{BOOL, PCWSTR};
+    use windows::Win32::Foundation::{LPARAM, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, DISPLAY_DEVICEW, HDC, HMONITOR,
+        MONITORINFO, MONITORINFOEXW,
+    };
+
+    const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
+
+    struct RawMonitor {
+        hmonitor: HMONITOR,
+        device_name: String,
+        friendly_name: String,
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+        is_primary: bool,
+    }
+
+    unsafe extern "system" fn enum_proc(
+        hmonitor: HMONITOR,
+        _hdc: HDC,
+        _lprect: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        let out = &mut *(lparam.0 as *mut Vec<RawMonitor>);
+        let mut mi = MONITORINFOEXW {
+            monitorInfo: MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFOEXW>() as u32,
+                ..Default::default()
+            },
+            szDevice: [0u16; 32],
+        };
+        if GetMonitorInfoW(hmonitor, (&mut mi as *mut MONITORINFOEXW).cast::<MONITORINFO>())
+            .as_bool()
+        {
+            let dev_end = mi
+                .szDevice
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(mi.szDevice.len());
+            let device_name = String::from_utf16_lossy(&mi.szDevice[..dev_end]);
+
+            let mut dd = DISPLAY_DEVICEW {
+                cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+                ..Default::default()
+            };
+            let friendly_name =
+                if EnumDisplayDevicesW(PCWSTR(mi.szDevice.as_ptr()), 0, &mut dd, 0).as_bool() {
+                    let end = dd
+                        .DeviceString
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(dd.DeviceString.len());
+                    String::from_utf16_lossy(&dd.DeviceString[..end])
+                } else {
+                    String::new()
+                };
+
+            let rc = mi.monitorInfo.rcMonitor;
+            let is_primary = (mi.monitorInfo.dwFlags & MONITORINFOF_PRIMARY_FLAG) != 0;
+            out.push(RawMonitor {
+                hmonitor,
+                device_name,
+                friendly_name,
+                left: rc.left,
+                top: rc.top,
+                right: rc.right,
+                bottom: rc.bottom,
+                is_primary,
+            });
+        }
+        BOOL(1)
+    }
+
+    let mut raw: Vec<RawMonitor> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_proc),
+            LPARAM(&mut raw as *mut Vec<RawMonitor> as isize),
+        );
+    }
+
+    raw.sort_by(|a, b| {
+        b.is_primary
+            .cmp(&a.is_primary)
+            .then_with(|| a.left.cmp(&b.left))
+            .then_with(|| a.top.cmp(&b.top))
+            .then_with(|| a.device_name.cmp(&b.device_name))
+    });
+
+    raw.into_iter()
+        .take(MAX_MONITORS)
+        .enumerate()
+        .map(|(idx, r)| {
+            let w = ((r.right - r.left).clamp(2, MAX_VIDEO_DIM as i32) as u16) & !1;
+            let h = ((r.bottom - r.top).clamp(2, MAX_VIDEO_DIM as i32) as u16) & !1;
+            let trimmed = r.friendly_name.trim();
+            let is_generic = trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("generic pnp monitor")
+                || trimmed.eq_ignore_ascii_case("generic non-pnp monitor")
+                || trimmed.eq_ignore_ascii_case("generic monitor")
+                || trimmed == "通用即插即用监视器"
+                || trimmed == "通用非即插即用监视器";
+            let mut name = if is_generic {
+                format!("显示器 {}", idx + 1)
+            } else {
+                trimmed.to_owned()
+            };
+            while name.len() > MAX_MONITOR_NAME_LEN {
+                name.pop();
+            }
+            if name.is_empty() {
+                name = format!("显示器 {}", idx + 1);
+            }
+            Win32MonitorEntry {
+                info: MonitorInfo {
+                    index: idx as u32,
+                    name,
+                    left: r.left,
+                    top: r.top,
+                    width: w.max(2),
+                    height: h.max(2),
+                    is_primary: r.is_primary,
+                },
+                hmonitor: r.hmonitor,
+            }
+        })
+        .collect()
+}
+
+/// Enumerates attached OS displays ordered with the primary display at `index = 0`, followed by
+/// secondary displays sorted by virtual-desktop position `(left, top)`.
+pub fn enumerate_monitors() -> Vec<MonitorInfo> {
+    #[cfg(windows)]
+    {
+        let list: Vec<MonitorInfo> = enumerate_win32_monitors()
+            .into_iter()
+            .map(|e| e.info)
+            .collect();
+        if !list.is_empty() {
+            return list;
+        }
+    }
+    let b = CaptureBounds::primary_default();
+    vec![MonitorInfo {
+        index: 0,
+        name: "显示器 1".to_owned(),
+        left: b.left,
+        top: b.top,
+        width: ((b.width.clamp(2, MAX_VIDEO_DIM as i32) as u16) & !1).max(2),
+        height: ((b.height.clamp(2, MAX_VIDEO_DIM as i32) as u16) & !1).max(2),
+        is_primary: true,
+    }]
+}
+
 /// Auto-selecting capturer that prefers DXGI Desktop Duplication and falls back cleanly
 /// to Windows.Graphics.Capture on `AccessDenied` / unsupported desktop states.
 pub struct AutoCapturer {
     inner: Box<dyn ScreenCapturer>,
+    monitor_index: u32,
     allow_mock_fallback: bool,
 }
 
 impl AutoCapturer {
     pub fn new(width: u16, height: u16, fps: u8, mode: CaptureMode) -> Result<Self, HostError> {
+        Self::new_for_monitor(width, height, fps, mode, 0)
+    }
+
+    pub fn new_mock_with_options(
+        width: u16,
+        height: u16,
+        fps: u8,
+        bounds: CaptureBounds,
+        monitor_index: u32,
+        timeout_after_first: bool,
+    ) -> Result<Self, HostError> {
+        let mut mock = MockCapturer::new(width, height, fps)?;
+        mock.set_capture_bounds(bounds);
+        mock.set_monitor_tag(monitor_index);
+        mock.set_timeout_after_first(timeout_after_first);
+        Ok(Self {
+            inner: Box::new(mock),
+            monitor_index,
+            allow_mock_fallback: true,
+        })
+    }
+
+    pub fn new_for_monitor(
+        width: u16,
+        height: u16,
+        fps: u8,
+        mode: CaptureMode,
+        monitor_index: u32,
+    ) -> Result<Self, HostError> {
         match mode {
-            CaptureMode::Mock => Ok(Self {
-                inner: Box::new(MockCapturer::new(width, height, fps)?),
-                allow_mock_fallback: true,
-            }),
+            CaptureMode::Mock => {
+                let mut mock = MockCapturer::new(width, height, fps)?;
+                mock.set_monitor_tag(monitor_index);
+                Ok(Self {
+                    inner: Box::new(mock),
+                    monitor_index,
+                    allow_mock_fallback: true,
+                })
+            }
             CaptureMode::Dxgi => Ok(Self {
-                inner: Box::new(DxgiCapturer::new(fps)?),
+                inner: Box::new(DxgiCapturer::new_for_monitor(monitor_index, fps)?),
+                monitor_index,
                 allow_mock_fallback: false,
             }),
             CaptureMode::Wgc => Ok(Self {
-                inner: Box::new(WgcCapturer::new(fps)?),
+                inner: Box::new(WgcCapturer::new_for_monitor(monitor_index, fps)?),
+                monitor_index,
                 allow_mock_fallback: false,
             }),
-            CaptureMode::Auto => {
-                match DxgiCapturer::new(fps) {
-                    Ok(dxgi) => Ok(Self {
-                        inner: Box::new(dxgi),
-                        allow_mock_fallback: false,
-                    }),
-                    Err(err) => {
-                        tracing::warn!(error = %err, "DXGI capture init failed, falling back to WGC");
-                        match WgcCapturer::new(fps) {
-                            Ok(wgc) => Ok(Self {
-                                inner: Box::new(wgc),
-                                allow_mock_fallback: false,
-                            }),
-                            Err(wgc_err) => Err(HostError::Capture(format!(
-                                "both DXGI ({err}) and WGC ({wgc_err}) capture failed"
-                            ))),
-                        }
+            CaptureMode::Auto => match DxgiCapturer::new_for_monitor(monitor_index, fps) {
+                Ok(dxgi) => Ok(Self {
+                    inner: Box::new(dxgi),
+                    monitor_index,
+                    allow_mock_fallback: false,
+                }),
+                Err(err) => {
+                    tracing::warn!(
+                        monitor_index,
+                        error = %err,
+                        "DXGI capture init failed, falling back to WGC"
+                    );
+                    match WgcCapturer::new_for_monitor(monitor_index, fps) {
+                        Ok(wgc) => Ok(Self {
+                            inner: Box::new(wgc),
+                            monitor_index,
+                            allow_mock_fallback: false,
+                        }),
+                        Err(wgc_err) => Err(HostError::Capture(format!(
+                            "both DXGI ({err}) and WGC ({wgc_err}) capture failed for monitor {monitor_index}"
+                        ))),
                     }
                 }
-            }
+            },
         }
+    }
+
+    pub fn monitor_index(&self) -> u32 {
+        self.monitor_index
     }
 }
 
@@ -278,7 +544,7 @@ impl ScreenCapturer for AutoCapturer {
                 tracing::warn!(%reason, "DXGI hit E_ACCESSDENIED mid-capture, switching to WGC");
                 let fps = self.inner.fps();
                 let (w, h) = self.inner.dimensions();
-                match WgcCapturer::new(fps) {
+                match WgcCapturer::new_for_monitor(self.monitor_index, fps) {
                     Ok(mut wgc) => {
                         let res = wgc.capture_next();
                         self.inner = Box::new(wgc);
@@ -385,5 +651,91 @@ mod tests {
         let rx = ((vdx as i64 * 3840) / 65536) as i32;
         let ry = ((vdy as i64 * 1080) / 65536) as i32;
         assert_eq!((rx, ry), (1920, 0));
+    }
+
+    #[test]
+    fn negative_offset_secondary_monitors_map_without_offset() {
+        // Case A: secondary monitor to the left (-1920, 0) .. (0, 1080)
+        // Primary is (0, 0) .. (2560, 1600) => virtual desktop (-1920, 0, 4480, 1600).
+        let left_sec = CaptureBounds::from_rect(-1920, 0, 0, 1080);
+        let (vx, vy, vw, vh) = (-1920, 0, 4480, 1600);
+        let win_reverse = |dx: i32, dy: i32| -> (i32, i32) {
+            (
+                vx + ((dx as i64 * vw as i64) / 65536) as i32,
+                vy + ((dy as i64 * vh as i64) / 65536) as i32,
+            )
+        };
+        for &(nx, ny, exp_px, exp_py, exp_syn_x, exp_syn_y) in &[
+            (0u16, 0u16, -1920, 0, 0, 0),
+            (32768, 32768, -960, 540, 960, 540),
+            (65535, 65535, -1, 1079, 1919, 1079),
+        ] {
+            let (px, py) = left_sec.normalized_to_pixel(nx, ny);
+            assert_eq!((px, py), (exp_px, exp_py));
+            let (vdx, vdy) = left_sec.normalized_to_virtual_desktop_abs(nx, ny, vx, vy, vw, vh);
+            assert_eq!(win_reverse(vdx, vdy), (exp_px, exp_py));
+            assert_eq!(
+                CaptureBounds::pixel_to_synthetic_pointer(px, py, vx, vy),
+                (exp_syn_x, exp_syn_y)
+            );
+        }
+        assert_eq!(left_sec.pixel_to_normalized(-1920, 0), (0, 0));
+        assert_eq!(left_sec.pixel_to_normalized(-1, 1079), (65535, 65535));
+        // Cursor parked on primary monitor clamps cleanly to right edge (65535).
+        assert_eq!(left_sec.pixel_to_normalized(500, 500).0, 65535);
+
+        // Case B: secondary monitor above-left (-1920, -1080) .. (0, 0)
+        // Primary is (0, 0) .. (1920, 1080) => virtual desktop (-1920, -1080, 3840, 2160).
+        let top_left_sec = CaptureBounds::from_rect(-1920, -1080, 0, 0);
+        let (vx2, vy2, vw2, vh2) = (-1920, -1080, 3840, 2160);
+        for &(nx, ny, exp_px, exp_py, exp_syn_x, exp_syn_y) in &[
+            (0u16, 0u16, -1920, -1080, 0, 0),
+            (32768, 32768, -960, -540, 960, 540),
+            (65535, 65535, -1, -1, 1919, 1079),
+        ] {
+            let (px, py) = top_left_sec.normalized_to_pixel(nx, ny);
+            assert_eq!((px, py), (exp_px, exp_py));
+            let (vdx, vdy) =
+                top_left_sec.normalized_to_virtual_desktop_abs(nx, ny, vx2, vy2, vw2, vh2);
+            let rx = vx2 + ((vdx as i64 * vw2 as i64) / 65536) as i32;
+            let ry = vy2 + ((vdy as i64 * vh2 as i64) / 65536) as i32;
+            assert_eq!((rx, ry), (exp_px, exp_py));
+            assert_eq!(
+                CaptureBounds::pixel_to_synthetic_pointer(px, py, vx2, vy2),
+                (exp_syn_x, exp_syn_y)
+            );
+        }
+        assert_eq!(top_left_sec.pixel_to_normalized(-1920, -1080), (0, 0));
+        assert_eq!(top_left_sec.pixel_to_normalized(-1, -1), (65535, 65535));
+    }
+
+    #[test]
+    fn normalize_and_sort_monitors_orders_primary_first_and_localizes_generic_names() {
+        let long_cjk = "超宽屏显示器".repeat(40);
+        let sorted = normalize_and_sort_monitors(vec![
+            ("Right Monitor".into(), 2560, 0, 4480, 1080, false),
+            ("Generic PnP Monitor".into(), -1920, 0, 0, 1080, false),
+            ("通用即插即用监视器".into(), 0, 0, 2560, 1600, true),
+            (long_cjk, -1920, -1080, 0, 0, false),
+        ]);
+        assert_eq!(sorted.len(), 4);
+        assert_eq!(sorted[0].index, 0);
+        assert!(sorted[0].is_primary);
+        assert_eq!(sorted[0].name, "显示器 1");
+        assert_eq!((sorted[0].left, sorted[0].top, sorted[0].width, sorted[0].height), (0, 0, 2560, 1600));
+
+        // Secondaries sorted by (left, top): (-1920, -1080), (-1920, 0), (2560, 0)
+        assert_eq!(sorted[1].index, 1);
+        assert_eq!((sorted[1].left, sorted[1].top), (-1920, -1080));
+        assert!(sorted[1].name.len() <= MAX_MONITOR_NAME_LEN);
+        assert!(!sorted[1].name.is_empty());
+
+        assert_eq!(sorted[2].index, 2);
+        assert_eq!(sorted[2].name, "显示器 3");
+        assert_eq!((sorted[2].left, sorted[2].top), (-1920, 0));
+
+        assert_eq!(sorted[3].index, 3);
+        assert_eq!(sorted[3].name, "Right Monitor");
+        assert_eq!((sorted[3].left, sorted[3].top), (2560, 0));
     }
 }

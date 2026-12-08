@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use core_proto::DisplayConfig;
@@ -11,6 +12,8 @@ pub struct Win32DisplayManager {
     #[cfg(windows)]
     baseline_devmode: Option<windows::Win32::Graphics::Gdi::DEVMODEW>,
     state: Mutex<DisplayState>,
+    mode_changed: AtomicBool,
+    restore_calls: AtomicU64,
     privacy: PrivacyScreen,
 }
 
@@ -47,8 +50,20 @@ impl Win32DisplayManager {
             #[cfg(windows)]
             baseline_devmode,
             state: Mutex::new(baseline),
+            mode_changed: AtomicBool::new(false),
+            restore_calls: AtomicU64::new(0),
             privacy: PrivacyScreen::new(mock_mode),
         }
+    }
+
+    /// Returns `true` if a physical Win32 display mode change is currently active and needs restore.
+    pub fn mode_changed(&self) -> bool {
+        self.mode_changed.load(Ordering::Acquire)
+    }
+
+    /// Returns how many times `restore()` actually invoked physical display mode restoration.
+    pub fn restore_applied_count(&self) -> u64 {
+        self.restore_calls.load(Ordering::Acquire)
     }
 
     /// Queries the current primary desktop resolution & refresh rate using Win32 `EnumDisplaySettingsW`.
@@ -94,16 +109,41 @@ impl DisplayManager for Win32DisplayManager {
 
         #[cfg(windows)]
         if !self.mock_mode && !cfg.virtual_display && cfg.target_width > 0 && cfg.target_height > 0 {
-            if let Err(err) = apply_win32_display_mode(
+            match apply_win32_display_mode(
                 cfg.target_width,
                 cfg.target_height,
                 if cfg.fps > 0 { cfg.fps } else { next.fps },
             ) {
-                tracing::debug!(%err, "ChangeDisplaySettingsExW mode not applied physically; using scaled capture/virtual mode");
+                Ok(()) => {
+                    self.mode_changed.store(true, Ordering::Release);
+                }
+                Err(err) => {
+                    tracing::debug!(%err, "ChangeDisplaySettingsExW mode not applied physically; using scaled capture/virtual mode");
+                }
             }
         }
+        #[cfg(windows)]
+        if self.mock_mode
+            && !cfg.virtual_display
+            && cfg.target_width > 0
+            && cfg.target_height > 0
+            && (cfg.target_width != self.baseline.target_width
+                || cfg.target_height != self.baseline.target_height)
+        {
+            self.mode_changed.store(true, Ordering::Release);
+        }
         #[cfg(not(windows))]
-        let _ = self.mock_mode;
+        {
+            if self.mock_mode
+                && !cfg.virtual_display
+                && cfg.target_width > 0
+                && cfg.target_height > 0
+                && (cfg.target_width != self.baseline.target_width
+                    || cfg.target_height != self.baseline.target_height)
+            {
+                self.mode_changed.store(true, Ordering::Release);
+            }
+        }
 
         *self.state.lock().unwrap() = next;
         Ok(next)
@@ -111,10 +151,13 @@ impl DisplayManager for Win32DisplayManager {
 
     fn restore(&self) -> Result<(), HostError> {
         self.privacy.hide()?;
-        #[cfg(windows)]
-        if !self.mock_mode {
-            if let Some(ref dm) = self.baseline_devmode {
-                let _ = restore_win32_display_mode(dm);
+        if self.mode_changed.swap(false, Ordering::AcqRel) {
+            self.restore_calls.fetch_add(1, Ordering::AcqRel);
+            #[cfg(windows)]
+            if !self.mock_mode {
+                if let Some(ref dm) = self.baseline_devmode {
+                    let _ = restore_win32_display_mode(dm);
+                }
             }
         }
         let mut cur = self.state.lock().unwrap();
@@ -298,5 +341,58 @@ mod tests {
         assert_eq!(resolve_initial_stream_fps(240, 0), 120);
         assert_eq!(resolve_initial_stream_fps(60, 0), 60);
         assert_eq!(resolve_initial_stream_fps(1, 0), 60);
+    }
+
+    #[test]
+    fn restore_skips_physical_mode_reset_when_mode_unchanged() {
+        let mgr = Win32DisplayManager::new(1920, 1080, 60, true);
+        assert!(!mgr.mode_changed());
+        assert_eq!(mgr.restore_applied_count(), 0);
+
+        // Disconnect without ever changing display mode -> no-op restore.
+        mgr.restore().unwrap();
+        assert_eq!(mgr.restore_applied_count(), 0);
+
+        // Virtual display or identical baseline resolution -> still no physical mode change.
+        mgr.apply_config(DisplayConfig {
+            target_width: 1280,
+            target_height: 720,
+            fps: 60,
+            privacy_screen: true,
+            virtual_display: true,
+        })
+        .unwrap();
+        assert!(!mgr.mode_changed());
+        mgr.restore().unwrap();
+        assert_eq!(mgr.restore_applied_count(), 0);
+        assert!(!mgr.current().privacy_screen);
+
+        mgr.apply_config(DisplayConfig {
+            target_width: 1920,
+            target_height: 1080,
+            fps: 60,
+            privacy_screen: false,
+            virtual_display: false,
+        })
+        .unwrap();
+        assert!(!mgr.mode_changed());
+        mgr.restore().unwrap();
+        assert_eq!(mgr.restore_applied_count(), 0);
+
+        // Non-virtual resolution change marks mode_changed and restores exactly once.
+        mgr.apply_config(DisplayConfig {
+            target_width: 1280,
+            target_height: 720,
+            fps: 60,
+            privacy_screen: false,
+            virtual_display: false,
+        })
+        .unwrap();
+        assert!(mgr.mode_changed());
+        mgr.restore().unwrap();
+        assert!(!mgr.mode_changed());
+        assert_eq!(mgr.restore_applied_count(), 1);
+        mgr.restore().unwrap();
+        assert_eq!(mgr.restore_applied_count(), 1);
     }
 }

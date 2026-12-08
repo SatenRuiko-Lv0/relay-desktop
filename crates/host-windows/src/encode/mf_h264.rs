@@ -274,15 +274,27 @@ mod win_impl {
             let in_sample = unsafe { create_nv12_sample(&self.nv12_buf, self.pts_100ns, duration_100ns)? };
             self.pts_100ns += duration_100ns;
 
-            let (raw_bytes, clean_point) = if self.mft.is_async {
+            let (raw_bytes, clean_point, stream_extradata) = if self.mft.is_async {
                 unsafe { encode_async_sample(&mut self.mft, &in_sample, self.width, self.height)? }
             } else {
                 unsafe { encode_sync_sample(&mut self.mft, &in_sample, self.width, self.height)? }
             };
 
+            if let Some(ext) = stream_extradata {
+                if !ext.is_empty() && self.cached_extradata != ext {
+                    self.cached_extradata = ext;
+                    self.pending_extradata = true;
+                }
+            }
+
             let mut parsed =
                 parse_and_normalize_annex_b(&raw_bytes, clean_point, &mut self.cached_extradata);
             let _ = frame;
+            // If the MFT returned a buffered P-frame despite requesting a forced keyframe
+            // (common on async HW MFTs), keep `pending_force_idr` armed so the next frame retries.
+            if need_idr && !parsed.is_idr {
+                self.pending_force_idr = true;
+            }
             if self.pending_extradata
                 && parsed.sps_pps_extradata.is_none()
                 && !self.cached_extradata.is_empty()
@@ -962,12 +974,14 @@ mod win_impl {
         Ok(sample)
     }
 
+    type MftOutputSample = (Vec<u8>, bool, Option<Vec<u8>>);
+
     unsafe fn encode_sync_sample(
         mft: &mut ActiveMft,
         in_sample: &IMFSample,
         width: u16,
         height: u16,
-    ) -> Result<(Vec<u8>, bool), HostError> {
+    ) -> Result<MftOutputSample, HostError> {
         mft.transform
             .ProcessInput(0, in_sample, 0)
             .map_err(|e| HostError::Encode(format!("ProcessInput failed: {e}")))?;
@@ -979,7 +993,7 @@ mod win_impl {
         in_sample: &IMFSample,
         width: u16,
         height: u16,
-    ) -> Result<(Vec<u8>, bool), HostError> {
+    ) -> Result<MftOutputSample, HostError> {
         let event_gen = mft
             .event_gen
             .clone()
@@ -1039,10 +1053,11 @@ mod win_impl {
         mft: &mut ActiveMft,
         width: u16,
         height: u16,
-    ) -> Result<(Vec<u8>, bool), HostError> {
+    ) -> Result<MftOutputSample, HostError> {
         let mut cap = ((width as u32) * (height as u32) * 3 / 2)
             .max(512 * 1024)
             .max(mft.out_cb_size);
+        let mut stream_extradata: Option<Vec<u8>> = None;
         for _attempt in 0..8 {
             let prealloc = if mft.provides_samples {
                 None
@@ -1085,7 +1100,7 @@ mod win_impl {
                         .map_err(|e| HostError::Encode(format!("output buffer Lock failed: {e}")))?;
                     let bytes = std::slice::from_raw_parts(ptr, cur_len as usize).to_vec();
                     let _ = buf.Unlock();
-                    return Ok((bytes, clean_point));
+                    return Ok((bytes, clean_point, stream_extradata));
                 }
                 Err(e) if e.code() == MF_E_BUFFERTOOSMALL => {
                     if let Ok(info) = mft.transform.GetOutputStreamInfo(0) {
@@ -1104,6 +1119,16 @@ mod win_impl {
                     mft.transform
                         .SetOutputType(0, &new_out, 0)
                         .map_err(|err| HostError::Encode(format!("SetOutputType after stream change failed: {err}")))?;
+                    let mut ext = Vec::new();
+                    extract_sequence_header(&new_out, &mut ext);
+                    if ext.is_empty() {
+                        if let Ok(actual_out) = mft.transform.GetOutputCurrentType(0) {
+                            extract_sequence_header(&actual_out, &mut ext);
+                        }
+                    }
+                    if !ext.is_empty() {
+                        stream_extradata = Some(ext);
+                    }
                     if let Ok(info) = mft.transform.GetOutputStreamInfo(0) {
                         mft.provides_samples = (info.dwFlags
                             & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
