@@ -10,14 +10,13 @@ mod win_impl {
         ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice,
         ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
         ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
-        D3D11_CPU_ACCESS_WRITE, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD,
         D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-        D3D11_USAGE_DYNAMIC, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-        D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
-        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
-        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
-        D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
-        D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D,
+        D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+        D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
+        D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
+        D3D11_VPOV_DIMENSION_TEXTURE2D,
     };
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
@@ -119,7 +118,9 @@ mod win_impl {
             video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&rect));
             video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&rect));
 
-            // Dynamic BGRA8 staging-upload texture (CPU write-discard -> GPU read).
+            // Default-usage BGRA8 input texture updated via `UpdateSubresource` (universally
+            // accepted by BOTH Intel & NVIDIA `CreateVideoProcessorInputView`, unlike `USAGE_DYNAMIC`
+            // which Intel iGPU drivers reject with `E_INVALIDARG`).
             let bgra_desc = D3D11_TEXTURE2D_DESC {
                 Width: w,
                 Height: h,
@@ -130,9 +131,9 @@ mod win_impl {
                     Count: 1,
                     Quality: 0,
                 },
-                Usage: D3D11_USAGE_DYNAMIC,
+                Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                CPUAccessFlags: 0,
                 MiscFlags: 0,
             };
             let mut bgra_upload = None;
@@ -245,26 +246,18 @@ mod win_impl {
         ) -> Result<IMFSample, HostError> {
             let row_bytes = (self.width as usize) * 4;
             let h = self.height as usize;
-
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            self.context
-                .Map(&self.bgra_upload, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
-                .map_err(|e| HostError::Encode(format!("GPU BGRA Map(WRITE_DISCARD) failed: {e}")))?;
-
-            let dst_pitch = mapped.RowPitch as usize;
-            let dst_ptr = mapped.pData as *mut u8;
-            if dst_pitch == src_stride && dst_pitch == row_bytes {
-                std::ptr::copy_nonoverlapping(bgra.as_ptr(), dst_ptr, row_bytes * h);
-            } else {
-                for y in 0..h {
-                    std::ptr::copy_nonoverlapping(
-                        bgra.as_ptr().add(y * src_stride),
-                        dst_ptr.add(y * dst_pitch),
-                        row_bytes,
-                    );
-                }
+            if src_stride < row_bytes || bgra.len() < src_stride.saturating_mul(h) {
+                return Err(HostError::Encode("GPU BGRA buffer too small".into()));
             }
-            self.context.Unmap(&self.bgra_upload, 0);
+
+            self.context.UpdateSubresource(
+                &self.bgra_upload,
+                0,
+                None,
+                bgra.as_ptr() as *const std::ffi::c_void,
+                src_stride as u32,
+                0,
+            );
 
             let slot = self.ring_idx % self.nv12_ring.len();
             self.ring_idx = self.ring_idx.wrapping_add(1);

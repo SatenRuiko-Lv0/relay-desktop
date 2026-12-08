@@ -1205,7 +1205,9 @@ impl LanDirectListener {
             .map_err(|e| TransportError::TlsVerification(format!("QUIC server TLS error: {e}")))?;
         let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
         let mut tcfg = quinn::TransportConfig::default();
-        tcfg.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+        let mut cubic = quinn::congestion::CubicConfig::default();
+        cubic.initial_window(512 * 1024);
+        tcfg.congestion_controller_factory(Arc::new(cubic));
         tcfg.keep_alive_interval(Some(Duration::from_secs(3)));
         if let Ok(idle) = Duration::from_secs(12).try_into() {
             tcfg.max_idle_timeout(Some(idle));
@@ -1380,6 +1382,20 @@ impl LanDirectListener {
         };
         LanCandidates {
             addrs,
+            probe_token: self.probe_token,
+        }
+    }
+
+    /// Returns fast local LAN-only `LanCandidates` (RFC1918 / loopback IPv4 + `"sha256:..."` pin)
+    /// without public WAN/IPv6 addresses so same-LAN clients upgrade immediately in `< 15ms`
+    /// without ever contending with background STUN sockets.
+    pub fn candidates_lan_fast(&self) -> LanCandidates {
+        let mut base = self.candidates().addrs;
+        let max_addr_slots = MAX_LAN_ADDRS.saturating_sub(1);
+        base.truncate(max_addr_slots);
+        base.push(encode_cert_pin(&self.cert_sha256));
+        LanCandidates {
+            addrs: base,
             probe_token: self.probe_token,
         }
     }
@@ -1700,7 +1716,9 @@ impl QuicDirectMedia {
             .map_err(|e| TransportError::TlsVerification(format!("QUIC TLS config error: {e}")))?;
         let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
         let mut tcfg = quinn::TransportConfig::default();
-        tcfg.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+        let mut cubic = quinn::congestion::CubicConfig::default();
+        cubic.initial_window(512 * 1024);
+        tcfg.congestion_controller_factory(Arc::new(cubic));
         tcfg.keep_alive_interval(Some(Duration::from_secs(3)));
         if let Ok(idle) = Duration::from_secs(12).try_into() {
             tcfg.max_idle_timeout(Some(idle));
@@ -2849,14 +2867,8 @@ impl Transport for LanTransport {
     fn local_lan_candidates(&self) -> Option<LanCandidates> {
         self.listener
             .as_ref()
-            .map(|l| l.candidates_with_p2p())
+            .map(|l| l.candidates_lan_fast())
             .or_else(|| self.upgrade_cfg.local_candidates.clone())
-            .or_else(|| {
-                self.client_punch
-                    .as_ref()
-                    .map(|p| p.candidates())
-                    .filter(|c| !c.addrs.is_empty())
-            })
             .or_else(|| self.inner.local_lan_candidates())
     }
 
@@ -2868,7 +2880,17 @@ impl Transport for LanTransport {
                 punch.discover_stun(quic_addr, DEFAULT_STUN_TIMEOUT).await;
             }
         }
-        self.local_lan_candidates()
+        self.listener
+            .as_ref()
+            .map(|l| l.candidates_with_p2p())
+            .or_else(|| self.upgrade_cfg.local_candidates.clone())
+            .or_else(|| {
+                self.client_punch
+                    .as_ref()
+                    .map(|p| p.candidates())
+                    .filter(|c| !c.addrs.is_empty())
+            })
+            .or_else(|| self.inner.local_lan_candidates())
     }
 
     async fn wait_kind_change(&self, current: TransportKind) -> TransportKind {

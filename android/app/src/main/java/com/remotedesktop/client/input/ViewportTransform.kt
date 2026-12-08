@@ -83,7 +83,8 @@ data class ViewportTransform(
     val scale: Float = MIN_SCALE,
     val panX: Float = 0f,
     val panY: Float = 0f,
-    /** Temporary vertical screen-space shift (<= 0 when lifting bottom taskbar for the radial mouse). */
+    /** Temporary 2D screen-space edge shift used by the Wujie radial virtual mouse near all 4 edges. */
+    val horizontalOffsetPx: Float = 0f,
     val verticalOffsetPx: Float = 0f,
 ) {
     companion object {
@@ -145,6 +146,7 @@ data class ViewportTransform(
             panY.coerceIn(-maxPanY, maxPanY)
         }
 
+        val safeHorizontalOffset = if (horizontalOffsetPx.isFinite()) horizontalOffsetPx else 0f
         val safeVerticalOffset = if (verticalOffsetPx.isFinite()) verticalOffsetPx else 0f
 
         return copy(
@@ -155,8 +157,15 @@ data class ViewportTransform(
             scale = safeScale,
             panX = safePanX,
             panY = safePanY,
+            horizontalOffsetPx = safeHorizontalOffset,
             verticalOffsetPx = safeVerticalOffset,
         )
+    }
+
+    fun withEdgeOffsets(offsetXPx: Float, offsetYPx: Float): ViewportTransform {
+        val safeX = if (offsetXPx.isFinite()) offsetXPx else 0f
+        val safeY = if (offsetYPx.isFinite()) offsetYPx else 0f
+        return copy(horizontalOffsetPx = safeX, verticalOffsetPx = safeY).clamped()
     }
 
     fun withVerticalOffset(offsetPx: Float): ViewportTransform {
@@ -198,10 +207,10 @@ data class ViewportTransform(
 
         val cx = current.viewWidth * 0.5f
         val cy = current.viewHeight * 0.5f
-        val anchorOffsetX = (focusX - cx - current.panX) / current.scale
+        val anchorOffsetX = (focusX - current.horizontalOffsetPx - cx - current.panX) / current.scale
         val anchorOffsetY = (focusY - current.verticalOffsetPx - cy - current.panY) / current.scale
 
-        val newPanX = (focusX + panDeltaX) - cx - anchorOffsetX * newScale
+        val newPanX = (focusX + panDeltaX - current.horizontalOffsetPx) - cx - anchorOffsetX * newScale
         val newPanY = (focusY + panDeltaY - current.verticalOffsetPx) - cy - anchorOffsetY * newScale
 
         return current.copy(
@@ -273,7 +282,7 @@ data class ViewportTransform(
         val safeX = if (screenX.isFinite()) screenX else cx
         val safeY = if (screenY.isFinite()) screenY else cy
 
-        val unscaledX = (safeX - cx - current.panX) / current.scale + cx
+        val unscaledX = (safeX - current.horizontalOffsetPx - cx - current.panX) / current.scale + cx
         val unscaledY = (safeY - current.verticalOffsetPx - cy - current.panY) / current.scale + cy
 
         // Inverse mapping happens BEFORE clamping
@@ -300,16 +309,17 @@ data class ViewportTransform(
         val baseX = rect.left + nx * rect.width
         val baseY = rect.top + ny * rect.height
 
-        val sx = (baseX - cx) * current.scale + cx + current.panX
+        val sx = (baseX - cx) * current.scale + cx + current.panX + current.horizontalOffsetPx
         val sy = (baseY - cy) * current.scale + cy + current.panY + current.verticalOffsetPx
         return sx to sy
     }
 
-    /** Returns the un-lifted screen coordinate (ignoring temporary [verticalOffsetPx] auto-lift). */
+    /** Returns the un-shifted screen coordinate (excluding temporary 2D edge offsets). */
     fun normalizedToUnliftedScreen(normX: Float, normY: Float): Pair<Float, Float> {
         val (sx, sy) = normalizedToScreen(normX, normY)
-        val safeOffset = if (verticalOffsetPx.isFinite()) verticalOffsetPx else 0f
-        return sx to (sy - safeOffset)
+        val safeOffsetX = if (horizontalOffsetPx.isFinite()) horizontalOffsetPx else 0f
+        val safeOffsetY = if (verticalOffsetPx.isFinite()) verticalOffsetPx else 0f
+        return (sx - safeOffsetX) to (sy - safeOffsetY)
     }
 
     /**

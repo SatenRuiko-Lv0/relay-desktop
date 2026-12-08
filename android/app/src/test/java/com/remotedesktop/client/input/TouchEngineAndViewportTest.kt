@@ -113,6 +113,23 @@ class TouchEngineAndViewportTest {
         val bottomRightOutside = base.screenToNormalized(2000f, 1910f)
         assertEquals(65535.toUShort(), bottomRightOutside.u16X)
         assertEquals(65535.toUShort(), bottomRightOutside.u16Y)
+
+        // 2D edge offsets keep normalizedToScreen, screenToNormalized, normalizedToUnliftedScreen,
+        // and surfaceViewTransform in exact 1:1 lockstep
+        val shifted = base.withEdgeOffsets(-240f, -380f)
+        val (baseX, baseY) = base.normalizedToScreen(0.8f, 0.9f)
+        val (shiftedX, shiftedY) = shifted.normalizedToScreen(0.8f, 0.9f)
+        assertEquals(baseX - 240f, shiftedX, 1e-3f)
+        assertEquals(baseY - 380f, shiftedY, 1e-3f)
+        val (unshiftedX, unshiftedY) = shifted.normalizedToUnliftedScreen(0.8f, 0.9f)
+        assertEquals(baseX, unshiftedX, 1e-3f)
+        assertEquals(baseY, unshiftedY, 1e-3f)
+        val roundTrip = shifted.screenToNormalized(shiftedX, shiftedY)
+        assertEquals(0.8f, roundTrip.normX, 1e-3f)
+        assertEquals(0.9f, roundTrip.normY, 1e-3f)
+        val (svX, svY) = shifted.surfaceViewTransform().localNormalizedToScreen(0.8f, 0.9f)
+        assertEquals(shiftedX, svX, 1e-3f)
+        assertEquals(shiftedY, svY, 1e-3f)
     }
 
     @Test

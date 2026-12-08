@@ -437,75 +437,99 @@ class UiHelpersTest {
     }
 
     @Test
-    fun `radial mouse drag preserves rigid offset with zero teleport and auto-lifts canvas near taskbar`() {
+    fun `radial mouse keeps wheel rigidly locked to cursor across all four edges and corners with zero drift`() {
         val containerW = 2400f
         val containerH = 1080f
-        val wheelSize = 400f
-        val sidebarW = 160f
-        val margin = 16f
-        val maxLift = RadialMouseLayoutHelper.computeMaxLiftPx(wheelSize, containerH)
-        assertEquals(wheelSize * 0.72f, maxLift, 1e-3f)
+        val wheelSize = 456f // 152dp @ 3x
+        val sidebarW = 174f  // 58dp @ 3x
+        val margin = 24f     // 8dp @ 3x
+        val leadX = 6f       // 2dp @ 3x
+        val leadY = 6f       // 2dp @ 3x
 
-        // Open wheel near center; cursor moved elsewhere (500, 200) later via trackpad
-        val parkedWheel = Offset(1100f, 360f)
-        // Grabbing ✛ and dragging (+25, -15) moves strictly by applied delta (NEVER yanks to cursor + lead!)
-        val dragged = RadialMouseLayoutHelper.applyWheelDragDelta(
-            prevUnliftedWheelTopLeft = parkedWheel,
-            appliedCursorDx = 25f,
-            appliedCursorDy = -15f,
-            wheelSizePx = wheelSize,
-            containerWidthPx = containerW,
-            containerHeightPx = containerH,
-            rightSidebarWidthPx = sidebarW,
-            marginPx = margin,
-            maxLiftPx = maxLift,
-        )
-        assertEquals(1125f, dragged.x, 1e-3f)
-        assertEquals(345f, dragged.y, 1e-3f)
+        fun verifyLocked(cursorUx: Float, cursorUy: Float): Offset {
+            val shift = RadialMouseLayoutHelper.computeEdgeShift(
+                cursorUnshiftedX = cursorUx,
+                cursorUnshiftedY = cursorUy,
+                leadX = leadX,
+                leadY = leadY,
+                wheelSizePx = wheelSize,
+                containerWidthPx = containerW,
+                containerHeightPx = containerH,
+                rightSidebarWidthPx = sidebarW,
+                marginPx = margin,
+                expanded = true,
+            )
+            val visualCursor = Offset(cursorUx + shift.x, cursorUy + shift.y)
+            val visualWheel = RadialMouseLayoutHelper.computeRigidWheelTopLeft(
+                cursorUnshiftedX = cursorUx,
+                cursorUnshiftedY = cursorUy,
+                edgeShift = shift,
+                leadX = leadX,
+                leadY = leadY,
+            )
+            // Invariant 1: Wheel is ALWAYS rigidly locked at visualCursor + (leadX, leadY)
+            assertEquals(visualCursor.x + leadX, visualWheel.x, 1e-3f)
+            assertEquals(visualCursor.y + leadY, visualWheel.y, 1e-3f)
+            // Invariant 2: Entire wheel stays completely visible and clear of the right sidebar
+            assertTrue("wheel left >= margin (${visualWheel.x})", visualWheel.x >= margin - 1e-3f)
+            assertTrue(
+                "wheel right <= containerW - sidebarW - margin (${visualWheel.x + wheelSize})",
+                visualWheel.x + wheelSize <= containerW - sidebarW - margin + 1e-3f,
+            )
+            assertTrue("wheel top >= margin (${visualWheel.y})", visualWheel.y >= margin - 1e-3f)
+            assertTrue(
+                "wheel bottom <= containerH - margin (${visualWheel.y + wheelSize})",
+                visualWheel.y + wheelSize <= containerH - margin + 1e-3f,
+            )
+            return shift
+        }
 
-        // Safe mid-screen position -> canvasLiftY == 0f
+        // 1. Mid-screen -> zero shift
+        val centerShift = verifyLocked(1200f, 540f)
+        assertEquals(Offset.Zero, centerShift)
+
+        // 2. Bottom Windows taskbar (ny = 1.0) -> desktop glides UP synchronously
+        val taskbarShift = verifyLocked(1200f, 1080f)
+        assertEquals(0f, taskbarShift.x, 1e-3f)
+        assertTrue("Bottom edge must shift canvas upward (${taskbarShift.y})", taskbarShift.y < -400f)
+
+        // 3. Top-right window close button (nx = 1.0, ny = 0.0 on 16:10 desktop ending at x = 2064)
+        val topRightShift = verifyLocked(2064f, 0f)
+        assertTrue("Right edge must shift canvas left (${topRightShift.x})", topRightShift.x < -200f)
+        assertEquals(18f, topRightShift.y, 1e-3f) // gentle downward margin nudge
+
+        // 4. Bottom-right system tray corner -> simultaneous 2D shift
+        val bottomRightShift = verifyLocked(2064f, 1080f)
+        assertTrue(bottomRightShift.x < -200f)
+        assertTrue(bottomRightShift.y < -400f)
+
+        // 5. Left edge (x = 0) -> shifts slightly right so wheel stays inside margin
+        val leftShift = verifyLocked(0f, 500f)
+        assertEquals(18f, leftShift.x, 1e-3f)
+        assertEquals(0f, leftShift.y, 1e-3f)
+
+        // 6. Pulling back to center immediately returns to exact Offset.Zero (zero cumulative drift!)
+        assertEquals(Offset.Zero, verifyLocked(1200f, 540f))
+
+        // 7. Collapsing wheel immediately resets shift to exact Offset.Zero
         assertEquals(
-            0f,
-            RadialMouseLayoutHelper.computeCanvasLiftY(345f, wheelSize, containerH, margin, maxLift, expanded = true),
-            1e-3f,
+            Offset.Zero,
+            RadialMouseLayoutHelper.computeEdgeShift(
+                cursorUnshiftedX = 2064f,
+                cursorUnshiftedY = 1080f,
+                leadX = leadX,
+                leadY = leadY,
+                wheelSizePx = wheelSize,
+                containerWidthPx = containerW,
+                containerHeightPx = containerH,
+                rightSidebarWidthPx = sidebarW,
+                marginPx = margin,
+                expanded = false,
+            ),
         )
 
-        // Dragging down toward Windows taskbar -> monotonic negative shift clamped to -maxLift
-        val liftEarly = RadialMouseLayoutHelper.computeCanvasLiftY(700f, wheelSize, containerH, margin, maxLift, expanded = true)
-        val liftDeep = RadialMouseLayoutHelper.computeCanvasLiftY(850f, wheelSize, containerH, margin, maxLift, expanded = true)
-        val liftTaskbar = RadialMouseLayoutHelper.computeCanvasLiftY(1080f, wheelSize, containerH, margin, maxLift, expanded = true)
-        assertEquals(-36f, liftEarly, 1e-3f) // 700 + 400 + 16 - 1080 = 36
-        assertTrue(liftDeep < liftEarly)
-        assertEquals(-maxLift, liftTaskbar, 1e-3f)
-
-        // Entire wheel remains inside screen bounds while lifted at taskbar bottom
-        val visualAtTaskbar = RadialMouseLayoutHelper.computeVisualWheelTopLeft(
-            unliftedWheelTopLeft = Offset(1125f, 952f),
-            effectiveLiftY = liftTaskbar,
-            wheelSizePx = wheelSize,
-            containerWidthPx = containerW,
-            containerHeightPx = containerH,
-            rightSidebarWidthPx = sidebarW,
-            marginPx = margin,
-        )
-        assertTrue(visualAtTaskbar.y + wheelSize <= containerH - margin + 1e-3f)
-        assertTrue(visualAtTaskbar.y >= 0f)
-
-        // Collapsing wheel immediately returns target lift to 0f
-        assertEquals(
-            0f,
-            RadialMouseLayoutHelper.computeCanvasLiftY(1080f, wheelSize, containerH, margin, maxLift, expanded = false),
-            1e-3f,
-        )
-        // Dragging back up above bottom threshold returns target lift to 0f
-        assertEquals(
-            0f,
-            RadialMouseLayoutHelper.computeCanvasLiftY(500f, wheelSize, containerH, margin, maxLift, expanded = true),
-            1e-3f,
-        )
-
-        // Collapsed icon & expanded wheel never get trapped behind the left black-bar edge strip
-        val leftStripPx = 180f // ~60dp @ 3x density
+        // 8. Collapsed mouse icon still clamps clear of left edge strip and handles narrow viewports safely
+        val leftStripPx = 180f
         val clampedCollapsed = RadialMouseLayoutHelper.clampCollapsedPos(
             pos = Offset(0f, 500f),
             collapsedSizePx = 138f,
@@ -519,19 +543,6 @@ class UiHelpersTest {
             "Collapsed mouse icon must clamp clear of left strip (${clampedCollapsed.x} < ${leftStripPx + margin})",
             clampedCollapsed.x >= leftStripPx + margin,
         )
-        val clampedWheelX = RadialMouseLayoutHelper.clampWheelX(
-            x = 0f,
-            wheelSizePx = wheelSize,
-            containerWidthPx = containerW,
-            rightSidebarWidthPx = sidebarW,
-            marginPx = margin,
-            leftBarWidthPx = leftStripPx,
-        )
-        assertTrue(
-            "Expanded radial wheel must clamp clear of left strip ($clampedWheelX < ${leftStripPx + margin})",
-            clampedWheelX >= leftStripPx + margin,
-        )
-        // Narrow viewport safety: minX never exceeds maxX or throws IllegalArgumentException
         val narrowCollapsed = RadialMouseLayoutHelper.clampCollapsedPos(
             pos = Offset(0f, 0f),
             collapsedSizePx = 138f,

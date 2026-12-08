@@ -1230,7 +1230,10 @@ async fn dispatch_client_control_frame(
             let _ = event_tx.try_send(SessionEvent::Clipboard(cb));
         }
         FramePayload::LanCandidates(cands) => {
-            if config.enable_lan_probe && current_mode != TransportMode::ForceWss {
+            if config.enable_lan_probe
+                && current_mode != TransportMode::ForceWss
+                && !is_lan_direct_kind(transport.kind())
+            {
                 if let Some(prev) = lan_upgrade_task.take() {
                     prev.abort();
                 }

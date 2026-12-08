@@ -6,9 +6,6 @@ import android.os.SystemClock
 import android.view.Choreographer
 import android.view.MotionEvent
 import android.view.SurfaceView
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -21,7 +18,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -29,6 +25,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInteropFilter
@@ -245,28 +242,36 @@ private fun RemoteSessionScreen(
     var trackpadPointerDragging by remember { mutableStateOf(false) }
     var leftBarTriggersVisible by remember { mutableStateOf(false) }
     var activeLeftDrawer by remember { mutableStateOf<LeftEdgeZone?>(null) }
-    var targetCanvasLiftY by remember { mutableFloatStateOf(0f) }
+    var cursorUnshiftedPos by remember { mutableStateOf(touchEngine.currentCursorUnliftedScreenPos()) }
+    var surfaceViewRef by remember { mutableStateOf<SurfaceView?>(null) }
+    var cursorViewRef by remember { mutableStateOf<LocalCursorOverlayView?>(null) }
     var activeRipples by remember { mutableStateOf<List<TouchFeedbackEvent>>(emptyList()) }
     var bannerText by remember { mutableStateOf<String?>(null) }
 
-    val animatedCanvasLiftY by animateFloatAsState(
-        targetValue = if (showVirtualMouseWheel && virtualMouseExpanded) targetCanvasLiftY else 0f,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioNoBouncy,
-            stiffness = if (targetCanvasLiftY != 0f) Spring.StiffnessHigh else Spring.StiffnessMediumLow,
-        ),
-        label = "wujie_canvas_auto_lift_y",
-    )
-    // Snap tiny sub-pixel spring residuals to exact 0f so SurfaceView.translationY == 0f at idle!
-    val effectiveCanvasLiftY = if (kotlin.math.abs(animatedCanvasLiftY) < 0.25f && targetCanvasLiftY == 0f) {
-        0f
-    } else {
-        animatedCanvasLiftY
+    // Synchronous zero-lag transform propagation: updates SurfaceView, LocalCursorOverlayView,
+    // and Compose state in the EXACT same frame so edge-shifting never drifts or jitters.
+    fun syncTransformAndCursorImmediately() {
+        val vp = touchEngine.viewportTransform
+        viewportTransform = vp
+        cursorUnshiftedPos = touchEngine.currentCursorUnliftedScreenPos()
+        surfaceViewRef?.let { sv ->
+            val svt = vp.surfaceViewTransform()
+            val fit = vp.aspectFitRect()
+            sv.pivotX = 0f
+            sv.pivotY = 0f
+            sv.scaleX = svt.scaleX
+            sv.scaleY = svt.scaleY
+            sv.translationX = svt.translationX - fit.left
+            sv.translationY = svt.translationY - fit.top
+        }
+        cursorViewRef?.requestCursorRedraw()
     }
 
-    LaunchedEffect(effectiveCanvasLiftY) {
-        touchEngine.setVerticalCanvasOffset(effectiveCanvasLiftY)
-        viewportTransform = touchEngine.viewportTransform
+    fun applyEdgeShiftImmediately(shift: Offset) {
+        val targetX = if (showVirtualMouseWheel && virtualMouseExpanded) shift.x else 0f
+        val targetY = if (showVirtualMouseWheel && virtualMouseExpanded) shift.y else 0f
+        touchEngine.setCanvasEdgeOffsets(targetX, targetY)
+        syncTransformAndCursorImmediately()
     }
 
     LaunchedEffect(showVirtualMouseWheel, virtualMouseExpanded) {
@@ -274,7 +279,10 @@ private fun RemoteSessionScreen(
             virtualMouseBtnPressed = false
             virtualMousePointerDragging = false
             leftBarTriggersVisible = false
-            targetCanvasLiftY = 0f
+            touchEngine.setCanvasEdgeOffsets(0f, 0f)
+            syncTransformAndCursorImmediately()
+        } else {
+            syncTransformAndCursorImmediately()
         }
     }
 
@@ -284,13 +292,14 @@ private fun RemoteSessionScreen(
             trackpadPointerDragging = false
             virtualMousePointerDragging = false
             leftBarTriggersVisible = false
-            targetCanvasLiftY = 0f
+            touchEngine.setCanvasEdgeOffsets(0f, 0f)
+            syncTransformAndCursorImmediately()
         }
     }
 
     DisposableEffect(Unit) {
         onDispose {
-            touchEngine.setVerticalCanvasOffset(0f)
+            touchEngine.setCanvasEdgeOffsets(0f, 0f)
         }
     }
 
@@ -410,7 +419,7 @@ private fun RemoteSessionScreen(
             videoWidth = videoWidth.toFloat(),
             videoHeight = videoHeight.toFloat(),
         )
-        viewportTransform = touchEngine.viewportTransform
+        syncTransformAndCursorImmediately()
         onDispose { }
     }
 
@@ -441,7 +450,7 @@ private fun RemoteSessionScreen(
                         videoWidth = videoWidth.toFloat(),
                         videoHeight = videoHeight.toFloat(),
                     )
-                    viewportTransform = touchEngine.viewportTransform
+                    syncTransformAndCursorImmediately()
                 }
             },
     ) {
@@ -454,9 +463,11 @@ private fun RemoteSessionScreen(
                     contentDescription = "RemoteSurfaceView"
                     importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_YES
                     holder.addCallback(mediaPipeline)
+                    surfaceViewRef = this
                 }
             },
             update = { sv ->
+                surfaceViewRef = sv
                 sv.pivotX = 0f
                 sv.pivotY = 0f
                 sv.scaleX = svTransform.scaleX
@@ -479,9 +490,10 @@ private fun RemoteSessionScreen(
                         context = ctx,
                         model = cursorModel,
                         viewportTransformProvider = { touchEngine.viewportTransform },
-                    )
+                    ).also { cursorViewRef = it }
                 },
                 update = { view ->
+                    cursorViewRef = view
                     view.setButtonPressedHighlight(virtualMouseBtnPressed)
                     view.requestCursorRedraw()
                 },
@@ -517,7 +529,7 @@ private fun RemoteSessionScreen(
                     }
                     val handled = touchEngine.onAndroidMotionEvent(motionEvent)
                     trackpadPointerDragging = touchEngine.isPointerDragActive()
-                    viewportTransform = touchEngine.viewportTransform
+                    syncTransformAndCursorImmediately()
                     mainHandler.removeCallbacks(longPressRunnable)
                     if (touchEngine.isWaitingForLongPress()) {
                         val remainingMs = (touchEngine.longPressDeadlineMs() - motionEvent.eventTime)
@@ -557,7 +569,7 @@ private fun RemoteSessionScreen(
                     zoomScale = viewportTransform.scale,
                     onResetZoom = {
                         touchEngine.resetZoom()
-                        viewportTransform = touchEngine.viewportTransform
+                        syncTransformAndCursorImmediately()
                         showBanner("已还原 1.0x 画面比例")
                     },
                     modifier = Modifier
@@ -583,16 +595,22 @@ private fun RemoteSessionScreen(
                 showLeftTelemetry = showConnectionHud,
                 touchSettings = touchSettings,
                 expanded = virtualMouseExpanded,
-                effectiveCanvasLiftY = effectiveCanvasLiftY,
-                onTargetCanvasLiftYChange = { lift -> targetCanvasLiftY = lift },
-                onExpandedChange = { expanded -> virtualMouseExpanded = expanded },
+                cursorUnshiftedScreenPos = cursorUnshiftedPos,
+                onCanvasEdgeShiftChange = { shift -> applyEdgeShiftImmediately(shift) },
+                onExpandedChange = { expanded ->
+                    virtualMouseExpanded = expanded
+                    if (!expanded) {
+                        touchEngine.setCanvasEdgeOffsets(0f, 0f)
+                        syncTransformAndCursorImmediately()
+                    }
+                },
                 onAnyButtonPressedChange = { pressed -> virtualMouseBtnPressed = pressed },
                 onPointerDragActiveChange = { dragging -> virtualMousePointerDragging = dragging },
                 onLeftBarTriggersVisibleChange = { visible -> leftBarTriggersVisible = visible },
                 getCursorUnliftedScreenPos = { touchEngine.currentCursorUnliftedScreenPos() },
                 onMoveCursorByScreenDeltaApplied = { dx, dy ->
                     val applied = touchEngine.moveCursorDirectScreenDeltaApplied(dx, dy)
-                    viewportTransform = touchEngine.viewportTransform
+                    syncTransformAndCursorImmediately()
                     applied
                 },
                 onSendMouseButton = { btn, pressed ->
@@ -659,8 +677,8 @@ private fun RemoteSessionScreen(
                     virtualMousePointerDragging = false
                     trackpadPointerDragging = false
                     leftBarTriggersVisible = false
-                    targetCanvasLiftY = 0f
-                    touchEngine.setVerticalCanvasOffset(0f)
+                    touchEngine.setCanvasEdgeOffsets(0f, 0f)
+                    syncTransformAndCursorImmediately()
                     touchEngine.cancelAllActiveInputs()
                     rustBridge.connectOnlineHost(host)
                 },
@@ -689,7 +707,8 @@ private fun RemoteSessionScreen(
                     virtualMouseBtnPressed = false
                     virtualMousePointerDragging = false
                     leftBarTriggersVisible = false
-                    targetCanvasLiftY = 0f
+                    touchEngine.setCanvasEdgeOffsets(0f, 0f)
+                    syncTransformAndCursorImmediately()
                 }
                 onToggleVirtualMouseWheel(enabled)
             },
@@ -727,7 +746,7 @@ private fun RemoteSessionScreen(
             },
             onResetZoom = {
                 touchEngine.resetZoom()
-                viewportTransform = touchEngine.viewportTransform
+                syncTransformAndCursorImmediately()
                 showBanner("已还原 1.0x 画面比例")
             },
             onSendQualityConfig = { cfg -> rustBridge.sendQualityConfig(cfg) },
@@ -750,8 +769,8 @@ private fun RemoteSessionScreen(
                 virtualMousePointerDragging = false
                 trackpadPointerDragging = false
                 leftBarTriggersVisible = false
-                targetCanvasLiftY = 0f
-                touchEngine.setVerticalCanvasOffset(0f)
+                touchEngine.setCanvasEdgeOffsets(0f, 0f)
+                syncTransformAndCursorImmediately()
                 touchEngine.cancelAllActiveInputs()
                 rustBridge.disconnect()
             },

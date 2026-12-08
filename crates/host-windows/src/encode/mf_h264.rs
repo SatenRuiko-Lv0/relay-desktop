@@ -210,6 +210,7 @@ pub fn parse_and_normalize_for_codec(
 mod win_impl {
     use std::ffi::c_void;
     use std::mem::ManuallyDrop;
+    use std::sync::{Mutex, OnceLock};
 
     use windows::core::Interface;
     use windows::Win32::Foundation::HMODULE;
@@ -220,19 +221,18 @@ mod win_impl {
     };
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1};
     use windows::Win32::Media::MediaFoundation::{
-        eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_PeakConstrainedVBR,
+        eAVEncCommonRateControlMode_CBR,
         eAVEncH264VProfile_Base, eAVEncH264VProfile_High, eAVEncH264VProfile_Main,
         eAVEncH265VProfile_Main_420_8, CLSID_MSH264EncoderMFT, ICodecAPI, IMFActivate,
         IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample,
         IMFTransform, MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer,
-        MFCreateSample, MFNominalRange_16_235, MFShutdown, MFStartup, MFTEnumEx,
+        MFCreateSample, MFNominalRange_16_235, MFStartup, MFTEnumEx,
         MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
         MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
         MFVideoTransferMatrix_BT709, CODECAPI_AVEncCommonMaxBitRate,
-        CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQuality,
-        CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
-        CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVDefaultBPictureCount,
-        CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
+        CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
+        CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
+        CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
         METransformHaveOutput, METransformNeedInput, MFSampleExtension_CleanPoint, MFSTARTUP_FULL,
         MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
         MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, MFT_FRIENDLY_NAME_Attribute,
@@ -257,13 +257,20 @@ mod win_impl {
     use crate::config::EncoderPreference;
     use crate::encode::gpu_nv12::GpuBgraToNv12;
 
-    struct MfSessionGuard;
-    impl Drop for MfSessionGuard {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = MFShutdown();
-            }
-        }
+    static MF_PROCESS_INIT: OnceLock<Result<(), String>> = OnceLock::new();
+    static HW_MFT_INIT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+    fn ensure_mf_started() -> Result<(), HostError> {
+        let res = MF_PROCESS_INIT.get_or_init(|| unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            MFStartup(MF_VERSION, MFSTARTUP_FULL)
+                .map_err(|e| format!("MFStartup failed: {e}"))
+        });
+        res.clone().map_err(HostError::Encode)
+    }
+
+    fn hw_mft_init_lock() -> &'static Mutex<()> {
+        HW_MFT_INIT_LOCK.get_or_init(|| Mutex::new(()))
     }
 
     struct ActiveMft {
@@ -310,7 +317,6 @@ mod win_impl {
         pending_force_idr: bool,
         pending_extradata: bool,
         pts_100ns: i64,
-        _mf_guard: MfSessionGuard,
     }
 
     // COM MTA objects (MFTransform + D3D11/DXGI device manager + VideoProcessor) are thread-safe to move between threads.
@@ -338,10 +344,8 @@ mod win_impl {
             validate_encoder_params(width, height, fps, bitrate_kbps)?;
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                MFStartup(MF_VERSION, MFSTARTUP_FULL)
-                    .map_err(|e| HostError::Encode(format!("MFStartup failed: {e}")))?;
             }
-            let mf_guard = MfSessionGuard;
+            ensure_mf_started()?;
 
             let (mft, cached_extradata) =
                 init_mft_with_fallback(width, height, fps, bitrate_kbps, preference, codec)?;
@@ -360,7 +364,6 @@ mod win_impl {
                 pending_force_idr: true,
                 pending_extradata: true,
                 pts_100ns: 0,
-                _mf_guard: mf_guard,
             })
         }
 
@@ -738,6 +741,7 @@ mod win_impl {
         codec: VideoCodec,
         prefer_dxgi_gpu_nv12: bool,
     ) -> Result<(ActiveMft, Vec<u8>), HostError> {
+        let _guard = hw_mft_init_lock().lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let subtype = match codec {
                 VideoCodec::Hevc => MFVideoFormat_HEVC,
@@ -767,13 +771,33 @@ mod win_impl {
             }
 
             let activates = std::slice::from_raw_parts_mut(activates_ptr, count as usize);
+            // Rank discrete GPU hardware encoders (NVIDIA NVENC `VEN_10DE`, AMD AMF `VEN_1002`)
+            // ahead of integrated GPUs (`VEN_8086`) for lowest encode latency at 1600p/4K@60fps.
+            let mut ranked: Vec<(u8, IMFActivate)> = Vec::with_capacity(activates.len());
+            for slot in activates.iter_mut() {
+                if let Some(activate) = slot.take() {
+                    let vendor = read_activate_string(&activate, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute)
+                        .unwrap_or_default()
+                        .to_ascii_uppercase();
+                    let priority = if vendor.contains("10DE") {
+                        0
+                    } else if vendor.contains("1002") {
+                        1
+                    } else if vendor.contains("8086") {
+                        2
+                    } else {
+                        3
+                    };
+                    ranked.push((priority, activate));
+                }
+            }
+            CoTaskMemFree(Some(activates_ptr as *const c_void));
+            ranked.sort_by_key(|(prio, _)| *prio);
+
             let mut last_err =
                 HostError::Encode(format!("no hardware {codec:?} MFT could be initialized"));
 
-            for slot in activates.iter_mut() {
-                let Some(activate) = slot.take() else {
-                    continue;
-                };
+            for (_prio, activate) in ranked {
                 match try_activate_hw_mft(
                     &activate,
                     width,
@@ -783,13 +807,7 @@ mod win_impl {
                     codec,
                     prefer_dxgi_gpu_nv12,
                 ) {
-                    Ok(res) => {
-                        for rem in activates.iter_mut() {
-                            drop(rem.take());
-                        }
-                        CoTaskMemFree(Some(activates_ptr as *const c_void));
-                        return Ok(res);
-                    }
+                    Ok(res) => return Ok(res),
                     Err(e) => {
                         let _ = activate.ShutdownObject();
                         last_err = e;
@@ -797,7 +815,6 @@ mod win_impl {
                 }
             }
 
-            CoTaskMemFree(Some(activates_ptr as *const c_void));
             Err(last_err)
         }
     }
@@ -913,86 +930,12 @@ mod win_impl {
             _ => "HW_H264_MFT",
         };
 
-        // 1. Preferred Sunshine/Moonlight path: bind a multithread-protected D3D11 device +
-        //    `ID3D11VideoProcessor` GPU BGRA->NV12 converter and feed VRAM surfaces directly via
-        //    `MFCreateDXGISurfaceBuffer` (zero CPU color conversion!).
-        if prefer_dxgi_gpu_nv12 {
-            if let Ok(transform) = activate.ActivateObject::<IMFTransform>() {
-                let async_ok = (|| -> Result<bool, HostError> {
-                    let attrs = transform.GetAttributes().map_err(|e| {
-                        HostError::Encode(format!("HW GetAttributes({friendly}) failed: {e}"))
-                    })?;
-                    let is_async = attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0;
-                    if is_async {
-                        attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1).map_err(|e| {
-                            HostError::Encode(format!(
-                                "MF_TRANSFORM_ASYNC_UNLOCK({friendly}) failed: {e}"
-                            ))
-                        })?;
-                    }
-                    Ok(is_async)
-                })();
-                if let Ok(is_async) = async_ok {
-                    if let Ok(d3d_dev) = create_hw_d3d11_device(&friendly, vendor_id.as_deref()) {
-                        let mut reset_token = 0u32;
-                        let mut dxgi_mgr = None;
-                        if MFCreateDXGIDeviceManager(&mut reset_token, &mut dxgi_mgr).is_ok() {
-                            if let Some(dxgi_mgr) = dxgi_mgr {
-                                if dxgi_mgr.ResetDevice(&d3d_dev, reset_token).is_ok() {
-                                    let mgr_raw = dxgi_mgr.as_raw() as usize;
-                                    if transform
-                                        .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr_raw)
-                                        .is_ok()
-                                    {
-                                        if let Ok(gpu_nv12) =
-                                            GpuBgraToNv12::new(&d3d_dev, width, height, fps)
-                                        {
-                                            match configure_mft_types_and_codec(
-                                                transform,
-                                                width,
-                                                height,
-                                                fps,
-                                                bitrate_kbps,
-                                                codec,
-                                                is_async,
-                                                Some(gpu_nv12),
-                                                Some(d3d_dev),
-                                                Some(dxgi_mgr),
-                                                dxgi_backend_name,
-                                            ) {
-                                                Ok(ok) => {
-                                                    tracing::info!(
-                                                        %friendly,
-                                                        ?codec,
-                                                        backend = dxgi_backend_name,
-                                                        width,
-                                                        height,
-                                                        fps = ok.0.effective_fps,
-                                                        "Hardware MFT initialized with D3D11 GPU BGRA->NV12 pipeline"
-                                                    );
-                                                    return Ok(ok);
-                                                }
-                                                Err(err) => {
-                                                    tracing::debug!(
-                                                        %friendly,
-                                                        ?codec,
-                                                        error = %err,
-                                                        "DXGI GPU NV12 MFT setup failed, falling back to sysmem HW MFT"
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                let _ = activate.ShutdownObject();
-            }
-        }
-
-        // 2. Fallback: fresh MFT instance in system-memory NV12 mode (no `MFT_MESSAGE_SET_D3D_MANAGER`).
+        // Single clean activation of the hardware MFT with its matched D3D11 + DXGI device manager.
+        // Hardware MFTs (especially Intel QSV H.264/HEVC) require `MFT_MESSAGE_SET_D3D_MANAGER`
+        // even when fed system-memory NV12 buffers. When `prefer_dxgi_gpu_nv12` is true, we also
+        // initialize `GpuBgraToNv12` (`ID3D11VideoProcessor`) to feed VRAM surfaces zero-copy;
+        // if that fails at init or runtime, `encode()` retries with `prefer_dxgi_gpu_nv12 = false`
+        // (keeping the D3D11/DXGI manager attached and using 4-thread parallel BT.709 NV12).
         let transform: IMFTransform = activate
             .ActivateObject()
             .map_err(|e| HostError::Encode(format!("HW ActivateObject({friendly}) failed: {e}")))?;
@@ -1008,15 +951,52 @@ mod win_impl {
                 })?;
         }
 
+        let d3d_dev = create_hw_d3d11_device(&friendly, vendor_id.as_deref())?;
+        let mut reset_token = 0u32;
+        let mut dxgi_mgr = None;
+        MFCreateDXGIDeviceManager(&mut reset_token, &mut dxgi_mgr)
+            .map_err(|e| HostError::Encode(format!("MFCreateDXGIDeviceManager failed: {e}")))?;
+        let dxgi_mgr =
+            dxgi_mgr.ok_or_else(|| HostError::Encode("DXGI device manager None".into()))?;
+        dxgi_mgr
+            .ResetDevice(&d3d_dev, reset_token)
+            .map_err(|e| HostError::Encode(format!("DXGI ResetDevice failed: {e}")))?;
+
+        let mgr_raw = dxgi_mgr.as_raw() as usize;
+        let _ = transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr_raw);
+
+        let gpu_nv12 = if prefer_dxgi_gpu_nv12 {
+            match GpuBgraToNv12::new(&d3d_dev, width, height, fps) {
+                Ok(g) => Some(g),
+                Err(e) => {
+                    tracing::debug!(
+                        %friendly,
+                        ?codec,
+                        error = %e,
+                        "D3D11 VideoProcessor BGRA->NV12 unavailable, using 4-thread sysmem NV12"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let backend_name = if gpu_nv12.is_some() {
+            dxgi_backend_name
+        } else {
+            sysmem_backend_name
+        };
+
         tracing::debug!(
             %friendly,
             ?codec,
             ?vendor_id,
             is_async,
+            gpu_nv12 = gpu_nv12.is_some(),
             width,
             height,
             fps,
-            "configuring hardware MFT (sysmem NV12 fallback)"
+            "configuring hardware MFT"
         );
 
         configure_mft_types_and_codec(
@@ -1027,10 +1007,10 @@ mod win_impl {
             bitrate_kbps,
             codec,
             is_async,
-            None,
-            None,
-            None,
-            sysmem_backend_name,
+            gpu_nv12,
+            Some(d3d_dev),
+            Some(dxgi_mgr),
+            backend_name,
         )
         .map_err(|e| HostError::Encode(format!("{friendly}: {e}")))
     }
@@ -1072,9 +1052,8 @@ mod win_impl {
         let profiles: Vec<Option<u32>> = match codec {
             VideoCodec::Hevc => vec![Some(eAVEncH265VProfile_Main_420_8.0 as u32), None],
             _ => vec![
-                // Prefer High profile first (8x8 DCT transform produces noticeably sharper desktop text).
-                Some(eAVEncH264VProfile_High.0 as u32),
                 Some(eAVEncH264VProfile_Main.0 as u32),
+                Some(eAVEncH264VProfile_High.0 as u32),
                 Some(eAVEncH264VProfile_Base.0 as u32),
                 None,
             ],
@@ -1083,26 +1062,11 @@ mod win_impl {
         let codec_api: Option<ICodecAPI> = transform.cast().ok();
         if let Some(ref api) = codec_api {
             let mean_bps = bitrate_kbps.saturating_mul(1000);
-            let peak_bps = mean_bps.saturating_add(mean_bps / 2);
-            if api
-                .SetValue(
-                    &CODECAPI_AVEncCommonRateControlMode,
-                    &VARIANT::from(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32),
-                )
-                .is_err()
-            {
-                let _ = api.SetValue(
-                    &CODECAPI_AVEncCommonRateControlMode,
-                    &VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
-                );
-            }
+            let _ = api.SetValue(
+                &CODECAPI_AVEncCommonRateControlMode,
+                &VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
+            );
             let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(mean_bps));
-            let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(peak_bps));
-            let _ = api.SetValue(&CODECAPI_AVEncCommonQuality, &VARIANT::from(85u32));
-            let _ = api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(65u32));
-            if codec != VideoCodec::Hevc {
-                let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &VARIANT::from(true));
-            }
             let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
             let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
         }

@@ -694,11 +694,10 @@ impl HostRuntime {
                         } => {
                             let hevc_ok = capabilities.supported_codecs.contains(&VideoCodec::Hevc);
                             supports_hevc_ev.store(hevc_ok, Ordering::Release);
-                            let negotiated_codec = if hevc_ok && allow_hevc_pref {
-                                VideoCodec::Hevc
-                            } else {
-                                VideoCodec::H264
-                            };
+                            // Default to H.264 for lowest guaranteed encode+decode latency across all
+                            // Intel QSV / NVENC / Android MediaCodec chips; client can live-switch to
+                            // H.265 anytime via `QualityConfig.prefer_codec = Hevc`.
+                            let negotiated_codec = VideoCodec::H264;
                             codec_ev.store(codec_to_u8(negotiated_codec), Ordering::Release);
                             info!(
                                 %device_id,

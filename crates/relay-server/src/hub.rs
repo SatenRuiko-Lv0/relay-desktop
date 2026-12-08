@@ -9,9 +9,10 @@ use subtle::ConstantTimeEq;
 use tokio::sync::{mpsc, watch};
 
 const CONTROL_OUTBOUND_CAP: usize = 128;
-/// Tight anti-bufferbloat media queue cap (12 frames ≈ 200ms @ 60fps) so cross-ocean
-/// congestion never queues seconds of stale video inside VPS RAM.
-const MEDIA_OUTBOUND_CAP: usize = 12;
+/// BDP-aware anti-bufferbloat media queue cap (32 frames ≈ 530ms @ 60fps):
+/// large enough to absorb cross-ocean 350ms RTT (~21 frames in flight) without false stalls,
+/// yet 8x tighter than the legacy 256-frame bufferbloat cap.
+const MEDIA_OUTBOUND_CAP: usize = 32;
 const MAX_PENDING_CLIENTS_PER_ROOM: usize = 16;
 const MAX_EARLY_HOST_MEDIA_FRAMES: usize = 32;
 const MAX_EARLY_HOST_MEDIA_BYTES: usize = 1024 * 1024;

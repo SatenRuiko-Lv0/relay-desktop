@@ -233,6 +233,14 @@ class TouchEngine(
         dispatcher.onViewportTransformChanged(viewportTransform)
     }
 
+    fun setCanvasEdgeOffsets(offsetXPx: Float, offsetYPx: Float) {
+        val updated = viewportTransform.withEdgeOffsets(offsetXPx, offsetYPx)
+        if (updated != viewportTransform) {
+            viewportTransform = updated
+            dispatcher.onViewportTransformChanged(viewportTransform)
+        }
+    }
+
     fun setVerticalCanvasOffset(offsetPx: Float) {
         val updated = viewportTransform.withVerticalOffset(offsetPx)
         if (updated != viewportTransform) {

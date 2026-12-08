@@ -362,7 +362,7 @@ data class ControlPanelUiState(
     val selectedHeight: Int = 1080,
     val selectedFps: Int = 60,
     val selectedMaxBitrate: UInt = 8000u,
-    val selectedCodec: FfiVideoCodec = FfiVideoCodec.HEVC,
+    val selectedCodec: FfiVideoCodec = FfiVideoCodec.H264,
     val directCommitEnabled: Boolean = true,
 )
 
