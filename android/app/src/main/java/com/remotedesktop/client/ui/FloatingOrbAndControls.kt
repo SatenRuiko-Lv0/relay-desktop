@@ -28,17 +28,21 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.DesktopWindows
+import androidx.compose.material.icons.filled.DonutLarge
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Keyboard
+import androidx.compose.material.icons.filled.Monitor
 import androidx.compose.material.icons.filled.Mouse
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.ScreenRotation
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.filled.Tune
@@ -320,6 +324,10 @@ fun FloatingOrbAndControls(
     onToggleShowConnectionHud: (Boolean) -> Unit,
     showVirtualMouseWheel: Boolean,
     onToggleVirtualMouseWheel: (Boolean) -> Unit,
+    virtualMouseStyle: VirtualMouseStyle,
+    onSelectVirtualMouseStyle: (VirtualMouseStyle) -> Unit,
+    showLeftMouseButtons: Boolean,
+    onToggleLeftMouseButtons: (Boolean) -> Unit,
     sidebarVisible: Boolean,
     onToggleSidebarVisible: () -> Unit,
     keyboardBarVisible: Boolean,
@@ -438,6 +446,10 @@ fun FloatingOrbAndControls(
                 onToggleShowConnectionHud = onToggleShowConnectionHud,
                 showVirtualMouseWheel = showVirtualMouseWheel,
                 onToggleVirtualMouseWheel = onToggleVirtualMouseWheel,
+                virtualMouseStyle = virtualMouseStyle,
+                onSelectVirtualMouseStyle = onSelectVirtualMouseStyle,
+                showLeftMouseButtons = showLeftMouseButtons,
+                onToggleLeftMouseButtons = onToggleLeftMouseButtons,
                 panelUiState = panelUiState,
                 onPanelUiStateChange = onPanelUiStateChange,
                 pressTracker = pressTracker,
@@ -711,8 +723,26 @@ private fun SignalStrengthBars(
     }
 }
 
+private enum class DrawerPage {
+    HOME,
+    DISPLAY,
+    SHORTCUTS,
+    CONTROL_NET,
+}
+
 /**
- * UU Remote (`网易 UU 远程`) style Right Slide-Over Dark Frosted Glass Control Drawer (Screenshot 4).
+ * UU Remote (`网易 UU 远程`) & Wujie (`无界趣连`) style Right Slide-Over Multi-Page Control Drawer.
+ *
+ * - **HOME**: Live link telemetry & data usage, horizontal quick tile strip, crisp 2-tab
+ *   `[屏幕触控 | 鼠标指针]` mode switcher, always-visible **虚拟鼠标** card (toggle +
+ *   `[轮盘(无界) | 实体(UU)]` + `左侧黑边辅助左右键` switch — works in BOTH touch & pointer modes!),
+ *   and 3 clean sub-page rows (`显示与画质 >`, `系统快捷操作 >`, `操控与网络 >`).
+ * - **DISPLAY**: FPS (`30 / 60 / 90 / 120`), quality preset (`2M–25M`), resolution (`跟随 / 1080p / 720p`),
+ *   `防窥黑屏` & `虚拟屏`.
+ * - **SHORTCUTS**: 2-column grid of 14 one-tap Windows editing & system shortcuts (`剪切/复制/粘贴/全选/
+ *   撤销/保存/任务管理器/区域截屏/锁定电脑/文件管理器/切换窗口/关闭窗口/开始菜单/Esc`).
+ * - **CONTROL_NET**: Pointer sensitivity & scroll speed sliders, `自然滚动 / 放大跟随光标 / 中文自动上屏`,
+ *   transport mode (`智能 / 仅WSS / 仅QUIC`), and right sidebar collapse action.
  */
 @Composable
 private fun UuRightControlDrawer(
@@ -726,6 +756,10 @@ private fun UuRightControlDrawer(
     onToggleShowConnectionHud: (Boolean) -> Unit,
     showVirtualMouseWheel: Boolean,
     onToggleVirtualMouseWheel: (Boolean) -> Unit,
+    virtualMouseStyle: VirtualMouseStyle,
+    onSelectVirtualMouseStyle: (VirtualMouseStyle) -> Unit,
+    showLeftMouseButtons: Boolean,
+    onToggleLeftMouseButtons: (Boolean) -> Unit,
     panelUiState: ControlPanelUiState,
     onPanelUiStateChange: (ControlPanelUiState) -> Unit,
     pressTracker: ShortcutPressTracker,
@@ -742,14 +776,29 @@ private fun UuRightControlDrawer(
     onDisconnect: () -> Unit,
     onClose: () -> Unit,
 ) {
+    val haptic = LocalHapticFeedback.current
+    var currentPage by remember { mutableStateOf(DrawerPage.HOME) }
     val activeTransport = resolveActiveTransport(sessionState, stats)
     val lanDirect = isLanDirectTransport(activeTransport)
     val transportLabel = formatTransportLabel(activeTransport)
     val totalTrafficMb = formatBytesMb(stats.rxBytes + stats.txBytes)
 
+    fun applyDisplayUpdate(updated: ControlPanelUiState) {
+        onPanelUiStateChange(updated)
+        onSendDisplayConfig(
+            FfiDisplayConfig(
+                targetWidth = updated.selectedWidth.toUShort(),
+                targetHeight = updated.selectedHeight.toUShort(),
+                fps = updated.selectedFps.toUByte(),
+                privacyScreen = updated.privacyScreen,
+                virtualDisplay = updated.virtualDisplay,
+            )
+        )
+    }
+
     Surface(
         modifier = Modifier
-            .width(308.dp)
+            .width(312.dp)
             .fillMaxHeight()
             .pointerInput(Unit) {
                 awaitPointerEventScope {
@@ -769,166 +818,169 @@ private fun UuRightControlDrawer(
                 .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // Top telemetry header (matching Screenshot 4: data usage + live LAN/Relay status)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            when (currentPage) {
+                DrawerPage.HOME -> {
+                    // Top telemetry header (data usage + live LAN/Relay status)
                     Row(
+                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(if (lanDirect) Color(0xFF34D399) else Color(0xFF60A5FA)),
+                                )
+                                Text(
+                                    text = "$transportLabel · ${stats.lastRttMs}ms · ${"%.0f".format(stats.rxFps)}fps",
+                                    color = if (lanDirect) Color(0xFF34D399) else Color.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                            Text(
+                                text = "本次连接已使用数据流量 $totalTrafficMb",
+                                color = Color(0xFF94A3B8),
+                                fontSize = 11.sp,
+                            )
+                        }
                         Box(
                             modifier = Modifier
-                                .size(7.dp)
+                                .size(28.dp)
                                 .clip(CircleShape)
-                                .background(if (lanDirect) Color(0xFF34D399) else Color(0xFF60A5FA)),
-                        )
-                        Text(
-                            text = "$transportLabel · ${stats.lastRttMs}ms · ${"%.0f".format(stats.rxFps)}fps",
-                            color = if (lanDirect) Color(0xFF34D399) else Color.White,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
-                    Text(
-                        text = "本次连接已使用流量 $totalTrafficMb",
-                        color = Color(0xFF94A3B8),
-                        fontSize = 11.sp,
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .size(28.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xFF262B36))
-                        .clickable(onClick = onClose),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "关闭抽屉",
-                        tint = Color(0xFFCBD5E1),
-                        modifier = Modifier.size(16.dp),
-                    )
-                }
-            }
-
-            // UU-style Horizontal Quick Tile Strip (Screenshot 4!)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                UuQuickTile(
-                    icon = Icons.Default.PowerSettingsNew,
-                    label = "退出远控",
-                    active = false,
-                    tintOverride = Color(0xFFF87171),
-                    onClick = onDisconnect,
-                )
-                UuQuickTile(
-                    icon = Icons.Default.ScreenRotation,
-                    label = "旋转屏幕",
-                    active = false,
-                    onClick = onToggleOrientation,
-                )
-                UuQuickTile(
-                    icon = Icons.Default.Speed,
-                    label = "网络统计",
-                    active = showConnectionHud,
-                    onClick = { onToggleShowConnectionHud(!showConnectionHud) },
-                )
-                UuQuickTile(
-                    icon = Icons.Default.Refresh,
-                    label = "刷新画面",
-                    active = false,
-                    onClick = onRequestIdr,
-                )
-                UuQuickTile(
-                    icon = Icons.Default.ContentPaste,
-                    label = "剪贴板",
-                    active = false,
-                    onClick = onPushClipboard,
-                )
-                UuQuickTile(
-                    icon = Icons.Default.VisibilityOff,
-                    label = "防窥黑屏",
-                    active = panelUiState.privacyScreen,
-                    onClick = {
-                        val next = !panelUiState.privacyScreen
-                        val updated = panelUiState.copy(privacyScreen = next)
-                        onPanelUiStateChange(updated)
-                        onSendDisplayConfig(
-                            FfiDisplayConfig(
-                                targetWidth = updated.selectedWidth.toUShort(),
-                                targetHeight = updated.selectedHeight.toUShort(),
-                                fps = updated.selectedFps.toUByte(),
-                                privacyScreen = next,
-                                virtualDisplay = updated.virtualDisplay,
+                                .background(Color(0xFF262B36))
+                                .clickable(onClick = onClose),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "关闭抽屉",
+                                tint = Color(0xFFCBD5E1),
+                                modifier = Modifier.size(16.dp),
                             )
-                        )
-                    },
-                )
-                if (zoomScale > 1.05f) {
-                    UuQuickTile(
-                        icon = Icons.Default.ZoomOutMap,
-                        label = "还原1:1",
-                        active = true,
-                        onClick = onResetZoom,
-                    )
-                }
-            }
+                        }
+                    }
 
-            // `操作` Section — Exact UU Remote 2-Tab Segmented Switcher (`屏幕触控` | `鼠标指针`)
-            Text("操作", color = Color(0xFF94A3B8), fontSize = 12.sp, fontWeight = FontWeight.Medium)
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(Color(0xFF232732)),
-            ) {
-                Row(modifier = Modifier.fillMaxWidth()) {
-                    UuModeTab(
-                        label = "屏幕触控",
-                        icon = Icons.Default.TouchApp,
-                        selected = inputMode == InputMode.DIRECT_TOUCH,
-                        onClick = { onToggleInputMode(InputMode.DIRECT_TOUCH) },
-                        modifier = Modifier.weight(1f),
-                    )
-                    UuModeTab(
-                        label = "鼠标指针",
-                        icon = Icons.Default.Mouse,
-                        selected = inputMode == InputMode.TRACKPAD,
-                        onClick = { onToggleInputMode(InputMode.TRACKPAD) },
-                        modifier = Modifier.weight(1f),
-                    )
-                }
+                    // UU-style Horizontal Quick Tile Strip
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        UuQuickTile(
+                            icon = Icons.Default.PowerSettingsNew,
+                            label = "退出远控",
+                            active = false,
+                            tintOverride = Color(0xFFF87171),
+                            onClick = onDisconnect,
+                        )
+                        UuQuickTile(
+                            icon = Icons.Default.ScreenRotation,
+                            label = "旋转屏幕",
+                            active = false,
+                            onClick = onToggleOrientation,
+                        )
+                        UuQuickTile(
+                            icon = Icons.Default.Speed,
+                            label = "网络统计",
+                            active = showConnectionHud,
+                            onClick = { onToggleShowConnectionHud(!showConnectionHud) },
+                        )
+                        UuQuickTile(
+                            icon = Icons.Default.Refresh,
+                            label = "刷新画面",
+                            active = false,
+                            onClick = onRequestIdr,
+                        )
+                        UuQuickTile(
+                            icon = Icons.Default.ContentPaste,
+                            label = "剪贴板",
+                            active = false,
+                            onClick = onPushClipboard,
+                        )
+                        UuQuickTile(
+                            icon = Icons.Default.VisibilityOff,
+                            label = "防窥黑屏",
+                            active = panelUiState.privacyScreen,
+                            onClick = {
+                                applyDisplayUpdate(panelUiState.copy(privacyScreen = !panelUiState.privacyScreen))
+                            },
+                        )
+                        if (zoomScale > 1.05f) {
+                            UuQuickTile(
+                                icon = Icons.Default.ZoomOutMap,
+                                label = "还原1:1",
+                                active = true,
+                                onClick = onResetZoom,
+                            )
+                        }
+                    }
 
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    if (inputMode == InputMode.DIRECT_TOUCH) {
-                        Text(
-                            text = "Win 原生多点触控模式",
-                            color = Color.White,
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text(
-                            text = "1:1 直通 Windows 原生触控屏，支持多点触控、单指滑动滚动、长按右键与双指缩放。",
-                            color = Color(0xFF9CA3AF),
-                            fontSize = 11.5.sp,
-                            lineHeight = 16.sp,
-                        )
-                    } else {
-                        // Wujie-style virtual mouse wheel toggle
+                    // `操作` — Crisp 2-Tab Mode Switcher (`屏幕触控` | `鼠标指针`)
+                    Text("操作", color = Color(0xFF94A3B8), fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0xFF232732)),
+                    ) {
+                        Row(modifier = Modifier.fillMaxWidth()) {
+                            UuModeTab(
+                                label = "屏幕触控",
+                                icon = Icons.Default.TouchApp,
+                                selected = inputMode == InputMode.DIRECT_TOUCH,
+                                onClick = { onToggleInputMode(InputMode.DIRECT_TOUCH) },
+                                modifier = Modifier.weight(1f),
+                            )
+                            UuModeTab(
+                                label = "鼠标指针",
+                                icon = Icons.Default.Mouse,
+                                selected = inputMode == InputMode.TRACKPAD,
+                                onClick = { onToggleInputMode(InputMode.TRACKPAD) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Text(
+                                text = if (inputMode == InputMode.DIRECT_TOUCH) "Win 原生多点触控" else "传统鼠标指针（触控板手感）",
+                                color = Color.White,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = if (inputMode == InputMode.DIRECT_TOUCH) {
+                                    "指哪点哪 1:1 直通 Windows 触控屏，支持滑动滚动、长按右键与双指缩放。"
+                                } else {
+                                    "单指相对滑移光标、轻点左键、双指轻点右键、双指滑动滚轮。"
+                                },
+                                color = Color(0xFF9CA3AF),
+                                fontSize = 11.sp,
+                                lineHeight = 15.sp,
+                            )
+                        }
+                    }
+
+                    // Always-visible `虚拟鼠标` Card (works in BOTH 屏幕触控 & 鼠标指针 like UU Remote!)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0xFF232732))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -936,13 +988,13 @@ private fun UuRightControlDrawer(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "虚拟鼠标轮盘",
+                                    text = "虚拟鼠标",
                                     color = Color.White,
                                     fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium,
+                                    fontWeight = FontWeight.SemiBold,
                                 )
                                 Text(
-                                    text = "十字拖动光标 · 左/右/中键 · 滚轮",
+                                    text = "触控与指针模式均可随时展开精控",
                                     color = Color(0xFF9CA3AF),
                                     fontSize = 10.5.sp,
                                 )
@@ -953,51 +1005,336 @@ private fun UuRightControlDrawer(
                             )
                         }
 
-                        HorizontalDivider(color = Color(0xFF333947))
+                        if (showVirtualMouseWheel) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Color(0xFF1A1E27))
+                                    .padding(3.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                UuStyleSegment(
+                                    label = "轮盘 (无界)",
+                                    icon = Icons.Default.DonutLarge,
+                                    selected = virtualMouseStyle == VirtualMouseStyle.RADIAL,
+                                    onClick = { onSelectVirtualMouseStyle(VirtualMouseStyle.RADIAL) },
+                                    modifier = Modifier.weight(1f),
+                                )
+                                UuStyleSegment(
+                                    label = "实体 (UU)",
+                                    icon = Icons.Default.Mouse,
+                                    selected = virtualMouseStyle == VirtualMouseStyle.CLASSIC,
+                                    onClick = { onSelectVirtualMouseStyle(VirtualMouseStyle.CLASSIC) },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
 
-                        // Sensitivity & scroll sliders
+                            HorizontalDivider(color = Color(0xFF313746))
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "左侧黑边辅助左右键",
+                                        color = Color(0xFFE2E8F0),
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    Text(
+                                        text = "左手按住左键、右手滑移鼠标拖选",
+                                        color = Color(0xFF94A3B8),
+                                        fontSize = 10.sp,
+                                    )
+                                }
+                                Switch(
+                                    checked = showLeftMouseButtons,
+                                    onCheckedChange = onToggleLeftMouseButtons,
+                                )
+                            }
+                        }
+                    }
+
+                    // 3 Clean Sub-Page Navigation Rows (matching UU Remote `显示 / 快捷操作 / 更多`)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0xFF232732)),
+                    ) {
+                        val resSummary = when {
+                            panelUiState.selectedWidth == 0 -> "跟随"
+                            panelUiState.selectedHeight == 720 -> "720P"
+                            else -> "1080P"
+                        }
+                        val brSummary = "${panelUiState.selectedMaxBitrate / 1000u}M"
+                        UuDrawerNavRow(
+                            icon = Icons.Default.Monitor,
+                            title = "显示与画质",
+                            subtitle = "$resSummary · ${panelUiState.selectedFps}帧 · $brSummary",
+                            onClick = { currentPage = DrawerPage.DISPLAY },
+                        )
+                        HorizontalDivider(color = Color(0xFF313746), modifier = Modifier.padding(horizontal = 12.dp))
+                        UuDrawerNavRow(
+                            icon = Icons.Default.Bolt,
+                            title = "系统快捷操作",
+                            subtitle = "复制/粘贴/任务管理器/截屏",
+                            onClick = { currentPage = DrawerPage.SHORTCUTS },
+                        )
+                        HorizontalDivider(color = Color(0xFF313746), modifier = Modifier.padding(horizontal = 12.dp))
+                        UuDrawerNavRow(
+                            icon = Icons.Default.Settings,
+                            title = "操控与网络",
+                            subtitle = when (transportMode) {
+                                FfiTransportMode.AUTO -> "智能通道 · 灵敏度 ${"%.1f".format(touchSettings.pointerSensitivity)}x"
+                                FfiTransportMode.FORCE_WSS -> "仅 WSS · 灵敏度 ${"%.1f".format(touchSettings.pointerSensitivity)}x"
+                                FfiTransportMode.FORCE_QUIC -> "仅 QUIC · 灵敏度 ${"%.1f".format(touchSettings.pointerSensitivity)}x"
+                            },
+                            onClick = { currentPage = DrawerPage.CONTROL_NET },
+                        )
+                    }
+                }
+
+                DrawerPage.DISPLAY -> {
+                    UuSubPageHeader(
+                        title = "显示与画质",
+                        onBack = { currentPage = DrawerPage.HOME },
+                        onClose = onClose,
+                    )
+
+                    Text("目标帧率", color = Color(0xFF94A3B8), fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(30, 60, 90, 120).forEach { fps ->
+                            FilterChip(
+                                selected = panelUiState.selectedFps == fps,
+                                onClick = { applyDisplayUpdate(panelUiState.copy(selectedFps = fps)) },
+                                label = { Text("${fps} 帧", fontSize = 11.5.sp) },
+                            )
+                        }
+                    }
+
+                    Text("画质与码率上限", color = Color(0xFF94A3B8), fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(
+                            "流畅 2M" to 2000u,
+                            "标清 4M" to 4000u,
+                            "高清 8M" to 8000u,
+                            "超清 15M" to 15000u,
+                            "原画 25M" to 25000u,
+                        ).forEach { (label, kbps) ->
+                            FilterChip(
+                                selected = panelUiState.selectedMaxBitrate == kbps,
+                                onClick = {
+                                    val updated = panelUiState.copy(selectedMaxBitrate = kbps)
+                                    onPanelUiStateChange(updated)
+                                    onSendQualityConfig(
+                                        FfiQualityConfig(
+                                            maxBitrateKbps = kbps,
+                                            minBitrateKbps = 500u,
+                                            preferCodec = updated.selectedCodec,
+                                        )
+                                    )
+                                },
+                                label = { Text(label, fontSize = 11.5.sp) },
+                            )
+                        }
+                    }
+
+                    Text("分辨率", color = Color(0xFF94A3B8), fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(
+                            "跟随被控端" to (0 to 0),
+                            "1080p" to (1920 to 1080),
+                            "720p" to (1280 to 720),
+                        ).forEach { (label, dims) ->
+                            FilterChip(
+                                selected = panelUiState.selectedWidth == dims.first && panelUiState.selectedHeight == dims.second,
+                                onClick = {
+                                    applyDisplayUpdate(
+                                        panelUiState.copy(
+                                            selectedWidth = dims.first,
+                                            selectedHeight = dims.second,
+                                        )
+                                    )
+                                },
+                                label = { Text(label, fontSize = 11.5.sp) },
+                            )
+                        }
+                    }
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0xFF232732))
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("防窥黑屏", color = Color(0xFFE2E8F0), fontSize = 12.5.sp)
+                                Text("远控时隐藏被控电脑屏幕画面", color = Color(0xFF94A3B8), fontSize = 10.sp)
+                            }
+                            Switch(
+                                checked = panelUiState.privacyScreen,
+                                onCheckedChange = { applyDisplayUpdate(panelUiState.copy(privacyScreen = it)) },
+                            )
+                        }
+                        HorizontalDivider(color = Color(0xFF313746))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("虚拟显示器", color = Color(0xFFE2E8F0), fontSize = 12.5.sp)
+                                Text("熄屏/无显示器主机启用虚拟屏", color = Color(0xFF94A3B8), fontSize = 10.sp)
+                            }
+                            Switch(
+                                checked = panelUiState.virtualDisplay,
+                                onCheckedChange = { applyDisplayUpdate(panelUiState.copy(virtualDisplay = it)) },
+                            )
+                        }
+                    }
+                }
+
+                DrawerPage.SHORTCUTS -> {
+                    UuSubPageHeader(
+                        title = "系统快捷操作",
+                        onBack = { currentPage = DrawerPage.HOME },
+                        onClose = onClose,
+                    )
+                    Text(
+                        text = "点按即向被控电脑发送组合键",
+                        color = Color(0xFF94A3B8),
+                        fontSize = 11.sp,
+                    )
+                    val rows = remember { ShortcutCatalog.systemQuickActions.chunked(2) }
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        rows.forEach { pair ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                pair.forEach { shortcut ->
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = Color(0xFF232732),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(44.dp)
+                                            .border(0.6.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(12.dp))
+                                            .clickable {
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                pressTracker.triggerTap(shortcut)
+                                            },
+                                    ) {
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier.padding(horizontal = 8.dp),
+                                        ) {
+                                            Text(
+                                                text = shortcut.label,
+                                                color = Color(0xFFF1F5F9),
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                }
+                                if (pair.size == 1) {
+                                    Spacer(Modifier.weight(1f))
+                                }
+                            }
+                        }
+                    }
+                }
+
+                DrawerPage.CONTROL_NET -> {
+                    UuSubPageHeader(
+                        title = "操控与网络",
+                        onBack = { currentPage = DrawerPage.HOME },
+                        onClose = onClose,
+                    )
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0xFF232732))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            Text("指针灵敏度", color = Color(0xFFE2E8F0), fontSize = 11.5.sp)
+                            Text("指针灵敏度", color = Color(0xFFE2E8F0), fontSize = 12.sp)
                             Text(
                                 "${"%.1f".format(touchSettings.pointerSensitivity)}x",
                                 color = Color(0xFF60A5FA),
-                                fontSize = 11.5.sp,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
                             )
                         }
                         Slider(
                             value = touchSettings.pointerSensitivity,
                             onValueChange = { onUpdateTouchSettings(touchSettings.copy(pointerSensitivity = it)) },
                             valueRange = 0.5f..2.5f,
-                            modifier = Modifier.height(24.dp),
+                            modifier = Modifier.height(26.dp),
                         )
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            Text("滚轮速度", color = Color(0xFFE2E8F0), fontSize = 11.5.sp)
+                            Text("滚轮速度", color = Color(0xFFE2E8F0), fontSize = 12.sp)
                             Text(
                                 "${"%.1f".format(touchSettings.scrollSpeed)}x",
                                 color = Color(0xFF60A5FA),
-                                fontSize = 11.5.sp,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
                             )
                         }
                         Slider(
                             value = touchSettings.scrollSpeed,
                             onValueChange = { onUpdateTouchSettings(touchSettings.copy(scrollSpeed = it)) },
                             valueRange = 0.5f..3.0f,
-                            modifier = Modifier.height(24.dp),
+                            modifier = Modifier.height(26.dp),
                         )
+
+                        HorizontalDivider(color = Color(0xFF313746))
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text("自然滚动", color = Color(0xFFE2E8F0), fontSize = 11.5.sp)
+                            Text("自然滚动", color = Color(0xFFE2E8F0), fontSize = 12.sp)
                             Switch(
                                 checked = touchSettings.naturalScroll,
                                 onCheckedChange = { onUpdateTouchSettings(touchSettings.copy(naturalScroll = it)) },
@@ -1008,168 +1345,204 @@ private fun UuRightControlDrawer(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text("放大跟随光标", color = Color(0xFFE2E8F0), fontSize = 11.5.sp)
+                            Text("放大跟随光标", color = Color(0xFFE2E8F0), fontSize = 12.sp)
                             Switch(
                                 checked = touchSettings.cursorFollowOnZoom,
                                 onCheckedChange = { onUpdateTouchSettings(touchSettings.copy(cursorFollowOnZoom = it)) },
                             )
                         }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("中文自动上屏", color = Color(0xFFE2E8F0), fontSize = 12.sp)
+                            Switch(
+                                checked = panelUiState.directCommitEnabled,
+                                onCheckedChange = { onPanelUiStateChange(panelUiState.copy(directCommitEnabled = it)) },
+                            )
+                        }
                     }
-                }
-            }
 
-            // 常用快捷键
-            Text("快捷键", color = Color(0xFF94A3B8), fontSize = 12.sp, fontWeight = FontWeight.Medium)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                ShortcutCatalog.defaultShortcuts.forEach { shortcut ->
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = Color(0xFF252A36),
-                        modifier = Modifier.pointerInput(shortcut.id) {
-                            awaitPointerEventScope {
-                                while (true) {
-                                    val event = awaitPointerEvent()
-                                    val anyPressed = event.changes.any { it.pressed }
-                                    if (anyPressed) {
-                                        pressTracker.onPress(shortcut)
-                                    } else {
-                                        pressTracker.onRelease(shortcut)
-                                    }
-                                }
-                            }
-                        },
+                    Text("传输通道", color = Color(0xFF94A3B8), fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text(
-                            text = shortcut.label,
-                            color = Color.White,
-                            fontSize = 11.5.sp,
-                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
-                        )
-                    }
-                }
-            }
-
-            // 画质与通道
-            Text("画质与网络", color = Color(0xFF94A3B8), fontSize = 12.sp, fontWeight = FontWeight.Medium)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                listOf(
-                    "原生" to (0 to 0),
-                    "1080p" to (1920 to 1080),
-                    "720p" to (1280 to 720),
-                ).forEach { (label, dims) ->
-                    FilterChip(
-                        selected = panelUiState.selectedWidth == dims.first && panelUiState.selectedHeight == dims.second,
-                        onClick = {
-                            val updated = panelUiState.copy(
-                                selectedWidth = dims.first,
-                                selectedHeight = dims.second,
-                            )
-                            onPanelUiStateChange(updated)
-                            onSendDisplayConfig(
-                                FfiDisplayConfig(
-                                    targetWidth = updated.selectedWidth.toUShort(),
-                                    targetHeight = updated.selectedHeight.toUShort(),
-                                    fps = updated.selectedFps.toUByte(),
-                                    privacyScreen = updated.privacyScreen,
-                                    virtualDisplay = updated.virtualDisplay,
-                                )
-                            )
-                        },
-                        label = { Text(label, fontSize = 11.5.sp) },
-                    )
-                }
-            }
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                listOf(
-                    "1.5M" to 1500u,
-                    "4M" to 4000u,
-                    "8M" to 8000u,
-                    "15M" to 15000u,
-                ).forEach { (label, kbps) ->
-                    FilterChip(
-                        selected = panelUiState.selectedMaxBitrate == kbps,
-                        onClick = {
-                            val updated = panelUiState.copy(selectedMaxBitrate = kbps)
-                            onPanelUiStateChange(updated)
-                            onSendQualityConfig(
-                                FfiQualityConfig(
-                                    maxBitrateKbps = kbps,
-                                    minBitrateKbps = 500u,
-                                    preferCodec = updated.selectedCodec,
-                                )
-                            )
-                        },
-                        label = { Text(label, fontSize = 11.5.sp) },
-                    )
-                }
-                FfiTransportMode.entries.forEach { mode ->
-                    FilterChip(
-                        selected = transportMode == mode,
-                        onClick = { onSetTransportMode(mode) },
-                        label = {
-                            Text(
-                                when (mode) {
-                                    FfiTransportMode.AUTO -> "智能"
-                                    FfiTransportMode.FORCE_WSS -> "仅WSS"
-                                    FfiTransportMode.FORCE_QUIC -> "仅QUIC"
+                        FfiTransportMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = transportMode == mode,
+                                onClick = { onSetTransportMode(mode) },
+                                label = {
+                                    Text(
+                                        when (mode) {
+                                            FfiTransportMode.AUTO -> "智能"
+                                            FfiTransportMode.FORCE_WSS -> "仅WSS"
+                                            FfiTransportMode.FORCE_QUIC -> "仅QUIC"
+                                        },
+                                        fontSize = 11.5.sp,
+                                    )
                                 },
-                                fontSize = 11.5.sp,
                             )
-                        },
-                    )
-                }
-            }
+                        }
+                    }
 
-            // Extra toggles (中文上屏 / 隐藏右侧栏)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("中文自动上屏", color = Color(0xFFE2E8F0), fontSize = 12.sp)
-                Switch(
-                    checked = panelUiState.directCommitEnabled,
-                    onCheckedChange = { onPanelUiStateChange(panelUiState.copy(directCommitEnabled = it)) },
-                )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("隐藏右侧操作栏", color = Color(0xFFE2E8F0), fontSize = 12.sp)
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = Color(0xFF252A36),
-                    modifier = Modifier.clickable(onClick = onToggleSidebarVisible),
-                ) {
-                    Text(
-                        text = "收起到边缘",
-                        color = Color(0xFF93C5FD),
-                        fontSize = 11.5.sp,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xFF232732))
+                            .clickable(onClick = onToggleSidebarVisible)
+                            .padding(horizontal = 12.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("收起右侧操作栏", color = Color(0xFFE2E8F0), fontSize = 12.5.sp)
+                        Text("隐藏到边缘", color = Color(0xFF93C5FD), fontSize = 11.5.sp)
+                    }
                 }
             }
 
             Spacer(Modifier.height(8.dp))
         }
+    }
+}
+
+@Composable
+private fun UuSubPageHeader(
+    title: String,
+    onBack: () -> Unit,
+    onClose: () -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(onClick = onBack)
+                .padding(end = 8.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Default.ChevronLeft,
+                contentDescription = "返回",
+                tint = Color(0xFFE2E8F0),
+                modifier = Modifier.size(20.dp),
+            )
+            Text(
+                text = title,
+                color = Color.White,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+        Box(
+            modifier = Modifier
+                .size(28.dp)
+                .clip(CircleShape)
+                .background(Color(0xFF262B36))
+                .clickable(onClick = onClose),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Default.Close,
+                contentDescription = "关闭抽屉",
+                tint = Color(0xFFCBD5E1),
+                modifier = Modifier.size(16.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun UuDrawerNavRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(30.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(Color(0xFF2D3342)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = Color(0xFF93C5FD),
+                modifier = Modifier.size(17.dp),
+            )
+        }
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                color = Color.White,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.Medium,
+            )
+            Text(
+                text = subtitle,
+                color = Color(0xFF94A3B8),
+                fontSize = 10.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Icon(
+            imageVector = Icons.Default.ChevronRight,
+            contentDescription = null,
+            tint = Color(0xFF64748B),
+            modifier = Modifier.size(18.dp),
+        )
+    }
+}
+
+@Composable
+private fun UuStyleSegment(
+    label: String,
+    icon: ImageVector,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .height(34.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (selected) Color(0xFF2563EB) else Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 6.dp),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = if (selected) Color.White else Color(0xFF94A3B8),
+            modifier = Modifier.size(14.dp),
+        )
+        Spacer(Modifier.width(4.dp))
+        Text(
+            text = label,
+            color = if (selected) Color.White else Color(0xFFCBD5E1),
+            fontSize = 11.5.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1,
+        )
     }
 }
 

@@ -135,6 +135,14 @@ fun RemoteDesktopApp(
                 onToggleVirtualMouseWheel = { enabled ->
                     appPreferences.updateSettings { it.copy(showVirtualMouseWheel = enabled) }
                 },
+                virtualMouseStyle = uiSettings.virtualMouseStyle,
+                onSelectVirtualMouseStyle = { style ->
+                    appPreferences.updateSettings { it.copy(virtualMouseStyle = style) }
+                },
+                showLeftMouseButtons = uiSettings.showLeftMouseButtons,
+                onToggleLeftMouseButtons = { enabled ->
+                    appPreferences.updateSettings { it.copy(showLeftMouseButtons = enabled) }
+                },
                 onPushClipboard = onPushClipboard,
                 onPersistTouchSettings = { mode, ts ->
                     appPreferences.updateSettings {
@@ -200,6 +208,10 @@ private fun RemoteSessionScreen(
     onToggleShowConnectionHud: (Boolean) -> Unit,
     showVirtualMouseWheel: Boolean,
     onToggleVirtualMouseWheel: (Boolean) -> Unit,
+    virtualMouseStyle: VirtualMouseStyle,
+    onSelectVirtualMouseStyle: (VirtualMouseStyle) -> Unit,
+    showLeftMouseButtons: Boolean,
+    onToggleLeftMouseButtons: (Boolean) -> Unit,
     onPushClipboard: () -> Unit,
     onPersistTouchSettings: (InputMode, TouchSettings) -> Unit,
 ) {
@@ -213,8 +225,16 @@ private fun RemoteSessionScreen(
     var panelUiState by remember { mutableStateOf(ControlPanelUiState()) }
     var keyboardBarVisible by remember { mutableStateOf(false) }
     var sidebarVisible by remember { mutableStateOf(true) }
+    var virtualMouseExpanded by remember { mutableStateOf(false) }
+    var virtualMouseBtnPressed by remember { mutableStateOf(false) }
     var activeRipples by remember { mutableStateOf<List<TouchFeedbackEvent>>(emptyList()) }
     var bannerText by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(showVirtualMouseWheel, virtualMouseExpanded) {
+        if (!showVirtualMouseWheel || !virtualMouseExpanded) {
+            virtualMouseBtnPressed = false
+        }
+    }
 
     fun showBanner(msg: String) {
         bannerText = msg
@@ -385,8 +405,10 @@ private fun RemoteSessionScreen(
                 .size(svWidthDp, svHeightDp),
         )
 
-        // 120Hz local cursor overlay shown only in Traditional Mouse mode (hidden in native Win Touch)
-        if (inputMode == InputMode.TRACKPAD) {
+        // 120Hz local cursor overlay shown in Pointer mode OR whenever the Virtual Mouse is expanded
+        // (matching UU Remote: Virtual Mouse works seamlessly even while in Direct Touch mode!).
+        val showLocalCursor = inputMode == InputMode.TRACKPAD || (showVirtualMouseWheel && virtualMouseExpanded)
+        if (showLocalCursor) {
             AndroidView(
                 factory = { ctx ->
                     LocalCursorOverlayView(
@@ -396,6 +418,7 @@ private fun RemoteSessionScreen(
                     )
                 },
                 update = { view ->
+                    view.setButtonPressedHighlight(virtualMouseBtnPressed)
                     view.requestCursorRedraw()
                 },
                 modifier = Modifier.fillMaxSize(),
@@ -483,13 +506,20 @@ private fun RemoteSessionScreen(
             }
         }
 
-        // Wujie-style Floating Mouse Icon & Radial Virtual Mouse Wheel in Pointer mode
-        if (isConnected && inputMode == InputMode.TRACKPAD && showVirtualMouseWheel) {
+        // Dual-style Virtual Mouse Overlay (Wujie 5-zone radial wheel / UU skeuomorphic physical mouse)
+        // + Left black-bar dual-thumb triggers. Available independently in BOTH Touch & Pointer modes!
+        if (isConnected && showVirtualMouseWheel) {
             RadialVirtualMouseOverlay(
                 containerWidthPx = viewSizeW,
                 containerHeightPx = viewSizeH,
                 rightSidebarWidthPx = rightSidebarWidthPx,
+                style = virtualMouseStyle,
+                showLeftMouseButtons = showLeftMouseButtons,
+                showLeftTelemetry = showConnectionHud,
                 touchSettings = touchSettings,
+                expanded = virtualMouseExpanded,
+                onExpandedChange = { expanded -> virtualMouseExpanded = expanded },
+                onAnyButtonPressedChange = { pressed -> virtualMouseBtnPressed = pressed },
                 getCursorScreenPos = { touchEngine.currentCursorScreenPos() },
                 onMoveCursorByScreenDelta = { dx, dy ->
                     val nextPos = touchEngine.moveCursorDirectScreenDelta(dx, dy)
@@ -518,7 +548,25 @@ private fun RemoteSessionScreen(
             showConnectionHud = showConnectionHud,
             onToggleShowConnectionHud = onToggleShowConnectionHud,
             showVirtualMouseWheel = showVirtualMouseWheel,
-            onToggleVirtualMouseWheel = onToggleVirtualMouseWheel,
+            onToggleVirtualMouseWheel = { enabled ->
+                if (!enabled) {
+                    virtualMouseExpanded = false
+                    virtualMouseBtnPressed = false
+                }
+                onToggleVirtualMouseWheel(enabled)
+            },
+            virtualMouseStyle = virtualMouseStyle,
+            onSelectVirtualMouseStyle = { style ->
+                onSelectVirtualMouseStyle(style)
+                showBanner(
+                    when (style) {
+                        VirtualMouseStyle.RADIAL -> "虚拟鼠标已切换：无界五区轮盘"
+                        VirtualMouseStyle.CLASSIC -> "虚拟鼠标已切换：UU 拟物实体鼠标"
+                    }
+                )
+            },
+            showLeftMouseButtons = showLeftMouseButtons,
+            onToggleLeftMouseButtons = onToggleLeftMouseButtons,
             sidebarVisible = sidebarVisible,
             onToggleSidebarVisible = { sidebarVisible = !sidebarVisible },
             keyboardBarVisible = keyboardBarVisible,
@@ -567,6 +615,8 @@ private fun RemoteSessionScreen(
             onDisconnect = {
                 mainHandler.removeCallbacks(longPressRunnable)
                 keyboardBarVisible = false
+                virtualMouseExpanded = false
+                virtualMouseBtnPressed = false
                 touchEngine.cancelAllActiveInputs()
                 rustBridge.disconnect()
             },

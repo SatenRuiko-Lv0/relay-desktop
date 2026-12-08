@@ -49,6 +49,10 @@ class LocalCursorOverlayView(
         color = Color.BLACK
         style = Paint.Style.FILL
     }
+    private val fallbackPressedFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(59, 130, 246) // Wujie sky-blue press highlight (#3B82F6)
+        style = Paint.Style.FILL
+    }
     private val fallbackStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
         style = Paint.Style.STROKE
@@ -56,6 +60,16 @@ class LocalCursorOverlayView(
         strokeJoin = Paint.Join.ROUND
     }
     private val fallbackPath = Path()
+
+    @Volatile
+    private var buttonPressedHighlight: Boolean = false
+
+    fun setButtonPressedHighlight(pressed: Boolean) {
+        if (buttonPressedHighlight != pressed) {
+            buttonPressedHighlight = pressed
+            requestCursorRedraw()
+        }
+    }
 
     private val dirty = AtomicBoolean(true)
     private val frameScheduled = AtomicBoolean(false)
@@ -136,7 +150,7 @@ class LocalCursorOverlayView(
         if (!sx.isFinite() || !sy.isFinite()) return
 
         val cached = snap.cachedCursor
-        if (cached != null) {
+        if (cached != null && !buttonPressedHighlight) {
             var bmp = bitmapCache.get(cached.cursorHash)
             if (bmp == null || bmp.isRecycled || bmp.width != cached.width || bmp.height != cached.height) {
                 bmp = Bitmap.createBitmap(
@@ -151,11 +165,11 @@ class LocalCursorOverlayView(
             val drawY = sy - cached.hotspotY.toFloat()
             canvas.drawBitmap(bmp, drawX, drawY, bitmapPaint)
         } else {
-            drawFallbackCursor(canvas, sx, sy)
+            drawFallbackCursor(canvas, sx, sy, pressed = buttonPressedHighlight)
         }
     }
 
-    private fun drawFallbackCursor(canvas: Canvas, x: Float, y: Float) {
+    private fun drawFallbackCursor(canvas: Canvas, x: Float, y: Float, pressed: Boolean) {
         val scale = resources.displayMetrics.density.coerceIn(1f, 3.5f) * 0.85f
         fallbackPath.reset()
         fallbackPath.moveTo(x, y)
@@ -166,8 +180,8 @@ class LocalCursorOverlayView(
         fallbackPath.lineTo(x + 8.5f * scale, y + 13.5f * scale)
         fallbackPath.lineTo(x + 15f * scale, y + 13.5f * scale)
         fallbackPath.close()
-        // Crisp white halo stroke first, then jet-black fill (Wujie / Windows high-contrast arrow)
+        // Crisp white halo stroke first, then jet-black (or Wujie sky-blue when pressed) fill
         canvas.drawPath(fallbackPath, fallbackStrokePaint)
-        canvas.drawPath(fallbackPath, fallbackFillPaint)
+        canvas.drawPath(fallbackPath, if (pressed) fallbackPressedFillPaint else fallbackFillPaint)
     }
 }

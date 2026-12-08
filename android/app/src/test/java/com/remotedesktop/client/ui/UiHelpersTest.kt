@@ -242,4 +242,25 @@ class UiHelpersTest {
         assertEquals(RadialMouseZone.OUTSIDE, RadialMouseHitTest.hitZone(95f, 0f, centerR, outerR))
         assertEquals(RadialMouseZone.OUTSIDE, RadialMouseHitTest.hitZone(-70f, -70f, centerR, outerR))
     }
+
+    @Test
+    fun `classic physical virtual mouse hit test classifies buttons wheel palm and outside`() {
+        val w = 100f
+        val h = 140f
+        assertEquals(ClassicMouseZone.LEFT_BUTTON, ClassicMouseHitTest.hitZone(20f, 35f, w, h))
+        assertEquals(ClassicMouseZone.RIGHT_BUTTON, ClassicMouseHitTest.hitZone(80f, 35f, w, h))
+        assertEquals(ClassicMouseZone.SCROLL_WHEEL, ClassicMouseHitTest.hitZone(50f, 40f, w, h))
+        assertEquals(ClassicMouseZone.PALM_MOVE, ClassicMouseHitTest.hitZone(50f, 110f, w, h))
+        assertEquals(ClassicMouseZone.PALM_MOVE, ClassicMouseHitTest.hitZone(15f, 95f, w, h))
+        assertEquals(ClassicMouseZone.OUTSIDE, ClassicMouseHitTest.hitZone(-1f, 50f, w, h))
+        assertEquals(ClassicMouseZone.OUTSIDE, ClassicMouseHitTest.hitZone(50f, 141f, w, h))
+        assertEquals(ClassicMouseZone.OUTSIDE, ClassicMouseHitTest.hitZone(Float.NaN, 50f, w, h))
+    }
+
+    @Test
+    fun `system quick actions catalog covers core editing and windows shortcuts`() {
+        val ids = ShortcutCatalog.systemQuickActions.map { it.id }.toSet()
+        assertTrue(ids.containsAll(listOf("ctrl_x", "ctrl_c", "ctrl_v", "ctrl_a", "ctrl_z", "task_mgr", "snip", "win_l")))
+        assertEquals(14, ShortcutCatalog.systemQuickActions.size)
+    }
 }

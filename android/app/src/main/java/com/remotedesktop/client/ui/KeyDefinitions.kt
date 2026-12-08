@@ -54,6 +54,36 @@ object ShortcutCatalog {
         ShortcutKey("right", "→", scancode = 0xE04Du, vk = 0x27u, modifiers = 0x00u),
     )
 
+    /** Quick Windows system & editing shortcuts modeled after Wujie / UU Remote drawers. */
+    val systemQuickActions: List<ShortcutKey> = listOf(
+        ShortcutKey("ctrl_x", "剪切 (Ctrl+X)", scancode = 0x002Du, vk = 0x58u, modifiers = MOD_CTRL),
+        ShortcutKey("ctrl_c", "复制 (Ctrl+C)", scancode = 0x002Eu, vk = 0x43u, modifiers = MOD_CTRL),
+        ShortcutKey("ctrl_v", "粘贴 (Ctrl+V)", scancode = 0x002Fu, vk = 0x56u, modifiers = MOD_CTRL),
+        ShortcutKey("ctrl_a", "全选 (Ctrl+A)", scancode = 0x001Eu, vk = 0x41u, modifiers = MOD_CTRL),
+        ShortcutKey("ctrl_z", "撤销 (Ctrl+Z)", scancode = 0x002Cu, vk = 0x5Au, modifiers = MOD_CTRL),
+        ShortcutKey("ctrl_s", "保存 (Ctrl+S)", scancode = 0x001Fu, vk = 0x53u, modifiers = MOD_CTRL),
+        ShortcutKey(
+            "task_mgr",
+            "任务管理器",
+            scancode = 0x0001u,
+            vk = 0x1Bu,
+            modifiers = (MOD_CTRL.toInt() or MOD_SHIFT.toInt()).toUByte(),
+        ),
+        ShortcutKey(
+            "snip",
+            "区域截屏",
+            scancode = 0x001Fu,
+            vk = 0x53u,
+            modifiers = (MOD_WIN.toInt() or MOD_SHIFT.toInt()).toUByte(),
+        ),
+        ShortcutKey("win_l", "锁定电脑", scancode = 0x0026u, vk = 0x4Cu, modifiers = MOD_WIN),
+        ShortcutKey("win_e", "文件管理器", scancode = 0x0012u, vk = 0x45u, modifiers = MOD_WIN),
+        ShortcutKey("alt_tab", "切换窗口", scancode = 0x000Fu, vk = 0x09u, modifiers = MOD_ALT),
+        ShortcutKey("alt_f4", "关闭窗口", scancode = 0x003Eu, vk = 0x73u, modifiers = MOD_ALT),
+        ShortcutKey("win", "开始菜单", scancode = 0xE05Bu, vk = 0x5Bu),
+        ShortcutKey("esc", "Esc 取消", scancode = 0x0001u, vk = 0x1Bu),
+    )
+
     /** UU Remote-style quick action keys shown on the bottom floating keyboard strip. */
     val keyboardStripShortcuts: List<ShortcutKey> = listOf(
         ShortcutKey("esc", "Esc", scancode = 0x0001u, vk = 0x1Bu),
