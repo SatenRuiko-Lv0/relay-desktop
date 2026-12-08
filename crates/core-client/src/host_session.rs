@@ -121,6 +121,10 @@ pub struct RelayHostAcceptor {
     lan_include_loopback: std::sync::atomic::AtomicBool,
     lan_direct_tls_sha256: RwLock<Option<[u8; 32]>>,
     lan_direct_server_name: RwLock<Option<String>>,
+    lan_probe_timeout_ms: AtomicU64,
+    lan_rtt_threshold_ms: AtomicU64,
+    lan_allow_private_self_signed: std::sync::atomic::AtomicBool,
+    lan_upgrade_control: std::sync::atomic::AtomicBool,
 }
 
 impl RelayHostAcceptor {
@@ -142,6 +146,10 @@ impl RelayHostAcceptor {
             lan_include_loopback: std::sync::atomic::AtomicBool::new(false),
             lan_direct_tls_sha256: RwLock::new(None),
             lan_direct_server_name: RwLock::new(None),
+            lan_probe_timeout_ms: AtomicU64::new(600),
+            lan_rtt_threshold_ms: AtomicU64::new(35),
+            lan_allow_private_self_signed: std::sync::atomic::AtomicBool::new(true),
+            lan_upgrade_control: std::sync::atomic::AtomicBool::new(true),
         }
     }
 
@@ -199,6 +207,11 @@ impl HostTransportAcceptor for RelayHostAcceptor {
                 .load(std::sync::atomic::Ordering::Acquire);
             tcfg.lan_direct_tls_sha256 = *self.lan_direct_tls_sha256.read().unwrap();
             tcfg.lan_direct_server_name = self.lan_direct_server_name.read().unwrap().clone();
+            tcfg.lan_probe_timeout_ms = self.lan_probe_timeout_ms.load(Ordering::Acquire);
+            tcfg.lan_rtt_threshold_ms = self.lan_rtt_threshold_ms.load(Ordering::Acquire);
+            tcfg.lan_allow_private_self_signed =
+                self.lan_allow_private_self_signed.load(Ordering::Acquire);
+            tcfg.lan_upgrade_control = self.lan_upgrade_control.load(Ordering::Acquire);
 
             let transport = match self.connector.connect_control(tcfg).await {
                 Ok(t) => t,

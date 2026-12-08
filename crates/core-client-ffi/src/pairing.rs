@@ -316,6 +316,10 @@ pub async fn execute_pair_with_code(
         tcfg.lan_include_loopback = config.lan_include_loopback;
         tcfg.lan_direct_tls_sha256 = config.lan_direct_tls_sha256;
         tcfg.lan_direct_server_name = config.lan_direct_server_name.clone();
+        tcfg.lan_probe_timeout_ms = config.lan_probe_timeout_ms;
+        tcfg.lan_rtt_threshold_ms = config.lan_rtt_threshold_ms;
+        tcfg.lan_allow_private_self_signed = config.lan_allow_private_self_signed;
+        tcfg.lan_upgrade_control = config.lan_upgrade_control;
 
         let transport = match connector.connect_control(tcfg).await {
             Ok(t) => t,

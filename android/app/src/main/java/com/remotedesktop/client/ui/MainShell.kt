@@ -1339,8 +1339,8 @@ private fun SettingsTabScreen(
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     LiquidSwitchRow(
-                        title = "顶部显示连接详情浮窗",
-                        summary = "默认关闭保持全屏无遮挡；开启后在画面顶部常驻延迟与帧率",
+                        title = "左上角延迟角标",
+                        summary = "默认关闭保持全屏无遮挡；开启后仅在左上角以半透明角标显示延迟与帧率，绝不遮挡顶部窗口栏",
                         checked = uiSettings.showConnectionHud,
                         backdrop = controlBackdrop,
                         onCheckedChange = { on -> onUpdateUiSettings { it.copy(showConnectionHud = on) } },

@@ -385,6 +385,10 @@ pub struct SessionConfig {
     pub lan_include_loopback: bool,
     pub lan_direct_tls_sha256: Option<[u8; 32]>,
     pub lan_direct_server_name: Option<String>,
+    pub lan_probe_timeout_ms: u64,
+    pub lan_rtt_threshold_ms: u64,
+    pub lan_allow_private_self_signed: bool,
+    pub lan_upgrade_control: bool,
     pub allow_empty_token_for_test: bool,
     /// When `true` on Host, clients that have already proven possession of the personal VPS
     /// `relay_token` (by reaching this room) may enroll via `VPSKEY` without a 5-minute code,
@@ -413,6 +417,10 @@ impl Default for SessionConfig {
             lan_include_loopback: false,
             lan_direct_tls_sha256: None,
             lan_direct_server_name: None,
+            lan_probe_timeout_ms: 600,
+            lan_rtt_threshold_ms: 35,
+            lan_allow_private_self_signed: true,
+            lan_upgrade_control: true,
             allow_empty_token_for_test: false,
             allow_vps_key_auto_enroll: false,
         }

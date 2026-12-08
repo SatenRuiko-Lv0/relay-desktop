@@ -91,8 +91,13 @@ impl HostRuntime {
                 config.transport_mode,
             );
             if config.lan_probe {
+                // Default to binding 0.0.0.0:0 so Windows Host ALWAYS opens a LAN direct UDP
+                // listener and advertises its real Wi-Fi / Ethernet LAN candidates to same-LAN clients!
+                let lan_listen = config
+                    .lan_listen
+                    .or_else(|| Some(SocketAddr::from(([0, 0, 0, 0], 0))));
                 acc = acc.with_lan_config(
-                    config.lan_listen,
+                    lan_listen,
                     config.lan_include_loopback,
                     None,
                     None,
@@ -162,10 +167,17 @@ impl HostRuntime {
             Option<mpsc::Receiver<SessionEvent>>,
             Option<JoinHandle<()>>,
         ) = if let Some(acc) = acceptor {
+            let effective_lan_listen = if config.lan_probe {
+                config
+                    .lan_listen
+                    .or_else(|| Some(SocketAddr::from(([0, 0, 0, 0], 0))))
+            } else {
+                None
+            };
             let sess_cfg = SessionConfig {
                 transport_mode: config.transport_mode,
                 enable_lan_probe: config.lan_probe && config.transport_mode != TransportMode::ForceWss,
-                lan_listen_addr: config.lan_listen,
+                lan_listen_addr: effective_lan_listen,
                 lan_include_loopback: config.lan_include_loopback,
                 allow_empty_token_for_test: config.allow_empty_token_for_test,
                 allow_vps_key_auto_enroll: config.allow_vps_key_connect,

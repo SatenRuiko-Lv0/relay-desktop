@@ -2946,3 +2946,151 @@ async fn wss_connect_localhost_ipv4_only_completes_within_budget() {
 
     let _ = wss_shutdown.send(true);
 }
+
+#[tokio::test]
+async fn lan_private_self_signed_and_dual_stream_control_upgrade() {
+    use core_transport::is_private_lan_ip;
+
+    // 1. Private LAN IP classification strictly permits RFC1918/ULA/loopback and rejects public/link-local.
+    for ok_ip in [
+        "127.0.0.1",
+        "10.0.0.5",
+        "172.16.0.10",
+        "192.168.1.10",
+        "::1",
+        "fd12:3456:789a::1",
+    ] {
+        assert!(
+            is_private_lan_ip(ok_ip.parse().unwrap()),
+            "expected {ok_ip} to be private LAN"
+        );
+    }
+    for bad_ip in [
+        "8.8.8.8",
+        "1.1.1.1",
+        "169.254.10.20",
+        "0.0.0.0",
+        "fe80::1",
+        "2606:4700:4700::1111",
+    ] {
+        assert!(
+            !is_private_lan_ip(bad_ip.parse().unwrap()),
+            "expected {bad_ip} to be rejected as non-private LAN"
+        );
+    }
+
+    // 2. Public IP MUST NEVER bypass TLS even when allow_private_self_signed=true.
+    let pub_res = QuicDirectMedia::connect_with_options(
+        "8.8.8.8:4433".parse().unwrap(),
+        "8.8.8.8",
+        None,
+        true,
+        true,
+    )
+    .await;
+    assert!(matches!(
+        pub_res,
+        Err(TransportError::InsecureNonLocalRejected(_))
+    ));
+
+    // 3. End-to-end dual-stream LAN direct upgrade (Media + Control) with ephemeral self-signed
+    //    cert and allow_insecure_local=false (matching real public-VPS + home-LAN deployment!).
+    let cert = generate_test_cert();
+    let tls_cfg = build_server_tls(&cert, vec![]);
+    let (wss_addr, wss_shutdown, _) = spawn_mock_wss_server(
+        Some(tls_cfg),
+        MockWssConfig {
+            expected_token: "tok".into(),
+            expected_path: "/v1/connect".into(),
+            emit_notice_on_ctrl: None,
+            ctrl_echo: false,
+            media_echo: false,
+        },
+    )
+    .await;
+
+    let endpoint = RelayEndpointConfig {
+        wss_url: format!("wss://127.0.0.1:{}/v1/connect", wss_addr.port()),
+        quic_addr: None,
+        relay_token: "tok".into(),
+        tls_sha256: Some(cert.sha256),
+        allow_insecure_local: false,
+    };
+
+    let mut host_cfg = TransportConnectConfig::new(Role::Host, "r-lan-dual", 1, endpoint.clone());
+    host_cfg.lan_listen_addr = Some("127.0.0.1:0".parse().unwrap());
+    host_cfg.lan_include_loopback = true;
+    host_cfg.lan_allow_private_self_signed = true;
+    host_cfg.lan_upgrade_control = true;
+    host_cfg.lan_probe_timeout_ms = 600;
+    host_cfg.lan_rtt_threshold_ms = 35;
+    let host_wss = Arc::new(WssTransport::connect_control(host_cfg.clone()).await.unwrap());
+    let host_lan = Arc::new(LanTransport::from_connect_config(host_wss, &host_cfg));
+
+    let mut client_cfg = TransportConnectConfig::new(Role::Client, "r-lan-dual", 1, endpoint);
+    client_cfg.lan_allow_private_self_signed = true;
+    client_cfg.lan_upgrade_control = true;
+    client_cfg.lan_probe_timeout_ms = 600;
+    client_cfg.lan_rtt_threshold_ms = 35;
+    let client_wss = Arc::new(WssTransport::connect_control(client_cfg.clone()).await.unwrap());
+    let client_lan = Arc::new(LanTransport::from_connect_config(client_wss, &client_cfg));
+
+    host_lan.open_media().await.unwrap();
+    client_lan.open_media().await.unwrap();
+
+    // Drain initial PeerPaired notice from mock WSS on both sides before upgrading.
+    assert!(matches!(
+        host_lan.recv(Channel::Control).await.unwrap(),
+        TransportMessage::RelayNotice(_)
+    ));
+    assert!(matches!(
+        client_lan.recv(Channel::Control).await.unwrap(),
+        TransportMessage::RelayNotice(_)
+    ));
+
+    let cands = host_lan
+        .local_lan_candidates()
+        .expect("Host LanTransport must advertise LanCandidates");
+    let upgraded = client_lan.try_lan_upgrade(cands).await.unwrap();
+    assert_eq!(upgraded, Some(TransportKind::WssLanDirect));
+
+    for _ in 0..40 {
+        if host_lan.kind() == TransportKind::WssLanDirect {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(host_lan.kind(), TransportKind::WssLanDirect);
+
+    // Control traffic now flows DIRECTLY Host <-> Client over LAN QUIC (mock WSS has ctrl_echo=false!).
+    client_lan
+        .send(Channel::Control, b"direct-touch-event")
+        .await
+        .unwrap();
+    let got_ctrl = tokio::time::timeout(Duration::from_secs(2), host_lan.recv(Channel::Control))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        got_ctrl,
+        TransportMessage::WireRecord(Bytes::from_static(b"direct-touch-event"))
+    );
+
+    // Media traffic also flows DIRECTLY Host -> Client over LAN QUIC!
+    host_lan
+        .send(Channel::Media, b"direct-h264-idr")
+        .await
+        .unwrap();
+    let got_media = tokio::time::timeout(Duration::from_secs(2), client_lan.recv(Channel::Media))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        got_media,
+        TransportMessage::WireRecord(Bytes::from_static(b"direct-h264-idr"))
+    );
+
+    client_lan.close().await.unwrap();
+    host_lan.close().await.unwrap();
+    let _ = wss_shutdown.send(true);
+}

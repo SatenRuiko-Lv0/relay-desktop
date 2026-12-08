@@ -42,6 +42,32 @@ data class SurfaceViewTransform(
 }
 
 /**
+ * Exact affine matrix parameters for a `fillMaxSize()` `TextureView` (`setScale(scaleX, scaleY)`
+ * followed by `postTranslate(translateX, translateY)`).
+ *
+ * Unlike `SurfaceView` view translations—which some OEM SurfaceFlinger HWC layers misalign or
+ * clamp—`TextureView.setTransform(Matrix)` runs directly inside GPU texture sampling and maps
+ * every normalized frame point `(nx, ny)` 1:1 with [ViewportTransform.normalizedToScreen].
+ */
+data class TextureViewTransform(
+    val scaleX: Float,
+    val scaleY: Float,
+    val translateX: Float,
+    val translateY: Float,
+) {
+    fun mapNormalized(
+        nx: Float,
+        ny: Float,
+        viewWidth: Float,
+        viewHeight: Float,
+    ): Pair<Float, Float> {
+        val rawX = nx * viewWidth
+        val rawY = ny * viewHeight
+        return (rawX * scaleX + translateX) to (rawY * scaleY + translateY)
+    }
+}
+
+/**
  * Pure Kotlin viewport zoom/pan transform & inverse coordinate mapper.
  *
  * Maps Android screen coordinates `(screenX, screenY)` through the inverse of:
@@ -287,6 +313,23 @@ data class ViewportTransform(
             scaleY = current.scale,
             translationX = originX,
             translationY = originY,
+        )
+    }
+
+    /**
+     * Computes exact `TextureView.setTransform(Matrix)` parameters (`setScale` + `postTranslate`)
+     * for a `fillMaxSize()` `TextureView` so every normalized point `(nx, ny)` renders at exact
+     * [normalizedToScreen] coordinates across all aspect ratios, zoom levels, and OEM displays.
+     */
+    fun textureViewTransform(): TextureViewTransform {
+        val current = clamped()
+        val rect = current.aspectFitRect()
+        val (originX, originY) = current.normalizedToScreen(0f, 0f)
+        return TextureViewTransform(
+            scaleX = (rect.width * current.scale) / current.viewWidth,
+            scaleY = (rect.height * current.scale) / current.viewHeight,
+            translateX = originX,
+            translateY = originY,
         )
     }
 }

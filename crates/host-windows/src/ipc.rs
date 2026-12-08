@@ -119,6 +119,7 @@ pub struct HostStateSnapshot {
     pub relay_cfg_uri: Option<String>,
     pub allow_vps_key_connect: bool,
     pub lan_probe: bool,
+    pub active_transport: Option<String>,
     pub active_client: Option<ActiveClientJson>,
     pub ui_shell_alive: bool,
     pub ui_shell_pid: Option<u32>,
@@ -160,6 +161,11 @@ impl HostIpcState {
                 device_id,
                 device_name,
             });
+        let active_transport = self
+            .host_handle
+            .as_ref()
+            .and_then(|h| h.stats().active_transport)
+            .map(|k| format!("{k:?}"));
         HostStateSnapshot {
             room_id: self.room_id.clone(),
             host_name: self.host_name.read().unwrap().clone(),
@@ -170,6 +176,7 @@ impl HostIpcState {
             relay_cfg_uri: self.relay_cfg_uri.clone(),
             allow_vps_key_connect: self.allow_vps_key_connect.load(Ordering::Acquire),
             lan_probe: self.lan_probe.load(Ordering::Acquire),
+            active_transport,
             active_client,
             ui_shell_alive: self.ui_shell_alive.load(Ordering::Acquire),
             ui_shell_pid: *self.tray_pid.lock().unwrap(),

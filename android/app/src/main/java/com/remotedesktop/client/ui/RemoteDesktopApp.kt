@@ -1,11 +1,12 @@
 package com.remotedesktop.client.ui
 
+import android.graphics.Matrix
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.Choreographer
 import android.view.MotionEvent
-import android.view.SurfaceView
+import android.view.TextureView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -28,7 +29,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
@@ -212,7 +212,7 @@ private fun RemoteSessionScreen(
 
     LaunchedEffect(bannerText) {
         if (bannerText != null) {
-            delay(1800L)
+            delay(1200L)
             bannerText = null
         }
     }
@@ -325,10 +325,7 @@ private fun RemoteSessionScreen(
         onDispose { }
     }
 
-    val svTransform = viewportTransform.surfaceViewTransform()
-    val density = LocalDensity.current
-    val svWidthDp = with(density) { svTransform.layoutWidthPx.toDp() }
-    val svHeightDp = with(density) { svTransform.layoutHeightPx.toDp() }
+    val tvTransform = viewportTransform.textureViewTransform()
 
     Box(
         modifier = Modifier
@@ -349,24 +346,26 @@ private fun RemoteSessionScreen(
                 }
             },
     ) {
-        // Hardware-accelerated MediaCodec render surface sized to aspectFitRect and transformed via View properties
+        // Hardware-accelerated MediaCodec TextureView with exact GPU Matrix matching ViewportTransform 1:1
+        // (avoids OEM SurfaceFlinger HWC translationX/scaleX misalignment on ColorOS/MIUI/OneUI).
         AndroidView(
             factory = { ctx ->
-                SurfaceView(ctx).apply {
+                TextureView(ctx).apply {
                     contentDescription = "RemoteSurfaceView"
                     importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_YES
-                    holder.addCallback(mediaPipeline)
+                    isOpaque = false
+                    surfaceTextureListener = mediaPipeline
                 }
             },
-            update = { sv ->
-                sv.pivotX = svTransform.pivotX
-                sv.pivotY = svTransform.pivotY
-                sv.scaleX = svTransform.scaleX
-                sv.scaleY = svTransform.scaleY
-                sv.translationX = svTransform.translationX
-                sv.translationY = svTransform.translationY
+            update = { tv ->
+                val matrix = Matrix().apply {
+                    setScale(tvTransform.scaleX, tvTransform.scaleY)
+                    postTranslate(tvTransform.translateX, tvTransform.translateY)
+                }
+                tv.setTransform(matrix)
+                tv.invalidate()
             },
-            modifier = Modifier.size(svWidthDp, svHeightDp),
+            modifier = Modifier.fillMaxSize(),
         )
 
         // 120Hz local cursor overlay shown only in Traditional Mouse mode (hidden in native Win Touch)
@@ -427,38 +426,42 @@ private fun RemoteSessionScreen(
                 },
         )
 
-        // Connection telemetry HUD: hidden by default when Connected so the top of the screen
-        // stays completely clean and unobstructed; only shown while connecting/reconnecting or if opted in.
+        // Unobtrusive landscape HUD (modeled after Wujie / UU Remote):
+        // - ZERO persistent bar at TopCenter when Connected (never blocks Windows titlebars/tabs!).
+        // - While connecting/reconnecting, show a clean centered status chip that vanishes on Connected.
+        // - If user explicitly enables the optional corner badge, place a tiny touch-transparent badge at TopStart.
         val isConnected = sessionState is FfiSessionState.Connected
-        if (showConnectionHud || !isConnected) {
-            TelemetryHud(
+        if (!isConnected) {
+            ConnectingStatusChip(
                 sessionState = sessionState,
-                stats = stats,
-                inputMode = inputMode,
-                zoomScale = viewportTransform.scale,
-                onResetZoom = {
-                    touchEngine.resetZoom()
-                    viewportTransform = touchEngine.viewportTransform
-                    showBanner("已还原 1.0x 画面比例")
-                },
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .statusBarsPadding()
-                    .padding(top = 6.dp),
+                modifier = Modifier.align(Alignment.Center),
             )
-        } else if (viewportTransform.scale > 1.05f) {
-            ZoomResetChip(
-                zoomScale = viewportTransform.scale,
-                onResetZoom = {
-                    touchEngine.resetZoom()
-                    viewportTransform = touchEngine.viewportTransform
-                    showBanner("已还原 1.0x 画面比例")
-                },
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .statusBarsPadding()
-                    .padding(top = 8.dp, end = 12.dp),
-            )
+        } else {
+            if (showConnectionHud) {
+                CornerTelemetryBadge(
+                    sessionState = sessionState,
+                    stats = stats,
+                    inputMode = inputMode,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .statusBarsPadding()
+                        .padding(start = 10.dp, top = 6.dp),
+                )
+            }
+            if (viewportTransform.scale > 1.05f) {
+                ZoomResetChip(
+                    zoomScale = viewportTransform.scale,
+                    onResetZoom = {
+                        touchEngine.resetZoom()
+                        viewportTransform = touchEngine.viewportTransform
+                        showBanner("已还原 1.0x 画面比例")
+                    },
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .statusBarsPadding()
+                        .padding(top = 8.dp, end = 12.dp),
+                )
+            }
         }
 
         // Floating Orb, Quick Capsule Bar, Floating Keyboard Bar & Settings

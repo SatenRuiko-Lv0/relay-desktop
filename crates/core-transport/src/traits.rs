@@ -139,6 +139,12 @@ pub struct TransportConnectConfig {
     pub lan_include_loopback: bool,
     pub lan_direct_tls_sha256: Option<[u8; 32]>,
     pub lan_direct_server_name: Option<String>,
+    /// Allows accepting an ephemeral self-signed TLS certificate strictly on RFC1918 / ULA /
+    /// loopback private LAN IPs during direct QUIC upgrade (payload remains E2EE + `probe_token` gated).
+    pub lan_allow_private_self_signed: bool,
+    /// Upgrades `Channel::Control` alongside `Channel::Media` onto a second bi-stream on the
+    /// direct LAN QUIC connection for ~1–3ms LAN touch/mouse/RTT latency.
+    pub lan_upgrade_control: bool,
 }
 
 impl TransportConnectConfig {
@@ -166,6 +172,8 @@ impl TransportConnectConfig {
             lan_include_loopback: false,
             lan_direct_tls_sha256: None,
             lan_direct_server_name: None,
+            lan_allow_private_self_signed: false,
+            lan_upgrade_control: false,
         }
     }
 }

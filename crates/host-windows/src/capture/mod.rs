@@ -125,6 +125,18 @@ impl CaptureBounds {
         let (px, py) = self.normalized_to_pixel(x, y);
         Self::pixel_to_virtual_desktop_abs(px, py, vx, vy, vw, vh)
     }
+
+    /// Converts a signed virtual-desktop pixel `(px, py)` into Windows 10/11
+    /// `InjectSyntheticPointerInput` 0-based virtual-screen coordinates `(px - vx, py - vy)`,
+    /// matching Apollo's `display_base.cpp` (`offset_x -= GetSystemMetrics(SM_XVIRTUALSCREEN)`).
+    ///
+    /// Windows internally offsets `InjectSyntheticPointerInput` coordinates by
+    /// `(SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN)`, so any dual-monitor layout with a secondary
+    /// monitor to the left (`vx < 0`) or above (`vy < 0`) shifts touches unless `(vx, vy)` is
+    /// subtracted here.
+    pub fn pixel_to_synthetic_pointer(px: i32, py: i32, vx: i32, vy: i32) -> (i32, i32) {
+        (px.saturating_sub(vx), py.saturating_sub(vy))
+    }
 }
 
 /// Captured raw BGRA8 desktop frame.
@@ -341,6 +353,16 @@ mod tests {
         assert_eq!(cap.pixel_to_normalized(2559, 1599), (65535, 65535));
         // Cursor parked on left secondary monitor clamps cleanly to left edge (0)
         assert_eq!(cap.pixel_to_normalized(-500, 400).0, 0);
+
+        // Windows 10/11 InjectSyntheticPointerInput expects 0-based virtual-screen coordinates:
+        // Windows adds (SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN) internally, so subtracting (vx, vy)
+        // guarantees exact landing on DISPLAY1 without a -1920px leftward shift!
+        assert_eq!(CaptureBounds::pixel_to_synthetic_pointer(0, 0, vx, vy), (1920, 0));
+        assert_eq!(CaptureBounds::pixel_to_synthetic_pointer(500, 500, vx, vy), (2420, 500));
+        assert_eq!(CaptureBounds::pixel_to_synthetic_pointer(1280, 800, vx, vy), (3200, 800));
+        assert_eq!(CaptureBounds::pixel_to_synthetic_pointer(2559, 1599, vx, vy), (4479, 1599));
+        // Single monitor (vx = 0, vy = 0) stays identity
+        assert_eq!(CaptureBounds::pixel_to_synthetic_pointer(500, 500, 0, 0), (500, 500));
     }
 
     #[test]

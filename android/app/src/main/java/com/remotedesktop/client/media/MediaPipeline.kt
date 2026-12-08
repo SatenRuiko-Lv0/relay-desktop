@@ -1,11 +1,13 @@
 package com.remotedesktop.client.media
 
+import android.graphics.SurfaceTexture
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.os.Build
 import android.util.Log
 import android.view.Surface
 import android.view.SurfaceHolder
+import android.view.TextureView
 import uniffi.core_client_ffi.FfiIdrReason
 import uniffi.core_client_ffi.FfiVideoCodec
 import uniffi.core_client_ffi.FfiVideoConfig
@@ -152,7 +154,7 @@ class MediaPipeline internal constructor(
     private val codecFactory: VideoCodecFactory,
     private val surfaceValidator: (Surface) -> Boolean,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
-) : SurfaceHolder.Callback {
+) : SurfaceHolder.Callback, TextureView.SurfaceTextureListener {
 
     constructor(feedback: MediaFeedbackListener) : this(
         feedback = feedback,
@@ -172,7 +174,10 @@ class MediaPipeline internal constructor(
     private sealed class DecodeItem {
         data class Config(val config: FfiVideoConfig) : DecodeItem()
         data class Frame(val frame: FfiVideoFrame) : DecodeItem()
-        data class SurfaceChanged(val surface: Surface?) : DecodeItem()
+        data class SurfaceChanged(
+            val surface: Surface?,
+            val surfaceToRelease: Surface? = null,
+        ) : DecodeItem()
         object Shutdown : DecodeItem()
     }
 
@@ -183,6 +188,9 @@ class MediaPipeline internal constructor(
 
     @Volatile
     private var currentSurface: Surface? = null
+
+    @Volatile
+    private var ownedTextureSurface: Surface? = null
 
     @Volatile
     private var currentConfig: FfiVideoConfig? = null
@@ -277,6 +285,46 @@ class MediaPipeline internal constructor(
         queue.offerLast(DecodeItem.SurfaceChanged(null))
     }
 
+    override fun onSurfaceTextureAvailable(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
+        val prevOwned = ownedTextureSurface
+        val surface = Surface(surfaceTexture)
+        ownedTextureSurface = surface
+        currentSurface = surface
+        if (!running.get()) start()
+        queue.offerLast(DecodeItem.SurfaceChanged(surface, surfaceToRelease = prevOwned))
+        if (hasSurfaceEverBeenDestroyed.compareAndSet(true, false) || currentConfig != null) {
+            requestIdrThrottled(FfiIdrReason.SURFACE_RECREATED)
+        }
+    }
+
+    override fun onSurfaceTextureSizeChanged(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
+        // TextureView scales via GPU Matrix transform without needing to recreate MediaCodec.
+        if (ownedTextureSurface == null) {
+            onSurfaceTextureAvailable(surfaceTexture, width, height)
+        }
+    }
+
+    override fun onSurfaceTextureDestroyed(surfaceTexture: SurfaceTexture): Boolean {
+        hasSurfaceEverBeenDestroyed.set(true)
+        val prevOwned = ownedTextureSurface
+        ownedTextureSurface = null
+        currentSurface = null
+        val it = queue.iterator()
+        while (it.hasNext()) {
+            if (it.next() is DecodeItem.Frame) {
+                it.remove()
+            }
+        }
+        if (running.get()) {
+            queue.offerLast(DecodeItem.SurfaceChanged(null, surfaceToRelease = prevOwned))
+        } else {
+            runCatching { prevOwned?.release() }
+        }
+        return true
+    }
+
+    override fun onSurfaceTextureUpdated(surfaceTexture: SurfaceTexture) = Unit
+
     private fun pruneNonIdrFrames() {
         val it = queue.iterator()
         while (it.hasNext() && queue.size >= MAX_QUEUED_FRAMES / 2) {
@@ -362,6 +410,15 @@ class MediaPipeline internal constructor(
                             if (cfg != null) {
                                 activeConfig = cfg
                                 ensureConfigured(cfg, activeSurface!!)
+                            } else {
+                                releaseCodec()
+                            }
+                        }
+                        // Release any detached TextureView Surface strictly AFTER MediaCodec stopped
+                        // referencing it so native BufferQueue never races with release().
+                        item.surfaceToRelease?.let { oldSurf ->
+                            if (oldSurf !== activeSurface) {
+                                runCatching { oldSurf.release() }
                             }
                         }
                     }
@@ -469,6 +526,9 @@ class MediaPipeline internal constructor(
             }
         } finally {
             releaseCodec()
+            val lingering = ownedTextureSurface
+            ownedTextureSurface = null
+            runCatching { lingering?.release() }
         }
     }
 }

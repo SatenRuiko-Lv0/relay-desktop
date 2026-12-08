@@ -108,6 +108,10 @@ async fn run_client_engine(
         tcfg.lan_include_loopback = config.lan_include_loopback;
         tcfg.lan_direct_tls_sha256 = config.lan_direct_tls_sha256;
         tcfg.lan_direct_server_name = config.lan_direct_server_name.clone();
+        tcfg.lan_probe_timeout_ms = config.lan_probe_timeout_ms;
+        tcfg.lan_rtt_threshold_ms = config.lan_rtt_threshold_ms;
+        tcfg.lan_allow_private_self_signed = config.lan_allow_private_self_signed;
+        tcfg.lan_upgrade_control = config.lan_upgrade_control;
 
         let outcome = run_single_client_attempt(
             &credential,
@@ -695,6 +699,18 @@ async fn run_active_client_loop(
 
             _ = lan_notify.notified() => {
                 sync_client_transport_kind(transport.as_ref(), &mut last_kind, state_tx, event_tx, stats);
+                // Request a fresh IDR immediately after switching onto direct LAN QUIC so the
+                // decoder snaps to 0-artifact 60fps and Host immediately syncs its active transport.
+                let _ = send_encrypted(
+                    transport.as_ref(),
+                    aead,
+                    Channel::Control,
+                    FramePayload::RequestIdr(RequestIdr {
+                        reason: IdrReason::Recovery,
+                    }),
+                    stats,
+                )
+                .await;
             }
 
             maybe_err = media_fatal_rx.recv() => {

@@ -44,7 +44,9 @@ fn main() -> anyhow::Result<()> {
 mod win_app {
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpStream};
+    use std::os::windows::process::CommandExt;
     use std::path::Path;
+    use std::process::Command;
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::Duration;
 
@@ -52,6 +54,7 @@ mod win_app {
     use host_windows::config::{
         default_data_dir, load_relay_endpoint, HostConfig, HostSettings, DEFAULT_IPC_ADDR,
     };
+    use host_windows::control::is_process_elevated;
     use host_windows::HostRuntime;
     use serde_json::{json, Value};
     use tao::dpi::LogicalSize;
@@ -328,12 +331,91 @@ mod win_app {
         unreachable!()
     }
 
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const LAN_FIREWALL_RULE_NAME: &str = "Relay Desktop LAN";
+
+    /// Ensures Windows Defender Firewall permits inbound local-subnet UDP packets to the running
+    /// `relay-host-app.exe` so same-Wi-Fi phones can establish direct LAN QUIC connections.
+    fn ensure_lan_firewall_rule() {
+        if !is_process_elevated() {
+            return;
+        }
+        let Ok(exe_path) = std::env::current_exe() else {
+            return;
+        };
+        let exe_str = exe_path.to_string_lossy();
+        let show_out = Command::new("netsh")
+            .args([
+                "advfirewall",
+                "firewall",
+                "show",
+                "rule",
+                &format!("name={LAN_FIREWALL_RULE_NAME}"),
+                "verbose",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        let already_matches = show_out.as_ref().is_ok_and(|out| {
+            if !out.status.success() {
+                return false;
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            stdout.contains(exe_str.as_ref()) && stdout.to_ascii_lowercase().contains("localsubnet")
+        });
+        if already_matches {
+            return;
+        }
+        let _ = Command::new("netsh")
+            .args([
+                "advfirewall",
+                "firewall",
+                "delete",
+                "rule",
+                &format!("name={LAN_FIREWALL_RULE_NAME}"),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        match Command::new("netsh")
+            .args([
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                &format!("name={LAN_FIREWALL_RULE_NAME}"),
+                "dir=in",
+                "action=allow",
+                &format!("program={exe_str}"),
+                "enable=yes",
+                "profile=any",
+                "protocol=UDP",
+                "remoteip=localsubnet",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                info!(exe = %exe_str, "installed Windows Firewall localsubnet UDP rule for LAN direct");
+            }
+            Ok(out) => {
+                warn!(code = ?out.status.code(), "failed to install Windows Firewall LAN rule");
+            }
+            Err(err) => {
+                warn!(%err, "failed to invoke netsh for LAN firewall rule");
+            }
+        }
+    }
+
     pub fn run(args: Args) -> Result<()> {
         let _ = tracing_subscriber::fmt()
             .with_env_filter(
                 EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
             )
             .try_init();
+
+        std::thread::Builder::new()
+            .name("relay-fw-init".into())
+            .spawn(ensure_lan_firewall_rule)
+            .ok();
 
         let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
         let _ = std::fs::create_dir_all(&data_dir);

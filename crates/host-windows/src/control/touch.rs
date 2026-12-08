@@ -293,7 +293,8 @@ mod win_impl {
         POINTER_FLAG_UPDATE, POINTER_INFO, POINTER_TOUCH_INFO, TOUCH_FEEDBACK_DEFAULT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        PT_TOUCH, TOUCH_MASK_CONTACTAREA, TOUCH_MASK_PRESSURE,
+        GetSystemMetrics, PT_TOUCH, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, TOUCH_MASK_CONTACTAREA,
+        TOUCH_MASK_PRESSURE,
     };
 
     use super::*;
@@ -405,11 +406,21 @@ mod win_impl {
             }
             match self {
                 Self::SyntheticPointer { device, inject, .. } => {
+                    // Windows 10/11 InjectSyntheticPointerInput interprets ptPixelLocation/rcContact
+                    // as 0-based offsets from the virtual desktop origin (SM_XVIRTUALSCREEN,
+                    // SM_YVIRTUALSCREEN), NOT signed desktop coordinates! Subtract (vx, vy) so
+                    // multi-monitor layouts with a left/top secondary display never shift touches.
+                    let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+                    let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
                     let items: Vec<PointerTypeInfo> = batch
                         .iter()
-                        .map(|pt| PointerTypeInfo {
-                            r#type: PT_TOUCH.0,
-                            touch_info: build_touch_info(*pt),
+                        .map(|pt| {
+                            let (sx, sy) =
+                                CaptureBounds::pixel_to_synthetic_pointer(pt.px, pt.py, vx, vy);
+                            PointerTypeInfo {
+                                r#type: PT_TOUCH.0,
+                                touch_info: build_touch_info(pt.id, sx, sy, pt.action),
+                            }
                         })
                         .collect();
                     let ok = unsafe { inject(*device, items.as_ptr(), items.len() as u32).as_bool() };
@@ -428,8 +439,10 @@ mod win_impl {
                     )))
                 }
                 Self::LegacyTouchInjection => {
-                    let contacts: Vec<POINTER_TOUCH_INFO> =
-                        batch.iter().map(|pt| build_touch_info(*pt)).collect();
+                    let contacts: Vec<POINTER_TOUCH_INFO> = batch
+                        .iter()
+                        .map(|pt| build_touch_info(pt.id, pt.px, pt.py, pt.action))
+                        .collect();
                     if unsafe { InjectTouchInput(&contacts) }.is_ok() {
                         return Ok(());
                     }
@@ -443,8 +456,8 @@ mod win_impl {
         }
     }
 
-    fn build_touch_info(pt: ResolvedTouchContact) -> POINTER_TOUCH_INFO {
-        let (flags, in_contact): (POINTER_FLAGS, bool) = match pt.action {
+    fn build_touch_info(id: u32, px: i32, py: i32, action: ResolvedTouchAction) -> POINTER_TOUCH_INFO {
+        let (flags, in_contact): (POINTER_FLAGS, bool) = match action {
             ResolvedTouchAction::Down => (
                 POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
                 true,
@@ -459,9 +472,9 @@ mod win_impl {
         POINTER_TOUCH_INFO {
             pointerInfo: POINTER_INFO {
                 pointerType: PT_TOUCH,
-                pointerId: pt.id,
+                pointerId: id,
                 pointerFlags: flags,
-                ptPixelLocation: POINT { x: pt.px, y: pt.py },
+                ptPixelLocation: POINT { x: px, y: py },
                 ..Default::default()
             },
             touchFlags: 0,
@@ -472,10 +485,10 @@ mod win_impl {
             },
             rcContact: if in_contact {
                 RECT {
-                    left: pt.px - CONTACT_RADIUS_PX,
-                    top: pt.py - CONTACT_RADIUS_PX,
-                    right: pt.px + CONTACT_RADIUS_PX,
-                    bottom: pt.py + CONTACT_RADIUS_PX,
+                    left: px - CONTACT_RADIUS_PX,
+                    top: py - CONTACT_RADIUS_PX,
+                    right: px + CONTACT_RADIUS_PX,
+                    bottom: py + CONTACT_RADIUS_PX,
                 }
             } else {
                 RECT::default()

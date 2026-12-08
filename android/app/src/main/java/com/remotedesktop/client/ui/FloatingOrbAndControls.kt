@@ -89,6 +89,127 @@ import uniffi.core_client_ffi.FfiTransportMode
 import uniffi.core_client_ffi.FfiVideoCodec
 import kotlin.math.roundToInt
 
+private fun resolveActiveTransport(
+    sessionState: FfiSessionState,
+    stats: FfiSessionStats,
+): FfiTransportKind? =
+    stats.activeTransport ?: (sessionState as? FfiSessionState.Connected)?.transport
+
+private fun isLanDirectTransport(kind: FfiTransportKind?): Boolean =
+    kind == FfiTransportKind.WSS_LAN_DIRECT || kind == FfiTransportKind.QUIC_LAN_DIRECT
+
+private fun formatTransportLabel(kind: FfiTransportKind?): String = when (kind) {
+    FfiTransportKind.WSS -> "中继 WSS"
+    FfiTransportKind.QUIC -> "中继 QUIC"
+    FfiTransportKind.WSS_LAN_DIRECT,
+    FfiTransportKind.QUIC_LAN_DIRECT -> "局域网直连"
+    FfiTransportKind.MOCK -> "MOCK"
+    null -> "--"
+}
+
+private fun formatShortTransportLabel(kind: FfiTransportKind?): String = when (kind) {
+    FfiTransportKind.WSS -> "WSS"
+    FfiTransportKind.QUIC -> "QUIC"
+    FfiTransportKind.WSS_LAN_DIRECT,
+    FfiTransportKind.QUIC_LAN_DIRECT -> "LAN"
+    FfiTransportKind.MOCK -> "MOCK"
+    null -> "--"
+}
+
+/**
+ * Centered transient connection chip shown ONLY while connecting/reconnecting (vanishes completely
+ * once `Connected` so the remote desktop canvas stays 100% clean).
+ */
+@Composable
+fun ConnectingStatusChip(
+    sessionState: FfiSessionState,
+    modifier: Modifier = Modifier,
+) {
+    val label = when (sessionState) {
+        is FfiSessionState.Connecting -> "正在连接主机..."
+        is FfiSessionState.WaitingForPeer -> "等待主机上线..."
+        is FfiSessionState.Authenticating -> "端到端密钥验证中..."
+        is FfiSessionState.Pairing -> "正在安全配对..."
+        is FfiSessionState.Reconnecting -> "网络波动，正在重连 (${sessionState.attempt})..."
+        is FfiSessionState.AuthRejected -> "连接认证被拒绝"
+        is FfiSessionState.Replaced -> "会话已在其他设备接管"
+        is FfiSessionState.Failed -> "连接中断"
+        is FfiSessionState.Disconnected -> "已断开连接"
+        is FfiSessionState.Connected -> "Connected"
+    }
+    Surface(
+        modifier = modifier.border(0.75.dp, Color.White.copy(alpha = 0.20f), ContinuousCapsule),
+        shape = ContinuousCapsule,
+        color = Color(0xCC0C1018),
+        tonalElevation = 6.dp,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFFFFC107)),
+            )
+            Text(
+                text = label,
+                color = Color.White,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        }
+    }
+}
+
+/**
+ * Ultra-minimal, 100% touch-transparent corner telemetry badge (off by default; when enabled in
+ * settings, tucked cleanly in the TopStart corner—NEVER at TopCenter blocking Windows titlebars).
+ */
+@Composable
+fun CornerTelemetryBadge(
+    sessionState: FfiSessionState,
+    stats: FfiSessionStats,
+    inputMode: InputMode,
+    modifier: Modifier = Modifier,
+) {
+    val activeTransport = resolveActiveTransport(sessionState, stats)
+    val lanDirect = isLanDirectTransport(activeTransport)
+    val transportShort = formatShortTransportLabel(activeTransport)
+    val modeShort = when (inputMode) {
+        InputMode.TRACKPAD -> "鼠标"
+        InputMode.DIRECT_TOUCH -> "触控"
+    }
+    val dotColor = if (lanDirect) Color(0xFF34D399) else Color(0xFF60A5FA)
+
+    Surface(
+        modifier = modifier,
+        shape = ContinuousCapsule,
+        color = Color(0x7A0C1018),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(dotColor),
+            )
+            Text(
+                text = "$transportShort ${stats.lastRttMs}ms · ${"%.0f".format(stats.rxFps)}fps · $modeShort",
+                color = if (lanDirect) Color(0xFFD1FAE5) else Color(0xFFE2E8F0),
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        }
+    }
+}
+
 @Composable
 fun TelemetryHud(
     sessionState: FfiSessionState,
@@ -259,15 +380,21 @@ fun FloatingOrbAndControls(
             orbDimmed = false
         } else {
             orbDimmed = false
-            delay(2500L)
+            delay(2000L)
             orbDimmed = true
         }
     }
 
     val orbAlpha by animateFloatAsState(
-        targetValue = if (orbDimmed) 0.28f else 0.94f,
+        targetValue = if (orbDimmed) 0.24f else 0.94f,
         label = "orb_alpha",
     )
+    val activeTransport = resolveActiveTransport(sessionState, stats)
+    val orbStatusDotColor = when {
+        sessionState !is FfiSessionState.Connected -> Color(0xFFFFC107)
+        isLanDirectTransport(activeTransport) -> Color(0xFF34D399)
+        else -> Color(0xFF60A5FA)
+    }
 
     DisposableEffect(settingsExpanded, keySender) {
         onDispose {
@@ -312,26 +439,27 @@ fun FloatingOrbAndControls(
         )
         val displayOffset = if (isDragging) rawOffset else animatedOffset
 
-        // Mode switch / gesture toast banner
+        // Transient bottom toast (NEVER at TopCenter so Windows titlebars/tabs are never blocked!)
         AnimatedVisibility(
-            visible = !bannerText.isNullOrEmpty(),
+            visible = !bannerText.isNullOrEmpty() && !quickBarExpanded && !settingsExpanded,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
-                .align(Alignment.TopCenter)
-                .padding(top = 48.dp),
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(bottom = if (keyboardBarVisible) 104.dp else 18.dp),
         ) {
             Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = Color(0xD81E293B),
-                modifier = Modifier.border(1.dp, Color(0x6660A5FA), RoundedCornerShape(16.dp)),
+                shape = ContinuousCapsule,
+                color = Color(0xCC0F172A),
+                modifier = Modifier.border(0.75.dp, Color.White.copy(alpha = 0.22f), ContinuousCapsule),
             ) {
                 Text(
                     text = bannerText.orEmpty(),
                     color = Color.White,
-                    fontSize = 12.sp,
+                    fontSize = 11.5.sp,
                     fontWeight = FontWeight.Medium,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                    modifier = Modifier.padding(horizontal = 13.dp, vertical = 5.dp),
                 )
             }
         }
@@ -346,7 +474,7 @@ fun FloatingOrbAndControls(
             )
         }
 
-        // Compact Quick Capsule Bar (clean 2-mode switcher: 传统鼠标 / Win 触控)
+        // Compact Quick Capsule Bar (Wujie / UU Remote style: inline connection status + clean 2-mode switcher)
         AnimatedVisibility(
             visible = quickBarExpanded && !settingsExpanded,
             enter = fadeIn(),
@@ -354,9 +482,11 @@ fun FloatingOrbAndControls(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
-                .padding(horizontal = 12.dp, vertical = if (keyboardBarVisible) 104.dp else 16.dp),
+                .padding(horizontal = 12.dp, vertical = if (keyboardBarVisible) 104.dp else 14.dp),
         ) {
             QuickCapsuleBar(
+                sessionState = sessionState,
+                stats = stats,
                 inputMode = inputMode,
                 keyboardBarVisible = keyboardBarVisible,
                 isLandscape = isLandscape,
@@ -380,6 +510,12 @@ fun FloatingOrbAndControls(
                 onOpenSettings = {
                     quickBarExpanded = false
                     settingsExpanded = true
+                },
+                onDisconnect = {
+                    quickBarExpanded = false
+                    settingsExpanded = false
+                    pressTracker.releaseAll()
+                    onDisconnect()
                 },
                 onClose = { quickBarExpanded = false },
             )
@@ -489,7 +625,16 @@ fun FloatingOrbAndControls(
                 imageVector = if (quickBarExpanded || settingsExpanded) Icons.Default.Close else Icons.Default.Tune,
                 contentDescription = null,
                 tint = Color.White,
-                modifier = Modifier.size(22.dp),
+                modifier = Modifier.size(21.dp),
+            )
+            // Subtle connection status indicator dot (emerald = LAN direct, sky = relay, amber = reconnecting)
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 7.dp, end = 7.dp)
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(orbStatusDotColor),
             )
         }
     }
@@ -497,6 +642,8 @@ fun FloatingOrbAndControls(
 
 @Composable
 private fun QuickCapsuleBar(
+    sessionState: FfiSessionState,
+    stats: FfiSessionStats,
     inputMode: InputMode,
     keyboardBarVisible: Boolean,
     isLandscape: Boolean,
@@ -506,74 +653,130 @@ private fun QuickCapsuleBar(
     onToggleOrientation: () -> Unit,
     onResetZoom: () -> Unit,
     onOpenSettings: () -> Unit,
+    onDisconnect: () -> Unit,
     onClose: () -> Unit,
 ) {
-    Surface(
-        shape = ContinuousCapsule,
-        color = Color(0xE00C1018),
-        tonalElevation = 8.dp,
-        modifier = Modifier
-            .border(0.9.dp, Color.White.copy(alpha = 0.22f), ContinuousCapsule)
-            .pointerInput(Unit) {
-                awaitPointerEventScope {
-                    while (true) {
-                        val ev = awaitPointerEvent()
-                        ev.changes.forEach { it.consume() }
-                    }
-                }
-            },
+    val activeTransport = resolveActiveTransport(sessionState, stats)
+    val lanDirect = isLanDirectTransport(activeTransport)
+    val transportLabel = formatTransportLabel(activeTransport)
+    val statusDotColor = when {
+        sessionState !is FfiSessionState.Connected -> Color(0xFFFFC107)
+        lanDirect -> Color(0xFF34D399)
+        else -> Color(0xFF60A5FA)
+    }
+    val bitrateText = if (stats.rxBitrateKbps >= 1000u) {
+        "${"%.1f".format(stats.rxBitrateKbps.toFloat() / 1000f)}Mbps"
+    } else {
+        "${stats.rxBitrateKbps}kbps"
+    }
+
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Row(
-            modifier = Modifier
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 8.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        // Inline status summary pill shown ONLY when the user opens the floating ball menu
+        Surface(
+            shape = ContinuousCapsule,
+            color = Color(0xD80C1018),
+            modifier = Modifier.border(
+                0.75.dp,
+                if (lanDirect) Color(0x8034D399) else Color.White.copy(alpha = 0.20f),
+                ContinuousCapsule,
+            ),
         ) {
-            QuickActionButton(
-                icon = Icons.Default.Mouse,
-                label = "传统鼠标",
-                active = inputMode == InputMode.TRACKPAD,
-                onClick = { onSelectMode(InputMode.TRACKPAD) },
-            )
-            QuickActionButton(
-                icon = Icons.Default.TouchApp,
-                label = "Win 触控",
-                active = inputMode == InputMode.DIRECT_TOUCH,
-                onClick = { onSelectMode(InputMode.DIRECT_TOUCH) },
-            )
-            QuickActionButton(
-                icon = Icons.Default.Keyboard,
-                label = "键盘",
-                active = keyboardBarVisible,
-                onClick = onToggleKeyboard,
-            )
-            QuickActionButton(
-                icon = Icons.Default.ScreenRotation,
-                label = if (isLandscape) "切竖屏" else "切横屏",
-                active = isLandscape,
-                onClick = onToggleOrientation,
-            )
-            if (zoomScale > 1.05f) {
-                QuickActionButton(
-                    icon = Icons.Default.ZoomOutMap,
-                    label = "1:1",
-                    active = true,
-                    onClick = onResetZoom,
+            Row(
+                modifier = Modifier.padding(horizontal = 11.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(statusDotColor),
+                )
+                Text(
+                    text = "$transportLabel · ${stats.lastRttMs}ms · ${"%.0f".format(stats.rxFps)}fps · $bitrateText",
+                    color = if (lanDirect) Color(0xFFA7F3D0) else Color(0xFFE2E8F0),
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Medium,
                 )
             }
-            QuickActionButton(
-                icon = Icons.Default.Settings,
-                label = "设置",
-                active = false,
-                onClick = onOpenSettings,
-            )
-            QuickActionButton(
-                icon = Icons.Default.Close,
-                label = "收起",
-                active = false,
-                onClick = onClose,
-            )
+        }
+
+        Surface(
+            shape = ContinuousCapsule,
+            color = Color(0xE00C1018),
+            tonalElevation = 8.dp,
+            modifier = Modifier
+                .border(0.9.dp, Color.White.copy(alpha = 0.22f), ContinuousCapsule)
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            ev.changes.forEach { it.consume() }
+                        }
+                    }
+                },
+        ) {
+            Row(
+                modifier = Modifier
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                QuickActionButton(
+                    icon = Icons.Default.Mouse,
+                    label = "传统鼠标",
+                    active = inputMode == InputMode.TRACKPAD,
+                    onClick = { onSelectMode(InputMode.TRACKPAD) },
+                )
+                QuickActionButton(
+                    icon = Icons.Default.TouchApp,
+                    label = "Win 触控",
+                    active = inputMode == InputMode.DIRECT_TOUCH,
+                    onClick = { onSelectMode(InputMode.DIRECT_TOUCH) },
+                )
+                QuickActionButton(
+                    icon = Icons.Default.Keyboard,
+                    label = "键盘",
+                    active = keyboardBarVisible,
+                    onClick = onToggleKeyboard,
+                )
+                QuickActionButton(
+                    icon = Icons.Default.ScreenRotation,
+                    label = if (isLandscape) "切竖屏" else "切横屏",
+                    active = isLandscape,
+                    onClick = onToggleOrientation,
+                )
+                if (zoomScale > 1.05f) {
+                    QuickActionButton(
+                        icon = Icons.Default.ZoomOutMap,
+                        label = "1:1",
+                        active = true,
+                        onClick = onResetZoom,
+                    )
+                }
+                QuickActionButton(
+                    icon = Icons.Default.Settings,
+                    label = "设置",
+                    active = false,
+                    onClick = onOpenSettings,
+                )
+                QuickActionButton(
+                    icon = Icons.Default.PowerSettingsNew,
+                    label = "断开",
+                    active = false,
+                    onClick = onDisconnect,
+                )
+                QuickActionButton(
+                    icon = Icons.Default.Close,
+                    label = "收起",
+                    active = false,
+                    onClick = onClose,
+                )
+            }
         }
     }
 }
@@ -656,15 +859,10 @@ private fun ControlPanelOverlay(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            // Header row + inline connection status summary (moved here from screen top!)
-            val transportLabel = when (stats.activeTransport ?: (sessionState as? FfiSessionState.Connected)?.transport) {
-                FfiTransportKind.WSS -> "WSS"
-                FfiTransportKind.QUIC -> "QUIC"
-                FfiTransportKind.WSS_LAN_DIRECT -> "LAN-WSS"
-                FfiTransportKind.QUIC_LAN_DIRECT -> "LAN-QUIC"
-                FfiTransportKind.MOCK -> "MOCK"
-                null -> "--"
-            }
+            // Header row + inline connection status summary (lives here & in QuickCapsuleBar, never blocking screen top!)
+            val activeTransport = resolveActiveTransport(sessionState, stats)
+            val lanDirect = isLanDirectTransport(activeTransport)
+            val transportLabel = formatTransportLabel(activeTransport)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -679,7 +877,7 @@ private fun ControlPanelOverlay(
                     )
                     Text(
                         text = "$transportLabel · ${stats.lastRttMs}ms · ${stats.rxBitrateKbps}kbps · ${"%.0f".format(stats.rxFps)}fps",
-                        color = Color(0xFF94A3B8),
+                        color = if (lanDirect) Color(0xFF34D399) else Color(0xFF94A3B8),
                         fontSize = 11.sp,
                     )
                 }
@@ -791,7 +989,7 @@ private fun ControlPanelOverlay(
                         )
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("顶部状态浮窗", color = Color.White, fontSize = 12.sp)
+                        Text("左上角角标", color = Color.White, fontSize = 12.sp)
                         Spacer(Modifier.size(4.dp))
                         Switch(
                             checked = showConnectionHud,

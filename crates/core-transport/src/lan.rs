@@ -30,7 +30,10 @@ use core_proto::{
 
 use crate::error::TransportError;
 use crate::quic::QuicRecvState;
-use crate::tls::{build_rustls_client_config, is_local_host_str, is_local_ip, leaf_cert_sha256};
+use crate::tls::{
+    build_private_lan_rustls_client_config, build_rustls_client_config, is_local_host_str,
+    is_local_ip, is_private_lan_ip, leaf_cert_sha256,
+};
 use crate::traits::{
     SendMetrics, StallMetrics, StallTracker, Transport, TransportConnectConfig, TransportKind,
     TransportMessage, TransportMode, DEFAULT_LAN_PROBE_TIMEOUT_MS, DEFAULT_LAN_RTT_THRESHOLD_MS,
@@ -67,10 +70,134 @@ fn probe_outbound_ip(target: &str) -> Option<IpAddr> {
     sock.local_addr().ok().map(|a| a.ip())
 }
 
+#[cfg(windows)]
+fn enumerate_os_lan_ips(include_loopback: bool) -> Vec<(u8, IpAddr)> {
+    use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+        GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows::Win32::Networking::WinSock::{
+        AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6,
+    };
+
+    // Standard IANA ifType numbers used by Windows IP Helper API:
+    const IFTYPE_ETHERNET_CSMACD: u32 = 6;
+    const IFTYPE_PROP_VIRTUAL: u32 = 53;
+    const IFTYPE_IEEE80211: u32 = 71;
+    const IFTYPE_TUNNEL: u32 = 131;
+
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut buf_len: u32 = 16 * 1024;
+    let mut buf = vec![0u8; buf_len as usize];
+
+    let status = unsafe {
+        let first = GetAdaptersAddresses(
+            AF_UNSPEC.0 as u32,
+            flags,
+            None,
+            Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+            &mut buf_len,
+        );
+        if first == ERROR_BUFFER_OVERFLOW.0 {
+            buf.resize(buf_len as usize, 0);
+            GetAdaptersAddresses(
+                AF_UNSPEC.0 as u32,
+                flags,
+                None,
+                Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+                &mut buf_len,
+            )
+        } else {
+            first
+        }
+    };
+
+    if status != NO_ERROR.0 {
+        return Vec::new();
+    }
+
+    let mut ranked = Vec::new();
+    let mut adapter = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+    while !adapter.is_null() {
+        let a = unsafe { &*adapter };
+        if a.OperStatus == IfOperStatusUp {
+            let if_type = a.IfType;
+            let is_physical_lan = if_type == IFTYPE_ETHERNET_CSMACD || if_type == IFTYPE_IEEE80211;
+            let is_tunnel_or_virtual = if_type == IFTYPE_TUNNEL || if_type == IFTYPE_PROP_VIRTUAL;
+
+            let mut unicast = a.FirstUnicastAddress;
+            while !unicast.is_null() {
+                let u = unsafe { &*unicast };
+                let sa = u.Address.lpSockaddr;
+                if !sa.is_null() {
+                    let family = unsafe { (*sa).sa_family };
+                    let maybe_ip = if family == AF_INET {
+                        let sin = unsafe { &*(sa as *const SOCKADDR_IN) };
+                        let octets = unsafe { sin.sin_addr.S_un.S_addr.to_ne_bytes() };
+                        Some((IpAddr::V4(Ipv4Addr::from(octets)), u.OnLinkPrefixLength >= 32))
+                    } else if family == AF_INET6 {
+                        let sin6 = unsafe { &*(sa as *const SOCKADDR_IN6) };
+                        let bytes = unsafe { sin6.sin6_addr.u.Byte };
+                        Some((IpAddr::V6(Ipv6Addr::from(bytes)), u.OnLinkPrefixLength >= 128))
+                    } else {
+                        None
+                    };
+
+                    if let Some((ip, is_host_route)) = maybe_ip {
+                        if is_usable_lan_ip(ip, include_loopback) {
+                            let tier = if is_tunnel_or_virtual || is_host_route {
+                                // Deprioritize VPN/TUN /32 host-route adapters (e.g. vgate0, Clash TUN)
+                                6
+                            } else if is_physical_lan {
+                                match ip {
+                                    IpAddr::V4(v4) if v4.octets()[0] == 192 && v4.octets()[1] == 168 => 0,
+                                    IpAddr::V4(v4) if v4.is_private() => 1,
+                                    IpAddr::V6(_) => 3,
+                                    IpAddr::V4(_) => 4,
+                                }
+                            } else {
+                                match ip {
+                                    IpAddr::V4(v4) if v4.is_private() => 2,
+                                    _ => 5,
+                                }
+                            };
+                            ranked.push((tier, ip));
+                        }
+                    }
+                }
+                unicast = u.Next;
+            }
+        }
+        adapter = a.Next;
+    }
+
+    ranked
+}
+
+#[cfg(not(windows))]
+fn enumerate_os_lan_ips(include_loopback: bool) -> Vec<(u8, IpAddr)> {
+    let probes = [
+        ("192.168.1.1:80", 0u8),
+        ("10.0.0.1:80", 1u8),
+        ("172.16.0.1:80", 2u8),
+    ];
+    let mut ranked = Vec::new();
+    for (target, tier) in probes {
+        if let Some(ip) = probe_outbound_ip(target) {
+            if is_usable_lan_ip(ip, include_loopback) && is_private_lan_ip(ip) {
+                ranked.push((tier, ip));
+            }
+        }
+    }
+    ranked
+}
+
 /// Enumerates local candidate `ip:port` strings suitable for encrypted `LanCandidates` (`0x13`).
 ///
-/// Uses non-sending UDP route probes + explicit `extra_ips` so it works identically on
-/// Windows, Linux, and Android without privileged interface enumeration APIs.
+/// Prioritizes real physical LAN interfaces (Wi-Fi / Ethernet RFC1918 subnets) over VPN/TUN
+/// host-route adapters (e.g. `/32` TUN interfaces), while also supporting explicit `extra_ips`.
 pub fn enumerate_lan_candidates(
     listen_port: u16,
     extra_ips: &[IpAddr],
@@ -80,18 +207,41 @@ pub fn enumerate_lan_candidates(
         return Vec::new();
     }
 
+    let mut ranked: Vec<(u8, IpAddr)> = Vec::new();
+
+    // Explicit caller-supplied IPs come first (preserving deterministic test behavior).
+    for &ip in extra_ips {
+        if is_usable_lan_ip(ip, include_loopback) {
+            ranked.push((0, ip));
+        }
+    }
+
+    ranked.extend(enumerate_os_lan_ips(include_loopback));
+
+    // Fallback default-route probes (placed after real physical LAN adapters so VPN TUNs
+    // never shadow Wi-Fi / Ethernet LAN addresses).
+    for (target, tier) in [
+        ("1.1.1.1:80", 5u8),
+        ("[2606:4700:4700::1111]:80", 5u8),
+    ] {
+        if let Some(ip) = probe_outbound_ip(target) {
+            if is_usable_lan_ip(ip, include_loopback) {
+                ranked.push((tier, ip));
+            }
+        }
+    }
+
+    let has_real_lan = ranked.iter().any(|(tier, _)| *tier <= 2);
+    if has_real_lan {
+        // Drop `/32` VPN/TUN adapters when real RFC1918 LAN interfaces are present.
+        ranked.retain(|(tier, _)| *tier < 6);
+    }
+
+    ranked.sort_by_key(|(tier, ip)| (*tier, ip.is_ipv6()));
+
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-
-    let candidates = [
-        probe_outbound_ip("1.1.1.1:80"),
-        probe_outbound_ip("[2606:4700:4700::1111]:80"),
-    ];
-
-    for ip in candidates.into_iter().flatten().chain(extra_ips.iter().copied()) {
-        if !is_usable_lan_ip(ip, include_loopback) {
-            continue;
-        }
+    for (_tier, ip) in ranked {
         if seen.insert(ip) {
             let formatted = SocketAddr::new(ip, listen_port).to_string();
             if formatted.len() <= MAX_LAN_ADDR_LEN {
@@ -243,51 +393,71 @@ impl LanProber {
             None
         };
 
-        let probe_nonce = rand::rngs::OsRng.next_u64();
-        let probe_frame = Frame::new(
-            0,
-            0,
-            FramePayload::LanProbe(LanProbe {
-                probe_nonce,
-                probe_token,
-            }),
-        )?;
-        let packet = encode_cleartext(&probe_frame)?;
-
         let started = Instant::now();
+        let deadline = started + timeout;
+        const PROBE_RETRY_INTERVAL: Duration = Duration::from_millis(120);
+
+        let mut sent_attempts: Vec<(u64, Instant)> = Vec::with_capacity(8);
+        let send_burst = |sent_attempts: &mut Vec<(u64, Instant)>| -> Result<Vec<u8>, TransportError> {
+            let probe_nonce = rand::rngs::OsRng.next_u64();
+            let probe_frame = Frame::new(
+                0,
+                0,
+                FramePayload::LanProbe(LanProbe {
+                    probe_nonce,
+                    probe_token,
+                }),
+            )?;
+            let packet = encode_cleartext(&probe_frame)?;
+            sent_attempts.push((probe_nonce, Instant::now()));
+            Ok(packet)
+        };
+
+        let first_packet = send_burst(&mut sent_attempts)?;
         for addr in &targets {
             match addr {
                 SocketAddr::V4(_) => {
                     if let Some(sock) = &v4_sock {
-                        let _ = sock.send_to(&packet, addr).await;
+                        let _ = sock.send_to(&first_packet, addr).await;
                     }
                 }
                 SocketAddr::V6(_) => {
                     if let Some(sock) = &v6_sock {
-                        let _ = sock.send_to(&packet, addr).await;
+                        let _ = sock.send_to(&first_packet, addr).await;
                     }
                 }
             }
         }
 
-        let deadline = started + timeout;
         let recv_loop = async {
             let mut v4_buf = [0u8; 2048];
             let mut v6_buf = [0u8; 2048];
+            let mut retry_tick = tokio::time::interval_at(
+                Instant::now() + PROBE_RETRY_INTERVAL,
+                PROBE_RETRY_INTERVAL,
+            );
+            retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
             loop {
-                let (len, peer_addr, slice): (usize, SocketAddr, &[u8]) = match (&v4_sock, &v6_sock) {
+                enum Step {
+                    Packet(usize, SocketAddr, bool),
+                    RetryTick,
+                }
+
+                let step = match (&v4_sock, &v6_sock) {
                     (Some(s4), Some(s6)) => {
                         tokio::select! {
+                            _ = retry_tick.tick() => Step::RetryTick,
                             r = s4.recv_from(&mut v4_buf) => {
                                 match r {
-                                    Ok((n, p)) => (n, p, &v4_buf[..n]),
+                                    Ok((n, p)) => Step::Packet(n, p, false),
                                     Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
                                     Err(e) => return Err(e.into()),
                                 }
                             }
                             r = s6.recv_from(&mut v6_buf) => {
                                 match r {
-                                    Ok((n, p)) => (n, p, &v6_buf[..n]),
+                                    Ok((n, p)) => Step::Packet(n, p, true),
                                     Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
                                     Err(e) => return Err(e.into()),
                                 }
@@ -295,37 +465,77 @@ impl LanProber {
                         }
                     }
                     (Some(s4), None) => {
-                        match s4.recv_from(&mut v4_buf).await {
-                            Ok((n, p)) => (n, p, &v4_buf[..n]),
-                            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
-                            Err(e) => return Err(e.into()),
+                        tokio::select! {
+                            _ = retry_tick.tick() => Step::RetryTick,
+                            r = s4.recv_from(&mut v4_buf) => {
+                                match r {
+                                    Ok((n, p)) => Step::Packet(n, p, false),
+                                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
+                                    Err(e) => return Err(e.into()),
+                                }
+                            }
                         }
                     }
                     (None, Some(s6)) => {
-                        match s6.recv_from(&mut v6_buf).await {
-                            Ok((n, p)) => (n, p, &v6_buf[..n]),
-                            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
-                            Err(e) => return Err(e.into()),
+                        tokio::select! {
+                            _ = retry_tick.tick() => Step::RetryTick,
+                            r = s6.recv_from(&mut v6_buf) => {
+                                match r {
+                                    Ok((n, p)) => Step::Packet(n, p, true),
+                                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
+                                    Err(e) => return Err(e.into()),
+                                }
+                            }
                         }
                     }
                     (None, None) => return Ok(None),
                 };
 
-                let Ok(frame) = decode_cleartext_for(&slice[..len], Channel::Control, true, false)
-                else {
-                    continue;
-                };
-                let FramePayload::LanProbeAck(ack) = frame.payload else {
-                    continue;
-                };
-                if ack.probe_nonce == probe_nonce
-                    && bool::from(ack.probe_token.ct_eq(&probe_token))
-                {
-                    let rtt = started.elapsed();
-                    if rtt < rtt_threshold {
-                        return Ok(Some(LanProbeHit { peer_addr, rtt }));
+                match step {
+                    Step::RetryTick => {
+                        if Instant::now() >= deadline {
+                            return Ok(None);
+                        }
+                        if let Ok(pkt) = send_burst(&mut sent_attempts) {
+                            for addr in &targets {
+                                match addr {
+                                    SocketAddr::V4(_) => {
+                                        if let Some(sock) = &v4_sock {
+                                            let _ = sock.send_to(&pkt, addr).await;
+                                        }
+                                    }
+                                    SocketAddr::V6(_) => {
+                                        if let Some(sock) = &v6_sock {
+                                            let _ = sock.send_to(&pkt, addr).await;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
-                    return Ok(None);
+                    Step::Packet(len, peer_addr, is_v6) => {
+                        let slice = if is_v6 { &v6_buf[..len] } else { &v4_buf[..len] };
+                        let Ok(frame) =
+                            decode_cleartext_for(slice, Channel::Control, true, false)
+                        else {
+                            continue;
+                        };
+                        let FramePayload::LanProbeAck(ack) = frame.payload else {
+                            continue;
+                        };
+                        if !bool::from(ack.probe_token.ct_eq(&probe_token)) {
+                            continue;
+                        }
+                        if let Some(&(_, attempt_started)) = sent_attempts
+                            .iter()
+                            .find(|(nonce, _)| *nonce == ack.probe_nonce)
+                        {
+                            let rtt = attempt_started.elapsed();
+                            if rtt < rtt_threshold {
+                                return Ok(Some(LanProbeHit { peer_addr, rtt }));
+                            }
+                        }
+                    }
                 }
             }
         };
@@ -421,13 +631,22 @@ impl LanProbeDemuxSocket {
             return;
         };
         if let Ok(encoded) = encode_cleartext(&ack_frame) {
-            let _ = self.inner.try_send(&Transmit {
+            let res = self.inner.try_send(&Transmit {
                 destination: peer_addr,
                 ecn: None,
                 contents: &encoded,
                 segment_size: None,
                 src_ip: dst_ip,
             });
+            if res.is_err() && dst_ip.is_some() {
+                let _ = self.inner.try_send(&Transmit {
+                    destination: peer_addr,
+                    ecn: None,
+                    contents: &encoded,
+                    segment_size: None,
+                    src_ip: None,
+                });
+            }
         }
     }
 }
@@ -545,7 +764,13 @@ impl LanDirectListener {
 
         let quic_crypto = QuicServerConfig::try_from(Arc::new(tls_cfg))
             .map_err(|e| TransportError::TlsVerification(format!("QUIC server TLS error: {e}")))?;
-        let server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
+        let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
+        let mut tcfg = quinn::TransportConfig::default();
+        tcfg.keep_alive_interval(Some(Duration::from_secs(3)));
+        if let Ok(idle) = Duration::from_secs(12).try_into() {
+            tcfg.max_idle_timeout(Some(idle));
+        }
+        server_cfg.transport_config(Arc::new(tcfg));
 
         let std_sock = std::net::UdpSocket::bind(bind_addr)?;
         let local_addr = std_sock.local_addr()?;
@@ -617,6 +842,14 @@ impl LanDirectListener {
     /// within a bounded 2s handshake/stream/token timeout per incoming peer, and returns a
     /// ready [`QuicDirectMedia`].
     pub async fn accept_direct(&self) -> Result<QuicDirectMedia, TransportError> {
+        self.accept_direct_with_options(false).await
+    }
+
+    /// Accepts an incoming direct QUIC connection with optional dual-stream Control upgrade.
+    pub async fn accept_direct_with_options(
+        &self,
+        allow_control_upgrade: bool,
+    ) -> Result<QuicDirectMedia, TransportError> {
         const MAX_PENDING_INCOMING: usize = 16;
         const INCOMING_VALIDATION_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -682,7 +915,50 @@ impl LanDirectListener {
                                         if token.len() == 16
                                             && bool::from(token.as_slice().ct_eq(&expected_token)) =>
                                     {
-                                        Some(QuicDirectMedia::from_accepted_state(conn, send, state))
+                                        let ctrl_pair = if allow_control_upgrade {
+                                            match tokio::time::timeout(
+                                                LAN_CTRL_UPGRADE_TIMEOUT,
+                                                conn.accept_bi(),
+                                            )
+                                            .await
+                                            {
+                                                Ok(Ok((mut ctrl_send, ctrl_recv))) => {
+                                                    let mut ctrl_state = QuicRecvState::new(ctrl_recv);
+                                                    let valid = matches!(
+                                                        tokio::time::timeout(
+                                                            LAN_CTRL_UPGRADE_TIMEOUT,
+                                                            ctrl_state.read_record(),
+                                                        )
+                                                        .await,
+                                                        Ok(Ok(rec))
+                                                            if rec.len() == 20
+                                                                && &rec[0..4] == LAN_CTRL_HELLO_MAGIC
+                                                                && bool::from(rec[4..20].ct_eq(&expected_token))
+                                                    );
+                                                    if valid {
+                                                        if let Ok(ok_framed) =
+                                                            encode_quic_record(LAN_CTRL_OK_MAGIC)
+                                                        {
+                                                            if ctrl_send.write_all(&ok_framed).await.is_ok() {
+                                                                Some((ctrl_send, ctrl_state))
+                                                            } else {
+                                                                None
+                                                            }
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                }
+                                                _ => None,
+                                            }
+                                        } else {
+                                            None
+                                        };
+                                        Some(QuicDirectMedia::from_accepted_state_with_control(
+                                            conn, send, state, ctrl_pair,
+                                        ))
                                     }
                                     _ => None,
                                 }
@@ -710,16 +986,24 @@ impl LanDirectListener {
 
 const LAN_DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_millis(1_500);
 const LAN_DIRECT_TOKEN_SEND_TIMEOUT: Duration = Duration::from_millis(500);
+const LAN_CTRL_UPGRADE_TIMEOUT: Duration = Duration::from_millis(350);
+const LAN_CTRL_HELLO_MAGIC: &[u8; 4] = b"CTRL";
+const LAN_CTRL_OK_MAGIC: &[u8; 4] = b"COK!";
 
-/// Direct LAN QUIC stream carrying `Channel::Media` frames (`[u32 BE len][bytes]`).
+/// Direct LAN QUIC connection carrying `Channel::Media` (stream 0) and optional `Channel::Control`
+/// (stream 1) framed records (`[u32 BE len][bytes]`).
 pub struct QuicDirectMedia {
     endpoint: Option<quinn::Endpoint>,
     connection: quinn::Connection,
     tx: Mutex<Option<quinn::SendStream>>,
     rx: Mutex<Option<QuicRecvState>>,
+    ctrl_tx: Mutex<Option<quinn::SendStream>>,
+    ctrl_rx: Mutex<Option<QuicRecvState>>,
+    ctrl_active: AtomicBool,
     closed_tx: watch::Sender<bool>,
     _closed_rx: watch::Receiver<bool>,
     stall: Arc<StallTracker>,
+    ctrl_stall: Arc<StallTracker>,
 }
 
 impl QuicDirectMedia {
@@ -730,25 +1014,54 @@ impl QuicDirectMedia {
         tls_sha256: Option<[u8; 32]>,
         allow_insecure_local: bool,
     ) -> Result<Self, TransportError> {
-        if tls_sha256.is_none() && allow_insecure_local {
-            if !is_local_host_str(server_name) {
-                return Err(TransportError::InsecureNonLocalRejected(
-                    server_name.to_owned(),
-                ));
-            }
-            if !is_local_ip(remote.ip()) {
-                return Err(TransportError::InsecureNonLocalRejected(
-                    remote.ip().to_string(),
-                ));
-            }
-        }
+        Self::connect_with_options(remote, server_name, tls_sha256, allow_insecure_local, false)
+            .await
+    }
 
-        let rustls_cfg =
-            build_rustls_client_config(tls_sha256, allow_insecure_local, Some(RP_QUIC_ALPN))?;
+    /// Dials a direct LAN QUIC stream to `remote`, optionally permitting ephemeral self-signed
+    /// certificates strictly on private RFC1918 / ULA / loopback LAN IP addresses.
+    pub async fn connect_with_options(
+        remote: SocketAddr,
+        server_name: &str,
+        tls_sha256: Option<[u8; 32]>,
+        allow_insecure_local: bool,
+        allow_private_self_signed: bool,
+    ) -> Result<Self, TransportError> {
+        let use_private_lan_self_signed =
+            tls_sha256.is_none() && allow_private_self_signed && is_private_lan_ip(remote.ip());
+
+        let (rustls_cfg, connect_sni) = if use_private_lan_self_signed {
+            (
+                build_private_lan_rustls_client_config(Some(RP_QUIC_ALPN))?,
+                remote.ip().to_string(),
+            )
+        } else {
+            if tls_sha256.is_none() && allow_insecure_local {
+                if !is_local_host_str(server_name) {
+                    return Err(TransportError::InsecureNonLocalRejected(
+                        server_name.to_owned(),
+                    ));
+                }
+                if !is_local_ip(remote.ip()) {
+                    return Err(TransportError::InsecureNonLocalRejected(
+                        remote.ip().to_string(),
+                    ));
+                }
+            }
+            (
+                build_rustls_client_config(tls_sha256, allow_insecure_local, Some(RP_QUIC_ALPN))?,
+                server_name.to_owned(),
+            )
+        };
+
         let quic_crypto = QuicClientConfig::try_from(rustls_cfg)
             .map_err(|e| TransportError::TlsVerification(format!("QUIC TLS config error: {e}")))?;
         let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
-        let tcfg = quinn::TransportConfig::default();
+        let mut tcfg = quinn::TransportConfig::default();
+        tcfg.keep_alive_interval(Some(Duration::from_secs(3)));
+        if let Ok(idle) = Duration::from_secs(12).try_into() {
+            tcfg.max_idle_timeout(Some(idle));
+        }
         client_cfg.transport_config(Arc::new(tcfg));
 
         let bind_addr: SocketAddr = if remote.is_ipv6() {
@@ -761,12 +1074,19 @@ impl QuicDirectMedia {
 
         let (conn, send, recv) = tokio::time::timeout(LAN_DIRECT_CONNECT_TIMEOUT, async {
             let conn = endpoint
-                .connect(remote, server_name)
+                .connect(remote, &connect_sni)
                 .map_err(|e| TransportError::Quic(e.to_string()))?
                 .await
                 .map_err(|e| TransportError::Quic(e.to_string()))?;
 
-            if tls_sha256.is_none()
+            if use_private_lan_self_signed {
+                if !is_private_lan_ip(conn.remote_address().ip()) {
+                    conn.close(0u32.into(), b"insecure_non_private_rejected");
+                    return Err(TransportError::InsecureNonLocalRejected(
+                        conn.remote_address().ip().to_string(),
+                    ));
+                }
+            } else if tls_sha256.is_none()
                 && allow_insecure_local
                 && !is_local_ip(conn.remote_address().ip())
             {
@@ -797,9 +1117,13 @@ impl QuicDirectMedia {
             connection: conn,
             tx: Mutex::new(Some(send)),
             rx: Mutex::new(Some(QuicRecvState::new(recv))),
+            ctrl_tx: Mutex::new(None),
+            ctrl_rx: Mutex::new(None),
+            ctrl_active: AtomicBool::new(false),
             closed_tx,
             _closed_rx,
             stall: Arc::new(StallTracker::new()),
+            ctrl_stall: Arc::new(StallTracker::new()),
         })
     }
 
@@ -809,24 +1133,149 @@ impl QuicDirectMedia {
         send: quinn::SendStream,
         recv: quinn::RecvStream,
     ) -> Self {
-        Self::from_accepted_state(connection, send, QuicRecvState::new(recv))
+        Self::from_accepted_state_with_control(connection, send, QuicRecvState::new(recv), None)
     }
 
-    pub(crate) fn from_accepted_state(
+    pub(crate) fn from_accepted_state_with_control(
         connection: quinn::Connection,
         send: quinn::SendStream,
         recv: QuicRecvState,
+        ctrl_pair: Option<(quinn::SendStream, QuicRecvState)>,
     ) -> Self {
         let (closed_tx, _closed_rx) = watch::channel(false);
+        let has_ctrl = ctrl_pair.is_some();
+        let (ctrl_send, ctrl_recv) = match ctrl_pair {
+            Some((s, r)) => (Some(s), Some(r)),
+            None => (None, None),
+        };
         Self {
             endpoint: None,
             connection,
             tx: Mutex::new(Some(send)),
             rx: Mutex::new(Some(recv)),
+            ctrl_tx: Mutex::new(ctrl_send),
+            ctrl_rx: Mutex::new(ctrl_recv),
+            ctrl_active: AtomicBool::new(has_ctrl),
             closed_tx,
             _closed_rx,
             stall: Arc::new(StallTracker::new()),
+            ctrl_stall: Arc::new(StallTracker::new()),
         }
+    }
+
+    /// Returns `true` when Stream 1 (`Channel::Control`) was negotiated over this direct LAN QUIC link.
+    pub fn has_control(&self) -> bool {
+        self.ctrl_active.load(Ordering::Acquire)
+    }
+
+    /// Client-side negotiation of Stream 1 (`Channel::Control`) over direct LAN QUIC.
+    /// Gracefully returns `false` (keeping Media-only LAN direct) if the remote peer is an older
+    /// host that does not accept the Control bi-stream.
+    pub async fn upgrade_control_client(&self, probe_token: &[u8; 16]) -> bool {
+        let mut hello = [0u8; 20];
+        hello[0..4].copy_from_slice(LAN_CTRL_HELLO_MAGIC);
+        hello[4..20].copy_from_slice(probe_token);
+        let Ok(framed_hello) = encode_quic_record(&hello) else {
+            return false;
+        };
+
+        let res = tokio::time::timeout(LAN_CTRL_UPGRADE_TIMEOUT, async {
+            let (mut send, recv) = self.connection.open_bi().await.ok()?;
+            send.write_all(&framed_hello).await.ok()?;
+            let mut state = QuicRecvState::new(recv);
+            let ack = state.read_record().await.ok()?;
+            if ack.as_slice() == LAN_CTRL_OK_MAGIC {
+                Some((send, state))
+            } else {
+                None
+            }
+        })
+        .await;
+
+        if let Ok(Some((send, state))) = res {
+            *self.ctrl_tx.lock().await = Some(send);
+            *self.ctrl_rx.lock().await = Some(state);
+            self.ctrl_active.store(true, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub async fn send_control(&self, record: &[u8]) -> Result<SendMetrics, TransportError> {
+        let framed = encode_quic_record(record)?;
+        let mut closed_rx = self.closed_tx.subscribe();
+        if *closed_rx.borrow() {
+            return Err(TransportError::Closed);
+        }
+        let mut guard = loop {
+            tokio::select! {
+                biased;
+                res = closed_rx.changed() => {
+                    if res.is_err() || *closed_rx.borrow() {
+                        return Err(TransportError::Closed);
+                    }
+                    continue;
+                }
+                g = self.ctrl_tx.lock() => break g,
+            }
+        };
+        if *closed_rx.borrow() {
+            return Err(TransportError::Closed);
+        }
+        let send = guard.as_mut().ok_or(TransportError::Closed)?;
+        let started = Instant::now();
+        tokio::select! {
+            biased;
+            res = closed_rx.changed() => {
+                let _ = res;
+                return Err(TransportError::Closed);
+            }
+            write_res = send.write_all(&framed) => {
+                write_res.map_err(|e| TransportError::Quic(e.to_string()))?;
+            }
+        }
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        self.ctrl_stall.record(elapsed_ms);
+        Ok(SendMetrics {
+            send_stall_ms: elapsed_ms,
+        })
+    }
+
+    pub async fn recv_control(&self) -> Result<TransportMessage, TransportError> {
+        let mut closed_rx = self.closed_tx.subscribe();
+        if *closed_rx.borrow() {
+            return Err(TransportError::Closed);
+        }
+        let mut guard = self.ctrl_rx.lock().await;
+        let recv = guard.as_mut().ok_or(TransportError::Closed)?;
+        let buf = loop {
+            tokio::select! {
+                biased;
+                res = closed_rx.changed() => {
+                    if res.is_err() || *closed_rx.borrow() {
+                        return Err(TransportError::Closed);
+                    }
+                    continue;
+                }
+                r = recv.read_record() => break r?,
+            }
+        };
+        if buf.len() > MAX_WIRE_RECORD_LEN {
+            return Err(core_proto::ProtoError::OversizedPayload {
+                len: buf.len(),
+                max: MAX_WIRE_RECORD_LEN,
+            }
+            .into());
+        }
+        if buf.starts_with(&RELAY_REPLY_MAGIC) {
+            return Err(core_proto::ProtoError::InvalidMagic.into());
+        }
+        Ok(TransportMessage::WireRecord(Bytes::from(buf)))
+    }
+
+    pub fn ctrl_stall_metrics(&self) -> StallMetrics {
+        self.ctrl_stall.snapshot()
     }
 
     pub async fn send(&self, record: &[u8]) -> Result<SendMetrics, TransportError> {
@@ -932,6 +1381,26 @@ impl QuicDirectMedia {
                 recv.stop(0u32.into());
             }
         }
+        self.ctrl_active.store(false, Ordering::Release);
+        let ctrl_contended = self.ctrl_tx.try_lock().is_err();
+        if let Ok(mut guard) =
+            tokio::time::timeout(Duration::from_millis(80), self.ctrl_tx.lock()).await
+        {
+            if let Some(mut send) = guard.take() {
+                if ctrl_contended {
+                    let _ = send.reset(0u32.into());
+                } else {
+                    let _ = send.finish();
+                }
+            }
+        }
+        if let Ok(mut guard) =
+            tokio::time::timeout(Duration::from_millis(50), self.ctrl_rx.lock()).await
+        {
+            if let Some(mut recv) = guard.take() {
+                recv.stop(0u32.into());
+            }
+        }
         self.connection.close(0u32.into(), b"lan_media_closed");
         if let Some(ep) = &self.endpoint {
             let _ = tokio::time::timeout(Duration::from_millis(50), ep.wait_idle()).await;
@@ -946,6 +1415,8 @@ pub struct LanUpgradeConfig {
     pub rtt_threshold: Duration,
     pub tls_sha256: Option<[u8; 32]>,
     pub allow_insecure_local: bool,
+    pub allow_private_self_signed: bool,
+    pub upgrade_control: bool,
     pub server_name: Option<String>,
     pub local_candidates: Option<LanCandidates>,
 }
@@ -957,6 +1428,8 @@ impl Default for LanUpgradeConfig {
             rtt_threshold: Duration::from_millis(DEFAULT_LAN_RTT_THRESHOLD_MS),
             tls_sha256: None,
             allow_insecure_local: false,
+            allow_private_self_signed: false,
+            upgrade_control: false,
             server_name: None,
             local_candidates: None,
         }
@@ -1093,6 +1566,8 @@ impl LanTransport {
             rtt_threshold: Duration::from_millis(config.lan_rtt_threshold_ms.max(1)),
             tls_sha256: config.lan_direct_tls_sha256,
             allow_insecure_local: config.endpoint.allow_insecure_local,
+            allow_private_self_signed: config.lan_allow_private_self_signed,
+            upgrade_control: config.lan_upgrade_control,
             server_name: config.lan_direct_server_name.clone(),
             local_candidates: None,
         };
@@ -1150,8 +1625,8 @@ impl Transport for LanTransport {
     }
 
     async fn send(&self, channel: Channel, record: &[u8]) -> Result<SendMetrics, TransportError> {
+        let maybe_direct = self.state.direct_media.read().await.clone();
         if channel == Channel::Media {
-            let maybe_direct = self.state.direct_media.read().await.clone();
             if let Some(direct) = maybe_direct {
                 match direct.send(record).await {
                     Ok(metrics) => return Ok(metrics),
@@ -1164,13 +1639,23 @@ impl Transport for LanTransport {
                     }
                 }
             }
+        } else if let Some(direct) = maybe_direct {
+            if direct.has_control() {
+                match direct.send_control(record).await {
+                    Ok(metrics) => return Ok(metrics),
+                    Err(err) => {
+                        self.revert_to_relay_media().await;
+                        return Err(err);
+                    }
+                }
+            }
         }
         self.inner.send(channel, record).await
     }
 
     async fn recv(&self, channel: Channel) -> Result<TransportMessage, TransportError> {
+        let mut notify_rx = self.state.media_notify_tx.subscribe();
         if channel == Channel::Media {
-            let mut notify_rx = self.state.media_notify_tx.subscribe();
             loop {
                 let maybe_direct = self.state.direct_media.read().await.clone();
                 if let Some(direct) = maybe_direct {
@@ -1209,7 +1694,53 @@ impl Transport for LanTransport {
                 }
             }
         }
-        self.inner.recv(channel).await
+
+        let mut inner_ctrl_dead = false;
+        loop {
+            let maybe_direct = self.state.direct_media.read().await.clone();
+            if let Some(direct) = maybe_direct.filter(|d| d.has_control()) {
+                tokio::select! {
+                    biased;
+                    res = notify_rx.changed() => {
+                        if res.is_err() {
+                            return Err(TransportError::Closed);
+                        }
+                        continue;
+                    }
+                    r = direct.recv_control() => {
+                        match r {
+                            Ok(msg) => return Ok(msg),
+                            Err(err) => {
+                                self.revert_to_relay_media().await;
+                                return Err(err);
+                            }
+                        }
+                    }
+                    r = self.inner.recv(Channel::Control), if !inner_ctrl_dead => {
+                        match r {
+                            Ok(msg @ TransportMessage::RelayNotice(_)) => return Ok(msg),
+                            // Discard stale pre-upgrade relay WireRecords so ReplayGuard never sees old nonces.
+                            Ok(TransportMessage::WireRecord(_)) => continue,
+                            Err(_) => {
+                                inner_ctrl_dead = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    res = notify_rx.changed() => {
+                        if res.is_err() {
+                            return Err(TransportError::Closed);
+                        }
+                        continue;
+                    }
+                    r = self.inner.recv(Channel::Control) => return r,
+                }
+            }
+        }
     }
 
     async fn open_media(&self) -> Result<(), TransportError> {
@@ -1221,10 +1752,15 @@ impl Transport for LanTransport {
             }
             let st = Arc::clone(&self.state);
             let lst = Arc::clone(listener);
+            let allow_ctrl = self.upgrade_cfg.upgrade_control;
             *task_guard = Some(tokio::spawn(async move {
-                if let Ok(direct) = lst.accept_direct().await {
+                if let Ok(direct) = lst.accept_direct_with_options(allow_ctrl).await {
                     let _guard = st.upgrade_lock.lock().await;
                     if !st.lan_active.load(Ordering::Acquire) {
+                        tracing::info!(
+                            direct_control = direct.has_control(),
+                            "Host accepted direct LAN QUIC connection"
+                        );
                         st.install_direct(direct).await;
                     } else {
                         direct.close().await;
@@ -1245,10 +1781,15 @@ impl Transport for LanTransport {
     }
 
     fn stall_metrics(&self, channel: Channel) -> StallMetrics {
-        if channel == Channel::Media && self.is_lan_direct_active() {
+        if self.is_lan_direct_active() {
             if let Ok(guard) = self.state.direct_media.try_read() {
                 if let Some(direct) = guard.as_ref() {
-                    return direct.stall_metrics();
+                    if channel == Channel::Media {
+                        return direct.stall_metrics();
+                    }
+                    if direct.has_control() {
+                        return direct.ctrl_stall_metrics();
+                    }
                 }
             }
         }
@@ -1318,11 +1859,12 @@ impl Transport for LanTransport {
         let direct = tokio::select! {
             biased;
             _ = wait_upgrade_cancelled(&mut cancel_rx, epoch) => return Ok(None),
-            r = QuicDirectMedia::connect(
+            r = QuicDirectMedia::connect_with_options(
                 hit.peer_addr,
                 &server_name,
                 self.upgrade_cfg.tls_sha256,
                 self.upgrade_cfg.allow_insecure_local,
+                self.upgrade_cfg.allow_private_self_signed,
             ) => match r {
                 Ok(d) => d,
                 Err(err) => {
@@ -1352,6 +1894,23 @@ impl Transport for LanTransport {
                 direct.close().await;
                 return Ok(None);
             }
+        }
+
+        if self.upgrade_cfg.upgrade_control {
+            let upgraded_ctrl = tokio::select! {
+                biased;
+                _ = wait_upgrade_cancelled(&mut cancel_rx, epoch) => {
+                    direct.close().await;
+                    return Ok(None);
+                }
+                ok = direct.upgrade_control_client(&candidates.probe_token) => ok,
+            };
+            tracing::info!(
+                peer = %hit.peer_addr,
+                probe_rtt_ms = hit.rtt.as_millis(),
+                direct_control = upgraded_ctrl,
+                "LAN direct QUIC upgrade established"
+            );
         }
 
         let _install_guard = self.state.upgrade_lock.lock().await;

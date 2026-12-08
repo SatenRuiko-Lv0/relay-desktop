@@ -18,8 +18,8 @@ pub use lan::{
 };
 pub use quic::QuicTransport;
 pub use tls::{
-    build_rustls_client_config, is_local_host_str, is_local_ip, is_local_server_name,
-    leaf_cert_sha256, PinnedOrLocalVerifier,
+    build_private_lan_rustls_client_config, build_rustls_client_config, is_local_host_str,
+    is_local_ip, is_local_server_name, is_private_lan_ip, leaf_cert_sha256, PinnedOrLocalVerifier,
 };
 pub use traits::{
     SendMetrics, StallMetrics, StallTracker, Transport, TransportConnectConfig, TransportConnector,

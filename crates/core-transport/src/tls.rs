@@ -34,6 +34,26 @@ pub fn is_local_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// Returns `true` iff `ip` is a loopback or private RFC1918 / IPv6 ULA (`fc00::/7`) LAN address.
+/// Strictly rejects public routable IPs, unspecified addresses, multicast, and APIPA link-local.
+pub fn is_private_lan_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                return true;
+            }
+            if (v6.segments()[0] & 0xfe00) == 0xfc00 {
+                return true;
+            }
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.is_loopback() || v4.is_private();
+            }
+            false
+        }
+    }
+}
+
 /// Returns `true` iff `host` is strictly `localhost`, `127.0.0.0/8`, `::1`, or `10.0.2.2`.
 pub fn is_local_host_str(host: &str) -> bool {
     let trimmed = host.trim();
@@ -169,6 +189,81 @@ pub fn build_rustls_client_config(
         tls_sha256,
         allow_insecure_local,
     )?);
+
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| TransportError::TlsVerification(e.to_string()))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+
+    if let Some(proto) = alpn {
+        cfg.alpn_protocols = vec![proto.to_vec()];
+    }
+
+    Ok(Arc::new(cfg))
+}
+
+/// Certificate verifier used ONLY for direct private-LAN QUIC upgrades whose payload is already
+/// E2EE-authenticated by Ed25519/X25519 session keys and gated by the 128-bit `probe_token`.
+///
+/// Strictly requires `ServerName::IpAddress(ip)` with `is_private_lan_ip(ip) == true` and still
+/// enforces TLS 1.2/1.3 handshake signature verification via `ring`.
+#[derive(Debug)]
+struct PrivateLanSelfSignedVerifier {
+    sig_algs: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for PrivateLanSelfSignedVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, RustlsError> {
+        match server_name {
+            ServerName::IpAddress(ip) if is_private_lan_ip(IpAddr::from(*ip)) => {
+                Ok(ServerCertVerified::assertion())
+            }
+            _ => Err(RustlsError::General(
+                "private LAN self-signed verifier rejected non-private peer".into(),
+            )),
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        verify_tls12_signature(message, cert, dss, &self.sig_algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        verify_tls13_signature(message, cert, dss, &self.sig_algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.sig_algs.supported_schemes()
+    }
+}
+
+/// Builds a `ring`-backed `rustls::ClientConfig` accepting ephemeral self-signed certificates
+/// strictly for private RFC1918 / ULA / loopback LAN IP peers.
+pub fn build_private_lan_rustls_client_config(
+    alpn: Option<&[u8]>,
+) -> Result<Arc<rustls::ClientConfig>, TransportError> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let sig_algs = provider.signature_verification_algorithms;
+    let verifier = Arc::new(PrivateLanSelfSignedVerifier { sig_algs });
 
     let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()

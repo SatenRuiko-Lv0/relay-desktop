@@ -321,6 +321,7 @@ class TouchEngineAndViewportTest {
             ViewportTransform(viewWidth = 1080f, viewHeight = 2400f, videoWidth = 1920f, videoHeight = 1080f),
             ViewportTransform(viewWidth = 2400f, viewHeight = 1080f, videoWidth = 1920f, videoHeight = 1080f),
             ViewportTransform(viewWidth = 2400f, viewHeight = 1080f, videoWidth = 2560f, videoHeight = 1600f),
+            ViewportTransform(viewWidth = 2780f, viewHeight = 1264f, videoWidth = 2560f, videoHeight = 1600f),
             ViewportTransform(viewWidth = 1080f, viewHeight = 2400f, videoWidth = 1280f, videoHeight = 960f),
         )
         val scales = listOf(1.0f, 1.5f, 2.5f, 5.0f)
@@ -340,6 +341,7 @@ class TouchEngineAndViewportTest {
                     )
                 }
                 val sv = vp.surfaceViewTransform()
+                val tv = vp.textureViewTransform()
                 val rect = vp.aspectFitRect()
                 assertEquals(rect.width, sv.layoutWidthPx, 1e-4f)
                 assertEquals(rect.height, sv.layoutHeightPx, 1e-4f)
@@ -351,8 +353,11 @@ class TouchEngineAndViewportTest {
                 for ((nx, ny) in sampleNorms) {
                     val (expectedX, expectedY) = vp.normalizedToScreen(nx, ny)
                     val (actualX, actualY) = sv.localNormalizedToScreen(nx, ny)
-                    assertEquals("X mismatch for $vp at ($nx, $ny)", expectedX, actualX, 1e-3f)
-                    assertEquals("Y mismatch for $vp at ($nx, $ny)", expectedY, actualY, 1e-3f)
+                    val (texX, texY) = tv.mapNormalized(nx, ny, vp.viewWidth, vp.viewHeight)
+                    assertEquals("SurfaceView X mismatch for $vp at ($nx, $ny)", expectedX, actualX, 1e-3f)
+                    assertEquals("SurfaceView Y mismatch for $vp at ($nx, $ny)", expectedY, actualY, 1e-3f)
+                    assertEquals("TextureView X mismatch for $vp at ($nx, $ny)", expectedX, texX, 1e-3f)
+                    assertEquals("TextureView Y mismatch for $vp at ($nx, $ny)", expectedY, texY, 1e-3f)
                 }
             }
         }
