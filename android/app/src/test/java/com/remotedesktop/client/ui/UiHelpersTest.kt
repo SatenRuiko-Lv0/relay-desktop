@@ -228,4 +228,18 @@ class UiHelpersTest {
         assertEquals(0x001Du.toUShort(), events.last().scancode)
         assertFalse(events.last().pressed)
     }
+
+    @Test
+    fun `radial virtual mouse hit test classifies all five petals and outer rim accurately`() {
+        val centerR = 30f
+        val outerR = 88f
+        assertEquals(RadialMouseZone.CENTER_MOVE, RadialMouseHitTest.hitZone(0f, 0f, centerR, outerR))
+        assertEquals(RadialMouseZone.CENTER_MOVE, RadialMouseHitTest.hitZone(15f, -15f, centerR, outerR))
+        assertEquals(RadialMouseZone.SCROLL_TOP, RadialMouseHitTest.hitZone(0f, -60f, centerR, outerR))
+        assertEquals(RadialMouseZone.LEFT_BUTTON, RadialMouseHitTest.hitZone(-60f, 0f, centerR, outerR))
+        assertEquals(RadialMouseZone.RIGHT_BUTTON, RadialMouseHitTest.hitZone(60f, 0f, centerR, outerR))
+        assertEquals(RadialMouseZone.MIDDLE_BUTTON, RadialMouseHitTest.hitZone(0f, 60f, centerR, outerR))
+        assertEquals(RadialMouseZone.OUTSIDE, RadialMouseHitTest.hitZone(95f, 0f, centerR, outerR))
+        assertEquals(RadialMouseZone.OUTSIDE, RadialMouseHitTest.hitZone(-70f, -70f, centerR, outerR))
+    }
 }

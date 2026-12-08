@@ -360,13 +360,60 @@ class TouchEngine(
         inertiaVelY = 0f
     }
 
-    private fun currentCursorNormalized(): Pair<Float, Float> {
+    fun currentCursorNormalized(): Pair<Float, Float> {
         val fromModel = dispatcher.getLocalCursorNormalized()
         if (fromModel != null && fromModel.first.isFinite() && fromModel.second.isFinite()) {
             fallbackCursorNormX = fromModel.first.coerceIn(0f, 1f)
             fallbackCursorNormY = fromModel.second.coerceIn(0f, 1f)
         }
         return fallbackCursorNormX to fallbackCursorNormY
+    }
+
+    /** Returns the current cursor position in Android screen pixels. */
+    fun currentCursorScreenPos(): Pair<Float, Float> {
+        val (nx, ny) = currentCursorNormalized()
+        return viewportTransform.normalizedToScreen(nx, ny)
+    }
+
+    /**
+     * Moves the remote cursor directly by screen-pixel delta `(dxPx, dyPx)` (used by the
+     * Wujie-style Radial Virtual Mouse Wheel center handle) with 1:1 visual tracking,
+     * returning the updated cursor position in Android screen pixels.
+     */
+    fun moveCursorDirectScreenDelta(dxPx: Float, dyPx: Float): Pair<Float, Float> {
+        if (!dxPx.isFinite() || !dyPx.isFinite()) return currentCursorScreenPos()
+        val rect = viewportTransform.aspectFitRect()
+        val normDx = dxPx / (rect.width * viewportTransform.scale).coerceAtLeast(1f)
+        val normDy = dyPx / (rect.height * viewportTransform.scale).coerceAtLeast(1f)
+        val (curX, curY) = currentCursorNormalized()
+        val nextX = (curX + normDx).coerceIn(0f, 1f)
+        val nextY = (curY + normDy).coerceIn(0f, 1f)
+        fallbackCursorNormX = nextX
+        fallbackCursorNormY = nextY
+        dispatcher.onLocalCursorAbs(nextX, nextY)
+        dispatcher.sendMouseMoveAbs(normalizedToU16(nextX), normalizedToU16(nextY))
+        if (settings.cursorFollowOnZoom && viewportTransform.scale > ZOOM_PAN_THRESHOLD) {
+            val updated = viewportTransform.ensureNormalizedPointVisible(nextX, nextY)
+            if (updated != viewportTransform) {
+                viewportTransform = updated
+                dispatcher.onViewportTransformChanged(viewportTransform)
+            }
+        }
+        return viewportTransform.normalizedToScreen(nextX, nextY)
+    }
+
+    /** Syncs the exact cursor absolute coordinate before dispatching a virtual mouse button event. */
+    fun sendSyncedMouseButton(button: FfiMouseButton, pressed: Boolean) {
+        if (pressed) {
+            val (curX, curY) = currentCursorNormalized()
+            dispatcher.sendMouseMoveAbs(normalizedToU16(curX), normalizedToU16(curY))
+        }
+        dispatcher.sendMouseButton(button, pressed)
+    }
+
+    /** Dispatches a mouse wheel event from the Radial Virtual Mouse Wheel. */
+    fun sendSyncedMouseWheel(dx: Short, dy: Short) {
+        dispatcher.sendMouseWheel(dx, dy)
     }
 
     private fun syncHostCursorToVisiblePointer() {

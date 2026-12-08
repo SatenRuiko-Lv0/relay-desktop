@@ -30,6 +30,7 @@ data class AppUiSettings(
     val naturalScroll: Boolean = true,
     val zoomFollowsCursor: Boolean = true,
     val showConnectionHud: Boolean = false,
+    val showVirtualMouseWheel: Boolean = true,
 ) {
     fun toTouchSettings(): TouchSettings = TouchSettings(
         pointerSensitivity = cursorSensitivity,
@@ -65,6 +66,7 @@ class AppPreferences(context: Context) {
             .putBoolean("natural_scroll", next.naturalScroll)
             .putBoolean("zoom_follows_cursor", next.zoomFollowsCursor)
             .putBoolean("show_connection_hud", next.showConnectionHud)
+            .putBoolean("show_virtual_mouse_wheel", next.showVirtualMouseWheel)
             .apply()
     }
 
@@ -102,6 +104,7 @@ class AppPreferences(context: Context) {
             naturalScroll = prefs.getBoolean("natural_scroll", true),
             zoomFollowsCursor = prefs.getBoolean("zoom_follows_cursor", true),
             showConnectionHud = prefs.getBoolean("show_connection_hud", false),
+            showVirtualMouseWheel = prefs.getBoolean("show_virtual_mouse_wheel", true),
         )
     }
 

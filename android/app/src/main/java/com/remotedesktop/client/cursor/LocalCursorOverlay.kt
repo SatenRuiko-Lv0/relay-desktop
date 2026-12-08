@@ -46,13 +46,13 @@ class LocalCursorOverlayView(
 
     private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
     private val fallbackFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
+        color = Color.BLACK
         style = Paint.Style.FILL
     }
     private val fallbackStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.BLACK
+        color = Color.WHITE
         style = Paint.Style.STROKE
-        strokeWidth = 2.5f
+        strokeWidth = 3.2f
         strokeJoin = Paint.Join.ROUND
     }
     private val fallbackPath = Path()
@@ -156,7 +156,7 @@ class LocalCursorOverlayView(
     }
 
     private fun drawFallbackCursor(canvas: Canvas, x: Float, y: Float) {
-        val scale = resources.displayMetrics.density.coerceIn(1f, 3f) * 0.7f
+        val scale = resources.displayMetrics.density.coerceIn(1f, 3.5f) * 0.85f
         fallbackPath.reset()
         fallbackPath.moveTo(x, y)
         fallbackPath.lineTo(x, y + 20f * scale)
@@ -166,7 +166,8 @@ class LocalCursorOverlayView(
         fallbackPath.lineTo(x + 8.5f * scale, y + 13.5f * scale)
         fallbackPath.lineTo(x + 15f * scale, y + 13.5f * scale)
         fallbackPath.close()
-        canvas.drawPath(fallbackPath, fallbackFillPaint)
+        // Crisp white halo stroke first, then jet-black fill (Wujie / Windows high-contrast arrow)
         canvas.drawPath(fallbackPath, fallbackStrokePaint)
+        canvas.drawPath(fallbackPath, fallbackFillPaint)
     }
 }

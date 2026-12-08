@@ -1,15 +1,15 @@
 package com.remotedesktop.client.ui
 
-import android.graphics.Matrix
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.Choreographer
 import android.view.MotionEvent
-import android.view.TextureView
+import android.view.SurfaceView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -29,12 +29,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import kotlin.math.roundToInt
 import com.remotedesktop.client.bridge.RustBridge
 import com.remotedesktop.client.cursor.CursorStateModel
 import com.remotedesktop.client.cursor.LocalCursorOverlayView
@@ -128,6 +131,10 @@ fun RemoteDesktopApp(
                 onToggleShowConnectionHud = { enabled ->
                     appPreferences.updateSettings { it.copy(showConnectionHud = enabled) }
                 },
+                showVirtualMouseWheel = uiSettings.showVirtualMouseWheel,
+                onToggleVirtualMouseWheel = { enabled ->
+                    appPreferences.updateSettings { it.copy(showVirtualMouseWheel = enabled) }
+                },
                 onPushClipboard = onPushClipboard,
                 onPersistTouchSettings = { mode, ts ->
                     appPreferences.updateSettings {
@@ -191,6 +198,8 @@ private fun RemoteSessionScreen(
     videoHeight: Int,
     showConnectionHud: Boolean,
     onToggleShowConnectionHud: (Boolean) -> Unit,
+    showVirtualMouseWheel: Boolean,
+    onToggleVirtualMouseWheel: (Boolean) -> Unit,
     onPushClipboard: () -> Unit,
     onPersistTouchSettings: (InputMode, TouchSettings) -> Unit,
 ) {
@@ -203,6 +212,7 @@ private fun RemoteSessionScreen(
     var viewSizeH by remember { mutableStateOf(1920f) }
     var panelUiState by remember { mutableStateOf(ControlPanelUiState()) }
     var keyboardBarVisible by remember { mutableStateOf(false) }
+    var sidebarVisible by remember { mutableStateOf(true) }
     var activeRipples by remember { mutableStateOf<List<TouchFeedbackEvent>>(emptyList()) }
     var bannerText by remember { mutableStateOf<String?>(null) }
 
@@ -325,7 +335,12 @@ private fun RemoteSessionScreen(
         onDispose { }
     }
 
-    val tvTransform = viewportTransform.textureViewTransform()
+    val svTransform = viewportTransform.surfaceViewTransform()
+    val fitRect = viewportTransform.aspectFitRect()
+    val density = LocalDensity.current
+    val svWidthDp = with(density) { fitRect.width.toDp() }
+    val svHeightDp = with(density) { fitRect.height.toDp() }
+    val rightSidebarWidthPx = if (sidebarVisible) with(density) { RIGHT_SIDEBAR_WIDTH_DP.toPx() } else 0f
 
     Box(
         modifier = Modifier
@@ -346,26 +361,28 @@ private fun RemoteSessionScreen(
                 }
             },
     ) {
-        // Hardware-accelerated MediaCodec TextureView with exact GPU Matrix matching ViewportTransform 1:1
-        // (avoids OEM SurfaceFlinger HWC translationX/scaleX misalignment on ColorOS/MIUI/OneUI).
+        // Zero-copy hardware MediaCodec SurfaceView laid out directly at aspectFitRect:
+        // - Zero TextureView/HWUI black-screen risk on ColorOS/Adreno/MediaTek hardware decoders.
+        // - Zero View.translationX at 1.0x zoom (real Android layout bounds == aspectFitRect).
         AndroidView(
             factory = { ctx ->
-                TextureView(ctx).apply {
+                SurfaceView(ctx).apply {
                     contentDescription = "RemoteSurfaceView"
                     importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_YES
-                    isOpaque = false
-                    surfaceTextureListener = mediaPipeline
+                    holder.addCallback(mediaPipeline)
                 }
             },
-            update = { tv ->
-                val matrix = Matrix().apply {
-                    setScale(tvTransform.scaleX, tvTransform.scaleY)
-                    postTranslate(tvTransform.translateX, tvTransform.translateY)
-                }
-                tv.setTransform(matrix)
-                tv.invalidate()
+            update = { sv ->
+                sv.pivotX = 0f
+                sv.pivotY = 0f
+                sv.scaleX = svTransform.scaleX
+                sv.scaleY = svTransform.scaleY
+                sv.translationX = svTransform.translationX - fitRect.left
+                sv.translationY = svTransform.translationY - fitRect.top
             },
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .offset { IntOffset(fitRect.left.roundToInt(), fitRect.top.roundToInt()) }
+                .size(svWidthDp, svHeightDp),
         )
 
         // 120Hz local cursor overlay shown only in Traditional Mouse mode (hidden in native Win Touch)
@@ -426,10 +443,9 @@ private fun RemoteSessionScreen(
                 },
         )
 
-        // Unobtrusive landscape HUD (modeled after Wujie / UU Remote):
-        // - ZERO persistent bar at TopCenter when Connected (never blocks Windows titlebars/tabs!).
-        // - While connecting/reconnecting, show a clean centered status chip that vanishes on Connected.
-        // - If user explicitly enables the optional corner badge, place a tiny touch-transparent badge at TopStart.
+        // UU Remote & Wujie-style clean landscape overlays:
+        // - ZERO persistent bar at TopCenter when Connected!
+        // - Left black-bar vertical monospace stats when toggled on via Signal Bars / Drawer.
         val isConnected = sessionState is FfiSessionState.Connected
         if (!isConnected) {
             ConnectingStatusChip(
@@ -438,14 +454,14 @@ private fun RemoteSessionScreen(
             )
         } else {
             if (showConnectionHud) {
-                CornerTelemetryBadge(
+                LeftTelemetryOverlay(
                     sessionState = sessionState,
                     stats = stats,
-                    inputMode = inputMode,
+                    videoHeight = videoHeight,
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .statusBarsPadding()
-                        .padding(start = 10.dp, top = 6.dp),
+                        .padding(start = 10.dp, top = 16.dp),
                 )
             }
             if (viewportTransform.scale > 1.05f) {
@@ -459,12 +475,38 @@ private fun RemoteSessionScreen(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .statusBarsPadding()
-                        .padding(top = 8.dp, end = 12.dp),
+                        .padding(
+                            top = 8.dp,
+                            end = if (sidebarVisible) RIGHT_SIDEBAR_WIDTH_DP + 10.dp else 12.dp,
+                        ),
                 )
             }
         }
 
-        // Floating Orb, Quick Capsule Bar, Floating Keyboard Bar & Settings
+        // Wujie-style Floating Mouse Icon & Radial Virtual Mouse Wheel in Pointer mode
+        if (isConnected && inputMode == InputMode.TRACKPAD && showVirtualMouseWheel) {
+            RadialVirtualMouseOverlay(
+                containerWidthPx = viewSizeW,
+                containerHeightPx = viewSizeH,
+                rightSidebarWidthPx = rightSidebarWidthPx,
+                touchSettings = touchSettings,
+                getCursorScreenPos = { touchEngine.currentCursorScreenPos() },
+                onMoveCursorByScreenDelta = { dx, dy ->
+                    val nextPos = touchEngine.moveCursorDirectScreenDelta(dx, dy)
+                    viewportTransform = touchEngine.viewportTransform
+                    nextPos
+                },
+                onSendMouseButton = { btn, pressed ->
+                    touchEngine.sendSyncedMouseButton(btn, pressed)
+                },
+                onSendMouseWheel = { dx, dy ->
+                    touchEngine.sendSyncedMouseWheel(dx, dy)
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+
+        // UU Remote & Wujie Right Sidebar, Slide-Over Drawer, Floating Keyboard Bar & Bottom Toast
         FloatingOrbAndControls(
             sessionState = sessionState,
             stats = stats,
@@ -475,6 +517,10 @@ private fun RemoteSessionScreen(
             isLandscape = isLandscape,
             showConnectionHud = showConnectionHud,
             onToggleShowConnectionHud = onToggleShowConnectionHud,
+            showVirtualMouseWheel = showVirtualMouseWheel,
+            onToggleVirtualMouseWheel = onToggleVirtualMouseWheel,
+            sidebarVisible = sidebarVisible,
+            onToggleSidebarVisible = { sidebarVisible = !sidebarVisible },
             keyboardBarVisible = keyboardBarVisible,
             bannerText = bannerText,
             panelUiState = panelUiState,
@@ -486,8 +532,8 @@ private fun RemoteSessionScreen(
                 onPersistTouchSettings(inputMode, touchSettings)
                 showBanner(
                     when (newMode) {
-                        InputMode.TRACKPAD -> "传统鼠标：滑移指针 · 轻点左键 · 长按/双指右键 · 双指滚轮"
-                        InputMode.DIRECT_TOUCH -> "Win 触控：直通 Windows 原生多点触控"
+                        InputMode.TRACKPAD -> "鼠标指针：滑移指针 · 点开虚拟鼠标轮盘可精控左/右/中键与滚轮"
+                        InputMode.DIRECT_TOUCH -> "屏幕触控：直通 Windows 原生多点触控"
                     }
                 )
             },

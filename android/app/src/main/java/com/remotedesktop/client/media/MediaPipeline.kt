@@ -195,6 +195,10 @@ class MediaPipeline internal constructor(
     @Volatile
     private var currentConfig: FfiVideoConfig? = null
 
+    /** Caches an initial IDR that arrives before the very first `surfaceCreated` so first-frame paint is 0ms. */
+    @Volatile
+    private var pendingPreSurfaceIdr: FfiVideoFrame? = null
+
     @Volatile
     private var decoderThread: Thread? = null
 
@@ -214,8 +218,22 @@ class MediaPipeline internal constructor(
         decoderThread = thread
     }
 
+    fun resetSession() {
+        pendingPreSurfaceIdr = null
+        currentConfig = null
+        hasSurfaceEverBeenDestroyed.set(false)
+        val it = queue.iterator()
+        while (it.hasNext()) {
+            val item = it.next()
+            if (item is DecodeItem.Frame || item is DecodeItem.Config) {
+                it.remove()
+            }
+        }
+    }
+
     fun stop() {
         if (!running.compareAndSet(true, false)) return
+        pendingPreSurfaceIdr = null
         queue.offerFirst(DecodeItem.Shutdown)
         decoderThread?.interrupt()
         try {
@@ -229,6 +247,7 @@ class MediaPipeline internal constructor(
 
     fun onVideoConfig(config: FfiVideoConfig) {
         currentConfig = config
+        pendingPreSurfaceIdr = null
         onVideoSizeChanged?.invoke(config.width.toInt(), config.height.toInt())
         if (!running.get()) start()
         if (!queue.offerLast(DecodeItem.Config(config))) {
@@ -245,7 +264,10 @@ class MediaPipeline internal constructor(
             return
         }
         if (currentSurface == null) {
-            // Surface is not ready yet; wait cleanly
+            // Cache initial cold-start IDR arriving before the very first surfaceCreated so we paint immediately
+            if (frame.isIdr && frame.data.isNotEmpty() && !hasSurfaceEverBeenDestroyed.get()) {
+                pendingPreSurfaceIdr = frame
+            }
             return
         }
         if (queue.size >= MAX_QUEUED_FRAMES) {
@@ -262,7 +284,12 @@ class MediaPipeline internal constructor(
         currentSurface = surface
         if (!running.get()) start()
         queue.offerLast(DecodeItem.SurfaceChanged(surface))
-        if (hasSurfaceEverBeenDestroyed.compareAndSet(true, false) || currentConfig != null) {
+        val coldStartIdr = pendingPreSurfaceIdr
+        pendingPreSurfaceIdr = null
+        if (coldStartIdr != null) {
+            queue.offerLast(DecodeItem.Frame(coldStartIdr))
+        }
+        if (hasSurfaceEverBeenDestroyed.compareAndSet(true, false) || (currentConfig != null && coldStartIdr == null)) {
             requestIdrThrottled(FfiIdrReason.SURFACE_RECREATED)
         }
     }
@@ -275,6 +302,7 @@ class MediaPipeline internal constructor(
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         hasSurfaceEverBeenDestroyed.set(true)
+        pendingPreSurfaceIdr = null
         currentSurface = null
         val it = queue.iterator()
         while (it.hasNext()) {
@@ -402,14 +430,15 @@ class MediaPipeline internal constructor(
 
                     is DecodeItem.SurfaceChanged -> {
                         val prevSurface = activeSurface
-                        activeSurface = item.surface
-                        if (activeSurface == null) {
+                        val nextSurface = item.surface
+                        activeSurface = nextSurface
+                        if (nextSurface == null) {
                             releaseCodec()
-                        } else if (codec == null || prevSurface !== activeSurface) {
+                        } else if (codec == null || prevSurface !== nextSurface) {
                             val cfg = activeConfig ?: currentConfig
                             if (cfg != null) {
                                 activeConfig = cfg
-                                ensureConfigured(cfg, activeSurface!!)
+                                ensureConfigured(cfg, nextSurface)
                             } else {
                                 releaseCodec()
                             }
@@ -424,11 +453,12 @@ class MediaPipeline internal constructor(
                     }
 
                     is DecodeItem.Config -> {
-                        val sameConfig = activeConfig != null &&
-                            activeConfig!!.codec == item.config.codec &&
-                            activeConfig!!.width == item.config.width &&
-                            activeConfig!!.height == item.config.height &&
-                            activeConfig!!.extradata.contentEquals(item.config.extradata)
+                        val prevCfg = activeConfig
+                        val sameConfig = prevCfg != null &&
+                            prevCfg.codec == item.config.codec &&
+                            prevCfg.width == item.config.width &&
+                            prevCfg.height == item.config.height &&
+                            prevCfg.extradata.contentEquals(item.config.extradata)
                         activeConfig = item.config
                         val surf = activeSurface
                         if (surf != null && (!sameConfig || codec == null)) {
@@ -448,6 +478,9 @@ class MediaPipeline internal constructor(
                             continue
                         }
                         if (awaitingIdrAfterReset && !item.frame.isIdr) {
+                            // Self-heal: if we missed the initial IDR during rotation/surface creation,
+                            // keep requesting a fresh IDR (throttled) so the stream never stays black!
+                            requestIdrThrottled(FfiIdrReason.RECOVERY)
                             continue
                         }
                         var c = codec

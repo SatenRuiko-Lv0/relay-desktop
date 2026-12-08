@@ -1339,11 +1339,19 @@ private fun SettingsTabScreen(
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     LiquidSwitchRow(
-                        title = "左上角延迟角标",
-                        summary = "默认关闭保持全屏无遮挡；开启后仅在左上角以半透明角标显示延迟与帧率，绝不遮挡顶部窗口栏",
+                        title = "左侧黑边网络统计",
+                        summary = "仿网易 UU 远程风格，在左侧黑边竖排显示时长、延迟、帧率与码率，不遮挡桌面",
                         checked = uiSettings.showConnectionHud,
                         backdrop = controlBackdrop,
                         onCheckedChange = { on -> onUpdateUiSettings { it.copy(showConnectionHud = on) } },
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    LiquidSwitchRow(
+                        title = "鼠标模式显示虚拟鼠标轮盘",
+                        summary = "仿无界趣连虚拟鼠标，展开后支持十字拖动、左/右/中键与滚轮精细操作",
+                        checked = uiSettings.showVirtualMouseWheel,
+                        backdrop = controlBackdrop,
+                        onCheckedChange = { on -> onUpdateUiSettings { it.copy(showVirtualMouseWheel = on) } },
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
 

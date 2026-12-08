@@ -212,6 +212,7 @@ class MainActivity : ComponentActivity() {
                     state is FfiSessionState.AuthRejected
                 ) {
                     touchEngine.cancelAllActiveInputs()
+                    mediaPipeline.resetSession()
                     decodedVideoSizeFlow.value = null
                 }
             }
