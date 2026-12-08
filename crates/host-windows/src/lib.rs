@@ -209,6 +209,8 @@ impl HostRuntime {
         let target_bitrate_kbps = Arc::new(AtomicU32::new(flow.lock().unwrap().target_bitrate_kbps()));
         let desired_codec = Arc::new(AtomicU8::new(codec_to_u8(VideoCodec::H264)));
         let client_supports_hevc = Arc::new(AtomicBool::new(false));
+        let is_lan_direct_atomic = Arc::new(AtomicBool::new(false));
+        let user_display_override = Arc::new(AtomicBool::new(false));
         let ewma_rtt_ms = Arc::new(AtomicU64::new(0));
         let static_capture = Arc::new(AtomicBool::new(config.static_capture));
         let encoded_frames = Arc::new(AtomicU64::new(0));
@@ -374,7 +376,9 @@ impl HostRuntime {
             let need_vcfg = Arc::clone(&need_video_config_flag);
             let idr_flag = Arc::clone(&force_idr_flag);
             let drop_p_gate = Arc::clone(&drop_p_until_idr);
-            let skip_p = Arc::clone(&flow_skip_pframe);
+            let flow_enc = Arc::clone(&flow);
+            let lan_direct_enc = Arc::clone(&is_lan_direct_atomic);
+            let manual_disp_enc = Arc::clone(&user_display_override);
             let bitrate_atomic = Arc::clone(&target_bitrate_kbps);
             let codec_atomic = Arc::clone(&desired_codec);
             let enc_count_atomic = Arc::clone(&encoded_frames);
@@ -397,7 +401,9 @@ impl HostRuntime {
                         need_vcfg,
                         idr_flag,
                         drop_p_gate,
-                        skip_p,
+                        flow_enc,
+                        lan_direct_enc,
+                        manual_disp_enc,
                         bitrate_atomic,
                         codec_atomic,
                         enc_count_atomic,
@@ -420,6 +426,7 @@ impl HostRuntime {
             let idr_flag = Arc::clone(&force_idr_flag);
             let drop_p_gate = Arc::clone(&drop_p_until_idr);
             let skip_p = Arc::clone(&flow_skip_pframe);
+            let lan_direct_tx = Arc::clone(&is_lan_direct_atomic);
             let bitrate_atomic = Arc::clone(&target_bitrate_kbps);
             let rtt_atomic = Arc::clone(&ewma_rtt_ms);
             let start_instant = Instant::now();
@@ -450,11 +457,15 @@ impl HostRuntime {
                         _ = flow_tick.tick() => {
                             if connected.load(Ordering::Acquire) && skip_p.load(Ordering::Acquire) {
                                 let now_ms = start_instant.elapsed().as_millis() as u64;
-                                let rtt = rtt_atomic.load(Ordering::Acquire);
+                                let raw_rtt = rtt_atomic.load(Ordering::Acquire);
+                                let rtt = if raw_rtt == 0 && !lan_direct_tx.load(Ordering::Acquire) {
+                                    150
+                                } else {
+                                    raw_rtt
+                                };
                                 let mut f = flow_ref.lock().unwrap();
-                                // Pass `0` stall on idle drain ticks so stale `last_send_stall_ms >= 80`
-                                // never locks FlowController in `Red` for the full 2000ms drain timeout
-                                // after `in_flight_frames` has already drained!
+                                // Pass `0` stall on idle drain ticks so stale `last_send_stall_ms`
+                                // never locks FlowController in `Red` after in_flight drains.
                                 let decision = f.evaluate_tick(0, rtt, now_ms);
                                 skip_p.store(decision.should_skip_pframe, Ordering::Release);
                                 bitrate_atomic.store(decision.target_bitrate_kbps, Ordering::Release);
@@ -573,7 +584,12 @@ impl HostRuntime {
                             }
                             let wire_seq = session.stats().last_sent_video_seq;
                             let now_ms = start_instant.elapsed().as_millis() as u64;
-                            let rtt = rtt_atomic.load(Ordering::Acquire);
+                            let raw_rtt = rtt_atomic.load(Ordering::Acquire);
+                            let rtt = if raw_rtt == 0 && !lan_direct_tx.load(Ordering::Acquire) {
+                                150
+                            } else {
+                                raw_rtt
+                            };
                             let mut f = flow_ref.lock().unwrap();
                             f.record_sent_video_frame_with_seq(wire_seq, metrics.send_stall_ms);
                             let decision = f.evaluate_tick(metrics.send_stall_ms, rtt, now_ms);
@@ -617,6 +633,8 @@ impl HostRuntime {
             let idr_flag = Arc::clone(&force_idr_flag);
             let drop_p_gate = Arc::clone(&drop_p_until_idr);
             let skip_p = Arc::clone(&flow_skip_pframe);
+            let lan_direct_ev = Arc::clone(&is_lan_direct_atomic);
+            let manual_disp_ev = Arc::clone(&user_display_override);
             let bitrate_atomic = Arc::clone(&target_bitrate_kbps);
             let codec_ev = Arc::clone(&desired_codec);
             let supports_hevc_ev = Arc::clone(&client_supports_hevc);
@@ -667,9 +685,11 @@ impl HostRuntime {
                             });
                         }
                         SessionEvent::StateChanged(SessionState::Connected { transport }) => {
+                            let is_lan = is_lan_direct_kind(transport);
+                            lan_direct_ev.store(is_lan, Ordering::Release);
                             {
                                 let mut f = flow_ref.lock().unwrap();
-                                f.apply_transport_profile(is_lan_direct_kind(transport));
+                                f.apply_transport_profile(is_lan);
                                 bitrate_atomic.store(f.target_bitrate_kbps(), Ordering::Release);
                             }
                             if connected.load(Ordering::Acquire)
@@ -710,7 +730,10 @@ impl HostRuntime {
                             connected.store(false, Ordering::Release);
                             *pending_cursor_tx.lock().unwrap() = None;
                             supports_monitors_ev.store(false, Ordering::Release);
+                            manual_disp_ev.store(false, Ordering::Release);
                             last_connected_transport = handle.stats().active_transport;
+                            let initial_lan = last_connected_transport.is_some_and(is_lan_direct_kind);
+                            lan_direct_ev.store(initial_lan, Ordering::Release);
                             sess_gen.fetch_add(1, Ordering::AcqRel);
                             media_epoch_ref.fetch_add(1, Ordering::AcqRel);
                             clear_queues_ev();
@@ -718,9 +741,7 @@ impl HostRuntime {
                             {
                                 let mut f = flow_ref.lock().unwrap();
                                 f.reset_for_new_session();
-                                if let Some(kind) = last_connected_transport {
-                                    f.apply_transport_profile(is_lan_direct_kind(kind));
-                                }
+                                f.apply_transport_profile(initial_lan);
                                 bitrate_atomic.store(f.target_bitrate_kbps(), Ordering::Release);
                                 skip_p.store(false, Ordering::Release);
                             }
@@ -740,6 +761,8 @@ impl HostRuntime {
                             ctrl.reset_session_caches();
                             *pending_cursor_tx.lock().unwrap() = None;
                             supports_monitors_ev.store(false, Ordering::Release);
+                            lan_direct_ev.store(false, Ordering::Release);
+                            manual_disp_ev.store(false, Ordering::Release);
                             last_connected_transport = None;
                             sess_gen.fetch_add(1, Ordering::AcqRel);
                             media_epoch_ref.fetch_add(1, Ordering::AcqRel);
@@ -781,11 +804,14 @@ impl HostRuntime {
                         }
                         SessionEvent::MediaAck(ack) => {
                             let now_ms = start_instant.elapsed().as_millis() as u64;
-                            let rtt = rtt_atomic.load(Ordering::Acquire);
+                            let raw_rtt = rtt_atomic.load(Ordering::Acquire);
+                            let rtt = if raw_rtt == 0 && !lan_direct_ev.load(Ordering::Acquire) {
+                                150
+                            } else {
+                                raw_rtt
+                            };
                             let mut f = flow_ref.lock().unwrap();
                             f.on_media_ack(ack);
-                            // Pass `0` stall on ACK ticks so stale `last_send_stall_ms >= 80`
-                            // never blocks exiting `Red` once `in_flight_frames` drains.
                             let decision = f.evaluate_tick(0, rtt, now_ms);
                             skip_p.store(decision.should_skip_pframe, Ordering::Release);
                             bitrate_atomic.store(decision.target_bitrate_kbps, Ordering::Release);
@@ -826,6 +852,7 @@ impl HostRuntime {
                             let prev = disp_mgr.current();
                             match disp_mgr.apply_config(dc) {
                                 Ok(next) => {
+                                    manual_disp_ev.store(true, Ordering::Release);
                                     if next.target_width != prev.target_width
                                         || next.target_height != prev.target_height
                                         || next.fps != prev.fps
@@ -1051,8 +1078,6 @@ fn run_capture_thread(
 ) {
     const STATIC_IDR_RESEND_COOLDOWN: Duration = Duration::from_millis(40);
     const INITIAL_FRAME_REINIT_TIMEOUT: Duration = Duration::from_millis(400);
-    const STATIC_REFINE_SETTLE_DELAY: Duration = Duration::from_millis(350);
-    const STATIC_REFINE_MIN_MOTION_FRAMES: u32 = 4;
 
     let mut capturer: Option<AutoCapturer> = None;
     let mut target = CaptureTarget {
@@ -1066,8 +1091,6 @@ fn run_capture_thread(
     let mut last_frame: Option<CapturedFrame> = None;
     let mut last_resend_at: Option<Instant> = None;
     let mut no_frame_since: Option<Instant> = None;
-    let mut last_motion_at: Option<Instant> = None;
-    let mut motion_frames_since_refine: u32 = 0;
     let mut seen_gen = session_gen.load(Ordering::Acquire);
     let mut seen_epoch = media_epoch.load(Ordering::Acquire);
     let mut resend_seq: u64 = 0;
@@ -1184,11 +1207,6 @@ fn run_capture_thread(
                         last_bounds = bounds;
                         info!(?bounds, "capture bounds updated");
                     }
-                    let prev_hash = last_frame.as_ref().map(|f| f.frame_hash);
-                    if prev_hash != Some(frame.frame_hash) {
-                        motion_frames_since_refine = motion_frames_since_refine.saturating_add(1);
-                        last_motion_at = Some(Instant::now());
-                    }
                     resend_seq = frame.seq;
                     last_frame = Some(frame.clone());
                     last_resend_at = None;
@@ -1200,17 +1218,6 @@ fn run_capture_thread(
                     }
                 }
                 Ok(None) => {
-                    // One-shot static-scene sharp refinement after scrolling/motion settles so
-                    // crisp Chinese/code text never stays frozen at a lower-quality motion frame.
-                    if motion_frames_since_refine >= STATIC_REFINE_MIN_MOTION_FRAMES
-                        && last_frame.is_some()
-                        && last_motion_at
-                            .is_some_and(|t| t.elapsed() >= STATIC_REFINE_SETTLE_DELAY)
-                    {
-                        motion_frames_since_refine = 0;
-                        last_motion_at = None;
-                        force_idr_flag.store(true, Ordering::Release);
-                    }
                     // Static desktop (DXGI_ERROR_WAIT_TIMEOUT / unchanged WGC pool):
                     // Immediately re-emit the last captured frame whenever a client connects,
                     // reconnects, switches transport (WSS <-> LAN QUIC), or requests an IDR!
@@ -1288,7 +1295,9 @@ fn run_encode_thread(
     need_vcfg: Arc<AtomicBool>,
     force_idr_flag: Arc<AtomicBool>,
     drop_p_until_idr: Arc<AtomicBool>,
-    skip_pframe_flag: Arc<AtomicBool>,
+    flow: Arc<Mutex<HostFlowBridge>>,
+    is_lan_direct: Arc<AtomicBool>,
+    user_display_override: Arc<AtomicBool>,
     target_bitrate_kbps: Arc<AtomicU32>,
     desired_codec: Arc<AtomicU8>,
     encoded_frames: Arc<AtomicU64>,
@@ -1301,6 +1310,7 @@ fn run_encode_thread(
     let mut last_bitrate = init_bitrate_kbps;
     let mut target_fps = init_fps.max(1);
     let mut last_enc_params: Option<(u16, u16, u8, VideoCodec)> = None;
+    let mut last_encoded_at: Option<Instant> = None;
 
     while let Some(frame) = cap_rx.pop_blocking() {
         if reconf_rx.has_changed().unwrap_or(false) {
@@ -1319,6 +1329,7 @@ fn run_encode_thread(
             seen_gen = cur_gen;
             seen_epoch = cur_epoch;
             filter.reset();
+            last_encoded_at = None;
             need_vcfg.store(true, Ordering::Release);
             force_idr_flag.store(true, Ordering::Release);
             let next = *reconf_rx.borrow_and_update();
@@ -1330,13 +1341,28 @@ fn run_encode_thread(
             target_fps = next.fps.max(1);
         }
 
+        let lan_direct = is_lan_direct.load(Ordering::Acquire);
+        let manual_disp = user_display_override.load(Ordering::Acquire);
+        // Smart WAN Relay downscaling (RustDesk dynamic quality): on bandwidth-limited non-P2P
+        // relays, encode 2560x1600 at exact 16:10 1600x1000 (2.56x fewer pixels, ~2.5ms encode,
+        // ~3x smaller frames, crisp on 1080p phone screens); auto-upgrades to native resolution
+        // on LAN/P2P direct or whenever the user manually selects a resolution preset.
+        let (enc_w, enc_h) = if !lan_direct && !manual_disp {
+            encode::color::compute_wan_encode_dims(frame.width, frame.height, 1600, 1000)
+        } else {
+            (
+                (frame.width.max(2) & !1).max(2),
+                (frame.height.max(2) & !1).max(2),
+            )
+        };
+
         let mut force_idr =
             force_idr_flag.swap(false, Ordering::AcqRel) || need_vcfg.load(Ordering::Acquire);
         if encoder.is_none() {
             let br = target_bitrate_kbps.load(Ordering::Acquire);
             match MfH264Encoder::new_with_codec(
-                frame.width,
-                frame.height,
+                enc_w,
+                enc_h,
                 target_fps,
                 br,
                 preference,
@@ -1347,15 +1373,18 @@ fn run_encode_thread(
                         backend = enc.backend_name(),
                         codec = ?enc.codec(),
                         requested_codec = ?target_codec,
-                        w = frame.width,
-                        h = frame.height,
+                        src_w = frame.width,
+                        src_h = frame.height,
+                        enc_w,
+                        enc_h,
                         fps = enc.fps(),
                         requested_fps = target_fps,
+                        lan_direct,
                         "MfH264Encoder initialized"
                     );
                     encoder = Some(enc);
                     last_bitrate = br;
-                    last_enc_params = Some((frame.width, frame.height, target_fps, target_codec));
+                    last_enc_params = Some((enc_w, enc_h, target_fps, target_codec));
                     force_idr = true;
                     need_vcfg.store(true, Ordering::Release);
                 }
@@ -1370,23 +1399,29 @@ fn run_encode_thread(
             }
         }
 
-        let params_changed =
-            last_enc_params != Some((frame.width, frame.height, target_fps, target_codec));
+        let params_changed = last_enc_params != Some((enc_w, enc_h, target_fps, target_codec));
         if params_changed {
             force_idr = true;
         }
 
-        if !force_idr
-            && (skip_pframe_flag.load(Ordering::Acquire)
+        // RustDesk-style pre-encode pacing: throttle FPS and pause BEFORE encoding when in_flight
+        // hits the link's BDP cap, keeping relay latency flat without breaking the P-frame chain.
+        if !force_idr {
+            let pacing = flow.lock().unwrap().pre_encode_pacing(target_fps, lan_direct);
+            if pacing.should_pause
                 || drop_p_until_idr.load(Ordering::Acquire)
-                || enc_tx.len() >= PRE_ENCODE_BACKPRESSURE_DEPTH)
-        {
-            // Backpressure BEFORE encoding raw BGRA frames (RustDesk invariant): never evict an
-            // already-encoded P-frame mid-GOP, which would corrupt every subsequent P-frame!
-            continue;
+                || enc_tx.len() >= PRE_ENCODE_BACKPRESSURE_DEPTH
+            {
+                continue;
+            }
+            if let Some(last_at) = last_encoded_at {
+                if (last_at.elapsed().as_millis() as u64) < pacing.min_interval_ms {
+                    continue;
+                }
+            }
         }
 
-        let should_enc = filter.should_encode(frame.frame_hash, frame.width, frame.height, force_idr);
+        let should_enc = filter.should_encode(frame.frame_hash, enc_w, enc_h, force_idr);
         encoded_frames.store(filter.encoded_count(), Ordering::Release);
         skipped_frames.store(filter.skipped_count(), Ordering::Release);
         if !should_enc {
@@ -1404,17 +1439,13 @@ fn run_encode_thread(
         let requested_codec_changed =
             last_enc_params.is_some_and(|(_, _, _, prev_codec)| prev_codec != target_codec);
         if params_changed
-            && (enc.dimensions() != (frame.width, frame.height)
+            && (enc.dimensions() != (enc_w, enc_h)
                 || enc.fps() != target_fps
                 || requested_codec_changed)
         {
-            if let Err(err) = enc.reconfigure_with_codec(
-                frame.width,
-                frame.height,
-                target_fps,
-                cur_br,
-                target_codec,
-            ) {
+            if let Err(err) =
+                enc.reconfigure_with_codec(enc_w, enc_h, target_fps, cur_br, target_codec)
+            {
                 warn!(%err, "MfH264Encoder reconfigure failed");
                 if force_idr {
                     force_idr_flag.store(true, Ordering::Release);
@@ -1424,26 +1455,30 @@ fn run_encode_thread(
             info!(
                 backend = enc.backend_name(),
                 codec = ?enc.codec(),
-                w = frame.width,
-                h = frame.height,
+                src_w = frame.width,
+                src_h = frame.height,
+                enc_w,
+                enc_h,
                 fps = enc.fps(),
+                lan_direct,
                 "MfH264Encoder reconfigured"
             );
             last_bitrate = cur_br;
-            last_enc_params = Some((frame.width, frame.height, target_fps, target_codec));
+            last_enc_params = Some((enc_w, enc_h, target_fps, target_codec));
             cur_epoch = media_epoch.fetch_add(1, Ordering::AcqRel) + 1;
             seen_epoch = cur_epoch;
             need_vcfg.store(true, Ordering::Release);
             force_idr = true;
         } else {
-            last_enc_params = Some((frame.width, frame.height, target_fps, target_codec));
+            last_enc_params = Some((enc_w, enc_h, target_fps, target_codec));
             if cur_br != last_bitrate && enc.set_bitrate(cur_br).is_ok() {
                 last_bitrate = cur_br;
             }
         }
 
-        match enc.encode(&frame, force_idr) {
+        match enc.encode_to_size(&frame, enc_w, enc_h, force_idr) {
             Ok(encoded) => {
+                last_encoded_at = Some(Instant::now());
                 if !connected.load(Ordering::Acquire)
                     || session_gen.load(Ordering::Acquire) != cur_gen
                     || media_epoch.load(Ordering::Acquire) != cur_epoch
@@ -1464,8 +1499,8 @@ fn run_encode_thread(
                     need_vcfg.store(true, Ordering::Release);
                     Some(VideoConfig {
                         codec: active_codec,
-                        width: frame.width,
-                        height: frame.height,
+                        width: enc_w,
+                        height: enc_h,
                         fps: enc.fps(),
                         extradata: ext,
                     })
@@ -1474,8 +1509,8 @@ fn run_encode_thread(
                 {
                     Some(VideoConfig {
                         codec: active_codec,
-                        width: frame.width,
-                        height: frame.height,
+                        width: enc_w,
+                        height: enc_h,
                         fps: enc.fps(),
                         extradata: enc.extradata().to_vec(),
                     })
@@ -1486,8 +1521,8 @@ fn run_encode_thread(
                 let pkt = MediaPacket {
                     session_gen: cur_gen,
                     media_epoch: cur_epoch,
-                    width: frame.width,
-                    height: frame.height,
+                    width: enc_w,
+                    height: enc_h,
                     video_config: vcfg,
                     video_frame: VideoFrame {
                         is_idr: encoded.is_idr,

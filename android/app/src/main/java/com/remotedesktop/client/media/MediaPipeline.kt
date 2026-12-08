@@ -186,8 +186,9 @@ class MediaPipeline internal constructor(
 
     companion object {
         private const val TAG = "MediaPipeline"
-        internal const val MAX_QUEUED_FRAMES = 24
+        internal const val MAX_QUEUED_FRAMES = 12
         private const val QUEUE_CAPACITY = MAX_QUEUED_FRAMES * 4
+        private const val MEDIA_ACK_MIN_INTERVAL_MS = 40L
         private const val INPUT_TIMEOUT_US = 8_000L
         private const val OUTPUT_TIMEOUT_US = 2_000L
         private const val OUTPUT_RETRY_POLL_MS = 10L
@@ -619,6 +620,7 @@ class MediaPipeline internal constructor(
         var hasRenderedFrame = false
         var unrenderedInputs = 0
         var lastInputQueuedMs = 0L
+        var lastAckSentMs = 0L
         var watchdogStartMs = 0L
         var watchdogStage = 0
 
@@ -772,6 +774,7 @@ class MediaPipeline internal constructor(
                         awaitingIdrAfterReset = true
                         hasRenderedFrame = false
                         lastInputQueuedMs = 0L
+                        lastAckSentMs = 0L
                         resetWatchdog()
                     }
 
@@ -890,11 +893,20 @@ class MediaPipeline internal constructor(
                             drainOutputBuffers(c)
 
                             if (queued) {
-                                val decodeMs = ((System.nanoTime() - startNs) / 1_000_000L)
-                                    .coerceIn(0L, 65535L)
-                                    .toUShort()
+                                val nowAckMs = clockMs()
                                 val depth = queue.size.coerceIn(0, 65535).toUShort()
-                                feedback.sendMediaAck(item.frame.seqId, decodeMs, depth)
+                                // Always ACK IDRs and queue-drained frames immediately; during 60fps
+                                // P-frame bursts coalesce ACKs to 25Hz so Control stays free for touch/mouse!
+                                if (item.frame.isIdr ||
+                                    depth == 0.toUShort() ||
+                                    (nowAckMs - lastAckSentMs) >= MEDIA_ACK_MIN_INTERVAL_MS
+                                ) {
+                                    lastAckSentMs = nowAckMs
+                                    val decodeMs = ((System.nanoTime() - startNs) / 1_000_000L)
+                                        .coerceIn(0L, 65535L)
+                                        .toUShort()
+                                    feedback.sendMediaAck(item.frame.seqId, decodeMs, depth)
+                                }
                             } else {
                                 awaitingIdrAfterReset = true
                                 requestIdrThrottled(FfiIdrReason.DECODE_ERROR)

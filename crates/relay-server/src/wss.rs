@@ -76,6 +76,9 @@ async fn handle_wss_connection(
     let mut ws_cfg = WebSocketConfig::default();
     ws_cfg.max_message_size = Some(MAX_WIRE_RECORD_LEN);
     ws_cfg.max_frame_size = Some(MAX_WIRE_RECORD_LEN);
+    // Flush every WebSocket record immediately without tungstenite's default 128 KB write coalescing.
+    ws_cfg.write_buffer_size = 0;
+    ws_cfg.max_write_buffer_size = MAX_WIRE_RECORD_LEN + 4096;
 
     let expected_owned = expected_path.to_string();
     let matched_path = Arc::new(Mutex::new(String::new()));

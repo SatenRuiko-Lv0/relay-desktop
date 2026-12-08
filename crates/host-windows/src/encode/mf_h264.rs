@@ -1,7 +1,7 @@
 use core_proto::VideoCodec;
 
 use crate::capture::CapturedFrame;
-use crate::encode::{color::bgra_to_nv12, EncodedFrame, VideoEncoder};
+use crate::encode::{color::bgra_to_nv12_scaled, EncodedFrame, VideoEncoder};
 use crate::error::HostError;
 
 /// Splits an Annex-B H.264 bitstream into NAL slices (without start codes).
@@ -229,10 +229,10 @@ mod win_impl {
         MFCreateSample, MFNominalRange_16_235, MFStartup, MFTEnumEx,
         MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
         MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
-        MFVideoTransferMatrix_BT709, CODECAPI_AVEncCommonMaxBitRate,
-        CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
-        CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
-        CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
+        MFVideoTransferMatrix_BT709, CODECAPI_AVEncCommonBufferSize,
+        CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
+        CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
+        CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
         METransformHaveOutput, METransformNeedInput, MFSampleExtension_CleanPoint, MFSTARTUP_FULL,
         MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
         MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, MFT_FRIENDLY_NAME_Attribute,
@@ -385,16 +385,32 @@ mod win_impl {
 
             let duration_100ns = (10_000_000i64 / self.fps as i64).max(1);
             let pts = self.pts_100ns;
-            let in_sample = if let Some(ref mut gpu) = self.mft.gpu_nv12 {
-                unsafe {
-                    gpu.convert_to_dxgi_sample(&frame.bgra, frame.stride, pts, duration_100ns)?
+            let same_dims = frame.width == self.width && frame.height == self.height;
+            let in_sample = if same_dims {
+                if let Some(ref mut gpu) = self.mft.gpu_nv12 {
+                    unsafe {
+                        gpu.convert_to_dxgi_sample(&frame.bgra, frame.stride, pts, duration_100ns)?
+                    }
+                } else {
+                    bgra_to_nv12_scaled(
+                        &frame.bgra,
+                        frame.width as usize,
+                        frame.height as usize,
+                        frame.stride,
+                        self.width as usize,
+                        self.height as usize,
+                        &mut self.nv12_buf,
+                    )?;
+                    unsafe { create_nv12_sample(&self.nv12_buf, pts, duration_100ns)? }
                 }
             } else {
-                bgra_to_nv12(
+                bgra_to_nv12_scaled(
                     &frame.bgra,
                     frame.width as usize,
                     frame.height as usize,
                     frame.stride,
+                    self.width as usize,
+                    self.height as usize,
                     &mut self.nv12_buf,
                 )?;
                 unsafe { create_nv12_sample(&self.nv12_buf, pts, duration_100ns)? }
@@ -442,44 +458,35 @@ mod win_impl {
             }
             Ok(parsed)
         }
-    }
-
-    impl VideoEncoder for MfH264Encoder {
-        fn backend_name(&self) -> &'static str {
-            self.mft.backend_name
-        }
-
-        fn codec(&self) -> VideoCodec {
-            self.mft.codec
-        }
-
-        fn dimensions(&self) -> (u16, u16) {
-            (self.width, self.height)
-        }
-
-        fn fps(&self) -> u8 {
-            self.fps
-        }
-
-        fn extradata(&self) -> &[u8] {
-            &self.cached_extradata
-        }
-
-        fn encode(
+        /// Encodes `frame` at an explicit even target dimension `(target_w, target_h)`,
+        /// downscaling BGRA -> NV12 inline across 4 threads when `target != frame` dimensions.
+        pub fn encode_to_size(
             &mut self,
             frame: &CapturedFrame,
+            target_w: u16,
+            target_h: u16,
             force_idr: bool,
         ) -> Result<EncodedFrame, HostError> {
             frame.validate()?;
-            if frame.width != self.width || frame.height != self.height {
+            let enc_w = (target_w.max(2) & !1).max(2);
+            let enc_h = (target_h.max(2) & !1).max(2);
+            if enc_w != self.width || enc_h != self.height {
                 self.reconfigure_with_codec(
-                    frame.width,
-                    frame.height,
+                    enc_w,
+                    enc_h,
                     self.fps,
                     self.bitrate_kbps,
                     self.requested_codec,
                 )?;
             }
+            self.encode_inner(frame, force_idr)
+        }
+
+        fn encode_inner(
+            &mut self,
+            frame: &CapturedFrame,
+            force_idr: bool,
+        ) -> Result<EncodedFrame, HostError> {
 
             match self.encode_with_current_mft(frame, force_idr) {
                 Ok(out) => Ok(out),
@@ -576,6 +583,36 @@ mod win_impl {
                 Err(e) => Err(e),
             }
         }
+    }
+
+    impl VideoEncoder for MfH264Encoder {
+        fn backend_name(&self) -> &'static str {
+            self.mft.backend_name
+        }
+
+        fn codec(&self) -> VideoCodec {
+            self.mft.codec
+        }
+
+        fn dimensions(&self) -> (u16, u16) {
+            (self.width, self.height)
+        }
+
+        fn fps(&self) -> u8 {
+            self.fps
+        }
+
+        fn extradata(&self) -> &[u8] {
+            &self.cached_extradata
+        }
+
+        fn encode(
+            &mut self,
+            frame: &CapturedFrame,
+            force_idr: bool,
+        ) -> Result<EncodedFrame, HostError> {
+            self.encode_to_size(frame, frame.width, frame.height, force_idr)
+        }
 
         fn set_bitrate(&mut self, kbps: u32) -> Result<(), HostError> {
             let clamped = kbps.max(core_proto::frame::MIN_BITRATE_KBPS);
@@ -584,8 +621,10 @@ mod win_impl {
                 unsafe {
                     let mean_bps = clamped.saturating_mul(1000);
                     let peak_bps = mean_bps.saturating_add(mean_bps / 2);
+                    let vbv_bytes = (mean_bps / 32).max(64 * 1024);
                     let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(mean_bps));
                     let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(peak_bps));
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(vbv_bytes));
                 }
             }
             Ok(())
@@ -1062,11 +1101,14 @@ mod win_impl {
         let codec_api: Option<ICodecAPI> = transform.cast().ok();
         if let Some(ref api) = codec_api {
             let mean_bps = bitrate_kbps.saturating_mul(1000);
+            // Tight 250ms VBV buffer (bytes = bps / 32) prevents oversized IDR bursts over WAN relays.
+            let vbv_bytes = (mean_bps / 32).max(64 * 1024);
             let _ = api.SetValue(
                 &CODECAPI_AVEncCommonRateControlMode,
                 &VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
             );
             let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(mean_bps));
+            let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(vbv_bytes));
             let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
             let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
         }
@@ -1108,9 +1150,12 @@ mod win_impl {
         };
         let frame_rate = ((effective_fps as u64) << 32) | 1u64;
         if let Some(ref api) = codec_api {
+            // Near-infinite GOP (5 minutes, RustDesk / Parsec / Sunshine reliable-transport standard):
+            // eliminates periodic 2-second IDR bandwidth spikes; IDRs are emitted only on session
+            // start, transport/dimension switch, or explicit client recovery RequestIdr.
             let _ = api.SetValue(
                 &CODECAPI_AVEncMPVGOPSize,
-                &VARIANT::from((effective_fps as u32).saturating_mul(2)),
+                &VARIANT::from((effective_fps as u32).saturating_mul(300)),
             );
         }
 

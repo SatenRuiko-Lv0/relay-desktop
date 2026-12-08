@@ -27,8 +27,17 @@ impl FlowStateLabel {
     }
 }
 
-/// Bridges `core_proto::FlowController` with host encoder bitrate, P-frame skipping,
-/// drain-to-IDR recovery, `MEDIA_ACK`, `QUALITY_CONFIG`, and `REQUEST_IDR`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreEncodePacing {
+    /// Minimum wall-clock interval between encoded frames (smooth adaptive FPS: 60 -> 30 -> 20 -> 15).
+    pub min_interval_ms: u64,
+    /// When `true`, the network pipe is already at its BDP in-flight ceiling; wait BEFORE encoding
+    /// the next raw BGRA frame so the H.264 P-frame reference chain stays 100% intact (zero forced IDRs!).
+    pub should_pause: bool,
+}
+
+/// Bridges `core_proto::FlowController` with host encoder bitrate, pre-encode adaptive FPS pacing,
+/// `MEDIA_ACK`, `QUALITY_CONFIG`, and `REQUEST_IDR`.
 pub struct HostFlowBridge {
     controller: FlowController,
     state_label: FlowStateLabel,
@@ -135,12 +144,64 @@ impl HostFlowBridge {
             self.quality_config.min_bitrate_kbps = 8_000;
             self.quality_config.max_bitrate_kbps = 35_000;
         } else {
-            let _ = self.controller.set_bitrate_bounds(2_000, 20_000);
-            if self.controller.target_bitrate_kbps() > 12_000 {
-                self.controller.set_target_bitrate_kbps(10_000);
+            // WAN relay (RustDesk-style conservative start, zero initial bufferbloat):
+            // start at 4.5 Mbps and allow graceful floor down to 800 kbps on congested 4G/cross-border links.
+            let _ = self.controller.set_bitrate_bounds(800, 12_000);
+            if self.controller.target_bitrate_kbps() > 4_500 {
+                self.controller.set_target_bitrate_kbps(4_500);
             }
-            self.quality_config.min_bitrate_kbps = 2_000;
-            self.quality_config.max_bitrate_kbps = 20_000;
+            self.quality_config.min_bitrate_kbps = 800;
+            self.quality_config.max_bitrate_kbps = 12_000;
+        }
+    }
+
+    /// RustDesk-style pre-encode pacing: adapts frame cadence (`target_fps -> 30 -> 20 -> 15 -> 10 fps`)
+    /// as `in_flight_frames` rises above link BDP so live WAN streams match link bandwidth smoothly
+    /// without building bufferbloat or tripping `Red`, while only pausing P-frames once `Red`
+    /// backpressure or severe socket stall (`>= 250ms`) is actually entered.
+    pub fn pre_encode_pacing(&self, target_fps: u8, is_lan_direct: bool) -> PreEncodePacing {
+        let fps = target_fps.max(1) as u64;
+        let base_interval_ms = (1_000 / fps).max(4);
+        let in_flight = self.in_flight_frames();
+        let stall = self.last_send_stall_ms;
+        let in_red = matches!(self.state_label, FlowStateLabel::Red | FlowStateLabel::Draining);
+
+        if is_lan_direct {
+            let should_pause = in_red || stall >= 250;
+            let min_interval_ms = if in_flight >= 8 || stall >= 50 {
+                base_interval_ms.max(33)
+            } else {
+                base_interval_ms
+            };
+            return PreEncodePacing {
+                min_interval_ms,
+                should_pause,
+            };
+        }
+
+        let eff_rtt_ms = if self.ewma_rtt_ms > 0 {
+            self.ewma_rtt_ms.clamp(30, 500)
+        } else {
+            120
+        };
+        let bdp_frames = ((eff_rtt_ms * fps) / 1_000).clamp(2, 12) as u32;
+        let soft_limit = bdp_frames.saturating_add(2);
+
+        let should_pause = in_red || stall >= 250;
+        let min_interval_ms = if in_flight >= soft_limit + 4 || stall >= 100 {
+            base_interval_ms.max(100) // 10 fps under heavy WAN load
+        } else if in_flight >= soft_limit + 2 || stall >= 70 {
+            base_interval_ms.max(66) // 15 fps
+        } else if in_flight >= soft_limit || stall >= 45 {
+            base_interval_ms.max(50) // 20 fps
+        } else if in_flight >= bdp_frames || stall >= 25 {
+            base_interval_ms.max(33) // 30 fps
+        } else {
+            base_interval_ms
+        };
+        PreEncodePacing {
+            min_interval_ms,
+            should_pause,
         }
     }
 
@@ -354,5 +415,25 @@ mod tests {
         bridge.reset_for_new_session();
         bridge.apply_transport_profile(true);
         assert!(bridge.target_bitrate_kbps() >= 16_000);
+
+        // WAN relay starts conservatively at <= 4.5 Mbps with 800 kbps floor and paces FPS smoothly
+        bridge.reset_for_new_session();
+        bridge.apply_transport_profile(false);
+        assert_eq!(bridge.quality_config().min_bitrate_kbps, 800);
+        assert_eq!(bridge.quality_config().max_bitrate_kbps, 12_000);
+        assert!(bridge.target_bitrate_kbps() <= 4_500);
+
+        let p_idle = bridge.pre_encode_pacing(60, false);
+        assert!(!p_idle.should_pause);
+        assert_eq!(p_idle.min_interval_ms, 16);
+
+        for seq in 1..=14 {
+            bridge.record_sent_video_frame_with_seq(seq, 30);
+        }
+        let p_busy = bridge.pre_encode_pacing(60, false);
+        assert!(!p_busy.should_pause);
+        assert!(p_busy.min_interval_ms >= 66);
+        let _ = bridge.evaluate_tick(130, 40, 1000);
+        assert!(bridge.pre_encode_pacing(60, false).should_pause);
     }
 }

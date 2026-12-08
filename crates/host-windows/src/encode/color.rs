@@ -77,6 +77,193 @@ pub fn bgra_to_nv12(
     Ok(())
 }
 
+/// Computes an aspect-ratio-preserving even encode resolution capped at `(max_w, max_h)`
+/// for bandwidth-constrained WAN relays (e.g. `2560x1600 -> 1600x1000`, `1920x1080 -> 1600x900`).
+/// Keeps dimensions unchanged if already within bounds.
+pub fn compute_wan_encode_dims(src_w: u16, src_h: u16, max_w: u16, max_h: u16) -> (u16, u16) {
+    let sw = (src_w.max(2) & !1).max(2);
+    let sh = (src_h.max(2) & !1).max(2);
+    if sw <= max_w && sh <= max_h {
+        return (sw, sh);
+    }
+    let scale_w = max_w as f64 / sw as f64;
+    let scale_h = max_h as f64 / sh as f64;
+    let scale = scale_w.min(scale_h);
+    let dw = (((sw as f64 * scale).round() as u16) & !1).clamp(2, sw);
+    let dh = (((sh as f64 * scale).round() as u16) & !1).clamp(2, sh);
+    (dw, dh)
+}
+
+/// Converts and downscales (or copies 1:1) a BGRA8 image directly into tightly packed BT.709
+/// limited-range NV12 across 4 parallel CPU threads with zero intermediate BGRA buffer allocation.
+pub fn bgra_to_nv12_scaled(
+    bgra: &[u8],
+    src_w: usize,
+    src_h: usize,
+    src_stride: usize,
+    dst_w: usize,
+    dst_h: usize,
+    out_nv12: &mut Vec<u8>,
+) -> Result<(), HostError> {
+    if src_w == dst_w && src_h == dst_h {
+        return bgra_to_nv12(bgra, src_w, src_h, src_stride, out_nv12);
+    }
+    if src_w < 2 || src_h < 2 || dst_w < 2 || dst_h < 2 || !dst_w.is_multiple_of(2) || !dst_h.is_multiple_of(2) {
+        return Err(HostError::Encode(format!(
+            "scaled NV12 requires even non-zero destination dims, got {src_w}x{src_h} -> {dst_w}x{dst_h}"
+        )));
+    }
+    let min_stride = src_w
+        .checked_mul(4)
+        .ok_or_else(|| HostError::Encode("stride overflow".into()))?;
+    if src_stride < min_stride {
+        return Err(HostError::Encode(format!(
+            "BGRA stride {src_stride} < src_w*4 ({min_stride})"
+        )));
+    }
+    let needed = src_stride
+        .checked_mul(src_h)
+        .ok_or_else(|| HostError::Encode("BGRA size overflow".into()))?;
+    if bgra.len() < needed {
+        return Err(HostError::Encode(format!(
+            "BGRA buffer too small: {} < {needed}",
+            bgra.len()
+        )));
+    }
+
+    let y_len = dst_w * dst_h;
+    let total_len = y_len + y_len / 2;
+    out_nv12.resize(total_len, 0);
+    let (y_plane, uv_plane) = out_nv12.split_at_mut(y_len);
+
+    // Precompute source X byte offsets (2-tap midpoint sampling for crisp desktop text downscaling).
+    let mut x_map: Vec<(usize, usize)> = Vec::with_capacity(dst_w);
+    for dx in 0..dst_w {
+        let sx0 = (dx * src_w) / dst_w;
+        let sx1 = (sx0 + 1).min(src_w - 1);
+        x_map.push((sx0 * 4, sx1 * 4));
+    }
+    let x_map_ref = &x_map[..];
+
+    let total_pairs = dst_h / 2;
+    let num_bands = if total_pairs >= 64 { 4 } else { 1 };
+    if num_bands == 1 {
+        convert_bgra_scaled_band(
+            bgra,
+            src_h,
+            src_stride,
+            dst_w,
+            dst_h,
+            x_map_ref,
+            0,
+            total_pairs,
+            y_plane,
+            uv_plane,
+        );
+    } else {
+        let pairs_per_band = total_pairs.div_ceil(num_bands);
+        std::thread::scope(|s| {
+            let mut y_rem = y_plane;
+            let mut uv_rem = uv_plane;
+            for band in 0..num_bands {
+                let start_pair = band * pairs_per_band;
+                if start_pair >= total_pairs {
+                    break;
+                }
+                let end_pair = (start_pair + pairs_per_band).min(total_pairs);
+                let band_pairs = end_pair - start_pair;
+                let (y_chunk, y_next) = y_rem.split_at_mut(band_pairs * 2 * dst_w);
+                let (uv_chunk, uv_next) = uv_rem.split_at_mut(band_pairs * dst_w);
+                y_rem = y_next;
+                uv_rem = uv_next;
+                s.spawn(move || {
+                    convert_bgra_scaled_band(
+                        bgra,
+                        src_h,
+                        src_stride,
+                        dst_w,
+                        dst_h,
+                        x_map_ref,
+                        start_pair,
+                        band_pairs,
+                        y_chunk,
+                        uv_chunk,
+                    );
+                });
+            }
+        });
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn convert_bgra_scaled_band(
+    bgra: &[u8],
+    src_h: usize,
+    src_stride: usize,
+    dst_w: usize,
+    dst_h: usize,
+    x_map: &[(usize, usize)],
+    start_pair: usize,
+    band_pairs: usize,
+    y_chunk: &mut [u8],
+    uv_chunk: &mut [u8],
+) {
+    for local_pair in 0..band_pairs {
+        let row_pair = start_pair + local_pair;
+        let dy0 = row_pair * 2;
+        let dy1 = dy0 + 1;
+        let sy0 = ((dy0 * src_h) / dst_h).min(src_h - 1);
+        let sy1 = ((dy1 * src_h) / dst_h).min(src_h - 1);
+        let src0 = &bgra[sy0 * src_stride..sy0 * src_stride + src_stride];
+        let src1 = &bgra[sy1 * src_stride..sy1 * src_stride + src_stride];
+
+        let (dst_y0, dst_y1) = y_chunk[local_pair * 2 * dst_w..(local_pair + 1) * 2 * dst_w]
+            .split_at_mut(dst_w);
+        let dst_uv = &mut uv_chunk[local_pair * dst_w..(local_pair + 1) * dst_w];
+
+        for col_pair in 0..(dst_w / 2) {
+            let x0 = col_pair * 2;
+            let x1 = x0 + 1;
+            let (ox0a, ox0b) = x_map[x0];
+            let (ox1a, ox1b) = x_map[x1];
+
+            // 2-tap horizontal average per destination pixel reduces aliasing on thin desktop text
+            let b00 = ((src0[ox0a] as u16 + src0[ox0b] as u16 + 1) >> 1) as u8;
+            let g00 = ((src0[ox0a + 1] as u16 + src0[ox0b + 1] as u16 + 1) >> 1) as u8;
+            let r00 = ((src0[ox0a + 2] as u16 + src0[ox0b + 2] as u16 + 1) >> 1) as u8;
+
+            let b01 = ((src0[ox1a] as u16 + src0[ox1b] as u16 + 1) >> 1) as u8;
+            let g01 = ((src0[ox1a + 1] as u16 + src0[ox1b + 1] as u16 + 1) >> 1) as u8;
+            let r01 = ((src0[ox1a + 2] as u16 + src0[ox1b + 2] as u16 + 1) >> 1) as u8;
+
+            let b10 = ((src1[ox0a] as u16 + src1[ox0b] as u16 + 1) >> 1) as u8;
+            let g10 = ((src1[ox0a + 1] as u16 + src1[ox0b + 1] as u16 + 1) >> 1) as u8;
+            let r10 = ((src1[ox0a + 2] as u16 + src1[ox0b + 2] as u16 + 1) >> 1) as u8;
+
+            let b11 = ((src1[ox1a] as u16 + src1[ox1b] as u16 + 1) >> 1) as u8;
+            let g11 = ((src1[ox1a + 1] as u16 + src1[ox1b + 1] as u16 + 1) >> 1) as u8;
+            let r11 = ((src1[ox1a + 2] as u16 + src1[ox1b + 2] as u16 + 1) >> 1) as u8;
+
+            dst_y0[x0] = rgb_to_y(r00, g00, b00);
+            dst_y0[x1] = rgb_to_y(r01, g01, b01);
+            dst_y1[x0] = rgb_to_y(r10, g10, b10);
+            dst_y1[x1] = rgb_to_y(r11, g11, b11);
+
+            let r_avg = (r00 as i32 + r01 as i32 + r10 as i32 + r11 as i32 + 2) >> 2;
+            let g_avg = (g00 as i32 + g01 as i32 + g10 as i32 + g11 as i32 + 2) >> 2;
+            let b_avg = (b00 as i32 + b01 as i32 + b10 as i32 + b11 as i32 + 2) >> 2;
+
+            let u = ((-26 * r_avg - 86 * g_avg + 112 * b_avg + 128) >> 8) + 128;
+            let v = ((112 * r_avg - 102 * g_avg - 10 * b_avg + 128) >> 8) + 128;
+
+            dst_uv[x0] = u.clamp(16, 240) as u8;
+            dst_uv[x1] = v.clamp(16, 240) as u8;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn convert_bgra_band(
     bgra: &[u8],
@@ -159,6 +346,22 @@ mod tests {
         // Pure white must remain neutral (Y=235, U=128, V=128) with zero color cast
         let white = vec![255u8; 4 * 4 * 4];
         bgra_to_nv12(&white, 4, 4, 16, &mut out).unwrap();
+        assert_eq!(out[0], 235);
+        assert_eq!(out[16], 128);
+        assert_eq!(out[17], 128);
+    }
+
+    #[test]
+    fn compute_wan_encode_dims_preserves_aspect_and_scales_bgra_to_nv12() {
+        assert_eq!(compute_wan_encode_dims(2560, 1600, 1600, 1000), (1600, 1000));
+        assert_eq!(compute_wan_encode_dims(1920, 1080, 1600, 1000), (1600, 900));
+        assert_eq!(compute_wan_encode_dims(1280, 720, 1600, 1000), (1280, 720));
+
+        // 8x8 pure white -> 4x4 scaled NV12 must stay neutral (Y=235, U=128, V=128)
+        let white = vec![255u8; 8 * 8 * 4];
+        let mut out = Vec::new();
+        bgra_to_nv12_scaled(&white, 8, 8, 8 * 4, 4, 4, &mut out).unwrap();
+        assert_eq!(out.len(), 4 * 4 * 3 / 2);
         assert_eq!(out[0], 235);
         assert_eq!(out[16], 128);
         assert_eq!(out[17], 128);

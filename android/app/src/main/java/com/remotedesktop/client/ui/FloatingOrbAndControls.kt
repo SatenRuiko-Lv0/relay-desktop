@@ -1288,7 +1288,7 @@ private fun UuRightControlDrawer(
                             title = "操控与网络",
                             subtitle = when (transportMode) {
                                 FfiTransportMode.AUTO -> "智能通道 · 灵敏度 ${"%.1f".format(touchSettings.pointerSensitivity)}x"
-                                FfiTransportMode.FORCE_WSS -> "仅 WSS · 灵敏度 ${"%.1f".format(touchSettings.pointerSensitivity)}x"
+                                FfiTransportMode.FORCE_WSS -> "TCP 中继 · 灵敏度 ${"%.1f".format(touchSettings.pointerSensitivity)}x"
                                 FfiTransportMode.FORCE_QUIC -> "仅 QUIC · 灵敏度 ${"%.1f".format(touchSettings.pointerSensitivity)}x"
                             },
                             onClick = { currentPage = DrawerPage.CONTROL_NET },
@@ -1605,7 +1605,7 @@ private fun UuRightControlDrawer(
                                     Text(
                                         when (mode) {
                                             FfiTransportMode.AUTO -> "智能"
-                                            FfiTransportMode.FORCE_WSS -> "仅WSS"
+                                            FfiTransportMode.FORCE_WSS -> "TCP中继"
                                             FfiTransportMode.FORCE_QUIC -> "仅QUIC"
                                         },
                                         fontSize = 11.5.sp,

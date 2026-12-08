@@ -1798,8 +1798,13 @@ async fn dispatch_host_control_frame(
             send_critical_event(&shared.event_tx, SessionEvent::MonitorsRequested).await;
         }
         FramePayload::LanCandidates(cands) => {
+            let already_direct = matches!(
+                transport.kind(),
+                TransportKind::QuicLanDirect | TransportKind::WssLanDirect
+            );
             if shared.config.enable_lan_probe
                 && shared.config.transport_mode != TransportMode::ForceWss
+                && !already_direct
             {
                 if let Some(prev) = lan_upgrade_task.take() {
                     prev.abort();
