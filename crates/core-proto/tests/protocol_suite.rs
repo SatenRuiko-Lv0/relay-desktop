@@ -1098,7 +1098,7 @@ fn flow_controller_deadband_cooldowns_red_drain_and_timeout() {
     });
     assert_eq!(d1.target_bitrate_kbps, 10_000);
 
-    // Tick at 1000ms: Green ramps +5% (10_000 -> 10_500)
+    // Tick at 1000ms: Green ramps +15% (10_000 -> 11_500)
     let d2 = fc.on_tick(FlowInput {
         in_flight_frames: 2,
         send_stall_ms: 10,
@@ -1106,77 +1106,78 @@ fn flow_controller_deadband_cooldowns_red_drain_and_timeout() {
         now_ms: 1_000,
     });
     assert_eq!(d2.tier, FlowTier::Green);
-    assert_eq!(d2.target_bitrate_kbps, 10_500);
+    assert_eq!(d2.target_bitrate_kbps, 11_500);
     assert!(d2.bitrate_changed);
 
-    // Hold deadband [15ms, 20ms) with in_flight <= 3 preserves tier & bitrate
+    // Hold deadband [20ms, 30ms) with in_flight < 6 preserves tier & bitrate
     let d_hold = fc.on_tick(FlowInput {
-        in_flight_frames: 3,
-        send_stall_ms: 17,
+        in_flight_frames: 4,
+        send_stall_ms: 24,
         rtt_ms: 30,
         now_ms: 2_500,
     });
     assert_eq!(d_hold.tier, FlowTier::Green);
-    assert_eq!(d_hold.target_bitrate_kbps, 10_500);
+    assert_eq!(d_hold.target_bitrate_kbps, 11_500);
     assert!(!d_hold.bitrate_changed);
 
-    // Yellow entry at in_flight = 4: -25% (10_500 * 75 / 100 = 7_875)
+    // Yellow entry at in_flight = 6: -25% (11_500 * 75 / 100 = 8_625)
     let d_y1 = fc.on_tick(FlowInput {
-        in_flight_frames: 4,
+        in_flight_frames: 6,
         send_stall_ms: 10,
         rtt_ms: 40,
         now_ms: 3_000,
     });
     assert_eq!(d_y1.tier, FlowTier::Yellow);
-    assert_eq!(d_y1.target_bitrate_kbps, 7_875);
+    assert_eq!(d_y1.target_bitrate_kbps, 8_625);
     assert!(!d_y1.should_skip_pframe);
 
     // Yellow within 500ms cooldown does not cut again
     let d_y2 = fc.on_tick(FlowInput {
-        in_flight_frames: 5,
-        send_stall_ms: 25,
+        in_flight_frames: 7,
+        send_stall_ms: 35,
         rtt_ms: 40,
         now_ms: 3_200,
     });
     assert_eq!(d_y2.tier, FlowTier::Yellow);
-    assert_eq!(d_y2.target_bitrate_kbps, 7_875);
+    assert_eq!(d_y2.target_bitrate_kbps, 8_625);
 
-    // Hold deadband while in Yellow keeps Yellow & 7_875
+    // Hold deadband while in Yellow keeps Yellow & 8_625
     let d_y_hold = fc.on_tick(FlowInput {
-        in_flight_frames: 2,
-        send_stall_ms: 18,
+        in_flight_frames: 3,
+        send_stall_ms: 25,
         rtt_ms: 40,
         now_ms: 3_600,
     });
     assert_eq!(d_y_hold.tier, FlowTier::Yellow);
-    assert_eq!(d_y_hold.target_bitrate_kbps, 7_875);
+    assert_eq!(d_y_hold.target_bitrate_kbps, 8_625);
 
-    // Red entry at in_flight = 8: drops to min (1_500) & skips P-frames
+    // Red entry at in_flight = 14 (rtt <= 80): proportional -50% cut (8_625 -> 4_312), not cliff to 1_500
     let d_r1 = fc.on_tick(FlowInput {
-        in_flight_frames: 8,
+        in_flight_frames: 14,
         send_stall_ms: 10,
-        rtt_ms: 100,
+        rtt_ms: 60,
         now_ms: 4_000,
     });
     assert_eq!(d_r1.tier, FlowTier::Red);
-    assert_eq!(d_r1.target_bitrate_kbps, 1_500);
+    assert_eq!(d_r1.target_bitrate_kbps, 4_312);
     assert!(d_r1.should_skip_pframe);
     assert!(!d_r1.force_idr);
 
-    // Still draining at in_flight = 5
+    // Still draining at in_flight = 7
     let d_r2 = fc.on_tick(FlowInput {
-        in_flight_frames: 5,
+        in_flight_frames: 7,
         send_stall_ms: 10,
-        rtt_ms: 100,
+        rtt_ms: 60,
         now_ms: 4_500,
     });
     assert_eq!(d_r2.tier, FlowTier::Red);
+    assert_eq!(d_r2.target_bitrate_kbps, 4_312);
     assert!(d_r2.should_skip_pframe);
     assert!(!d_r2.force_idr);
 
-    // Drained at in_flight = 2 && stall < 80 -> exits to Yellow with force_idr = true
+    // Drained at in_flight = 4 && stall < 120 -> exits to Yellow with force_idr = true
     let d_exit = fc.on_tick(FlowInput {
-        in_flight_frames: 2,
+        in_flight_frames: 4,
         send_stall_ms: 10,
         rtt_ms: 60,
         now_ms: 4_700,
@@ -1184,20 +1185,21 @@ fn flow_controller_deadband_cooldowns_red_drain_and_timeout() {
     assert_eq!(d_exit.tier, FlowTier::Yellow);
     assert!(d_exit.force_idr);
     assert!(!d_exit.should_skip_pframe);
-    assert_eq!(d_exit.target_bitrate_kbps, 1_500);
+    assert_eq!(d_exit.target_bitrate_kbps, 4_312);
 
-    // Red drain timeout (2000ms) forces exit even if in_flight stays 6
+    // Red drain timeout (2000ms) forces exit even if in_flight stays 9
     let d_r_again = fc.on_tick(FlowInput {
         in_flight_frames: 0,
-        send_stall_ms: 85,
+        send_stall_ms: 130,
         rtt_ms: 120,
         now_ms: 5_000,
     });
     assert_eq!(d_r_again.tier, FlowTier::Red);
+    assert_eq!(d_r_again.target_bitrate_kbps, 2_156);
 
     let d_timeout = fc.on_tick(FlowInput {
-        in_flight_frames: 6,
-        send_stall_ms: 20,
+        in_flight_frames: 9,
+        send_stall_ms: 25,
         rtt_ms: 120,
         now_ms: 7_000,
     });

@@ -39,6 +39,7 @@ pub struct HostFlowBridge {
     forced_idr_count: u64,
     pending_force_idr: bool,
     quality_config: QualityConfig,
+    user_quality_override: bool,
 }
 
 impl HostFlowBridge {
@@ -59,6 +60,7 @@ impl HostFlowBridge {
             forced_idr_count: 0,
             pending_force_idr: true,
             quality_config,
+            user_quality_override: false,
         })
     }
 
@@ -108,8 +110,38 @@ impl HostFlowBridge {
         qc.validate()?;
         self.controller
             .set_bitrate_bounds(qc.min_bitrate_kbps, qc.max_bitrate_kbps)?;
+        // Immediately lift target bitrate toward the requested preset instead of waiting
+        // tens of seconds to slowly ramp up from a prior congestion dip.
+        let desired = ((qc.max_bitrate_kbps as u64 * 85) / 100) as u32;
+        if self.controller.target_bitrate_kbps() < desired {
+            self.controller.set_target_bitrate_kbps(desired);
+        }
         self.quality_config = qc;
+        self.user_quality_override = true;
         Ok(())
+    }
+
+    /// Tunes default bitrate floor/ceiling and target for same-LAN direct links vs WAN VPS relays
+    /// unless the client explicitly chose a manual `QualityConfig` preset during this session.
+    pub fn apply_transport_profile(&mut self, is_lan_direct: bool) {
+        if self.user_quality_override {
+            return;
+        }
+        if is_lan_direct {
+            let _ = self.controller.set_bitrate_bounds(8_000, 35_000);
+            if self.controller.target_bitrate_kbps() < 16_000 {
+                self.controller.set_target_bitrate_kbps(16_000);
+            }
+            self.quality_config.min_bitrate_kbps = 8_000;
+            self.quality_config.max_bitrate_kbps = 35_000;
+        } else {
+            let _ = self.controller.set_bitrate_bounds(2_000, 20_000);
+            if self.controller.target_bitrate_kbps() > 12_000 {
+                self.controller.set_target_bitrate_kbps(10_000);
+            }
+            self.quality_config.min_bitrate_kbps = 2_000;
+            self.quality_config.max_bitrate_kbps = 20_000;
+        }
     }
 
     pub fn record_sent_video_frame(&mut self, send_stall_ms: u64) {
@@ -146,21 +178,21 @@ impl HostFlowBridge {
 
         self.state_label = match decision.tier {
             FlowTier::Red => {
-                if in_flight >= 8 || send_stall_ms >= 80 {
+                if in_flight >= 14 || send_stall_ms >= 120 {
                     FlowStateLabel::Red
                 } else {
                     FlowStateLabel::Draining
                 }
             }
             FlowTier::Yellow => {
-                if in_flight < 4 && (15..20).contains(&send_stall_ms) {
+                if in_flight < 6 && (20..30).contains(&send_stall_ms) {
                     FlowStateLabel::Hold
                 } else {
                     FlowStateLabel::Yellow
                 }
             }
             FlowTier::Green => {
-                if (15..20).contains(&send_stall_ms) {
+                if (20..30).contains(&send_stall_ms) {
                     FlowStateLabel::Hold
                 } else {
                     FlowStateLabel::Green
@@ -177,9 +209,16 @@ impl HostFlowBridge {
     }
 
     pub fn reset_for_new_session(&mut self) {
-        if let Ok(fresh) = FlowController::new(*self.controller.config()) {
+        let default_cfg = FlowConfig::default();
+        if let Ok(fresh) = FlowController::new(default_cfg) {
             self.controller = fresh;
         }
+        self.quality_config = QualityConfig {
+            max_bitrate_kbps: default_cfg.max_bitrate_kbps,
+            min_bitrate_kbps: default_cfg.min_bitrate_kbps,
+            prefer_codec: self.quality_config.prefer_codec,
+        };
+        self.user_quality_override = false;
         self.last_sent_video_seq = 0;
         self.last_decoded_video_seq = 0;
         self.last_send_stall_ms = 0;
@@ -209,30 +248,30 @@ mod tests {
         assert_eq!(d0.tier, FlowTier::Green);
         assert_eq!(bridge.state_label(), FlowStateLabel::Green);
 
-        // Hold deadband [15ms, 20ms)
-        let d_hold = bridge.evaluate_tick(17, 10, 500);
+        // Hold deadband [20ms, 30ms)
+        let d_hold = bridge.evaluate_tick(24, 10, 500);
         assert_eq!(bridge.state_label(), FlowStateLabel::Hold);
         assert_eq!(d_hold.target_bitrate_kbps, 8000);
 
         // Yellow (-25% -> 6000)
-        let d_y = bridge.evaluate_tick(25, 10, 1000);
+        let d_y = bridge.evaluate_tick(35, 10, 1000);
         assert_eq!(d_y.tier, FlowTier::Yellow);
         assert_eq!(bridge.state_label(), FlowStateLabel::Yellow);
         assert_eq!(d_y.target_bitrate_kbps, 6000);
 
-        // Simulate 10 in-flight frames -> Red
-        for _ in 0..10 {
-            bridge.record_sent_video_frame(90);
+        // Simulate 16 in-flight frames -> Red (proportional -50% -> 3000, not cliff to 1500)
+        for _ in 0..16 {
+            bridge.record_sent_video_frame(130);
         }
-        let d_r = bridge.evaluate_tick(90, 20, 1200);
+        let d_r = bridge.evaluate_tick(130, 20, 1200);
         assert_eq!(d_r.tier, FlowTier::Red);
         assert_eq!(bridge.state_label(), FlowStateLabel::Red);
         assert!(d_r.should_skip_pframe);
-        assert_eq!(d_r.target_bitrate_kbps, 1500);
+        assert_eq!(d_r.target_bitrate_kbps, 3000);
 
-        // Partial ACK leaves 4 in-flight with stall < 80 -> Draining
+        // Partial ACK leaves 8 in-flight with stall < 120 -> Draining
         bridge.on_media_ack(MediaAck {
-            last_decoded_seq: 6,
+            last_decoded_seq: 8,
             decode_ms: 5,
             recv_queue_depth: 1,
         });
@@ -240,9 +279,9 @@ mod tests {
         assert_eq!(bridge.state_label(), FlowStateLabel::Draining);
         assert!(d_drain.should_skip_pframe);
 
-        // Drain completes (in_flight == 2) -> Yellow + force_idr
+        // Drain completes (in_flight == 3 <= 4) -> Yellow + force_idr
         bridge.on_media_ack(MediaAck {
-            last_decoded_seq: 8,
+            last_decoded_seq: 13,
             decode_ms: 5,
             recv_queue_depth: 0,
         });
@@ -266,15 +305,16 @@ mod tests {
         let mut bridge = HostFlowBridge::new(cfg).unwrap();
 
         // Simulate interleaved VideoConfig/audio advancing wire seq_id (10, 15, 22).
-        bridge.record_sent_video_frame_with_seq(10, 95);
-        bridge.record_sent_video_frame_with_seq(15, 95);
-        bridge.record_sent_video_frame_with_seq(22, 95);
+        bridge.record_sent_video_frame_with_seq(10, 130);
+        bridge.record_sent_video_frame_with_seq(15, 130);
+        bridge.record_sent_video_frame_with_seq(22, 130);
         assert_eq!(bridge.in_flight_frames(), 22);
 
-        // Single stall >= 80ms enters Red.
-        let d_red = bridge.evaluate_tick(95, 20, 100);
+        // Single stall >= 120ms enters Red with proportional -50% cut.
+        let d_red = bridge.evaluate_tick(130, 20, 100);
         assert_eq!(d_red.tier, FlowTier::Red);
         assert_eq!(bridge.state_label(), FlowStateLabel::Red);
+        assert_eq!(d_red.target_bitrate_kbps, 4000);
 
         // Client ACKs wire seq 21 (only 1 frame left in flight). Passing idle send_stall_ms = 0
         // MUST exit Red immediately (50ms elapsed, far below 2000ms drain_timeout_ms)!
@@ -289,5 +329,30 @@ mod tests {
         assert_eq!(bridge.state_label(), FlowStateLabel::Yellow);
         assert!(d_exit.force_idr);
         assert!(!d_exit.should_skip_pframe);
+    }
+
+    #[test]
+    fn transport_profile_boosts_lan_bitrate_and_respects_manual_override() {
+        let mut bridge = HostFlowBridge::new(FlowConfig::default()).unwrap();
+        bridge.apply_transport_profile(true);
+        assert!(bridge.target_bitrate_kbps() >= 16_000);
+        assert_eq!(bridge.quality_config().min_bitrate_kbps, 8_000);
+        assert_eq!(bridge.quality_config().max_bitrate_kbps, 35_000);
+
+        // Explicit user quality selection locks profile until next session.
+        bridge
+            .apply_quality_config(QualityConfig {
+                min_bitrate_kbps: 1_000,
+                max_bitrate_kbps: 4_000,
+                prefer_codec: VideoCodec::H264,
+            })
+            .unwrap();
+        assert_eq!(bridge.target_bitrate_kbps(), 4_000);
+        bridge.apply_transport_profile(true);
+        assert_eq!(bridge.quality_config().max_bitrate_kbps, 4_000);
+
+        bridge.reset_for_new_session();
+        bridge.apply_transport_profile(true);
+        assert!(bridge.target_bitrate_kbps() >= 16_000);
     }
 }

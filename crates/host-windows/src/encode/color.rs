@@ -1,7 +1,7 @@
 use crate::error::HostError;
 
 /// Converts a BGRA8 image (even dimensions) into tightly packed NV12 (`Y` plane `w*h` followed
-/// by interleaved `UV` plane `w*h/2`) using BT.601 limited-range integer arithmetic.
+/// by interleaved `UV` plane `w*h/2`) using BT.709 limited-range integer arithmetic (HD standard).
 pub fn bgra_to_nv12(
     bgra: &[u8],
     width: usize,
@@ -64,11 +64,12 @@ pub fn bgra_to_nv12(
             let g_avg = (p00[1] as i32 + p01[1] as i32 + p10[1] as i32 + p11[1] as i32 + 2) >> 2;
             let b_avg = (p00[0] as i32 + p01[0] as i32 + p10[0] as i32 + p11[0] as i32 + 2) >> 2;
 
-            let u = ((-38 * r_avg - 74 * g_avg + 112 * b_avg + 128) >> 8) + 128;
-            let v = ((112 * r_avg - 94 * g_avg - 18 * b_avg + 128) >> 8) + 128;
+            // BT.709 limited-range chroma (weights sum to 0 so pure gray/white stays exact 128,128)
+            let u = ((-26 * r_avg - 86 * g_avg + 112 * b_avg + 128) >> 8) + 128;
+            let v = ((112 * r_avg - 102 * g_avg - 10 * b_avg + 128) >> 8) + 128;
 
-            dst_uv[x0] = u.clamp(0, 255) as u8;
-            dst_uv[x1] = v.clamp(0, 255) as u8;
+            dst_uv[x0] = u.clamp(16, 240) as u8;
+            dst_uv[x1] = v.clamp(16, 240) as u8;
         }
     }
 
@@ -77,8 +78,9 @@ pub fn bgra_to_nv12(
 
 #[inline(always)]
 fn rgb_to_y(r: u8, g: u8, b: u8) -> u8 {
-    let y = ((66 * r as i32 + 129 * g as i32 + 25 * b as i32 + 128) >> 8) + 16;
-    y.clamp(0, 255) as u8
+    // BT.709 limited-range luma (47 + 157 + 16 = 220 -> white maps to exact 235, black to 16)
+    let y = ((47 * r as i32 + 157 * g as i32 + 16 * b as i32 + 128) >> 8) + 16;
+    y.clamp(16, 235) as u8
 }
 
 #[cfg(test)]
@@ -98,9 +100,16 @@ mod tests {
         }
         bgra_to_nv12(&bgra, 4, 4, 16, &mut out).unwrap();
         assert_eq!(out.len(), 4 * 4 * 3 / 2);
-        // BT.601 Y for pure red ~ 81, U ~ 90, V ~ 240
-        assert!((out[0] as i32 - 81).abs() <= 2);
-        assert!((out[16] as i32 - 90).abs() <= 2);
+        // BT.709 Y for pure red ~ 63, U ~ 102, V ~ 240
+        assert!((out[0] as i32 - 63).abs() <= 2);
+        assert!((out[16] as i32 - 102).abs() <= 2);
         assert!((out[17] as i32 - 240).abs() <= 2);
+
+        // Pure white must remain neutral (Y=235, U=128, V=128) with zero color cast
+        let white = vec![255u8; 4 * 4 * 4];
+        bgra_to_nv12(&white, 4, 4, 16, &mut out).unwrap();
+        assert_eq!(out[0], 235);
+        assert_eq!(out[16], 128);
+        assert_eq!(out[17], 128);
     }
 }

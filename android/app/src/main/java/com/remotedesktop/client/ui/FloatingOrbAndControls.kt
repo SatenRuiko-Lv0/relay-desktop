@@ -1332,6 +1332,7 @@ private fun UuRightControlDrawer(
                             "高清 8M" to 8000u,
                             "超清 15M" to 15000u,
                             "原画 25M" to 25000u,
+                            "极清 35M" to 35000u,
                         ).forEach { (label, kbps) ->
                             FilterChip(
                                 selected = panelUiState.selectedMaxBitrate == kbps,

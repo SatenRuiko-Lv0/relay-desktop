@@ -41,6 +41,17 @@ use crate::flow::HostFlowBridge;
 use crate::ipc::{run_ipc_server, CaptureTarget, HostIpcState};
 use crate::pipeline::{BoundedDropOldestChannel, StaticFrameFilter, PIPELINE_CHANNEL_CAP};
 
+/// Capacity for encoded H.264 packets awaiting transmission. Backpressure is applied *before* the
+/// encoder (skipping raw BGRA frames when `enc_to_tx.len() >= PRE_ENCODE_BACKPRESSURE_DEPTH`) so
+/// already-encoded P-frames are never silently evicted mid-GOP (matching RustDesk's reliable-stream
+/// video invariant).
+const ENCODED_TX_CHANNEL_CAP: usize = 8;
+const PRE_ENCODE_BACKPRESSURE_DEPTH: usize = 2;
+
+fn is_lan_direct_kind(kind: TransportKind) -> bool {
+    matches!(kind, TransportKind::QuicLanDirect | TransportKind::WssLanDirect)
+}
+
 #[derive(Debug, Clone)]
 struct MediaPacket {
     session_gen: u64,
@@ -172,13 +183,14 @@ impl HostRuntime {
         let encode_reconfigure_rx = capture_reconfigure_tx.subscribe();
 
         let cap_to_enc = BoundedDropOldestChannel::new(PIPELINE_CHANNEL_CAP);
-        let enc_to_tx = BoundedDropOldestChannel::new(PIPELINE_CHANNEL_CAP);
+        let enc_to_tx = BoundedDropOldestChannel::new(ENCODED_TX_CHANNEL_CAP);
 
         let session_connected = Arc::new(AtomicBool::new(false));
         let session_generation = Arc::new(AtomicU64::new(0));
         let media_epoch = Arc::new(AtomicU64::new(0));
         let need_video_config_flag = Arc::new(AtomicBool::new(true));
         let force_idr_flag = Arc::new(AtomicBool::new(true));
+        let drop_p_until_idr = Arc::new(AtomicBool::new(false));
         let flow_skip_pframe = Arc::new(AtomicBool::new(false));
         let target_bitrate_kbps = Arc::new(AtomicU32::new(flow.lock().unwrap().target_bitrate_kbps()));
         let ewma_rtt_ms = Arc::new(AtomicU64::new(0));
@@ -345,6 +357,7 @@ impl HostRuntime {
             let enc_media_epoch = Arc::clone(&media_epoch);
             let need_vcfg = Arc::clone(&need_video_config_flag);
             let idr_flag = Arc::clone(&force_idr_flag);
+            let drop_p_gate = Arc::clone(&drop_p_until_idr);
             let skip_p = Arc::clone(&flow_skip_pframe);
             let bitrate_atomic = Arc::clone(&target_bitrate_kbps);
             let enc_count_atomic = Arc::clone(&encoded_frames);
@@ -366,6 +379,7 @@ impl HostRuntime {
                         encode_reconfigure_rx,
                         need_vcfg,
                         idr_flag,
+                        drop_p_gate,
                         skip_p,
                         bitrate_atomic,
                         enc_count_atomic,
@@ -386,6 +400,7 @@ impl HostRuntime {
             let need_vcfg = Arc::clone(&need_video_config_flag);
             let flow_ref = Arc::clone(&flow);
             let idr_flag = Arc::clone(&force_idr_flag);
+            let drop_p_gate = Arc::clone(&drop_p_until_idr);
             let skip_p = Arc::clone(&flow_skip_pframe);
             let bitrate_atomic = Arc::clone(&target_bitrate_kbps);
             let rtt_atomic = Arc::clone(&ewma_rtt_ms);
@@ -516,7 +531,10 @@ impl HostRuntime {
                         }
                     }
 
-                    if sent_idr_epoch != Some(pkt.media_epoch) && !pkt.video_frame.is_idr {
+                    if (sent_idr_epoch != Some(pkt.media_epoch)
+                        || drop_p_gate.load(Ordering::Acquire))
+                        && !pkt.video_frame.is_idr
+                    {
                         idr_flag.store(true, Ordering::Release);
                         continue;
                     }
@@ -533,6 +551,7 @@ impl HostRuntime {
                         Ok(metrics) => {
                             if is_idr {
                                 sent_idr_epoch = Some(pkt.media_epoch);
+                                drop_p_gate.store(false, Ordering::Release);
                             }
                             let wire_seq = session.stats().last_sent_video_seq;
                             let now_ms = start_instant.elapsed().as_millis() as u64;
@@ -548,9 +567,11 @@ impl HostRuntime {
                         }
                         Err(err) => {
                             debug!(%err, "send_video_frame stopped");
+                            // Never allow subsequent P-frames referencing an unsent frame to corrupt decoder state.
+                            drop_p_gate.store(true, Ordering::Release);
+                            idr_flag.store(true, Ordering::Release);
                             if is_idr && sent_idr_epoch != Some(pkt.media_epoch) {
                                 need_vcfg.store(true, Ordering::Release);
-                                idr_flag.store(true, Ordering::Release);
                             }
                         }
                     }
@@ -576,6 +597,7 @@ impl HostRuntime {
             let media_epoch_ref = Arc::clone(&media_epoch);
             let need_vcfg = Arc::clone(&need_video_config_flag);
             let idr_flag = Arc::clone(&force_idr_flag);
+            let drop_p_gate = Arc::clone(&drop_p_until_idr);
             let skip_p = Arc::clone(&flow_skip_pframe);
             let bitrate_atomic = Arc::clone(&target_bitrate_kbps);
             let rtt_atomic = Arc::clone(&ewma_rtt_ms);
@@ -624,6 +646,11 @@ impl HostRuntime {
                             });
                         }
                         SessionEvent::StateChanged(SessionState::Connected { transport }) => {
+                            {
+                                let mut f = flow_ref.lock().unwrap();
+                                f.apply_transport_profile(is_lan_direct_kind(transport));
+                                bitrate_atomic.store(f.target_bitrate_kbps(), Ordering::Release);
+                            }
                             if connected.load(Ordering::Acquire)
                                 && last_connected_transport.is_some_and(|prev| prev != transport)
                             {
@@ -634,6 +661,7 @@ impl HostRuntime {
                                 );
                                 media_epoch_ref.fetch_add(1, Ordering::AcqRel);
                                 need_vcfg.store(true, Ordering::Release);
+                                drop_p_gate.store(true, Ordering::Release);
                                 idr_flag.store(true, Ordering::Release);
                             }
                             last_connected_transport = Some(transport);
@@ -652,10 +680,14 @@ impl HostRuntime {
                             {
                                 let mut f = flow_ref.lock().unwrap();
                                 f.reset_for_new_session();
+                                if let Some(kind) = last_connected_transport {
+                                    f.apply_transport_profile(is_lan_direct_kind(kind));
+                                }
                                 bitrate_atomic.store(f.target_bitrate_kbps(), Ordering::Release);
                                 skip_p.store(false, Ordering::Release);
                             }
                             need_vcfg.store(true, Ordering::Release);
+                            drop_p_gate.store(false, Ordering::Release);
                             idr_flag.store(true, Ordering::Release);
                             connected.store(true, Ordering::Release);
                             ipc.active_sessions.store(1, Ordering::Release);
@@ -963,6 +995,8 @@ fn run_capture_thread(
 ) {
     const STATIC_IDR_RESEND_COOLDOWN: Duration = Duration::from_millis(40);
     const INITIAL_FRAME_REINIT_TIMEOUT: Duration = Duration::from_millis(400);
+    const STATIC_REFINE_SETTLE_DELAY: Duration = Duration::from_millis(350);
+    const STATIC_REFINE_MIN_MOTION_FRAMES: u32 = 4;
 
     let mut capturer: Option<AutoCapturer> = None;
     let mut target = CaptureTarget {
@@ -976,6 +1010,8 @@ fn run_capture_thread(
     let mut last_frame: Option<CapturedFrame> = None;
     let mut last_resend_at: Option<Instant> = None;
     let mut no_frame_since: Option<Instant> = None;
+    let mut last_motion_at: Option<Instant> = None;
+    let mut motion_frames_since_refine: u32 = 0;
     let mut seen_gen = session_gen.load(Ordering::Acquire);
     let mut seen_epoch = media_epoch.load(Ordering::Acquire);
     let mut resend_seq: u64 = 0;
@@ -1092,6 +1128,11 @@ fn run_capture_thread(
                         last_bounds = bounds;
                         info!(?bounds, "capture bounds updated");
                     }
+                    let prev_hash = last_frame.as_ref().map(|f| f.frame_hash);
+                    if prev_hash != Some(frame.frame_hash) {
+                        motion_frames_since_refine = motion_frames_since_refine.saturating_add(1);
+                        last_motion_at = Some(Instant::now());
+                    }
                     resend_seq = frame.seq;
                     last_frame = Some(frame.clone());
                     last_resend_at = None;
@@ -1103,6 +1144,17 @@ fn run_capture_thread(
                     }
                 }
                 Ok(None) => {
+                    // One-shot static-scene sharp refinement after scrolling/motion settles so
+                    // crisp Chinese/code text never stays frozen at a lower-quality motion frame.
+                    if motion_frames_since_refine >= STATIC_REFINE_MIN_MOTION_FRAMES
+                        && last_frame.is_some()
+                        && last_motion_at
+                            .is_some_and(|t| t.elapsed() >= STATIC_REFINE_SETTLE_DELAY)
+                    {
+                        motion_frames_since_refine = 0;
+                        last_motion_at = None;
+                        force_idr_flag.store(true, Ordering::Release);
+                    }
                     // Static desktop (DXGI_ERROR_WAIT_TIMEOUT / unchanged WGC pool):
                     // Immediately re-emit the last captured frame whenever a client connects,
                     // reconnects, switches transport (WSS <-> LAN QUIC), or requests an IDR!
@@ -1179,6 +1231,7 @@ fn run_encode_thread(
     mut reconf_rx: watch::Receiver<CaptureTarget>,
     need_vcfg: Arc<AtomicBool>,
     force_idr_flag: Arc<AtomicBool>,
+    drop_p_until_idr: Arc<AtomicBool>,
     skip_pframe_flag: Arc<AtomicBool>,
     target_bitrate_kbps: Arc<AtomicU32>,
     encoded_frames: Arc<AtomicU64>,
@@ -1255,7 +1308,13 @@ fn run_encode_thread(
             force_idr = true;
         }
 
-        if skip_pframe_flag.load(Ordering::Acquire) && !force_idr {
+        if !force_idr
+            && (skip_pframe_flag.load(Ordering::Acquire)
+                || drop_p_until_idr.load(Ordering::Acquire)
+                || enc_tx.len() >= PRE_ENCODE_BACKPRESSURE_DEPTH)
+        {
+            // Backpressure BEFORE encoding raw BGRA frames (RustDesk invariant): never evict an
+            // already-encoded H.264 P-frame mid-GOP, which would corrupt every subsequent P-frame!
             continue;
         }
 
@@ -1361,10 +1420,11 @@ fn run_encode_thread(
                         if same_epoch {
                             if evicted.video_config.is_some() {
                                 need_vcfg.store(true, Ordering::Release);
-                                force_idr_flag.store(true, Ordering::Release);
-                            } else if evicted.video_frame.is_idr {
-                                force_idr_flag.store(true, Ordering::Release);
                             }
+                            // Any evicted encoded frame (IDR OR P-frame) breaks the H.264 reference
+                            // chain for subsequent P-frames: immediately gate P-frames and force IDR.
+                            drop_p_until_idr.store(true, Ordering::Release);
+                            force_idr_flag.store(true, Ordering::Release);
                         }
                     }
                     Ok(None) => {}
