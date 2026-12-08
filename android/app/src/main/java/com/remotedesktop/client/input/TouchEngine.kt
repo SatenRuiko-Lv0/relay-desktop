@@ -117,7 +117,7 @@ class TouchEngine(
         const val DEFAULT_TOUCH_SLOP_PX = 20f
         private const val TWO_FINGER_TAP_TIMEOUT_MS = 300L
         private const val THREE_FINGER_TAP_TIMEOUT_MS = 320L
-        private const val DOUBLE_TAP_WINDOW_MS = 300L
+        private const val DOUBLE_TAP_WINDOW_MS = 260L
         private const val PINCH_ACTIVATION_PX = 28f
         private const val PINCH_ACTIVATION_RATIO = 0.14f
         private const val INERTIA_FRICTION = 0.88f
@@ -581,7 +581,7 @@ class TouchEngine(
                 prevSingleY = p.y
 
                 val withinDoubleTapWindow = (t - lastTapUpTimeMs) in 0L..DOUBLE_TAP_WINDOW_MS &&
-                    hypot(p.x - lastTapUpX, p.y - lastTapUpY) <= touchSlopPx * 3.5f
+                    hypot(p.x - lastTapUpX, p.y - lastTapUpY) <= touchSlopPx * 1.4f
                 if (withinDoubleTapWindow) {
                     gesture = PointerGesture.ONE_FINGER_DRAG
                     pressMouseButton(FfiMouseButton.LEFT)

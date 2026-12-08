@@ -124,6 +124,10 @@ fun RemoteDesktopApp(
                 onToggleOrientation = onToggleOrientation,
                 videoWidth = (decodedVideoSize?.first ?: videoConfig?.width?.toInt() ?: 1920).coerceAtLeast(1),
                 videoHeight = (decodedVideoSize?.second ?: videoConfig?.height?.toInt() ?: 1080).coerceAtLeast(1),
+                showConnectionHud = uiSettings.showConnectionHud,
+                onToggleShowConnectionHud = { enabled ->
+                    appPreferences.updateSettings { it.copy(showConnectionHud = enabled) }
+                },
                 onPushClipboard = onPushClipboard,
                 onPersistTouchSettings = { mode, ts ->
                     appPreferences.updateSettings {
@@ -185,6 +189,8 @@ private fun RemoteSessionScreen(
     onToggleOrientation: () -> Unit,
     videoWidth: Int,
     videoHeight: Int,
+    showConnectionHud: Boolean,
+    onToggleShowConnectionHud: (Boolean) -> Unit,
     onPushClipboard: () -> Unit,
     onPersistTouchSettings: (InputMode, TouchSettings) -> Unit,
 ) {
@@ -421,22 +427,39 @@ private fun RemoteSessionScreen(
                 },
         )
 
-        // Telemetry HUD (exposes exact "Connected" text node when connected)
-        TelemetryHud(
-            sessionState = sessionState,
-            stats = stats,
-            inputMode = inputMode,
-            zoomScale = viewportTransform.scale,
-            onResetZoom = {
-                touchEngine.resetZoom()
-                viewportTransform = touchEngine.viewportTransform
-                showBanner("已还原 1.0x 画面比例")
-            },
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .statusBarsPadding()
-                .padding(top = 6.dp),
-        )
+        // Connection telemetry HUD: hidden by default when Connected so the top of the screen
+        // stays completely clean and unobstructed; only shown while connecting/reconnecting or if opted in.
+        val isConnected = sessionState is FfiSessionState.Connected
+        if (showConnectionHud || !isConnected) {
+            TelemetryHud(
+                sessionState = sessionState,
+                stats = stats,
+                inputMode = inputMode,
+                zoomScale = viewportTransform.scale,
+                onResetZoom = {
+                    touchEngine.resetZoom()
+                    viewportTransform = touchEngine.viewportTransform
+                    showBanner("已还原 1.0x 画面比例")
+                },
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = 6.dp),
+            )
+        } else if (viewportTransform.scale > 1.05f) {
+            ZoomResetChip(
+                zoomScale = viewportTransform.scale,
+                onResetZoom = {
+                    touchEngine.resetZoom()
+                    viewportTransform = touchEngine.viewportTransform
+                    showBanner("已还原 1.0x 画面比例")
+                },
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .statusBarsPadding()
+                    .padding(top = 8.dp, end = 12.dp),
+            )
+        }
 
         // Floating Orb, Quick Capsule Bar, Floating Keyboard Bar & Settings
         FloatingOrbAndControls(
@@ -447,6 +470,8 @@ private fun RemoteSessionScreen(
             zoomScale = viewportTransform.scale,
             transportMode = transportMode,
             isLandscape = isLandscape,
+            showConnectionHud = showConnectionHud,
+            onToggleShowConnectionHud = onToggleShowConnectionHud,
             keyboardBarVisible = keyboardBarVisible,
             bannerText = bannerText,
             panelUiState = panelUiState,

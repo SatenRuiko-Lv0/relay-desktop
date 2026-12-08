@@ -29,6 +29,7 @@ data class AppUiSettings(
     val scrollSpeed: Float = 1.0f,
     val naturalScroll: Boolean = true,
     val zoomFollowsCursor: Boolean = true,
+    val showConnectionHud: Boolean = false,
 ) {
     fun toTouchSettings(): TouchSettings = TouchSettings(
         pointerSensitivity = cursorSensitivity,
@@ -63,6 +64,7 @@ class AppPreferences(context: Context) {
             .putFloat("scroll_speed", next.scrollSpeed)
             .putBoolean("natural_scroll", next.naturalScroll)
             .putBoolean("zoom_follows_cursor", next.zoomFollowsCursor)
+            .putBoolean("show_connection_hud", next.showConnectionHud)
             .apply()
     }
 
@@ -99,6 +101,7 @@ class AppPreferences(context: Context) {
             scrollSpeed = prefs.getFloat("scroll_speed", 1.0f).coerceIn(0.4f, 3.0f),
             naturalScroll = prefs.getBoolean("natural_scroll", true),
             zoomFollowsCursor = prefs.getBoolean("zoom_follows_cursor", true),
+            showConnectionHud = prefs.getBoolean("show_connection_hud", false),
         )
     }
 

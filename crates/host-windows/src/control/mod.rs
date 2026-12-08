@@ -115,7 +115,13 @@ impl ControlDispatcher {
     }
 
     pub fn blocked_input_count(&self) -> u64 {
-        self.mouse_key.blocked_input_count()
+        self.mouse_key
+            .blocked_input_count()
+            .saturating_add(self.touch.lock().unwrap().error_count())
+    }
+
+    pub fn refresh_active_touches(&self) {
+        self.touch.lock().unwrap().refresh_active_contacts();
     }
 
     fn push_record(&self, rec: InputRecord) {

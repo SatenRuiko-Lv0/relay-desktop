@@ -120,6 +120,28 @@ pub fn split_extended_scancode(scancode: u16) -> (u16, bool) {
 }
 
 #[cfg(windows)]
+pub(crate) fn sync_thread_desktop() -> bool {
+    use windows::Win32::System::StationsAndDesktops::{
+        CloseDesktop, OpenInputDesktop, SetThreadDesktop, DESKTOP_ACCESS_FLAGS,
+        DF_ALLOWOTHERACCOUNTHOOK,
+    };
+    unsafe {
+        // Matches Apollo/Sunshine `syncThreadDesktop()`: attaches the calling worker thread
+        // to the active input desktop (handles UAC/secure-desktop transitions and headless threads).
+        if let Ok(hdesk) = OpenInputDesktop(
+            DF_ALLOWOTHERACCOUNTHOOK,
+            false,
+            DESKTOP_ACCESS_FLAGS(0x01FF),
+        ) {
+            let ok = SetThreadDesktop(hdesk).is_ok();
+            let _ = CloseDesktop(hdesk);
+            return ok;
+        }
+        false
+    }
+}
+
+#[cfg(windows)]
 mod win_impl {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
@@ -143,7 +165,10 @@ mod win_impl {
         if inputs.is_empty() {
             return Ok(());
         }
-        let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+        let mut sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+        if sent == 0 && sync_thread_desktop() {
+            sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+        }
         if sent == 0 {
             let count = blocked_counter.fetch_add(1, Ordering::AcqRel) + 1;
             let err = std::io::Error::last_os_error();

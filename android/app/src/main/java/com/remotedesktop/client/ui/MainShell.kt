@@ -1338,6 +1338,14 @@ private fun SettingsTabScreen(
                         onCheckedChange = { on -> onUpdateUiSettings { it.copy(autoLandscape = on) } },
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    LiquidSwitchRow(
+                        title = "顶部显示连接详情浮窗",
+                        summary = "默认关闭保持全屏无遮挡；开启后在画面顶部常驻延迟与帧率",
+                        checked = uiSettings.showConnectionHud,
+                        backdrop = controlBackdrop,
+                        onCheckedChange = { on -> onUpdateUiSettings { it.copy(showConnectionHud = on) } },
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
 
                     Column(
                         modifier = Modifier

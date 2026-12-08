@@ -838,10 +838,11 @@ class RustBridge internal constructor(
     }
 
     /**
-     * Emits a crisp sequential button click (`DOWN` -> ~22ms hold -> `UP`) on the ordered
-     * input channel so Windows Win32/UWP/Electron/game windows never miss 0ms synthetic taps.
+     * Emits a crisp sequential button click (`DOWN` -> ~45ms hold -> `UP`) on the ordered
+     * input channel (matching Moonlight's polling-safe click hold) so Win32/UWP/Electron/games
+     * never miss synthetic clicks.
      */
-    fun sendMouseClick(button: FfiMouseButton, holdMs: Long = 22L) {
+    fun sendMouseClick(button: FfiMouseButton, holdMs: Long = 45L) {
         inputChannel.trySend {
             val ctrl = controller ?: return@trySend
             ctrl.sendMouseButton(button, true)

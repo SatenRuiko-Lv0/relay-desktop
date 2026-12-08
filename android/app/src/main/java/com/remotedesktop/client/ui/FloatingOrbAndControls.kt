@@ -179,22 +179,31 @@ fun TelemetryHud(
         }
 
         if (zoomScale > 1.05f) {
-            Surface(
-                shape = ContinuousCapsule,
-                color = Color(0xDD0A84FF),
-                modifier = Modifier
-                    .border(0.75.dp, Color.White.copy(alpha = 0.28f), ContinuousCapsule)
-                    .clickable(onClick = onResetZoom),
-            ) {
-                Text(
-                    text = "${"%.1f".format(zoomScale)}x 还原",
-                    color = Color.White,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
-                )
-            }
+            ZoomResetChip(zoomScale = zoomScale, onResetZoom = onResetZoom)
         }
+    }
+}
+
+@Composable
+fun ZoomResetChip(
+    zoomScale: Float,
+    onResetZoom: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        shape = ContinuousCapsule,
+        color = Color(0xDD0A84FF),
+        modifier = modifier
+            .border(0.75.dp, Color.White.copy(alpha = 0.28f), ContinuousCapsule)
+            .clickable(onClick = onResetZoom),
+    ) {
+        Text(
+            text = "${"%.1f".format(zoomScale)}x 还原",
+            color = Color.White,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+        )
     }
 }
 
@@ -218,6 +227,8 @@ fun FloatingOrbAndControls(
     zoomScale: Float,
     transportMode: FfiTransportMode,
     isLandscape: Boolean,
+    showConnectionHud: Boolean,
+    onToggleShowConnectionHud: (Boolean) -> Unit,
     keyboardBarVisible: Boolean,
     bannerText: String?,
     panelUiState: ControlPanelUiState,
@@ -248,13 +259,13 @@ fun FloatingOrbAndControls(
             orbDimmed = false
         } else {
             orbDimmed = false
-            delay(3000L)
+            delay(2500L)
             orbDimmed = true
         }
     }
 
     val orbAlpha by animateFloatAsState(
-        targetValue = if (orbDimmed) 0.42f else 0.95f,
+        targetValue = if (orbDimmed) 0.28f else 0.94f,
         label = "orb_alpha",
     )
 
@@ -377,10 +388,14 @@ fun FloatingOrbAndControls(
         // Full Settings & Gesture Guide Drawer
         if (settingsExpanded) {
             ControlPanelOverlay(
+                sessionState = sessionState,
+                stats = stats,
                 inputMode = inputMode,
                 touchSettings = touchSettings,
                 zoomScale = zoomScale,
                 transportMode = transportMode,
+                showConnectionHud = showConnectionHud,
+                onToggleShowConnectionHud = onToggleShowConnectionHud,
                 panelUiState = panelUiState,
                 onPanelUiStateChange = onPanelUiStateChange,
                 pressTracker = pressTracker,
@@ -596,10 +611,14 @@ private fun QuickActionButton(
 
 @Composable
 private fun ControlPanelOverlay(
+    sessionState: FfiSessionState,
+    stats: FfiSessionStats,
     inputMode: InputMode,
     touchSettings: TouchSettings,
     zoomScale: Float,
     transportMode: FfiTransportMode,
+    showConnectionHud: Boolean,
+    onToggleShowConnectionHud: (Boolean) -> Unit,
     panelUiState: ControlPanelUiState,
     onPanelUiStateChange: (ControlPanelUiState) -> Unit,
     pressTracker: ShortcutPressTracker,
@@ -637,18 +656,33 @@ private fun ControlPanelOverlay(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            // Header row
+            // Header row + inline connection status summary (moved here from screen top!)
+            val transportLabel = when (stats.activeTransport ?: (sessionState as? FfiSessionState.Connected)?.transport) {
+                FfiTransportKind.WSS -> "WSS"
+                FfiTransportKind.QUIC -> "QUIC"
+                FfiTransportKind.WSS_LAN_DIRECT -> "LAN-WSS"
+                FfiTransportKind.QUIC_LAN_DIRECT -> "LAN-QUIC"
+                FfiTransportKind.MOCK -> "MOCK"
+                null -> "--"
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Text(
-                    text = "远控设置中心",
-                    color = Color.White,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                )
+                Column {
+                    Text(
+                        text = "远控设置中心",
+                        color = Color.White,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = "$transportLabel · ${stats.lastRttMs}ms · ${stats.rxBitrateKbps}kbps · ${"%.0f".format(stats.rxFps)}fps",
+                        color = Color(0xFF94A3B8),
+                        fontSize = 11.sp,
+                    )
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                     OutlinedButton(onClick = onResetZoom) {
                         Icon(Icons.Default.ZoomOutMap, contentDescription = null, modifier = Modifier.size(15.dp))
@@ -754,6 +788,14 @@ private fun ControlPanelOverlay(
                         Switch(
                             checked = touchSettings.cursorFollowOnZoom,
                             onCheckedChange = { onUpdateTouchSettings(touchSettings.copy(cursorFollowOnZoom = it)) },
+                        )
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("顶部状态浮窗", color = Color.White, fontSize = 12.sp)
+                        Spacer(Modifier.size(4.dp))
+                        Switch(
+                            checked = showConnectionHud,
+                            onCheckedChange = onToggleShowConnectionHud,
                         )
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {

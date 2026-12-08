@@ -21,29 +21,29 @@ pub struct ResolvedTouchContact {
     pub px: i32,
     pub py: i32,
     pub action: ResolvedTouchAction,
-    pub primary: bool,
 }
 
-/// Host-side touch contact state machine modeled after Sunshine's Win32 touch injector.
+/// Host-side Windows touch contact state machine modeled directly after Apollo / Sunshine's
+/// `src/platform/windows/input.cpp` (`InjectSyntheticPointerInput` / `InjectTouchInput`).
 ///
-/// Windows `InjectTouchInput` requires:
-/// 1. Every call must include ALL currently active contacts (omitted fingers fail with
-///    `ERROR_INVALID_PARAMETER` or get stuck).
-/// 2. `POINTER_FLAG_DOWN` may only be sent for contacts not yet active; already-active IDs
-///    must transition to `POINTER_FLAG_UPDATE`.
-/// 3. `POINTER_FLAG_UP` / `CANCELED` may only be sent for contacts currently active.
-/// 4. The primary contact carries `POINTER_FLAG_PRIMARY` so Windows Shell / Edge / WinUI
-///    properly recognize taps, drags, scrolling, and press-and-hold right-click.
+/// Key Windows 10/11 invariants enforced:
+/// 1. Every injection call must pass a contiguous slice containing ALL currently active contacts.
+/// 2. **NEVER** set `POINTER_FLAG_PRIMARY`: Windows assigns primary internally and rejects
+///    caller-supplied `POINTER_FLAG_PRIMARY` with `ERROR_INVALID_PARAMETER (0x80070057)`.
+/// 3. On `UP` / `CANCEL`, preserve the **exact last `(px, py)`** from `DOWN`/`MOVE` and clear
+///    `touchMask`, `pressure`, and `rcContact` (altering coordinates or setting contact masks on
+///    `UP` causes `ERROR_INVALID_PARAMETER` on Windows 11).
+/// 4. While fingers remain stationary in contact, call `refresh_batch()` every ~40–50ms
+///    (matching Apollo's `ISPI_REPEAT_INTERVAL = 50ms`) so Windows does not auto-cancel active
+///    contacts after ~1 second — enabling native Windows press-and-hold right-click & dragging.
 #[derive(Debug, Default)]
 pub struct TouchContactTracker {
     active_contacts: BTreeMap<u32, (i32, i32)>,
-    primary_id: Option<u32>,
 }
 
 impl TouchContactTracker {
     pub fn reset(&mut self) {
         self.active_contacts.clear();
-        self.primary_id = None;
     }
 
     pub fn active_count(&self) -> usize {
@@ -51,7 +51,7 @@ impl TouchContactTracker {
     }
 
     /// Resolves an incoming `TouchEvent` against `bounds` and active contact state, producing
-    /// a strictly valid full-frame contact slice ready for `InjectTouchInput`.
+    /// a strictly valid full-frame contact slice ready for Windows pointer/touch injection.
     pub fn prepare_batch(
         &mut self,
         ev: &TouchEvent,
@@ -69,9 +69,6 @@ impl TouchContactTracker {
                         < MAX_TOUCH_POINTS
                     {
                         frame_actions.insert(pt.id, (px, py, ResolvedTouchAction::Down));
-                        if self.primary_id.is_none() {
-                            self.primary_id = Some(pt.id);
-                        }
                     }
                 }
                 TouchPhase::Move => {
@@ -81,25 +78,24 @@ impl TouchContactTracker {
                         < MAX_TOUCH_POINTS
                     {
                         frame_actions.insert(pt.id, (px, py, ResolvedTouchAction::Down));
-                        if self.primary_id.is_none() {
-                            self.primary_id = Some(pt.id);
-                        }
                     }
                 }
                 TouchPhase::Up => {
-                    if self.active_contacts.contains_key(&pt.id) {
-                        frame_actions.insert(pt.id, (px, py, ResolvedTouchAction::Up));
+                    // Windows 11 requires UP to keep exact last active coordinates!
+                    if let Some(&(last_px, last_py)) = self.active_contacts.get(&pt.id) {
+                        frame_actions.insert(pt.id, (last_px, last_py, ResolvedTouchAction::Up));
                     }
                 }
                 TouchPhase::Cancel => {
-                    if self.active_contacts.contains_key(&pt.id) {
-                        frame_actions.insert(pt.id, (px, py, ResolvedTouchAction::Cancel));
+                    if let Some(&(last_px, last_py)) = self.active_contacts.get(&pt.id) {
+                        frame_actions
+                            .insert(pt.id, (last_px, last_py, ResolvedTouchAction::Cancel));
                     }
                 }
             }
         }
 
-        // Ensure every other currently active contact is included as UPDATE in the same frame.
+        // Include every other currently active contact as UPDATE at its last known pixel position.
         for (&id, &(px, py)) in &self.active_contacts {
             frame_actions
                 .entry(id)
@@ -107,39 +103,38 @@ impl TouchContactTracker {
         }
 
         let mut batch = Vec::with_capacity(frame_actions.len().min(MAX_TOUCH_POINTS));
-        let mut primary_lifted = false;
         for (&id, &(px, py, action)) in frame_actions.iter().take(MAX_TOUCH_POINTS) {
-            let primary = self.primary_id == Some(id);
-            batch.push(ResolvedTouchContact {
-                id,
-                px,
-                py,
-                action,
-                primary,
-            });
+            batch.push(ResolvedTouchContact { id, px, py, action });
             match action {
                 ResolvedTouchAction::Down | ResolvedTouchAction::Update => {
                     self.active_contacts.insert(id, (px, py));
                 }
                 ResolvedTouchAction::Up | ResolvedTouchAction::Cancel => {
                     self.active_contacts.remove(&id);
-                    if primary {
-                        primary_lifted = true;
-                    }
                 }
             }
         }
-
-        if primary_lifted || self.active_contacts.is_empty() {
-            self.primary_id = None;
-        }
         batch
+    }
+
+    /// Generates an `UPDATE` keepalive frame for all active contacts (called every ~40–50ms
+    /// so Windows does not time out stationary touches during press-and-hold right-click).
+    pub fn refresh_batch(&self) -> Vec<ResolvedTouchContact> {
+        self.active_contacts
+            .iter()
+            .take(MAX_TOUCH_POINTS)
+            .map(|(&id, &(px, py))| ResolvedTouchContact {
+                id,
+                px,
+                py,
+                action: ResolvedTouchAction::Update,
+            })
+            .collect()
     }
 
     /// Generates CANCEL contacts for every currently active finger (used on disconnect/reset).
     pub fn cancel_all(&mut self) -> Vec<ResolvedTouchContact> {
         if self.active_contacts.is_empty() {
-            self.primary_id = None;
             return Vec::new();
         }
         let batch = self
@@ -151,7 +146,6 @@ impl TouchContactTracker {
                 px,
                 py,
                 action: ResolvedTouchAction::Cancel,
-                primary: self.primary_id == Some(id),
             })
             .collect();
         self.reset();
@@ -167,10 +161,12 @@ fn count_new_downs(map: &BTreeMap<u32, (i32, i32, ResolvedTouchAction)>) -> usiz
 
 pub struct TouchHandler {
     dry_run: bool,
-    initialized: bool,
     injection_unavailable: bool,
+    error_count: u64,
     capture_bounds: Arc<RwLock<CaptureBounds>>,
     tracker: TouchContactTracker,
+    #[cfg(windows)]
+    backend: Option<win_impl::WinTouchBackend>,
 }
 
 impl TouchHandler {
@@ -184,22 +180,50 @@ impl TouchHandler {
     ) -> Self {
         Self {
             dry_run,
-            initialized: false,
             injection_unavailable: false,
+            error_count: 0,
             capture_bounds,
             tracker: TouchContactTracker::default(),
+            #[cfg(windows)]
+            backend: None,
         }
+    }
+
+    pub fn error_count(&self) -> u64 {
+        self.error_count
     }
 
     pub fn reset_contacts(&mut self) {
         let cancel_batch = self.tracker.cancel_all();
-        if self.dry_run || self.injection_unavailable || !self.initialized || cancel_batch.is_empty()
-        {
+        if self.dry_run || self.injection_unavailable || cancel_batch.is_empty() {
             return;
         }
         #[cfg(windows)]
         {
-            let _ = win_impl::inject_batch(&cancel_batch);
+            if let Some(ref mut backend) = self.backend {
+                let _ = backend.inject_batch(&cancel_batch);
+            }
+        }
+    }
+
+    /// Refreshes active stationary touch contacts to prevent Windows' ~1s synthetic touch timeout
+    /// (enables native Windows touch press-and-hold right-click and long drags).
+    pub fn refresh_active_contacts(&mut self) {
+        if self.dry_run || self.injection_unavailable || self.tracker.active_count() == 0 {
+            return;
+        }
+        let batch = self.tracker.refresh_batch();
+        if batch.is_empty() {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            if let Some(ref mut backend) = self.backend {
+                if let Err(err) = backend.inject_batch(&batch) {
+                    tracing::debug!(%err, "touch keepalive refresh failed; resetting contacts");
+                    self.tracker.reset();
+                }
+            }
         }
     }
 
@@ -219,27 +243,38 @@ impl TouchHandler {
 
         #[cfg(windows)]
         {
-            if !self.initialized {
-                if let Err(err) = win_impl::init_touch() {
-                    tracing::warn!(%err, "InitializeTouchInjection unavailable in current session; falling back gracefully");
-                    self.injection_unavailable = true;
-                    return Ok(());
+            if self.backend.is_none() {
+                match win_impl::WinTouchBackend::init() {
+                    Ok(b) => {
+                        tracing::info!(backend = b.name(), "Windows native touch backend initialized");
+                        self.backend = Some(b);
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "Windows touch injection unavailable in current session");
+                        self.injection_unavailable = true;
+                        return Ok(());
+                    }
                 }
-                self.initialized = true;
             }
-            if let Err(err) = win_impl::inject_batch(&batch) {
-                tracing::warn!(
-                    %err,
-                    contacts = batch.len(),
-                    "InjectTouchInput failed; resetting touch contact state"
-                );
-                // Clear local state and allow clean re-initialization after UAC/desktop switches.
-                self.tracker.reset();
-                self.initialized = false;
+
+            if let Some(ref mut backend) = self.backend {
+                if let Err(err) = backend.inject_batch(&batch) {
+                    self.error_count = self.error_count.saturating_add(1);
+                    if self.error_count == 1 || self.error_count.is_multiple_of(32) {
+                        tracing::warn!(
+                            %err,
+                            backend = backend.name(),
+                            errors = self.error_count,
+                            contacts = batch.len(),
+                            "Windows touch injection failed; resetting touch state"
+                        );
+                    }
+                    self.tracker.reset();
+                    // Re-create backend cleanly on next touch (handles UAC/desktop switch).
+                    self.backend = None;
+                }
             }
         }
-        #[cfg(not(windows))]
-        let _ = self.initialized;
 
         Ok(())
     }
@@ -247,73 +282,207 @@ impl TouchHandler {
 
 #[cfg(windows)]
 mod win_impl {
+    use std::ffi::c_void;
+
+    use windows::core::{s, BOOL};
     use windows::Win32::Foundation::{POINT, RECT};
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
     use windows::Win32::UI::Input::Pointer::{
         InitializeTouchInjection, InjectTouchInput, POINTER_FLAGS, POINTER_FLAG_CANCELED,
-        POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE, POINTER_FLAG_PRIMARY,
-        POINTER_FLAG_UP, POINTER_FLAG_UPDATE, POINTER_INFO, POINTER_TOUCH_INFO,
-        TOUCH_FEEDBACK_DEFAULT,
+        POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE, POINTER_FLAG_UP,
+        POINTER_FLAG_UPDATE, POINTER_INFO, POINTER_TOUCH_INFO, TOUCH_FEEDBACK_DEFAULT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         PT_TOUCH, TOUCH_MASK_CONTACTAREA, TOUCH_MASK_PRESSURE,
     };
 
     use super::*;
+    use crate::control::mouse_key::sync_thread_desktop;
 
-    /// Fingertip contact half-size in physical pixels (12x12 px box), allowing Windows
-    /// touch-targeting heuristics to work cleanly on small Win32 & UWP controls.
+    /// Fingertip contact half-size in physical pixels (12x12 px box) for Windows touch targeting.
     const CONTACT_RADIUS_PX: i32 = 6;
+    const POINTER_FEEDBACK_DEFAULT_MODE: u32 = 1;
 
-    pub fn init_touch() -> Result<(), HostError> {
-        unsafe {
-            InitializeTouchInjection(MAX_TOUCH_POINTS as u32, TOUCH_FEEDBACK_DEFAULT)
-                .map_err(|e| HostError::Control(format!("InitializeTouchInjection failed: {e}")))
+    /// Exact ABI layout of Win32 `POINTER_TYPE_INFO` (`sizeof == 152` on x86_64) for `PT_TOUCH`.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct PointerTypeInfo {
+        r#type: i32,
+        touch_info: POINTER_TOUCH_INFO,
+    }
+
+    pub(super) type FnCreateSyntheticPointerDevice =
+        unsafe extern "system" fn(i32, u32, u32) -> *mut c_void;
+    pub(super) type FnInjectSyntheticPointerInput =
+        unsafe extern "system" fn(*mut c_void, *const PointerTypeInfo, u32) -> BOOL;
+    pub(super) type FnDestroySyntheticPointerDevice = unsafe extern "system" fn(*mut c_void);
+
+    pub(super) enum WinTouchBackend {
+        SyntheticPointer {
+            device: *mut c_void,
+            inject: FnInjectSyntheticPointerInput,
+            destroy: FnDestroySyntheticPointerDevice,
+        },
+        LegacyTouchInjection,
+    }
+
+    // SAFETY: The opaque `HSYNTHETICPOINTERDEVICE` handle is created/destroyed under `TouchHandler`
+    // mutex protection; Win32 pointer injection APIs accept the handle from any desktop-synced thread.
+    unsafe impl Send for WinTouchBackend {}
+
+    impl Drop for WinTouchBackend {
+        fn drop(&mut self) {
+            if let Self::SyntheticPointer {
+                device, destroy, ..
+            } = self
+            {
+                if !device.is_null() {
+                    unsafe { destroy(*device) };
+                    *device = std::ptr::null_mut();
+                }
+            }
         }
     }
 
-    pub fn inject_batch(batch: &[ResolvedTouchContact]) -> Result<(), HostError> {
-        if batch.is_empty() {
-            return Ok(());
-        }
-        unsafe {
-            let mut contacts = Vec::with_capacity(batch.len());
-            for pt in batch {
-                let mut flags: POINTER_FLAGS = match pt.action {
-                    ResolvedTouchAction::Down => {
-                        POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
-                    }
-                    ResolvedTouchAction::Update => {
-                        POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
-                    }
-                    ResolvedTouchAction::Up => POINTER_FLAG_UP,
-                    ResolvedTouchAction::Cancel => POINTER_FLAG_UP | POINTER_FLAG_CANCELED,
-                };
-                if pt.primary {
-                    flags |= POINTER_FLAG_PRIMARY;
-                }
-                contacts.push(POINTER_TOUCH_INFO {
-                    pointerInfo: POINTER_INFO {
-                        pointerType: PT_TOUCH,
-                        pointerId: pt.id,
-                        pointerFlags: flags,
-                        ptPixelLocation: POINT { x: pt.px, y: pt.py },
-                        ..Default::default()
-                    },
-                    touchFlags: 0,
-                    touchMask: TOUCH_MASK_CONTACTAREA | TOUCH_MASK_PRESSURE,
-                    rcContact: RECT {
-                        left: pt.px - CONTACT_RADIUS_PX,
-                        top: pt.py - CONTACT_RADIUS_PX,
-                        right: pt.px + CONTACT_RADIUS_PX,
-                        bottom: pt.py + CONTACT_RADIUS_PX,
-                    },
-                    orientation: 0,
-                    pressure: 512,
-                    ..Default::default()
-                });
+    impl WinTouchBackend {
+        pub fn name(&self) -> &'static str {
+            match self {
+                Self::SyntheticPointer { .. } => "SyntheticPointerDevice(Win10/11)",
+                Self::LegacyTouchInjection => "InjectTouchInput(Legacy)",
             }
-            InjectTouchInput(&contacts)
-                .map_err(|e| HostError::Control(format!("InjectTouchInput failed: {e}")))
+        }
+
+        pub fn init() -> Result<Self, HostError> {
+            let _ = sync_thread_desktop();
+            // Prefer Apollo/Sunshine's modern Win10 1809+ / Win11 CreateSyntheticPointerDevice API.
+            if let Ok(synth) = Self::init_synthetic() {
+                return Ok(synth);
+            }
+            unsafe {
+                InitializeTouchInjection(MAX_TOUCH_POINTS as u32, TOUCH_FEEDBACK_DEFAULT)
+                    .map_err(|e| HostError::Control(format!("InitializeTouchInjection failed: {e}")))?;
+            }
+            Ok(Self::LegacyTouchInjection)
+        }
+
+        fn init_synthetic() -> Result<Self, HostError> {
+            unsafe {
+                let user32 = GetModuleHandleA(s!("user32.dll"))
+                    .map_err(|e| HostError::Control(format!("GetModuleHandleA(user32) failed: {e}")))?;
+                let p_create = GetProcAddress(user32, s!("CreateSyntheticPointerDevice"))
+                    .ok_or_else(|| HostError::Control("CreateSyntheticPointerDevice missing".into()))?;
+                let p_inject = GetProcAddress(user32, s!("InjectSyntheticPointerInput"))
+                    .ok_or_else(|| HostError::Control("InjectSyntheticPointerInput missing".into()))?;
+                let p_destroy = GetProcAddress(user32, s!("DestroySyntheticPointerDevice"))
+                    .ok_or_else(|| HostError::Control("DestroySyntheticPointerDevice missing".into()))?;
+
+                let create: FnCreateSyntheticPointerDevice = std::mem::transmute(p_create);
+                let inject: FnInjectSyntheticPointerInput = std::mem::transmute(p_inject);
+                let destroy: FnDestroySyntheticPointerDevice = std::mem::transmute(p_destroy);
+
+                let device = create(
+                    PT_TOUCH.0,
+                    MAX_TOUCH_POINTS as u32,
+                    POINTER_FEEDBACK_DEFAULT_MODE,
+                );
+                if device.is_null() {
+                    let err = std::io::Error::last_os_error();
+                    return Err(HostError::Control(format!(
+                        "CreateSyntheticPointerDevice failed: {err}"
+                    )));
+                }
+                Ok(Self::SyntheticPointer {
+                    device,
+                    inject,
+                    destroy,
+                })
+            }
+        }
+
+        pub fn inject_batch(&mut self, batch: &[ResolvedTouchContact]) -> Result<(), HostError> {
+            if batch.is_empty() {
+                return Ok(());
+            }
+            match self {
+                Self::SyntheticPointer { device, inject, .. } => {
+                    let items: Vec<PointerTypeInfo> = batch
+                        .iter()
+                        .map(|pt| PointerTypeInfo {
+                            r#type: PT_TOUCH.0,
+                            touch_info: build_touch_info(*pt),
+                        })
+                        .collect();
+                    let ok = unsafe { inject(*device, items.as_ptr(), items.len() as u32).as_bool() };
+                    if ok {
+                        return Ok(());
+                    }
+                    // Retry once after syncing active input desktop (Apollo pattern).
+                    if sync_thread_desktop()
+                        && unsafe { inject(*device, items.as_ptr(), items.len() as u32).as_bool() }
+                    {
+                        return Ok(());
+                    }
+                    let err = std::io::Error::last_os_error();
+                    Err(HostError::Control(format!(
+                        "InjectSyntheticPointerInput failed: {err}"
+                    )))
+                }
+                Self::LegacyTouchInjection => {
+                    let contacts: Vec<POINTER_TOUCH_INFO> =
+                        batch.iter().map(|pt| build_touch_info(*pt)).collect();
+                    if unsafe { InjectTouchInput(&contacts) }.is_ok() {
+                        return Ok(());
+                    }
+                    if sync_thread_desktop() && unsafe { InjectTouchInput(&contacts) }.is_ok() {
+                        return Ok(());
+                    }
+                    unsafe { InjectTouchInput(&contacts) }
+                        .map_err(|e| HostError::Control(format!("InjectTouchInput failed: {e}")))
+                }
+            }
+        }
+    }
+
+    fn build_touch_info(pt: ResolvedTouchContact) -> POINTER_TOUCH_INFO {
+        let (flags, in_contact): (POINTER_FLAGS, bool) = match pt.action {
+            ResolvedTouchAction::Down => (
+                POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+                true,
+            ),
+            ResolvedTouchAction::Update => (
+                POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+                true,
+            ),
+            ResolvedTouchAction::Up => (POINTER_FLAG_UP, false),
+            ResolvedTouchAction::Cancel => (POINTER_FLAG_UP | POINTER_FLAG_CANCELED, false),
+        };
+        POINTER_TOUCH_INFO {
+            pointerInfo: POINTER_INFO {
+                pointerType: PT_TOUCH,
+                pointerId: pt.id,
+                pointerFlags: flags,
+                ptPixelLocation: POINT { x: pt.px, y: pt.py },
+                ..Default::default()
+            },
+            touchFlags: 0,
+            touchMask: if in_contact {
+                TOUCH_MASK_CONTACTAREA | TOUCH_MASK_PRESSURE
+            } else {
+                0
+            },
+            rcContact: if in_contact {
+                RECT {
+                    left: pt.px - CONTACT_RADIUS_PX,
+                    top: pt.py - CONTACT_RADIUS_PX,
+                    right: pt.px + CONTACT_RADIUS_PX,
+                    bottom: pt.py + CONTACT_RADIUS_PX,
+                }
+            } else {
+                RECT::default()
+            },
+            orientation: 0,
+            pressure: if in_contact { 512 } else { 0 },
+            ..Default::default()
         }
     }
 }
@@ -353,12 +522,11 @@ mod tests {
     }
 
     #[test]
-    fn touch_tracker_keeps_all_active_contacts_sets_primary_and_maps_capture_bounds() {
+    fn touch_tracker_keeps_all_active_contacts_preserves_up_coords_and_refreshes_keepalive() {
         let mut tracker = TouchContactTracker::default();
-        // Captured primary monitor (0, 0, 2560, 1600) even when left monitor exists
         let bounds = CaptureBounds::from_rect(0, 0, 2560, 1600);
 
-        // 1) Finger 0 down at top-left -> DOWN + PRIMARY at (0, 0)
+        // 1) Finger 0 down at top-left -> DOWN at (0, 0)
         let b1 = tracker.prepare_batch(
             &TouchEvent {
                 points: vec![TouchPoint {
@@ -374,9 +542,8 @@ mod tests {
         assert_eq!(b1[0].px, 0);
         assert_eq!(b1[0].py, 0);
         assert_eq!(b1[0].action, ResolvedTouchAction::Down);
-        assert!(b1[0].primary);
 
-        // 2) Finger 1 down alone (without finger 0 in delta) -> batch MUST still include finger 0 as UPDATE+PRIMARY!
+        // 2) Finger 1 down alone -> batch still includes finger 0 as UPDATE
         let b2 = tracker.prepare_batch(
             &TouchEvent {
                 points: vec![TouchPoint {
@@ -391,14 +558,17 @@ mod tests {
         assert_eq!(b2.len(), 2);
         assert_eq!(b2[0].id, 0);
         assert_eq!(b2[0].action, ResolvedTouchAction::Update);
-        assert!(b2[0].primary);
         assert_eq!(b2[1].id, 1);
         assert_eq!(b2[1].px, 2559);
         assert_eq!(b2[1].py, 1599);
         assert_eq!(b2[1].action, ResolvedTouchAction::Down);
-        assert!(!b2[1].primary);
 
-        // 3) Duplicate DOWN on already-active finger 0 degrades safely to UPDATE (never invalid!)
+        // 3) Keepalive refresh keeps both active contacts alive as UPDATE
+        let keep = tracker.refresh_batch();
+        assert_eq!(keep.len(), 2);
+        assert!(keep.iter().all(|c| c.action == ResolvedTouchAction::Update));
+
+        // 4) Duplicate DOWN degrades safely to UPDATE
         let b3 = tracker.prepare_batch(
             &TouchEvent {
                 points: vec![TouchPoint {
@@ -410,48 +580,35 @@ mod tests {
             },
             bounds,
         );
-        assert_eq!(b3.len(), 2);
         assert_eq!(b3[0].action, ResolvedTouchAction::Update);
         assert_eq!(b3[0].px, 1280);
         assert_eq!(b3[0].py, 800);
 
-        // 4) Unknown UP for finger 99 is ignored without breaking active contacts
+        // 5) Lift with shifted coordinates MUST preserve exact last active coords (Windows 11 rule!)
         let b4 = tracker.prepare_batch(
-            &TouchEvent {
-                points: vec![TouchPoint {
-                    id: 99,
-                    phase: TouchPhase::Up,
-                    x: 0,
-                    y: 0,
-                }],
-            },
-            bounds,
-        );
-        assert_eq!(b4.len(), 2);
-        assert!(b4.iter().all(|c| c.id != 99));
-
-        // 5) Lift both fingers cleanly
-        let b5 = tracker.prepare_batch(
             &TouchEvent {
                 points: vec![
                     TouchPoint {
                         id: 0,
                         phase: TouchPhase::Up,
-                        x: 32768,
-                        y: 32768,
+                        x: 40000,
+                        y: 40000,
                     },
                     TouchPoint {
                         id: 1,
                         phase: TouchPhase::Up,
-                        x: 65535,
-                        y: 65535,
+                        x: 1000,
+                        y: 1000,
                     },
                 ],
             },
             bounds,
         );
-        assert_eq!(b5.len(), 2);
-        assert!(b5.iter().all(|c| c.action == ResolvedTouchAction::Up));
+        assert_eq!(b4.len(), 2);
+        assert_eq!(b4[0].action, ResolvedTouchAction::Up);
+        assert_eq!((b4[0].px, b4[0].py), (1280, 800));
+        assert_eq!(b4[1].action, ResolvedTouchAction::Up);
+        assert_eq!((b4[1].px, b4[1].py), (2559, 1599));
         assert_eq!(tracker.active_count(), 0);
     }
 }

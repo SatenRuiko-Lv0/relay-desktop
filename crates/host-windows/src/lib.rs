@@ -665,6 +665,7 @@ impl HostRuntime {
                             if !connected_poll.load(Ordering::Acquire) {
                                 continue;
                             }
+                            ctrl_poll.refresh_active_touches();
                             if let Some(cur) = ctrl_poll.poll_cursor_shape() {
                                 let _ = sess_poll.send_cursor_image(cur.image).await;
                                 let _ = sess_poll.send_cursor_state(cur.state).await;
