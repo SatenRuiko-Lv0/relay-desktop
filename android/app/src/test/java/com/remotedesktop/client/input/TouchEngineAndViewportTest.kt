@@ -500,4 +500,68 @@ class TouchEngineAndViewportTest {
         assertTrue(disp.wheels.isNotEmpty())
         assertTrue("Classic scroll must invert downward swipe to negative wheel", disp.wheels.first().second < 0)
     }
+
+    @Test
+    fun `viewport auto-lift preserves exact inverse coordinate mapping and TouchEngine drag state`() {
+        val base = ViewportTransform(
+            viewWidth = 2400f,
+            viewHeight = 1080f,
+            videoWidth = 1920f,
+            videoHeight = 1080f,
+        )
+        val lifted = base.withVerticalOffset(-240f)
+        val sv = lifted.surfaceViewTransform()
+        val rect = lifted.aspectFitRect()
+        assertEquals(rect.left, sv.translationX, 1e-3f)
+        assertEquals(rect.top - 240f, sv.translationY, 1e-3f)
+
+        // Exact round-trip at 1.0x lifted (including bottom taskbar pixel y = 1.0f!)
+        for ((nx, ny) in listOf(0f to 0f, 0.5f to 0.5f, 0.25f to 1.0f, 1.0f to 1.0f)) {
+            val (sx, sy) = lifted.normalizedToScreen(nx, ny)
+            val (ux, uy) = lifted.normalizedToUnliftedScreen(nx, ny)
+            assertEquals(uy - 240f, sy, 1e-3f)
+            assertEquals(ux, sx, 1e-3f)
+            val roundTrip = lifted.screenToNormalized(sx, sy)
+            assertEquals(nx, roundTrip.normX, 1e-3f)
+            assertEquals(ny, roundTrip.normY, 1e-3f)
+            val (svX, svY) = sv.localNormalizedToScreen(nx, ny)
+            assertEquals(sx, svX, 1e-3f)
+            assertEquals(sy, svY, 1e-3f)
+        }
+
+        // Exact round-trip while zoomed 2.0x AND lifted
+        val zoomedLifted = lifted.applyZoomAndPan(
+            focusX = 1200f,
+            focusY = 400f,
+            zoomFactor = 2.0f,
+            panDeltaX = 50f,
+            panDeltaY = -30f,
+        )
+        val (zsx, zsy) = zoomedLifted.normalizedToScreen(0.4f, 0.8f)
+        val zBack = zoomedLifted.screenToNormalized(zsx, zsy)
+        assertEquals(0.4f, zBack.normX, 1e-3f)
+        assertEquals(0.8f, zBack.normY, 1e-3f)
+
+        // Non-finite vertical offset sanitizes cleanly to 0f
+        assertEquals(0f, base.withVerticalOffset(Float.NaN).verticalOffsetPx, 1e-4f)
+
+        // TouchEngine direct delta reports exact clamped un-lifted delta and tracks ONE_FINGER_DRAG
+        val disp = RecordingDispatcher()
+        disp.simulatedCursorNorm = 0.5f to 0.95f
+        val engine = TouchEngine(disp, base)
+        engine.setVerticalCanvasOffset(-180f)
+        val (appliedDx, appliedDy) = engine.moveCursorDirectScreenDeltaApplied(40f, 500f)
+        assertEquals(40f, appliedDx, 0.5f)
+        // Only 5% of 1080px = 54px vertical room remained before clamping at y=1.0
+        assertEquals(54f, appliedDy, 0.5f)
+        assertEquals(1.0f, disp.simulatedCursorNorm.second, 1e-4f)
+
+        assertFalse(engine.isPointerDragActive())
+        engine.onTouchFrame(TouchFrame(TouchActionType.DOWN, 0, 100L, listOf(PointerSample(0, 400f, 400f))))
+        engine.checkLongPress(600L)
+        engine.onTouchFrame(TouchFrame(TouchActionType.MOVE, 0, 620L, listOf(PointerSample(0, 480f, 400f))))
+        assertTrue(engine.isPointerDragActive())
+        engine.onTouchFrame(TouchFrame(TouchActionType.UP, 0, 650L, listOf(PointerSample(0, 480f, 400f))))
+        assertFalse(engine.isPointerDragActive())
+    }
 }

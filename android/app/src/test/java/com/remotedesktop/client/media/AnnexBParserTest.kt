@@ -34,4 +34,56 @@ class AnnexBParserTest {
         assertNull(empty.sps)
         assertNull(empty.pps)
     }
+
+    @Test
+    fun `preserves multiple SPS and PPS parameter sets in order`() {
+        val multi = byteArrayOf(
+            0, 0, 1, 0x67, 0x42, 0x01,
+            0, 0, 0, 1, 0x67, 0x4D, 0x02,
+            0, 0, 1, 0x68, 0xCE.toByte(), 0x01,
+            0, 0, 0, 1, 0x68, 0xEE.toByte(), 0x02,
+        )
+        val res = AnnexBParser.extractSpsPps(multi)
+        assertArrayEquals(
+            byteArrayOf(
+                0, 0, 0, 1, 0x67, 0x42, 0x01,
+                0, 0, 0, 1, 0x67, 0x4D, 0x02,
+            ),
+            res.sps,
+        )
+        assertArrayEquals(
+            byteArrayOf(
+                0, 0, 0, 1, 0x68, 0xCE.toByte(), 0x01,
+                0, 0, 0, 1, 0x68, 0xEE.toByte(), 0x02,
+            ),
+            res.pps,
+        )
+    }
+
+    @Test
+    fun `prependSpsPpsIfMissing injects missing parameter sets without duplicating inline ones`() {
+        val extradata = byteArrayOf(
+            0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E,
+            0, 0, 0, 1, 0x68, 0xCE.toByte(), 0x3C,
+        )
+        val strippedIdr = byteArrayOf(0, 0, 0, 1, 0x65, 0x88.toByte(), 0x01)
+        val prepended = AnnexBParser.prependSpsPpsIfMissing(strippedIdr, extradata)
+        assertArrayEquals(extradata + strippedIdr, prepended)
+
+        // Calling again on an IDR that already contains inline SPS+PPS must be a no-op
+        val idempotent = AnnexBParser.prependSpsPpsIfMissing(prepended, extradata)
+        assertArrayEquals(prepended, idempotent)
+
+        // Raw IDR without Annex-B start code gets normalized before prepending
+        val rawIdr = byteArrayOf(0x65, 0x88.toByte(), 0x01)
+        assertArrayEquals(extradata + strippedIdr, AnnexBParser.prependSpsPpsIfMissing(rawIdr, extradata))
+
+        // Only missing PPS is injected when SPS is already inline
+        val spsOnlyIdr = byteArrayOf(0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E, 0, 0, 0, 1, 0x65, 0x01)
+        val withMissingPps = AnnexBParser.prependSpsPpsIfMissing(spsOnlyIdr, extradata)
+        assertArrayEquals(
+            byteArrayOf(0, 0, 0, 1, 0x68, 0xCE.toByte(), 0x3C) + spsOnlyIdr,
+            withMissingPps,
+        )
+    }
 }

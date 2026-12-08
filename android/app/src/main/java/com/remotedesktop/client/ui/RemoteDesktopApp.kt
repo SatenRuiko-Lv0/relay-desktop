@@ -6,6 +6,9 @@ import android.os.SystemClock
 import android.view.Choreographer
 import android.view.MotionEvent
 import android.view.SurfaceView
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -18,6 +21,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -52,6 +56,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import uniffi.core_client_ffi.FfiIdrReason
+import uniffi.core_client_ffi.FfiOnlineHost
 import uniffi.core_client_ffi.FfiSessionState
 
 @Composable
@@ -80,6 +85,10 @@ fun RemoteDesktopApp(
     val statusMessage by rustBridge.statusMessage.collectAsState()
     val lastError by rustBridge.lastError.collectAsState()
     val videoConfig by rustBridge.videoConfig.collectAsState()
+    val activeHostName by rustBridge.activeHostName.collectAsState()
+    val activeRoomId by rustBridge.activeRoomId.collectAsState()
+    val reportedMonitors by rustBridge.monitors.collectAsState()
+    val activeMonitorIndex by rustBridge.activeMonitorIndex.collectAsState()
     val decodedVideoSize by decodedVideoSizeFlow.collectAsState()
     val uiSettings by appPreferences.settings.collectAsState()
     val connectionHistory by appPreferences.history.collectAsState()
@@ -127,6 +136,11 @@ fun RemoteDesktopApp(
                 onToggleOrientation = onToggleOrientation,
                 videoWidth = (decodedVideoSize?.first ?: videoConfig?.width?.toInt() ?: 1920).coerceAtLeast(1),
                 videoHeight = (decodedVideoSize?.second ?: videoConfig?.height?.toInt() ?: 1080).coerceAtLeast(1),
+                currentHostName = activeHostName ?: activeRoomId ?: "当前主机",
+                activeRoomId = activeRoomId,
+                reportedMonitors = reportedMonitors,
+                activeMonitorIndex = activeMonitorIndex,
+                onlineHosts = onlineHosts,
                 showConnectionHud = uiSettings.showConnectionHud,
                 onToggleShowConnectionHud = { enabled ->
                     appPreferences.updateSettings { it.copy(showConnectionHud = enabled) }
@@ -200,6 +214,11 @@ private fun RemoteSessionScreen(
     onToggleOrientation: () -> Unit,
     videoWidth: Int,
     videoHeight: Int,
+    currentHostName: String,
+    activeRoomId: String?,
+    reportedMonitors: List<RemoteDisplayInfo>,
+    activeMonitorIndex: Int,
+    onlineHosts: List<FfiOnlineHost>,
     showConnectionHud: Boolean,
     onToggleShowConnectionHud: (Boolean) -> Unit,
     showVirtualMouseWheel: Boolean,
@@ -221,12 +240,56 @@ private fun RemoteSessionScreen(
     var sidebarVisible by remember { mutableStateOf(true) }
     var virtualMouseExpanded by remember { mutableStateOf(false) }
     var virtualMouseBtnPressed by remember { mutableStateOf(false) }
+    var virtualMousePointerDragging by remember { mutableStateOf(false) }
+    var trackpadPointerDragging by remember { mutableStateOf(false) }
+    var leftBarTriggersVisible by remember { mutableStateOf(false) }
+    var activeLeftDrawer by remember { mutableStateOf<LeftEdgeZone?>(null) }
+    var targetCanvasLiftY by remember { mutableFloatStateOf(0f) }
     var activeRipples by remember { mutableStateOf<List<TouchFeedbackEvent>>(emptyList()) }
     var bannerText by remember { mutableStateOf<String?>(null) }
+
+    val animatedCanvasLiftY by animateFloatAsState(
+        targetValue = if (showVirtualMouseWheel && virtualMouseExpanded) targetCanvasLiftY else 0f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = if (targetCanvasLiftY != 0f) Spring.StiffnessHigh else Spring.StiffnessMediumLow,
+        ),
+        label = "wujie_canvas_auto_lift_y",
+    )
+    // Snap tiny sub-pixel spring residuals to exact 0f so SurfaceView.translationY == 0f at idle!
+    val effectiveCanvasLiftY = if (kotlin.math.abs(animatedCanvasLiftY) < 0.25f && targetCanvasLiftY == 0f) {
+        0f
+    } else {
+        animatedCanvasLiftY
+    }
+
+    LaunchedEffect(effectiveCanvasLiftY) {
+        touchEngine.setVerticalCanvasOffset(effectiveCanvasLiftY)
+        viewportTransform = touchEngine.viewportTransform
+    }
 
     LaunchedEffect(showVirtualMouseWheel, virtualMouseExpanded) {
         if (!showVirtualMouseWheel || !virtualMouseExpanded) {
             virtualMouseBtnPressed = false
+            virtualMousePointerDragging = false
+            leftBarTriggersVisible = false
+            targetCanvasLiftY = 0f
+        }
+    }
+
+    LaunchedEffect(sessionState is FfiSessionState.Connected) {
+        if (sessionState !is FfiSessionState.Connected) {
+            activeLeftDrawer = null
+            trackpadPointerDragging = false
+            virtualMousePointerDragging = false
+            leftBarTriggersVisible = false
+            targetCanvasLiftY = 0f
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            touchEngine.setVerticalCanvasOffset(0f)
         }
     }
 
@@ -272,6 +335,7 @@ private fun RemoteSessionScreen(
     val longPressRunnable = remember(touchEngine) {
         Runnable {
             touchEngine.checkLongPress(SystemClock.uptimeMillis())
+            trackpadPointerDragging = touchEngine.isPointerDragActive()
             viewportTransform = touchEngine.viewportTransform
         }
     }
@@ -354,7 +418,12 @@ private fun RemoteSessionScreen(
     val density = LocalDensity.current
     val svWidthDp = with(density) { fitRect.width.toDp() }
     val svHeightDp = with(density) { fitRect.height.toDp() }
+    val leftStripWidthDp = WujieLeftEdgeHelper.computeLeftStripWidthDp(with(density) { fitRect.left.toDp().value }).dp
+    val leftStripWidthPx = with(density) { leftStripWidthDp.toPx() }
     val rightSidebarWidthPx = if (sidebarVisible) with(density) { RIGHT_SIDEBAR_WIDTH_DP.toPx() } else 0f
+    val effectiveDisplays = remember(reportedMonitors, videoWidth, videoHeight) {
+        WujieLeftEdgeHelper.effectiveDisplays(reportedMonitors, videoWidth, videoHeight)
+    }
 
     Box(
         modifier = Modifier
@@ -446,6 +515,7 @@ private fun RemoteSessionScreen(
                         hostView.requestUnbufferedDispatch(motionEvent)
                     }
                     val handled = touchEngine.onAndroidMotionEvent(motionEvent)
+                    trackpadPointerDragging = touchEngine.isPointerDragActive()
                     viewportTransform = touchEngine.viewportTransform
                     mainHandler.removeCallbacks(longPressRunnable)
                     if (touchEngine.isWaitingForLongPress()) {
@@ -500,24 +570,29 @@ private fun RemoteSessionScreen(
             }
         }
 
-        // Wujie-style 5-zone radial virtual mouse wheel + left black-bar dual-thumb triggers.
+        // Wujie-style 5-zone radial virtual mouse wheel + dynamic left black-bar dual-thumb triggers.
         // Available independently in BOTH Touch & Pointer modes!
         if (isConnected && showVirtualMouseWheel) {
             RadialVirtualMouseOverlay(
                 containerWidthPx = viewSizeW,
                 containerHeightPx = viewSizeH,
+                leftBarWidthPx = leftStripWidthPx,
                 rightSidebarWidthPx = rightSidebarWidthPx,
                 showLeftMouseButtons = showLeftMouseButtons,
                 showLeftTelemetry = showConnectionHud,
                 touchSettings = touchSettings,
                 expanded = virtualMouseExpanded,
+                effectiveCanvasLiftY = effectiveCanvasLiftY,
+                onTargetCanvasLiftYChange = { lift -> targetCanvasLiftY = lift },
                 onExpandedChange = { expanded -> virtualMouseExpanded = expanded },
                 onAnyButtonPressedChange = { pressed -> virtualMouseBtnPressed = pressed },
-                getCursorScreenPos = { touchEngine.currentCursorScreenPos() },
-                onMoveCursorByScreenDelta = { dx, dy ->
-                    val nextPos = touchEngine.moveCursorDirectScreenDelta(dx, dy)
+                onPointerDragActiveChange = { dragging -> virtualMousePointerDragging = dragging },
+                onLeftBarTriggersVisibleChange = { visible -> leftBarTriggersVisible = visible },
+                getCursorUnliftedScreenPos = { touchEngine.currentCursorUnliftedScreenPos() },
+                onMoveCursorByScreenDeltaApplied = { dx, dy ->
+                    val applied = touchEngine.moveCursorDirectScreenDeltaApplied(dx, dy)
                     viewportTransform = touchEngine.viewportTransform
-                    nextPos
+                    applied
                 },
                 onSendMouseButton = { btn, pressed ->
                     touchEngine.sendSyncedMouseButton(btn, pressed)
@@ -529,7 +604,67 @@ private fun RemoteSessionScreen(
             )
         }
 
-        // UU Remote & Wujie Right Sidebar, Slide-Over Drawer, Floating Keyboard Bar & Bottom Toast
+        // Pure 无界趣连 Left Black-Bar 3-Zone Edge Drawers + Vertical Monitor Swipe + `拖动` badge
+        // (suppressed cleanly while virtual mouse dynamic `右键/左键` left-bar triggers are active)
+        if (isConnected) {
+            WujieLeftEdgePanelsOverlay(
+                stripWidthDp = leftStripWidthDp,
+                suppressedByMouseTriggers = leftBarTriggersVisible,
+                showLeftTelemetry = showConnectionHud,
+                isPointerDragging = trackpadPointerDragging || virtualMousePointerDragging,
+                activeDrawer = activeLeftDrawer,
+                onActiveDrawerChange = { zone -> activeLeftDrawer = zone },
+                currentHostName = currentHostName,
+                activeRoomId = activeRoomId,
+                displays = effectiveDisplays,
+                activeMonitorIndex = activeMonitorIndex,
+                onlineHosts = onlineHosts,
+                keySender = keySender,
+                onSelectMonitor = { targetIndex ->
+                    if (effectiveDisplays.size <= 1) {
+                        showBanner("当前主机仅 1 台显示器")
+                    } else if (targetIndex != activeMonitorIndex) {
+                        touchEngine.cancelAllActiveInputs()
+                        trackpadPointerDragging = false
+                        rustBridge.switchMonitor(targetIndex)
+                        showBanner("已切换至显示器 ${targetIndex + 1}")
+                    }
+                },
+                onSwitchMonitorByDelta = { delta ->
+                    val outcome = WujieLeftEdgeHelper.computeNextMonitor(
+                        displays = effectiveDisplays,
+                        activeIndex = activeMonitorIndex,
+                        delta = delta,
+                    )
+                    if (outcome.changed) {
+                        touchEngine.cancelAllActiveInputs()
+                        trackpadPointerDragging = false
+                        rustBridge.switchMonitor(outcome.nextIndex)
+                    }
+                    if (outcome.toastMessage.isNotEmpty()) {
+                        showBanner(outcome.toastMessage)
+                    }
+                },
+                onSwitchHost = { host ->
+                    mainHandler.removeCallbacks(longPressRunnable)
+                    keyboardBarVisible = false
+                    activeLeftDrawer = null
+                    virtualMouseExpanded = false
+                    virtualMouseBtnPressed = false
+                    virtualMousePointerDragging = false
+                    trackpadPointerDragging = false
+                    leftBarTriggersVisible = false
+                    targetCanvasLiftY = 0f
+                    touchEngine.setVerticalCanvasOffset(0f)
+                    touchEngine.cancelAllActiveInputs()
+                    rustBridge.connectOnlineHost(host)
+                },
+                onShowBanner = { msg -> showBanner(msg) },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+
+        // UU Remote & Wujie Right Sidebar (+ vertical scroll strip), Slide-Over Drawer, Keyboard Bar & Toast
         FloatingOrbAndControls(
             sessionState = sessionState,
             stats = stats,
@@ -545,6 +680,9 @@ private fun RemoteSessionScreen(
                 if (!enabled) {
                     virtualMouseExpanded = false
                     virtualMouseBtnPressed = false
+                    virtualMousePointerDragging = false
+                    leftBarTriggersVisible = false
+                    targetCanvasLiftY = 0f
                 }
                 onToggleVirtualMouseWheel(enabled)
             },
@@ -559,6 +697,7 @@ private fun RemoteSessionScreen(
             keySender = keySender,
             onToggleInputMode = { newMode ->
                 touchEngine.setInputMode(newMode)
+                trackpadPointerDragging = false
                 inputMode = touchEngine.mode
                 onPersistTouchSettings(inputMode, touchSettings)
                 showBanner(
@@ -598,10 +737,24 @@ private fun RemoteSessionScreen(
             onDisconnect = {
                 mainHandler.removeCallbacks(longPressRunnable)
                 keyboardBarVisible = false
+                activeLeftDrawer = null
                 virtualMouseExpanded = false
                 virtualMouseBtnPressed = false
+                virtualMousePointerDragging = false
+                trackpadPointerDragging = false
+                leftBarTriggersVisible = false
+                targetCanvasLiftY = 0f
+                touchEngine.setVerticalCanvasOffset(0f)
                 touchEngine.cancelAllActiveInputs()
                 rustBridge.disconnect()
+            },
+            onSendMouseWheel = { dx, dy ->
+                touchEngine.sendSyncedMouseWheel(dx, dy)
+            },
+            onRightDrawerExpandedChange = { expanded ->
+                if (expanded) {
+                    activeLeftDrawer = null
+                }
             },
         )
     }

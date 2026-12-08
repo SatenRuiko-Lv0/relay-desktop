@@ -2,6 +2,7 @@ package com.remotedesktop.client.bridge
 
 import android.os.Build
 import android.util.Log
+import com.remotedesktop.client.ui.RemoteDisplayInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -37,6 +38,7 @@ import uniffi.core_client_ffi.FfiQualityConfig
 import uniffi.core_client_ffi.FfiRelayConfig
 import uniffi.core_client_ffi.FfiSessionState
 import uniffi.core_client_ffi.FfiSessionStats
+import uniffi.core_client_ffi.FfiTouchPhase
 import uniffi.core_client_ffi.FfiTouchPoint
 import uniffi.core_client_ffi.FfiTransportMode
 import uniffi.core_client_ffi.FfiVideoCodec
@@ -78,6 +80,8 @@ object DefaultUriParser : UriParser {
 interface VideoEventSink {
     fun onVideoConfig(config: FfiVideoConfig)
     fun onVideoFrame(frame: FfiVideoFrame)
+    /** Synchronous session-state notification invoked directly on the listener callback (immune to StateFlow conflation). */
+    fun onSessionStateTransition(state: FfiSessionState) {}
 }
 
 interface CursorEventSink {
@@ -120,10 +124,13 @@ class RustBridge internal constructor(
 
     companion object {
         private const val TAG = "RustBridge"
-        private const val INPUT_QUEUE_CAPACITY = 512
+        private const val DROPPABLE_INPUT_QUEUE_CAPACITY = 64
         private const val ACK_QUEUE_CAPACITY = 16
         private const val DEEP_LINK_MAX_ATTEMPTS = 3
         private const val DEEP_LINK_RETRY_DELAY_MS = 400L
+
+        internal fun isSupersededConnectError(t: Throwable): Boolean =
+            t.message?.contains("connect superseded", ignoreCase = true) == true
 
         private val sharedCleanupExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
             Thread(r, "RustBridge-Cleanup").apply { isDaemon = true }
@@ -139,6 +146,7 @@ class RustBridge internal constructor(
 
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val lifecycleMutex = Mutex()
+    private val sessionOpMutex = Mutex()
     private val deepLinkMutex = Mutex()
 
     private val controllerRef = AtomicReference<SessionControllerInterface?>(null)
@@ -153,10 +161,23 @@ class RustBridge internal constructor(
     @Volatile
     private var cursorSink: CursorEventSink? = null
 
-    private val inputChannel = Channel<suspend () -> Unit>(
-        capacity = INPUT_QUEUE_CAPACITY,
-        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    private data class SequencedTask(
+        val seq: Long,
+        val action: () -> Unit,
     )
+
+    // Dual-lane input scheduler: high-rate moves can drop oldest from `droppableInputQueue`,
+    // while button DOWN/UP, key events, unicode, and touch DOWN/UP/CANCEL sit in unbounded
+    // `reliableInputQueue` and are NEVER evicted. Sequence tags preserve relative order.
+    private val inputQueueLock = Any()
+    private var nextInputSeq = 0L
+    private val reliableInputQueue = ArrayDeque<SequencedTask>()
+    private val droppableInputQueue = ArrayDeque<SequencedTask>(DROPPABLE_INPUT_QUEUE_CAPACITY)
+    private val inputWakeChannel = Channel<Unit>(capacity = Channel.CONFLATED)
+
+    // Dedicated urgent control lane: `requestIdr`, `DisplayConfig`, `QualityConfig`, `Clipboard`,
+    // and monitor switching NEVER stall behind click holds or move bursts and are never dropped.
+    private val urgentControlChannel = Channel<() -> Unit>(capacity = Channel.UNLIMITED)
 
     private val ackChannel = Channel<() -> Unit>(
         capacity = ACK_QUEUE_CAPACITY,
@@ -212,6 +233,14 @@ class RustBridge internal constructor(
     private val _activeHostName = MutableStateFlow<String?>(null)
     val activeHostName: StateFlow<String?> = _activeHostName.asStateFlow()
 
+    // Aligned 1:1 with locked UniFFI multi-monitor contract (`FfiMonitorInfo` / `FfiMonitorList` /
+    // `onMonitorList` / `monitorList()` / `requestMonitorList()` / `switchMonitor(UInt)`).
+    private val _monitors = MutableStateFlow<List<RemoteDisplayInfo>>(emptyList())
+    val monitors: StateFlow<List<RemoteDisplayInfo>> = _monitors.asStateFlow()
+
+    private val _activeMonitorIndex = MutableStateFlow(0)
+    val activeMonitorIndex: StateFlow<Int> = _activeMonitorIndex.asStateFlow()
+
     @Volatile
     private var lastAutoEnrollHost: FfiOnlineHost? = null
 
@@ -240,9 +269,22 @@ class RustBridge internal constructor(
     val listener: SessionListener = object : SessionListener {
         override fun onStateChanged(state: FfiSessionState) {
             safeCallback("onStateChanged") {
+                val shouldClearMediaState = state is FfiSessionState.Disconnected ||
+                    state is FfiSessionState.Failed ||
+                    state is FfiSessionState.Replaced ||
+                    state is FfiSessionState.AuthRejected ||
+                    state is FfiSessionState.Reconnecting
+                if (shouldClearMediaState) {
+                    _videoConfig.value = null
+                    _monitors.value = emptyList()
+                    _activeMonitorIndex.value = 0
+                }
                 _sessionState.value = state
+                videoSink?.onSessionStateTransition(state)
                 if (state is FfiSessionState.Failed) {
-                    _lastError.value = state.reason
+                    if (!state.reason.contains("connect superseded", ignoreCase = true)) {
+                        _lastError.value = state.reason
+                    }
                 } else if (state is FfiSessionState.AuthRejected) {
                     val hostToRetry = lastAutoEnrollHost
                     if (state.code == FfiAuthRejectCode.UNKNOWN_DEVICE &&
@@ -322,13 +364,28 @@ class RustBridge internal constructor(
 
     init {
         scope.launch {
-            for (task in inputChannel) {
+            for (task in urgentControlChannel) {
                 if (closed.get()) break
                 try {
                     task()
                 } catch (t: Throwable) {
                     if (t !is FfiException.NotConnected) {
-                        Log.w(TAG, "Input/control dispatch error: ${t.message}")
+                        Log.w(TAG, "Urgent control dispatch error: ${t.message}")
+                    }
+                }
+            }
+        }
+        scope.launch {
+            @Suppress("UNUSED_VARIABLE")
+            for (signal in inputWakeChannel) {
+                while (!closed.get()) {
+                    val next = pollNextInputTask() ?: break
+                    try {
+                        next.action()
+                    } catch (t: Throwable) {
+                        if (t !is FfiException.NotConnected) {
+                            Log.w(TAG, "Input dispatch error: ${t.message}")
+                        }
                     }
                 }
             }
@@ -344,6 +401,37 @@ class RustBridge internal constructor(
                     }
                 }
             }
+        }
+    }
+
+    private fun enqueueReliableInput(action: () -> Unit) {
+        if (closed.get()) return
+        synchronized(inputQueueLock) {
+            reliableInputQueue.addLast(SequencedTask(nextInputSeq++, action))
+        }
+        inputWakeChannel.trySend(Unit)
+    }
+
+    private fun enqueueDroppableInput(action: () -> Unit) {
+        if (closed.get()) return
+        synchronized(inputQueueLock) {
+            while (droppableInputQueue.size >= DROPPABLE_INPUT_QUEUE_CAPACITY) {
+                droppableInputQueue.removeFirst()
+            }
+            droppableInputQueue.addLast(SequencedTask(nextInputSeq++, action))
+        }
+        inputWakeChannel.trySend(Unit)
+    }
+
+    private fun pollNextInputTask(): SequencedTask? = synchronized(inputQueueLock) {
+        val rel = reliableInputQueue.firstOrNull()
+        val drop = droppableInputQueue.firstOrNull()
+        when {
+            rel == null && drop == null -> null
+            drop == null -> reliableInputQueue.removeFirst()
+            rel == null -> droppableInputQueue.removeFirst()
+            rel.seq <= drop.seq -> reliableInputQueue.removeFirst()
+            else -> droppableInputQueue.removeFirst()
         }
     }
 
@@ -639,31 +727,38 @@ class RustBridge internal constructor(
         forceEnroll: Boolean = false,
     ) {
         scope.launch {
-            val ctrl = controller
-            val cfg = _importedRelayConfig.value
-            if (ctrl == null || cfg == null) {
-                _lastError.value = "请先配置个人 VPS 接入码"
-                return@launch
-            }
-            try {
-                lastAutoEnrollHost = host
-                if (!forceEnroll) {
-                    autoReEnrollAttemptedForRoom = null
+            sessionOpMutex.withLock {
+                if (closed.get()) return@withLock
+                val ctrl = controller
+                val cfg = _importedRelayConfig.value
+                if (ctrl == null || cfg == null) {
+                    _lastError.value = "请先配置个人 VPS 接入码"
+                    return@withLock
                 }
-                _lastError.value = null
-                _activeRoomId.value = host.roomId
-                _activeHostName.value = host.hostName
-                _statusMessage.value = "正在连接 ${host.hostName}..."
-                ctrl.connectOnlineHost(
-                    relayConfig = cfg,
-                    roomId = host.roomId,
-                    hostIdPubHex = host.hostIdPubHex,
-                    deviceName = deviceName,
-                    forceEnroll = forceEnroll,
-                )
-                _pairedHosts.value = ctrl.listPairedHosts()
-            } catch (t: Throwable) {
-                _lastError.value = t.message ?: "连接 ${host.hostName} 失败"
+                try {
+                    lastAutoEnrollHost = host
+                    if (!forceEnroll) {
+                        autoReEnrollAttemptedForRoom = null
+                    }
+                    _lastError.value = null
+                    _activeRoomId.value = host.roomId
+                    _activeHostName.value = host.hostName
+                    _statusMessage.value = "正在连接 ${host.hostName}..."
+                    ctrl.connectOnlineHost(
+                        relayConfig = cfg,
+                        roomId = host.roomId,
+                        hostIdPubHex = host.hostIdPubHex,
+                        deviceName = deviceName,
+                        forceEnroll = forceEnroll,
+                    )
+                    _pairedHosts.value = ctrl.listPairedHosts()
+                } catch (t: CancellationException) {
+                    throw t
+                } catch (t: Throwable) {
+                    if (!isSupersededConnectError(t)) {
+                        _lastError.value = t.message ?: "连接 ${host.hostName} 失败"
+                    }
+                }
             }
         }
     }
@@ -703,46 +798,68 @@ class RustBridge internal constructor(
 
     fun connect(roomId: String, overrideRelayConfig: FfiRelayConfig? = null) {
         scope.launch {
-            val ctrl = controller
-            if (ctrl == null) {
-                _lastError.value = "Controller not initialized"
-                return@launch
-            }
-            try {
-                _lastError.value = null
-                _activeRoomId.value = roomId
-                _statusMessage.value = "Connecting to $roomId..."
-                if (overrideRelayConfig != null) {
-                    ctrl.connectWithRelayConfig(roomId, overrideRelayConfig)
-                    _pairedHosts.value = ctrl.listPairedHosts()
-                } else {
-                    ctrl.connect(roomId)
+            sessionOpMutex.withLock {
+                if (closed.get()) return@withLock
+                val ctrl = controller
+                if (ctrl == null) {
+                    _lastError.value = "Controller not initialized"
+                    return@withLock
                 }
-            } catch (t: Throwable) {
-                _lastError.value = t.message ?: "Connect failed"
+                try {
+                    _lastError.value = null
+                    _activeRoomId.value = roomId
+                    _statusMessage.value = "Connecting to $roomId..."
+                    if (overrideRelayConfig != null) {
+                        ctrl.connectWithRelayConfig(roomId, overrideRelayConfig)
+                        _pairedHosts.value = ctrl.listPairedHosts()
+                    } else {
+                        ctrl.connect(roomId)
+                    }
+                } catch (t: CancellationException) {
+                    throw t
+                } catch (t: Throwable) {
+                    if (!isSupersededConnectError(t)) {
+                        _lastError.value = t.message ?: "Connect failed"
+                    }
+                }
             }
         }
     }
 
     fun reconnect() {
         scope.launch {
-            val ctrl = controller ?: return@launch
-            try {
-                _lastError.value = null
-                ctrl.reconnect()
-            } catch (t: Throwable) {
-                _lastError.value = t.message ?: "Reconnect failed"
+            sessionOpMutex.withLock {
+                if (closed.get()) return@withLock
+                val ctrl = controller ?: return@withLock
+                try {
+                    _lastError.value = null
+                    ctrl.reconnect()
+                } catch (t: CancellationException) {
+                    throw t
+                } catch (t: Throwable) {
+                    if (!isSupersededConnectError(t)) {
+                        _lastError.value = t.message ?: "Reconnect failed"
+                    }
+                }
             }
         }
     }
 
     fun disconnect() {
         scope.launch {
-            try {
-                controller?.disconnect()
-                _statusMessage.value = "Disconnected"
-            } catch (t: Throwable) {
-                Log.w(TAG, "Disconnect error: ${t.message}")
+            sessionOpMutex.withLock {
+                if (closed.get()) return@withLock
+                try {
+                    _videoConfig.value = null
+                    _monitors.value = emptyList()
+                    _activeMonitorIndex.value = 0
+                    controller?.disconnect()
+                    _statusMessage.value = "Disconnected"
+                } catch (t: CancellationException) {
+                    throw t
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Disconnect error: ${t.message}")
+                }
             }
         }
     }
@@ -807,8 +924,34 @@ class RustBridge internal constructor(
     }
 
     fun requestIdr(reason: FfiIdrReason) {
-        inputChannel.trySend {
+        if (closed.get()) return
+        urgentControlChannel.trySend {
             controller?.requestIdr(reason)
+        }
+    }
+
+    /** Updates cached monitor state (hooked directly to UniFFI `SessionListener.onMonitorList(FfiMonitorList)` once regenerated). */
+    fun updateMonitorList(displays: List<RemoteDisplayInfo>, activeIndex: Int) {
+        _monitors.value = displays
+        _activeMonitorIndex.value = activeIndex.coerceAtLeast(0)
+    }
+
+    /** Queries remote monitors on the urgent control lane (hooked to `controller?.requestMonitorList()` post-UniFFI regen). */
+    fun requestMonitorList() {
+        if (closed.get()) return
+        urgentControlChannel.trySend {
+            // Post-merge UniFFI hookup: controller?.requestMonitorList()
+        }
+    }
+
+    /** Switches active capture monitor on the urgent control lane (hooked to `controller?.switchMonitor(index.toUInt())` post-UniFFI regen). */
+    fun switchMonitor(monitorIndex: Int) {
+        if (closed.get()) return
+        val safeIndex = monitorIndex.coerceAtLeast(0)
+        _activeMonitorIndex.value = safeIndex
+        urgentControlChannel.trySend {
+            // Post-merge UniFFI hookup: controller?.switchMonitor(safeIndex.toUInt())
+            controller?.requestIdr(FfiIdrReason.RECOVERY)
         }
     }
 
@@ -820,40 +963,43 @@ class RustBridge internal constructor(
 
     fun sendMouseMoveRel(dx: Int, dy: Int) {
         if (dx == 0 && dy == 0) return
-        inputChannel.trySend {
+        enqueueDroppableInput {
             controller?.sendMouseMoveRel(dx, dy)
         }
     }
 
     fun sendMouseMoveAbs(x: UShort, y: UShort) {
-        inputChannel.trySend {
+        enqueueDroppableInput {
             controller?.sendMouseMoveAbs(x, y)
         }
     }
 
     fun sendMouseButton(button: FfiMouseButton, pressed: Boolean) {
-        inputChannel.trySend {
+        enqueueReliableInput {
             controller?.sendMouseButton(button, pressed)
         }
     }
 
     /**
-     * Emits a crisp sequential button click (`DOWN` -> ~45ms hold -> `UP`) on the ordered
-     * input channel (matching Moonlight's polling-safe click hold) so Win32/UWP/Electron/games
-     * never miss synthetic clicks.
+     * Emits a crisp non-blocking sequential button click (`DOWN` -> ~45ms hold -> `UP`) using the
+     * reliable input lane without stalling `requestIdr`, moves, or touches during the hold window.
      */
     fun sendMouseClick(button: FfiMouseButton, holdMs: Long = 45L) {
-        inputChannel.trySend {
-            val ctrl = controller ?: return@trySend
-            ctrl.sendMouseButton(button, true)
-            delay(holdMs)
-            ctrl.sendMouseButton(button, false)
+        if (closed.get()) return
+        enqueueReliableInput {
+            controller?.sendMouseButton(button, true)
+        }
+        scope.launch {
+            if (holdMs > 0L) delay(holdMs)
+            enqueueReliableInput {
+                controller?.sendMouseButton(button, false)
+            }
         }
     }
 
     fun sendMouseWheel(dx: Short, dy: Short) {
         if (dx.toInt() == 0 && dy.toInt() == 0) return
-        inputChannel.trySend {
+        enqueueDroppableInput {
             controller?.sendMouseWheel(dx, dy)
         }
     }
@@ -861,38 +1007,48 @@ class RustBridge internal constructor(
     fun sendTouchEvent(points: List<FfiTouchPoint>) {
         if (points.isEmpty()) return
         val capped = if (points.size > 10) points.take(10) else points
-        inputChannel.trySend {
-            controller?.sendTouchEvent(capped)
+        val hasLifecyclePhase = capped.any { it.phase != FfiTouchPhase.MOVE }
+        if (hasLifecyclePhase) {
+            enqueueReliableInput {
+                controller?.sendTouchEvent(capped)
+            }
+        } else {
+            enqueueDroppableInput {
+                controller?.sendTouchEvent(capped)
+            }
         }
     }
 
     fun sendKeyEvent(scancode: UShort, vk: UShort, pressed: Boolean, modifiers: UByte) {
-        inputChannel.trySend {
+        enqueueReliableInput {
             controller?.sendKeyEvent(scancode, vk, pressed, modifiers)
         }
     }
 
     fun sendUnicodeText(text: String) {
         if (text.isEmpty()) return
-        inputChannel.trySend {
+        enqueueReliableInput {
             controller?.sendUnicodeText(text)
         }
     }
 
     fun sendClipboard(seqHash: ULong, text: String) {
-        inputChannel.trySend {
+        if (closed.get()) return
+        urgentControlChannel.trySend {
             controller?.sendClipboard(seqHash, text)
         }
     }
 
     fun sendDisplayConfig(config: FfiDisplayConfig) {
-        inputChannel.trySend {
+        if (closed.get()) return
+        urgentControlChannel.trySend {
             controller?.sendDisplayConfig(config)
         }
     }
 
     fun sendQualityConfig(config: FfiQualityConfig) {
-        inputChannel.trySend {
+        if (closed.get()) return
+        urgentControlChannel.trySend {
             controller?.sendQualityConfig(config)
         }
     }
@@ -904,7 +1060,12 @@ class RustBridge internal constructor(
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         val ctrl = controllerRef.getAndSet(null)
-        inputChannel.close()
+        synchronized(inputQueueLock) {
+            reliableInputQueue.clear()
+            droppableInputQueue.clear()
+        }
+        urgentControlChannel.close()
+        inputWakeChannel.close()
         ackChannel.close()
         scope.cancel()
         if (ctrl != null) {

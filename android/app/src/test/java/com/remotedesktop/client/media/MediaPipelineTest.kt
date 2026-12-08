@@ -5,6 +5,7 @@ import android.view.Surface
 import android.view.SurfaceHolder
 import io.mockk.every
 import io.mockk.mockk
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -18,6 +19,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 class MediaPipelineTest {
 
@@ -37,11 +39,16 @@ class MediaPipelineTest {
     private class FakeCodecAdapter(
         val config: FfiVideoConfig,
         private val dequeueInputBehavior: (callIndex: Int) -> Int = { 0 },
+        private val dequeueOutputBehavior: (callIndex: Int) -> OutputPollResult = { OutputPollResult.TryAgain },
         private val onQueueInput: ((flags: Int, size: Int) -> Unit)? = null,
+        private val onStopAndRelease: (() -> Unit)? = null,
     ) : VideoCodecAdapter {
         private val inputBuf = ByteBuffer.allocate(4096)
         private val dequeueCalls = AtomicInteger(0)
+        private val dequeueOutCalls = AtomicInteger(0)
         val queuedFrames = CopyOnWriteArrayList<Pair<Int, Int>>() // (flags, size)
+        val queuedPayloads = CopyOnWriteArrayList<ByteArray>()
+        val renderedOutputs = CopyOnWriteArrayList<Pair<Int, Boolean>>()
         @Volatile
         var released = false
 
@@ -59,15 +66,23 @@ class MediaPipelineTest {
             flags: Int,
         ) {
             onQueueInput?.invoke(flags, size)
+            val copy = ByteArray(size)
+            val dup = inputBuf.duplicate()
+            dup.position(offset)
+            dup.get(copy, 0, size)
+            queuedPayloads.add(copy)
             queuedFrames.add(flags to size)
         }
 
         override fun dequeueOutputBuffer(timeoutUs: Long): OutputPollResult =
-            OutputPollResult.TryAgain
+            dequeueOutputBehavior(dequeueOutCalls.getAndIncrement())
 
-        override fun releaseOutputBuffer(index: Int, render: Boolean) = Unit
+        override fun releaseOutputBuffer(index: Int, render: Boolean) {
+            renderedOutputs.add(index to render)
+        }
 
         override fun stopAndRelease() {
+            onStopAndRelease?.invoke()
             released = true
         }
     }
@@ -253,6 +268,287 @@ class MediaPipelineTest {
             waitUntil { feedback.acks.any { it.first == 101u } }
             assertFalse("P-frame after missed IDR must not be acked", feedback.acks.any { it.first == 100u })
             assertEquals(listOf(101u), feedback.acks.map { it.first })
+        } finally {
+            pipeline.stop()
+        }
+    }
+
+    @Test
+    fun `cold start IDR before surfaceCreated renders delayed static-desktop output and prepends inline SPS PPS`() {
+        val feedback = RecordingFeedback()
+        val adapters = CopyOnWriteArrayList<FakeCodecAdapter>()
+        val spsPps = byteArrayOf(
+            0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E,
+            0, 0, 0, 1, 0x68, 0xCE.toByte(), 0x3C,
+        )
+        val strippedIdr = byteArrayOf(0, 0, 0, 1, 0x65, 1, 2, 3)
+
+        val pipeline = MediaPipeline(
+            feedback = feedback,
+            codecFactory = VideoCodecFactory { cfg, _ ->
+                // Simulate HW decoder taking 3 retry polls before delivering the first static-desktop frame
+                FakeCodecAdapter(
+                    config = cfg,
+                    dequeueOutputBehavior = { callIdx ->
+                        if (callIdx == 3) OutputPollResult.FrameReady(index = 7, size = 128)
+                        else OutputPollResult.TryAgain
+                    },
+                ).also { adapters.add(it) }
+            },
+            surfaceValidator = { true },
+        )
+
+        try {
+            val (holder, _) = mockHolderWithSurface()
+            pipeline.start()
+            pipeline.onVideoConfig(FfiVideoConfig(FfiVideoCodec.H264, 1920u, 1080u, 60u, spsPps))
+            pipeline.onVideoFrame(FfiVideoFrame(10u, 1000uL, true, strippedIdr))
+
+            // Surface arrives AFTER config + initial IDR
+            pipeline.surfaceCreated(holder)
+
+            // No second frame is ever sent (static desktop) — retry poll must drain & render output 7!
+            waitUntil { adapters.isNotEmpty() && adapters[0].renderedOutputs.contains(7 to true) }
+            assertEquals(listOf(10u), feedback.acks.map { it.first })
+            assertArrayEquals(spsPps + strippedIdr, adapters[0].queuedPayloads.first())
+        } finally {
+            pipeline.stop()
+        }
+    }
+
+    @Test
+    fun `rotation caches newly arriving IDR during surfaceDestroyed gap, bypasses IDR cooldown, and syncs release`() {
+        val nowMs = AtomicLong(1_000L)
+        val feedback = RecordingFeedback()
+        val adapters = CopyOnWriteArrayList<FakeCodecAdapter>()
+        val slowReleaseStarted = CountDownLatch(1)
+
+        val pipeline = MediaPipeline(
+            feedback = feedback,
+            codecFactory = VideoCodecFactory { cfg, _ ->
+                FakeCodecAdapter(
+                    config = cfg,
+                    onStopAndRelease = {
+                        slowReleaseStarted.countDown()
+                        try {
+                            Thread.sleep(40)
+                        } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                        }
+                    },
+                ).also { adapters.add(it) }
+            },
+            surfaceValidator = { true },
+            clockMs = { nowMs.get() },
+            surfaceDestroySyncTimeoutMs = 500L,
+        )
+
+        try {
+            val (holder1, _) = mockHolderWithSurface()
+            val (holder2, _) = mockHolderWithSurface()
+            val cfg = FfiVideoConfig(FfiVideoCodec.H264, 1920u, 1080u, 60u, ByteArray(0))
+            val idrPayload = byteArrayOf(0, 0, 0, 1, 0x65, 9, 8, 7)
+
+            pipeline.surfaceCreated(holder1)
+            pipeline.onVideoConfig(cfg)
+            waitUntil { adapters.size == 1 }
+
+            // Trigger an IDR request to prime the 350ms throttle cooldown
+            pipeline.onVideoFrame(FfiVideoFrame(1u, 10uL, false, byteArrayOf(0, 0, 0, 1, 0x41, 1)))
+            waitUntil { feedback.idrRequests.contains(FfiIdrReason.RECOVERY) }
+
+            // surfaceDestroyed MUST wait for MediaCodec.stopAndRelease() before returning!
+            pipeline.surfaceDestroyed(holder1)
+            assertTrue("surfaceDestroyed returned before codec stopAndRelease finished", adapters[0].released)
+
+            // Newly arriving IDR during rotation gap (currentSurface == null) MUST be cached and replayed
+            pipeline.onVideoFrame(FfiVideoFrame(2u, 20uL, true, idrPayload))
+
+            // Advance clock by only 10ms (well inside 350ms cooldown!) — SURFACE_RECREATED must STILL fire!
+            nowMs.addAndGet(10L)
+            pipeline.surfaceCreated(holder2)
+
+            waitUntil { feedback.acks.any { it.first == 2u } }
+            assertTrue(
+                "SURFACE_RECREATED must bypass 350ms cooldown",
+                feedback.idrRequests.contains(FfiIdrReason.SURFACE_RECREATED),
+            )
+        } finally {
+            pipeline.stop()
+        }
+    }
+
+    @Test
+    fun `interleaved concurrent onVideoFrame IDR and surfaceCreated never loses keyframe`() {
+        val idrPayload = byteArrayOf(0, 0, 0, 1, 0x65, 1, 2, 3)
+        val cfg = FfiVideoConfig(FfiVideoCodec.H264, 1280u, 720u, 60u, ByteArray(0))
+
+        repeat(12) { iter ->
+            val feedback = RecordingFeedback()
+            val pipeline = MediaPipeline(
+                feedback = feedback,
+                codecFactory = VideoCodecFactory { c, _ -> FakeCodecAdapter(c) },
+                surfaceValidator = { true },
+            )
+            try {
+                val (holder, _) = mockHolderWithSurface()
+                pipeline.start()
+                pipeline.onVideoConfig(cfg)
+                val gate = CountDownLatch(1)
+                val t1 = Thread {
+                    gate.await()
+                    pipeline.onVideoFrame(FfiVideoFrame((iter + 1).toUInt(), 100uL, true, idrPayload))
+                }
+                val t2 = Thread {
+                    gate.await()
+                    pipeline.surfaceCreated(holder)
+                }
+                t1.start()
+                t2.start()
+                gate.countDown()
+                t1.join(1_000L)
+                t2.join(1_000L)
+                waitUntil { feedback.acks.any { it.first == (iter + 1).toUInt() } }
+            } finally {
+                pipeline.stop()
+            }
+        }
+    }
+
+    @Test
+    fun `resetSession clears decoder-loop activeConfig and awaitingIdrAfterReset on same-resolution reconnect`() {
+        val feedback = RecordingFeedback()
+        val adapters = CopyOnWriteArrayList<FakeCodecAdapter>()
+        val pipeline = MediaPipeline(
+            feedback = feedback,
+            codecFactory = VideoCodecFactory { cfg, _ -> FakeCodecAdapter(cfg).also { adapters.add(it) } },
+            surfaceValidator = { true },
+        )
+
+        try {
+            val (holder, _) = mockHolderWithSurface()
+            val cfg = FfiVideoConfig(FfiVideoCodec.H264, 1920u, 1080u, 60u, ByteArray(0))
+            val idr = byteArrayOf(0, 0, 0, 1, 0x65, 1, 2)
+            val pFrame = byteArrayOf(0, 0, 0, 1, 0x41, 3, 4)
+
+            pipeline.surfaceCreated(holder)
+            pipeline.onVideoConfig(cfg)
+            pipeline.onVideoFrame(FfiVideoFrame(1u, 10uL, true, idr))
+            waitUntil { feedback.acks.any { it.first == 1u } }
+
+            // Simulate Reconnecting / Disconnect -> reconnect with IDENTICAL VideoConfig
+            pipeline.resetSession()
+            waitUntil { adapters[0].released }
+
+            pipeline.onVideoConfig(cfg)
+            waitUntil { adapters.size == 2 }
+            // First frame of new session is a stale P-frame -> MUST be dropped until fresh IDR!
+            pipeline.onVideoFrame(FfiVideoFrame(2u, 20uL, false, pFrame))
+            pipeline.onVideoFrame(FfiVideoFrame(3u, 30uL, true, idr))
+            waitUntil { feedback.acks.any { it.first == 3u } }
+            assertFalse("Stale P-frame after resetSession must not be acked", feedback.acks.any { it.first == 2u })
+        } finally {
+            pipeline.stop()
+        }
+    }
+
+    @Test
+    fun `flooding over 64 P-frames preserves VideoConfig, SurfaceChanged, and IDR while re-arming recovery`() {
+        val feedback = RecordingFeedback()
+        val adapters = CopyOnWriteArrayList<FakeCodecAdapter>()
+        val blockFirstDecode = CountDownLatch(1)
+        val enteredFirstDecode = CountDownLatch(1)
+
+        val pipeline = MediaPipeline(
+            feedback = feedback,
+            codecFactory = VideoCodecFactory { cfg, _ ->
+                FakeCodecAdapter(
+                    config = cfg,
+                    dequeueInputBehavior = { callIdx ->
+                        if (adapters.size == 1 && callIdx == 0) {
+                            enteredFirstDecode.countDown()
+                            blockFirstDecode.await(2, TimeUnit.SECONDS)
+                        }
+                        0
+                    },
+                ).also { adapters.add(it) }
+            },
+            surfaceValidator = { true },
+        )
+
+        try {
+            val (holder1, _) = mockHolderWithSurface()
+            val (holder2, _) = mockHolderWithSurface()
+            val cfg1 = FfiVideoConfig(FfiVideoCodec.H264, 1920u, 1080u, 60u, ByteArray(0))
+            val cfg2 = FfiVideoConfig(FfiVideoCodec.H264, 1280u, 720u, 60u, ByteArray(0))
+            val idr = byteArrayOf(0, 0, 0, 1, 0x65, 1, 2)
+            val pFrame = byteArrayOf(0, 0, 0, 1, 0x41, 3, 4)
+
+            pipeline.surfaceCreated(holder1)
+            pipeline.onVideoConfig(cfg1)
+            pipeline.onVideoFrame(FfiVideoFrame(1u, 10uL, true, idr))
+            assertTrue(enteredFirstDecode.await(2, TimeUnit.SECONDS))
+
+            // Flood 80 P-frames while decoder thread is stalled on frame 1
+            for (seq in 2..81) {
+                pipeline.onVideoFrame(FfiVideoFrame(seq.toUInt(), (seq * 10).toULong(), false, pFrame))
+            }
+            // Also queue an IDR (seq 90), a new VideoConfig (720p), a SurfaceChanged, and final IDR (seq 95)
+            pipeline.onVideoFrame(FfiVideoFrame(90u, 900uL, true, idr))
+            pipeline.onVideoConfig(cfg2)
+            pipeline.surfaceChanged(holder2, 0, 1280, 720)
+            pipeline.onVideoFrame(FfiVideoFrame(91u, 910uL, false, pFrame))
+            pipeline.onVideoFrame(FfiVideoFrame(95u, 950uL, true, idr))
+
+            blockFirstDecode.countDown()
+
+            waitUntil { feedback.acks.any { it.first == 95u } }
+            assertTrue("Mid-GOP prune must request RECOVERY IDR", feedback.idrRequests.contains(FfiIdrReason.RECOVERY))
+            assertTrue("Queued IDR 90 must survive P-frame flood", feedback.acks.any { it.first == 90u })
+            assertEquals("Queued 720p VideoConfig must survive P-frame flood", 1280u.toUShort(), adapters.last().config.width)
+            assertFalse("P-frame 91 after new config must be dropped until IDR 95", feedback.acks.any { it.first == 91u })
+        } finally {
+            blockFirstDecode.countDown()
+            pipeline.stop()
+        }
+    }
+
+    @Test
+    fun `zero-frame recovery watchdog fires while connected with valid surface and stops once rendered`() {
+        val nowMs = AtomicLong(1_000L)
+        val feedback = RecordingFeedback()
+        val pipeline = MediaPipeline(
+            feedback = feedback,
+            codecFactory = VideoCodecFactory { cfg, _ ->
+                FakeCodecAdapter(
+                    config = cfg,
+                    dequeueOutputBehavior = { idx ->
+                        if (idx == 0) OutputPollResult.FrameReady(0, 64) else OutputPollResult.TryAgain
+                    },
+                )
+            },
+            surfaceValidator = { true },
+            clockMs = { nowMs.get() },
+            watchdogDelaysMs = longArrayOf(25L, 60L, 120L),
+        )
+
+        try {
+            val (holder, _) = mockHolderWithSurface()
+            pipeline.surfaceCreated(holder)
+            pipeline.setSessionConnected(true)
+
+            Thread.sleep(30)
+            nowMs.addAndGet(30L)
+            waitUntil { feedback.idrRequests.count { it == FfiIdrReason.RECOVERY } >= 1 }
+
+            // Once a frame actually renders, watchdog resets and stops requesting RECOVERY
+            pipeline.onVideoConfig(FfiVideoConfig(FfiVideoCodec.H264, 1920u, 1080u, 60u, ByteArray(0)))
+            pipeline.onVideoFrame(FfiVideoFrame(1u, 10uL, true, byteArrayOf(0, 0, 0, 1, 0x65, 1)))
+            waitUntil { feedback.acks.any { it.first == 1u } }
+            val countAfterRender = feedback.idrRequests.count { it == FfiIdrReason.RECOVERY }
+            nowMs.addAndGet(500L)
+            Thread.sleep(50)
+            assertEquals(countAfterRender, feedback.idrRequests.count { it == FfiIdrReason.RECOVERY })
         } finally {
             pipeline.stop()
         }

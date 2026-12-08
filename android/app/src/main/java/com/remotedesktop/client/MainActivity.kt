@@ -174,6 +174,20 @@ class MainActivity : ComponentActivity() {
             override fun onVideoFrame(frame: FfiVideoFrame) {
                 mediaPipeline.onVideoFrame(frame)
             }
+
+            override fun onSessionStateTransition(state: FfiSessionState) {
+                val connected = state is FfiSessionState.Connected
+                mediaPipeline.setSessionConnected(connected)
+                if (state is FfiSessionState.Connecting ||
+                    state is FfiSessionState.Reconnecting ||
+                    state is FfiSessionState.Disconnected ||
+                    state is FfiSessionState.Failed ||
+                    state is FfiSessionState.Replaced ||
+                    state is FfiSessionState.AuthRejected
+                ) {
+                    mediaPipeline.resetSession()
+                }
+            }
         })
 
         rustBridge.attachCursorSink(object : CursorEventSink {
@@ -206,14 +220,16 @@ class MainActivity : ComponentActivity() {
                     if (room.isNotBlank()) {
                         appPreferences.recordConnection(room, name)
                     }
-                } else if (state is FfiSessionState.Disconnected ||
+                } else if (state is FfiSessionState.Reconnecting ||
+                    state is FfiSessionState.Disconnected ||
                     state is FfiSessionState.Failed ||
                     state is FfiSessionState.Replaced ||
                     state is FfiSessionState.AuthRejected
                 ) {
                     touchEngine.cancelAllActiveInputs()
-                    mediaPipeline.resetSession()
-                    decodedVideoSizeFlow.value = null
+                    if (state !is FfiSessionState.Reconnecting) {
+                        decodedVideoSizeFlow.value = null
+                    }
                 }
             }
         }

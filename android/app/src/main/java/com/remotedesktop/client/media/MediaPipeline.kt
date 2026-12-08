@@ -13,10 +13,13 @@ import uniffi.core_client_ffi.FfiVideoCodec
 import uniffi.core_client_ffi.FfiVideoConfig
 import uniffi.core_client_ffi.FfiVideoFrame
 import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingDeque
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
+import kotlin.math.min
 
 interface MediaFeedbackListener {
     fun requestIdr(reason: FfiIdrReason)
@@ -141,19 +144,29 @@ private object AndroidMediaCodecFactory : VideoCodecFactory {
 }
 
 /**
- * Low-latency H.264 MediaCodec + SurfaceView decoder pipeline.
+ * Low-latency H.264 MediaCodec + zero-copy SurfaceView decoder pipeline.
  *
  * - Runs on a dedicated decoder thread so neither `rp-ffi-cb` nor the UI thread ever stalls.
- * - Drops non-IDR frames only under extreme backlog while preserving every IDR & VideoConfig.
- * - Enables `MediaFormat.KEY_LOW_LATENCY` on API 30+.
- * - Recovers cleanly from `CodecException`, missing `VideoConfig`, and `Surface` recreation via `requestIdr`.
- * - Emits `sendMediaAck` back to host `FlowController` only after a frame is successfully queued for decode.
+ * - Keeps decoding queue tight (`MAX_QUEUED_FRAMES = 24`); prunes non-IDR frames under backlog
+ *   while NEVER dropping `VideoConfig`, `SurfaceChanged`, `Reset`, or IDR keyframes, and re-arms
+ *   `awaitingIdrAfterReset` + recovery IDR when dropping mid-GOP P-frames.
+ * - Keeps polling `MediaCodec` output buffers up to 500ms while queued inputs are unrendered so
+ *   static-desktop first IDRs taking 8–40ms on hardware decoders are NEVER stranded unrendered.
+ * - Synchronizes `currentSurface`/`currentConfig`/`pendingPreSurfaceIdr` under [stateLock] to
+ *   eliminate lost-IDR races across cold start and portrait↔landscape `SurfaceView` recreation.
+ * - Waits up to 200ms in `surfaceDestroyed` for `MediaCodec.stopAndRelease()` before returning.
+ * - Bypasses the 350ms IDR throttle cooldown on `SURFACE_RECREATED` and runs a 0-frame recovery
+ *   IDR watchdog (`600ms / 1500ms / 3000ms`) while connected with a valid `Surface`.
+ * - Prepends Annex-B SPS/PPS from `activeConfig.extradata` inline before H.264 IDRs when absent.
  */
 class MediaPipeline internal constructor(
     private val feedback: MediaFeedbackListener,
     private val codecFactory: VideoCodecFactory,
     private val surfaceValidator: (Surface) -> Boolean,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val watchdogDelaysMs: LongArray = DEFAULT_WATCHDOG_DELAYS_MS,
+    private val outputDrainWindowMs: Long = DEFAULT_OUTPUT_DRAIN_WINDOW_MS,
+    private val surfaceDestroySyncTimeoutMs: Long = DEFAULT_SURFACE_DESTROY_SYNC_TIMEOUT_MS,
 ) : SurfaceHolder.Callback, TextureView.SurfaceTextureListener {
 
     constructor(feedback: MediaFeedbackListener) : this(
@@ -165,10 +178,25 @@ class MediaPipeline internal constructor(
 
     companion object {
         private const val TAG = "MediaPipeline"
-        private const val MAX_QUEUED_FRAMES = 64
+        internal const val MAX_QUEUED_FRAMES = 24
+        private const val QUEUE_CAPACITY = MAX_QUEUED_FRAMES * 4
         private const val INPUT_TIMEOUT_US = 8_000L
         private const val OUTPUT_TIMEOUT_US = 2_000L
+        private const val OUTPUT_RETRY_POLL_MS = 10L
+        private const val DEFAULT_OUTPUT_DRAIN_WINDOW_MS = 500L
+        private const val DEFAULT_SURFACE_DESTROY_SYNC_TIMEOUT_MS = 200L
         private const val IDR_REQUEST_COOLDOWN_MS = 350L
+        private const val WATCHDOG_MAX_POLL_MS = 50L
+        private val DEFAULT_WATCHDOG_DELAYS_MS = longArrayOf(600L, 1_500L, 3_000L)
+
+        private fun sameVideoConfig(a: FfiVideoConfig?, b: FfiVideoConfig?): Boolean {
+            if (a === b) return true
+            if (a == null || b == null) return false
+            return a.codec == b.codec &&
+                a.width == b.width &&
+                a.height == b.height &&
+                a.extradata.contentEquals(b.extradata)
+        }
     }
 
     private sealed class DecodeItem {
@@ -177,13 +205,20 @@ class MediaPipeline internal constructor(
         data class SurfaceChanged(
             val surface: Surface?,
             val surfaceToRelease: Surface? = null,
+            val releaseLatch: CountDownLatch? = null,
         ) : DecodeItem()
+        object Reset : DecodeItem()
+        object MarkAwaitingIdr : DecodeItem()
+        object WakeWatchdog : DecodeItem()
         object Shutdown : DecodeItem()
     }
 
-    private val queue = LinkedBlockingDeque<DecodeItem>(MAX_QUEUED_FRAMES * 2)
+    private val stateLock = Any()
+    private val queue = LinkedBlockingDeque<DecodeItem>(QUEUE_CAPACITY)
     private val running = AtomicBoolean(false)
+    private val sessionConnected = AtomicBoolean(false)
     private val hasSurfaceEverBeenDestroyed = AtomicBoolean(false)
+    private var awaitingRecoveryIdrOnEnqueue = false
     private val lastIdrRequestMs = AtomicLong(0L)
 
     @Volatile
@@ -195,9 +230,9 @@ class MediaPipeline internal constructor(
     @Volatile
     private var currentConfig: FfiVideoConfig? = null
 
-    /** Caches an initial IDR that arrives before the very first `surfaceCreated` so first-frame paint is 0ms. */
-    @Volatile
+    /** Caches the latest newly arriving IDR matching [currentConfig] whenever [currentSurface] is null. */
     private var pendingPreSurfaceIdr: FfiVideoFrame? = null
+    private var pendingPreSurfaceIdrConfig: FfiVideoConfig? = null
 
     @Volatile
     private var decoderThread: Thread? = null
@@ -207,6 +242,14 @@ class MediaPipeline internal constructor(
 
     fun setOnVideoSizeChangedListener(listener: ((width: Int, height: Int) -> Unit)?) {
         onVideoSizeChanged = listener
+    }
+
+    /** Notifies the 0-frame recovery watchdog whether the session is currently `Connected`. */
+    fun setSessionConnected(connected: Boolean) {
+        val prev = sessionConnected.getAndSet(connected)
+        if (connected && !prev && running.get()) {
+            queue.offerLast(DecodeItem.WakeWatchdog)
+        }
     }
 
     fun start() {
@@ -219,22 +262,44 @@ class MediaPipeline internal constructor(
     }
 
     fun resetSession() {
-        pendingPreSurfaceIdr = null
-        currentConfig = null
-        hasSurfaceEverBeenDestroyed.set(false)
-        val it = queue.iterator()
-        while (it.hasNext()) {
-            val item = it.next()
-            if (item is DecodeItem.Frame || item is DecodeItem.Config) {
-                it.remove()
+        synchronized(stateLock) {
+            pendingPreSurfaceIdr = null
+            pendingPreSurfaceIdrConfig = null
+            currentConfig = null
+            hasSurfaceEverBeenDestroyed.set(false)
+            awaitingRecoveryIdrOnEnqueue = false
+            lastIdrRequestMs.set(0L)
+            val it = queue.iterator()
+            while (it.hasNext()) {
+                val item = it.next()
+                if (item is DecodeItem.Frame ||
+                    item is DecodeItem.Config ||
+                    item is DecodeItem.Reset ||
+                    item is DecodeItem.MarkAwaitingIdr
+                ) {
+                    it.remove()
+                }
+            }
+            if (running.get()) {
+                enqueuePriorityLocked(DecodeItem.Reset)
             }
         }
     }
 
     fun stop() {
         if (!running.compareAndSet(true, false)) return
-        pendingPreSurfaceIdr = null
-        queue.offerFirst(DecodeItem.Shutdown)
+        sessionConnected.set(false)
+        synchronized(stateLock) {
+            pendingPreSurfaceIdr = null
+            pendingPreSurfaceIdrConfig = null
+            if (!queue.offerFirst(DecodeItem.Shutdown)) {
+                pruneAllNonIdrFramesLocked()
+                if (!queue.offerFirst(DecodeItem.Shutdown)) {
+                    queue.pollLast()
+                    queue.offerFirst(DecodeItem.Shutdown)
+                }
+            }
+        }
         decoderThread?.interrupt()
         try {
             decoderThread?.join(1_000L)
@@ -242,129 +307,296 @@ class MediaPipeline internal constructor(
             Thread.currentThread().interrupt()
         }
         decoderThread = null
+        releasePendingLatchesInQueue()
         queue.clear()
     }
 
     fun onVideoConfig(config: FfiVideoConfig) {
-        currentConfig = config
-        pendingPreSurfaceIdr = null
         onVideoSizeChanged?.invoke(config.width.toInt(), config.height.toInt())
         if (!running.get()) start()
-        if (!queue.offerLast(DecodeItem.Config(config))) {
-            pruneNonIdrFrames()
-            queue.offerLast(DecodeItem.Config(config))
+        synchronized(stateLock) {
+            currentConfig = config
+            pendingPreSurfaceIdr = null
+            pendingPreSurfaceIdrConfig = null
+            enqueuePriorityLocked(DecodeItem.Config(config))
         }
     }
 
     fun onVideoFrame(frame: FfiVideoFrame) {
         if (!running.get()) return
-        if (currentConfig == null) {
-            // Drop pre-config frames and ask host for IDR + config
-            requestIdrThrottled(FfiIdrReason.INITIAL)
-            return
-        }
-        if (currentSurface == null) {
-            // Cache initial cold-start IDR arriving before the very first surfaceCreated so we paint immediately
-            if (frame.isIdr && frame.data.isNotEmpty() && !hasSurfaceEverBeenDestroyed.get()) {
-                pendingPreSurfaceIdr = frame
+        var requestReason: FfiIdrReason? = null
+        synchronized(stateLock) {
+            val cfg = currentConfig
+            if (cfg == null) {
+                requestReason = FfiIdrReason.INITIAL
+                return@synchronized
             }
-            return
+            if (currentSurface == null) {
+                // Cache the latest newly arriving IDR matching active VideoConfig across BOTH cold start
+                // and rotation (surfaceDestroyed..surfaceCreated). Old IDRs are cleared on surfaceDestroyed/resetSession.
+                if (frame.isIdr && frame.data.isNotEmpty()) {
+                    pendingPreSurfaceIdr = frame
+                    pendingPreSurfaceIdrConfig = cfg
+                }
+                return@synchronized
+            }
+
+            if (frame.isIdr) {
+                if (countQueuedFramesLocked() >= MAX_QUEUED_FRAMES) {
+                    pruneAllNonIdrFramesLocked()
+                }
+                awaitingRecoveryIdrOnEnqueue = false
+                enqueueIdrLocked(frame)
+            } else {
+                if (awaitingRecoveryIdrOnEnqueue) {
+                    // Drop remaining P-frames of the truncated GOP until a fresh IDR arrives
+                    requestReason = FfiIdrReason.RECOVERY
+                    return@synchronized
+                }
+                if (countQueuedFramesLocked() >= MAX_QUEUED_FRAMES) {
+                    val dropped = pruneAllNonIdrFramesLocked()
+                    if (dropped > 0) {
+                        awaitingRecoveryIdrOnEnqueue = true
+                        enqueuePriorityLocked(DecodeItem.MarkAwaitingIdr)
+                        requestReason = FfiIdrReason.RECOVERY
+                        return@synchronized
+                    }
+                    // Queue is full exclusively of IDRs; drop this P-frame and wait for the latest IDR
+                    return@synchronized
+                }
+                if (!queue.offerLast(DecodeItem.Frame(frame))) {
+                    val dropped = pruneAllNonIdrFramesLocked()
+                    if (dropped > 0) {
+                        awaitingRecoveryIdrOnEnqueue = true
+                        enqueuePriorityLocked(DecodeItem.MarkAwaitingIdr)
+                        requestReason = FfiIdrReason.RECOVERY
+                    }
+                }
+            }
         }
-        if (queue.size >= MAX_QUEUED_FRAMES) {
-            pruneNonIdrFrames()
-        }
-        if (!queue.offerLast(DecodeItem.Frame(frame)) && frame.isIdr) {
-            pruneNonIdrFrames()
-            queue.offerLast(DecodeItem.Frame(frame))
-        }
+        requestReason?.let { requestIdrThrottled(it) }
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
         val surface = holder.surface
-        currentSurface = surface
         if (!running.get()) start()
-        queue.offerLast(DecodeItem.SurfaceChanged(surface))
-        val coldStartIdr = pendingPreSurfaceIdr
-        pendingPreSurfaceIdr = null
-        if (coldStartIdr != null) {
-            queue.offerLast(DecodeItem.Frame(coldStartIdr))
+        val needIdr: Boolean
+        synchronized(stateLock) {
+            currentSurface = surface
+            enqueuePriorityLocked(DecodeItem.SurfaceChanged(surface))
+            val cachedIdr = pendingPreSurfaceIdr
+            val cachedCfg = pendingPreSurfaceIdrConfig
+            pendingPreSurfaceIdr = null
+            pendingPreSurfaceIdrConfig = null
+            val replayedCachedIdr = if (cachedIdr != null && sameVideoConfig(cachedCfg, currentConfig)) {
+                enqueueIdrLocked(cachedIdr)
+                true
+            } else {
+                false
+            }
+            val wasRecreated = hasSurfaceEverBeenDestroyed.compareAndSet(true, false)
+            needIdr = wasRecreated || (currentConfig != null && !replayedCachedIdr)
         }
-        if (hasSurfaceEverBeenDestroyed.compareAndSet(true, false) || (currentConfig != null && coldStartIdr == null)) {
-            requestIdrThrottled(FfiIdrReason.SURFACE_RECREATED)
+        if (needIdr) {
+            // Bypass 350ms throttle cooldown so rotation / surface recreation NEVER stays black
+            requestIdrThrottled(FfiIdrReason.SURFACE_RECREATED, bypassCooldown = true)
         }
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         val surface = holder.surface
-        currentSurface = surface
-        queue.offerLast(DecodeItem.SurfaceChanged(surface))
+        synchronized(stateLock) {
+            currentSurface = surface
+            if (running.get()) {
+                enqueuePriorityLocked(DecodeItem.SurfaceChanged(surface))
+            }
+        }
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
-        hasSurfaceEverBeenDestroyed.set(true)
-        pendingPreSurfaceIdr = null
-        currentSurface = null
-        val it = queue.iterator()
-        while (it.hasNext()) {
-            if (it.next() is DecodeItem.Frame) {
-                it.remove()
+        val shouldWait = running.get() && Thread.currentThread() !== decoderThread
+        val releaseLatch = if (shouldWait) CountDownLatch(1) else null
+        synchronized(stateLock) {
+            hasSurfaceEverBeenDestroyed.set(true)
+            pendingPreSurfaceIdr = null
+            pendingPreSurfaceIdrConfig = null
+            currentSurface = null
+            val it = queue.iterator()
+            while (it.hasNext()) {
+                if (it.next() is DecodeItem.Frame) {
+                    it.remove()
+                }
+            }
+            if (running.get()) {
+                enqueuePriorityLocked(DecodeItem.SurfaceChanged(null, releaseLatch = releaseLatch))
+            } else {
+                releaseLatch?.countDown()
             }
         }
-        queue.offerLast(DecodeItem.SurfaceChanged(null))
+        if (releaseLatch != null && surfaceDestroySyncTimeoutMs > 0L) {
+            try {
+                releaseLatch.await(surfaceDestroySyncTimeoutMs, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
     }
 
     override fun onSurfaceTextureAvailable(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
-        val prevOwned = ownedTextureSurface
         val surface = Surface(surfaceTexture)
-        ownedTextureSurface = surface
-        currentSurface = surface
         if (!running.get()) start()
-        queue.offerLast(DecodeItem.SurfaceChanged(surface, surfaceToRelease = prevOwned))
-        if (hasSurfaceEverBeenDestroyed.compareAndSet(true, false) || currentConfig != null) {
-            requestIdrThrottled(FfiIdrReason.SURFACE_RECREATED)
+        val needIdr: Boolean
+        synchronized(stateLock) {
+            val prevOwned = ownedTextureSurface
+            ownedTextureSurface = surface
+            currentSurface = surface
+            enqueuePriorityLocked(DecodeItem.SurfaceChanged(surface, surfaceToRelease = prevOwned))
+            val cachedIdr = pendingPreSurfaceIdr
+            val cachedCfg = pendingPreSurfaceIdrConfig
+            pendingPreSurfaceIdr = null
+            pendingPreSurfaceIdrConfig = null
+            val replayedCachedIdr = if (cachedIdr != null && sameVideoConfig(cachedCfg, currentConfig)) {
+                enqueueIdrLocked(cachedIdr)
+                true
+            } else {
+                false
+            }
+            val wasRecreated = hasSurfaceEverBeenDestroyed.compareAndSet(true, false)
+            needIdr = wasRecreated || (currentConfig != null && !replayedCachedIdr)
+        }
+        if (needIdr) {
+            requestIdrThrottled(FfiIdrReason.SURFACE_RECREATED, bypassCooldown = true)
         }
     }
 
     override fun onSurfaceTextureSizeChanged(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
-        // TextureView scales via GPU Matrix transform without needing to recreate MediaCodec.
         if (ownedTextureSurface == null) {
             onSurfaceTextureAvailable(surfaceTexture, width, height)
         }
     }
 
     override fun onSurfaceTextureDestroyed(surfaceTexture: SurfaceTexture): Boolean {
-        hasSurfaceEverBeenDestroyed.set(true)
-        val prevOwned = ownedTextureSurface
-        ownedTextureSurface = null
-        currentSurface = null
-        val it = queue.iterator()
-        while (it.hasNext()) {
-            if (it.next() is DecodeItem.Frame) {
-                it.remove()
+        val shouldWait = running.get() && Thread.currentThread() !== decoderThread
+        val releaseLatch = if (shouldWait) CountDownLatch(1) else null
+        var releaseImmediately: Surface? = null
+        synchronized(stateLock) {
+            hasSurfaceEverBeenDestroyed.set(true)
+            pendingPreSurfaceIdr = null
+            pendingPreSurfaceIdrConfig = null
+            val prevOwned = ownedTextureSurface
+            ownedTextureSurface = null
+            currentSurface = null
+            val it = queue.iterator()
+            while (it.hasNext()) {
+                if (it.next() is DecodeItem.Frame) {
+                    it.remove()
+                }
+            }
+            if (running.get()) {
+                enqueuePriorityLocked(
+                    DecodeItem.SurfaceChanged(null, surfaceToRelease = prevOwned, releaseLatch = releaseLatch)
+                )
+            } else {
+                releaseImmediately = prevOwned
+                releaseLatch?.countDown()
             }
         }
-        if (running.get()) {
-            queue.offerLast(DecodeItem.SurfaceChanged(null, surfaceToRelease = prevOwned))
-        } else {
-            runCatching { prevOwned?.release() }
+        releaseImmediately?.let { runCatching { it.release() } }
+        if (releaseLatch != null && surfaceDestroySyncTimeoutMs > 0L) {
+            try {
+                releaseLatch.await(surfaceDestroySyncTimeoutMs, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
         }
         return true
     }
 
     override fun onSurfaceTextureUpdated(surfaceTexture: SurfaceTexture) = Unit
 
-    private fun pruneNonIdrFrames() {
+    private fun countQueuedFramesLocked(): Int {
+        var count = 0
+        for (item in queue) {
+            if (item is DecodeItem.Frame) count++
+        }
+        return count
+    }
+
+    private fun pruneAllNonIdrFramesLocked(): Int {
+        var removed = 0
         val it = queue.iterator()
-        while (it.hasNext() && queue.size >= MAX_QUEUED_FRAMES / 2) {
+        while (it.hasNext()) {
             val item = it.next()
             if (item is DecodeItem.Frame && !item.frame.isIdr) {
                 it.remove()
+                removed++
+            }
+        }
+        return removed
+    }
+
+    private fun evictOldestIdrFrameLocked(): Boolean {
+        val it = queue.iterator()
+        while (it.hasNext()) {
+            val item = it.next()
+            if (item is DecodeItem.Frame && item.frame.isIdr) {
+                it.remove()
+                return true
+            }
+        }
+        return false
+    }
+
+    /** Guarantees critical lifecycle items (`Config`, `SurfaceChanged`, `Reset`) are never dropped. */
+    private fun enqueuePriorityLocked(item: DecodeItem) {
+        if (queue.offerLast(item)) return
+        val droppedNonIdr = pruneAllNonIdrFramesLocked()
+        if (droppedNonIdr > 0 && item !is DecodeItem.Reset && item !is DecodeItem.MarkAwaitingIdr) {
+            awaitingRecoveryIdrOnEnqueue = true
+            queue.offerLast(DecodeItem.MarkAwaitingIdr)
+        }
+        if (queue.offerLast(item)) return
+        evictOldestIdrFrameLocked()
+        if (queue.offerLast(item)) return
+        // Last resort: drop any superseded WakeWatchdog marker
+        val it = queue.iterator()
+        while (it.hasNext()) {
+            if (it.next() is DecodeItem.WakeWatchdog) {
+                it.remove()
+                if (queue.offerLast(item)) return
+            }
+        }
+        queue.pollFirst()?.let { evicted ->
+            if (evicted is DecodeItem.SurfaceChanged) {
+                evicted.releaseLatch?.countDown()
+            }
+        }
+        queue.offerLast(item)
+    }
+
+    private fun enqueueIdrLocked(idr: FfiVideoFrame) {
+        if (queue.offerLast(DecodeItem.Frame(idr))) return
+        pruneAllNonIdrFramesLocked()
+        if (queue.offerLast(DecodeItem.Frame(idr))) return
+        evictOldestIdrFrameLocked()
+        queue.offerLast(DecodeItem.Frame(idr))
+    }
+
+    private fun releasePendingLatchesInQueue() {
+        for (item in queue) {
+            if (item is DecodeItem.SurfaceChanged) {
+                item.releaseLatch?.countDown()
             }
         }
     }
 
-    private fun requestIdrThrottled(reason: FfiIdrReason) {
+    private fun requestIdrThrottled(reason: FfiIdrReason, bypassCooldown: Boolean = false) {
         val now = clockMs()
+        if (bypassCooldown) {
+            lastIdrRequestMs.set(now)
+            feedback.requestIdr(reason)
+            return
+        }
         val prev = lastIdrRequestMs.get()
         if (now - prev >= IDR_REQUEST_COOLDOWN_MS && lastIdrRequestMs.compareAndSet(prev, now)) {
             feedback.requestIdr(reason)
@@ -376,15 +608,28 @@ class MediaPipeline internal constructor(
         var activeSurface: Surface? = currentSurface
         var activeConfig: FfiVideoConfig? = currentConfig
         var awaitingIdrAfterReset = true
+        var hasRenderedFrame = false
+        var unrenderedInputs = 0
+        var lastInputQueuedMs = 0L
+        var watchdogStartMs = 0L
+        var watchdogStage = 0
+
+        fun resetWatchdog() {
+            watchdogStartMs = 0L
+            watchdogStage = 0
+        }
 
         fun releaseCodec() {
             val c = codec
             codec = null
-            c?.stopAndRelease()
+            unrenderedInputs = 0
+            runCatching { c?.stopAndRelease() }
         }
 
         fun ensureConfigured(config: FfiVideoConfig, surface: Surface): VideoCodecAdapter? {
             awaitingIdrAfterReset = true
+            hasRenderedFrame = false
+            resetWatchdog()
             if (!surfaceValidator(surface)) return null
             releaseCodec()
             return try {
@@ -406,7 +651,15 @@ class MediaPipeline internal constructor(
             while (true) {
                 when (val out = c.dequeueOutputBuffer(if (drained) 0L else OUTPUT_TIMEOUT_US)) {
                     is OutputPollResult.FrameReady -> {
-                        c.releaseOutputBuffer(out.index, out.size > 0)
+                        val render = out.size > 0
+                        c.releaseOutputBuffer(out.index, render)
+                        if (render) {
+                            hasRenderedFrame = true
+                            resetWatchdog()
+                        }
+                        if (unrenderedInputs > 0) {
+                            unrenderedInputs--
+                        }
                         drained = true
                     }
                     is OutputPollResult.FormatChanged -> {
@@ -417,48 +670,139 @@ class MediaPipeline internal constructor(
             }
         }
 
+        fun maybeTickWatchdog(now: Long) {
+            if (!sessionConnected.get() || activeSurface == null || hasRenderedFrame) {
+                if (hasRenderedFrame || !sessionConnected.get() || activeSurface == null) {
+                    resetWatchdog()
+                }
+                return
+            }
+            if (watchdogStage >= watchdogDelaysMs.size) return
+            if (watchdogStartMs == 0L) {
+                watchdogStartMs = now
+                return
+            }
+            val elapsed = now - watchdogStartMs
+            if (elapsed >= watchdogDelaysMs[watchdogStage]) {
+                watchdogStage++
+                requestIdrThrottled(FfiIdrReason.RECOVERY, bypassCooldown = true)
+            }
+        }
+
+        fun pollNextItem(): DecodeItem? {
+            val now = clockMs()
+            val c = codec
+            val needOutputDrain = c != null &&
+                activeSurface != null &&
+                unrenderedInputs > 0 &&
+                outputDrainWindowMs > 0L &&
+                (now - lastInputQueuedMs) < outputDrainWindowMs
+
+            if (needOutputDrain) {
+                val remaining = (outputDrainWindowMs - (now - lastInputQueuedMs)).coerceAtLeast(1L)
+                return queue.poll(min(OUTPUT_RETRY_POLL_MS, remaining), TimeUnit.MILLISECONDS)
+            }
+
+            if (sessionConnected.get() &&
+                activeSurface != null &&
+                !hasRenderedFrame &&
+                watchdogStage < watchdogDelaysMs.size
+            ) {
+                if (watchdogStartMs == 0L) {
+                    watchdogStartMs = now
+                }
+                val remaining = (watchdogDelaysMs[watchdogStage] - (now - watchdogStartMs)).coerceAtLeast(1L)
+                return queue.poll(min(WATCHDOG_MAX_POLL_MS, remaining), TimeUnit.MILLISECONDS)
+            }
+
+            return queue.take()
+        }
+
         try {
             while (running.get()) {
                 val item = try {
-                    queue.take()
+                    pollNextItem()
                 } catch (_: InterruptedException) {
                     break
+                }
+
+                if (item == null) {
+                    val c = codec
+                    if (c != null && activeSurface != null && unrenderedInputs > 0) {
+                        try {
+                            drainOutputBuffers(c)
+                        } catch (ce: MediaCodec.CodecException) {
+                            Log.e(TAG, "MediaCodec CodecException during output drain: recoverable=${ce.isRecoverable}", ce)
+                            releaseCodec()
+                            awaitingIdrAfterReset = true
+                            requestIdrThrottled(FfiIdrReason.DECODE_ERROR)
+                        } catch (t: Throwable) {
+                            Log.e(TAG, "Output drain error", t)
+                            releaseCodec()
+                            awaitingIdrAfterReset = true
+                            requestIdrThrottled(FfiIdrReason.DECODE_ERROR)
+                        }
+                    }
+                    maybeTickWatchdog(clockMs())
+                    continue
                 }
 
                 when (item) {
                     is DecodeItem.Shutdown -> break
 
+                    is DecodeItem.WakeWatchdog -> {
+                        maybeTickWatchdog(clockMs())
+                    }
+
+                    is DecodeItem.MarkAwaitingIdr -> {
+                        awaitingIdrAfterReset = true
+                    }
+
+                    is DecodeItem.Reset -> {
+                        releaseCodec()
+                        activeConfig = null
+                        awaitingIdrAfterReset = true
+                        hasRenderedFrame = false
+                        lastInputQueuedMs = 0L
+                        resetWatchdog()
+                    }
+
                     is DecodeItem.SurfaceChanged -> {
-                        val prevSurface = activeSurface
-                        val nextSurface = item.surface
-                        activeSurface = nextSurface
-                        if (nextSurface == null) {
-                            releaseCodec()
-                        } else if (codec == null || prevSurface !== nextSurface) {
-                            val cfg = activeConfig ?: currentConfig
-                            if (cfg != null) {
-                                activeConfig = cfg
-                                ensureConfigured(cfg, nextSurface)
-                            } else {
+                        try {
+                            val prevSurface = activeSurface
+                            val nextSurface = item.surface
+                            activeSurface = nextSurface
+                            if (nextSurface == null) {
                                 releaseCodec()
+                                hasRenderedFrame = false
+                                awaitingIdrAfterReset = true
+                                resetWatchdog()
+                            } else if (codec == null || prevSurface !== nextSurface) {
+                                hasRenderedFrame = false
+                                resetWatchdog()
+                                val cfg = activeConfig ?: currentConfig
+                                if (cfg != null) {
+                                    activeConfig = cfg
+                                    ensureConfigured(cfg, nextSurface)
+                                } else {
+                                    releaseCodec()
+                                    awaitingIdrAfterReset = true
+                                }
                             }
-                        }
-                        // Release any detached TextureView Surface strictly AFTER MediaCodec stopped
-                        // referencing it so native BufferQueue never races with release().
-                        item.surfaceToRelease?.let { oldSurf ->
-                            if (oldSurf !== activeSurface) {
-                                runCatching { oldSurf.release() }
+                            // Release any detached TextureView Surface strictly AFTER MediaCodec stopped
+                            // referencing it so native BufferQueue never races with release().
+                            item.surfaceToRelease?.let { oldSurf ->
+                                if (oldSurf !== activeSurface) {
+                                    runCatching { oldSurf.release() }
+                                }
                             }
+                        } finally {
+                            item.releaseLatch?.countDown()
                         }
                     }
 
                     is DecodeItem.Config -> {
-                        val prevCfg = activeConfig
-                        val sameConfig = prevCfg != null &&
-                            prevCfg.codec == item.config.codec &&
-                            prevCfg.width == item.config.width &&
-                            prevCfg.height == item.config.height &&
-                            prevCfg.extradata.contentEquals(item.config.extradata)
+                        val sameConfig = sameVideoConfig(activeConfig, item.config)
                         activeConfig = item.config
                         val surf = activeSurface
                         if (surf != null && (!sameConfig || codec == null)) {
@@ -478,8 +822,6 @@ class MediaPipeline internal constructor(
                             continue
                         }
                         if (awaitingIdrAfterReset && !item.frame.isIdr) {
-                            // Self-heal: if we missed the initial IDR during rotation/surface creation,
-                            // keep requesting a fresh IDR (throttled) so the stream never stays black!
                             requestIdrThrottled(FfiIdrReason.RECOVERY)
                             continue
                         }
@@ -506,7 +848,9 @@ class MediaPipeline internal constructor(
                                 val inputBuf = c.getInputBuffer(inIdx)
                                 if (inputBuf != null) {
                                     inputBuf.clear()
-                                    val nalBytes = if (AnnexBParser.hasStartCode(item.frame.data)) {
+                                    val nalBytes = if (cfg.codec == FfiVideoCodec.H264 && item.frame.isIdr) {
+                                        AnnexBParser.prependSpsPpsIfMissing(item.frame.data, cfg.extradata)
+                                    } else if (AnnexBParser.hasStartCode(item.frame.data)) {
                                         item.frame.data
                                     } else {
                                         byteArrayOf(0, 0, 0, 1) + item.frame.data
@@ -525,6 +869,8 @@ class MediaPipeline internal constructor(
                                         flags
                                     )
                                     queued = true
+                                    unrenderedInputs++
+                                    lastInputQueuedMs = clockMs()
                                     if (item.frame.isIdr) {
                                         awaitingIdrAfterReset = false
                                     }
@@ -559,6 +905,7 @@ class MediaPipeline internal constructor(
             }
         } finally {
             releaseCodec()
+            releasePendingLatchesInQueue()
             val lingering = ownedTextureSurface
             ownedTextureSurface = null
             runCatching { lingering?.release() }

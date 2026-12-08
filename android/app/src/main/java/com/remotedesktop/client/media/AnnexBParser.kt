@@ -1,8 +1,11 @@
 package com.remotedesktop.client.media
 
+import java.io.ByteArrayOutputStream
+
 /**
  * Pure Kotlin Annex-B H.264 NAL parser for extracting SPS (NAL type 7) and PPS (NAL type 8)
- * parameter sets into `csd-0` and `csd-1` ByteArrays for Android [android.media.MediaCodec].
+ * parameter sets into `csd-0` and `csd-1` ByteArrays and ensuring inline parameter sets before
+ * IDR slices for Android [android.media.MediaCodec].
  */
 object AnnexBParser {
 
@@ -66,18 +69,78 @@ object AnnexBParser {
         return result
     }
 
+    /**
+     * Extracts all H.264 SPS (NAL type 7) and PPS (NAL type 8) parameter sets from [annexB],
+     * preserving multiple SPS/PPS units in order with normalized 4-byte Annex-B start codes.
+     */
     fun extractSpsPps(annexB: ByteArray): SpsPps {
-        var sps: ByteArray? = null
-        var pps: ByteArray? = null
+        var spsOut: ByteArrayOutputStream? = null
+        var ppsOut: ByteArrayOutputStream? = null
         for (nal in splitNalUnits(annexB)) {
             if (nal.size <= 4) continue
             val nalType = nal[4].toInt() and 0x1F
             when (nalType) {
-                7 -> if (sps == null) sps = nal
-                8 -> if (pps == null) pps = nal
+                7 -> {
+                    val out = spsOut ?: ByteArrayOutputStream().also { spsOut = it }
+                    out.write(nal)
+                }
+
+                8 -> {
+                    val out = ppsOut ?: ByteArrayOutputStream().also { ppsOut = it }
+                    out.write(nal)
+                }
             }
         }
-        return SpsPps(sps = sps, pps = pps)
+        return SpsPps(
+            sps = spsOut?.toByteArray(),
+            pps = ppsOut?.toByteArray(),
+        )
+    }
+
+    /**
+     * Prepends missing Annex-B SPS/PPS parameter sets from [extradata] directly ahead of an H.264
+     * IDR frame payload so strict OEM hardware decoders never drop/black-screen stripped IDRs.
+     */
+    fun prependSpsPpsIfMissing(frameData: ByteArray, extradata: ByteArray): ByteArray {
+        val normalizedFrame = if (hasStartCode(frameData)) {
+            frameData
+        } else {
+            byteArrayOf(0, 0, 0, 1) + frameData
+        }
+        if (extradata.isEmpty()) return normalizedFrame
+
+        val configSets = extractSpsPps(extradata)
+        if (configSets.sps == null && configSets.pps == null) return normalizedFrame
+
+        var hasSps = false
+        var hasPps = false
+        for (nal in splitNalUnits(normalizedFrame)) {
+            if (nal.size <= 4) continue
+            when (nal[4].toInt() and 0x1F) {
+                7 -> hasSps = true
+                8 -> hasPps = true
+            }
+            if (hasSps && hasPps) break
+        }
+        val needSps = !hasSps && configSets.sps != null
+        val needPps = !hasPps && configSets.pps != null
+        if (!needSps && !needPps) return normalizedFrame
+
+        val spsBytes = if (needSps) configSets.sps else null
+        val ppsBytes = if (needPps) configSets.pps else null
+        val totalSize = (spsBytes?.size ?: 0) + (ppsBytes?.size ?: 0) + normalizedFrame.size
+        val combined = ByteArray(totalSize)
+        var offset = 0
+        if (spsBytes != null) {
+            System.arraycopy(spsBytes, 0, combined, offset, spsBytes.size)
+            offset += spsBytes.size
+        }
+        if (ppsBytes != null) {
+            System.arraycopy(ppsBytes, 0, combined, offset, ppsBytes.size)
+            offset += ppsBytes.size
+        }
+        System.arraycopy(normalizedFrame, 0, combined, offset, normalizedFrame.size)
+        return combined
     }
 
     fun hasStartCode(data: ByteArray): Boolean {

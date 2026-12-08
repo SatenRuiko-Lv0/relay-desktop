@@ -20,8 +20,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -58,9 +60,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,7 +76,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -80,8 +87,11 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import com.kyant.capsule.ContinuousCapsule
 import com.remotedesktop.client.input.InputMode
 import com.remotedesktop.client.input.TouchSettings
@@ -95,6 +105,62 @@ import uniffi.core_client_ffi.FfiTransportMode
 import uniffi.core_client_ffi.FfiVideoCodec
 
 val RIGHT_SIDEBAR_WIDTH_DP = 58.dp
+
+/** Pure JVM-testable helper for vertical right black-bar scrollbar thumb & wheel deltas. */
+internal object RightBarScrollHelper {
+    const val SCROLL_SLOP_DP = 12f
+    const val DEFAULT_STEP_PX = 14f
+    const val DEFAULT_NOTCH_DELTA = 90
+    const val MAX_WHEEL_DELTA = 600
+
+    /** Returns `true` when vertical displacement crosses [slopPx], cancelling sidebar tap for scroll. */
+    fun shouldEnterScrollMode(dyFromDownPx: Float, slopPx: Float): Boolean {
+        if (!dyFromDownPx.isFinite() || !slopPx.isFinite()) return false
+        return abs(dyFromDownPx) >= slopPx.coerceAtLeast(1f)
+    }
+
+    /**
+     * Converts vertical finger delta [dyPx] into Windows mouse wheel delta scaled by [scrollSpeed]
+     * and signed by [naturalScroll]. Returns `(wheelDyToEmit, remainingAccumPx)`.
+     */
+    fun accumulateWheelDelta(
+        prevAccumPx: Float,
+        dyPx: Float,
+        stepPx: Float = DEFAULT_STEP_PX,
+        naturalScroll: Boolean = true,
+        scrollSpeed: Float = 1.0f,
+        notchDelta: Int = DEFAULT_NOTCH_DELTA,
+    ): Pair<Short, Float> {
+        val safePrev = if (prevAccumPx.isFinite()) prevAccumPx else 0f
+        if (!dyPx.isFinite() || !stepPx.isFinite() || stepPx <= 0f || !scrollSpeed.isFinite()) {
+            return 0.toShort() to safePrev
+        }
+        val dir = if (naturalScroll) 1f else -1f
+        val safeSpeed = scrollSpeed.coerceIn(0.4f, 3.5f)
+        val total = safePrev + dyPx * dir * safeSpeed
+        val notches = (total / stepPx).toInt()
+        if (notches == 0) return 0.toShort() to total
+        val rem = total - notches * stepPx
+        val wheelDy = (notches * notchDelta).coerceIn(-MAX_WHEEL_DELTA, MAX_WHEEL_DELTA).toShort()
+        return wheelDy to rem
+    }
+
+    /** Computes top Y pixel offset for the centered white capsule scrollbar thumb clamped inside the track. */
+    fun computeThumbTopPx(
+        fingerYPx: Float,
+        trackHeightPx: Float,
+        thumbHeightPx: Float,
+        verticalPaddingPx: Float,
+    ): Float {
+        if (!trackHeightPx.isFinite() || trackHeightPx <= 0f) return 0f
+        val safePad = if (verticalPaddingPx.isFinite()) verticalPaddingPx.coerceAtLeast(0f) else 0f
+        val safeThumb = if (thumbHeightPx.isFinite()) thumbHeightPx.coerceAtLeast(0f) else 0f
+        val minY = safePad
+        val maxY = (trackHeightPx - safeThumb - safePad).coerceAtLeast(minY)
+        val safeFinger = if (fingerYPx.isFinite()) fingerYPx else trackHeightPx * 0.5f
+        return (safeFinger - safeThumb * 0.5f).coerceIn(minY, maxY)
+    }
+}
 
 private fun resolveActiveTransport(
     sessionState: FfiSessionState,
@@ -343,11 +409,30 @@ fun FloatingOrbAndControls(
     onPushClipboard: () -> Unit,
     onRequestIdr: () -> Unit,
     onDisconnect: () -> Unit,
+    onSendMouseWheel: (Short, Short) -> Unit = { _, _ -> },
+    onRightDrawerExpandedChange: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
     var drawerExpanded by remember { mutableStateOf(false) }
+    var rightBarScrolling by remember { mutableStateOf(false) }
+    var scrollThumbFingerYPx by remember { mutableFloatStateOf(0f) }
+    var scrollTrackHeightPx by remember { mutableFloatStateOf(0f) }
     val pressTracker = remember(keySender) { ShortcutPressTracker(keySender) }
+
+    LaunchedEffect(drawerExpanded) {
+        onRightDrawerExpandedChange(drawerExpanded)
+        if (drawerExpanded) {
+            rightBarScrolling = false
+        }
+    }
+
+    LaunchedEffect(sidebarVisible) {
+        if (!sidebarVisible) {
+            rightBarScrolling = false
+        }
+    }
 
     val winDShortcut = remember {
         ShortcutKey("win_d", "桌面", scancode = 0x0020u, vk = 0x44u, modifiers = ShortcutCatalog.MOD_WIN)
@@ -476,14 +561,23 @@ fun FloatingOrbAndControls(
             )
         }
 
-        // UU Remote & Wujie-style Right Black-Bar Sidebar (or sleek edge re-open tab when collapsed)
+        // UU Remote & Wujie-style Right Black-Bar Sidebar (supports BOTH tap & vertical scroll strip!)
         if (sidebarVisible) {
             RightRemoteSidebar(
                 sessionState = sessionState,
                 stats = stats,
+                touchSettings = touchSettings,
                 drawerExpanded = drawerExpanded,
                 keyboardBarVisible = keyboardBarVisible,
                 showConnectionHud = showConnectionHud,
+                onSendMouseWheel = onSendMouseWheel,
+                onScrollStripStateChanged = { scrolling, fingerY, trackH ->
+                    rightBarScrolling = scrolling
+                    if (scrolling) {
+                        scrollThumbFingerYPx = fingerY
+                        scrollTrackHeightPx = trackH
+                    }
+                },
                 onToggleDrawer = {
                     if (drawerExpanded) {
                         pressTracker.releaseAll()
@@ -530,6 +624,49 @@ fun FloatingOrbAndControls(
                 )
             }
         }
+
+        // Transient white capsule scrollbar thumb & top-center `滚动` pill (strictly while sliding right bar!)
+        if (sidebarVisible && rightBarScrolling && !drawerExpanded) {
+            val thumbHeightDp = 64.dp
+            val thumbHeightPx = with(density) { thumbHeightDp.toPx() }
+            val thumbPadPx = with(density) { 10.dp.toPx() }
+            val thumbTopPx = RightBarScrollHelper.computeThumbTopPx(
+                fingerYPx = scrollThumbFingerYPx,
+                trackHeightPx = scrollTrackHeightPx,
+                thumbHeightPx = thumbHeightPx,
+                verticalPaddingPx = thumbPadPx,
+            )
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(end = RIGHT_SIDEBAR_WIDTH_DP - 3.dp)
+                    .offset { IntOffset(0, thumbTopPx.roundToInt()) }
+                    .size(width = 6.dp, height = thumbHeightDp)
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(Color.White.copy(alpha = 0.94f))
+                    .border(0.5.dp, Color(0x55000000), RoundedCornerShape(3.dp))
+                    .semantics { contentDescription = "RightBarScrollThumb" },
+            )
+
+            Surface(
+                shape = ContinuousCapsule,
+                color = Color(0xB02B303A),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = 8.dp)
+                    .border(0.6.dp, Color.White.copy(alpha = 0.22f), ContinuousCapsule)
+                    .semantics { contentDescription = "TransientScrollPill" },
+            ) {
+                Text(
+                    text = "滚动",
+                    color = Color.White,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                )
+            }
+        }
     }
 }
 
@@ -542,9 +679,12 @@ fun FloatingOrbAndControls(
 private fun RightRemoteSidebar(
     sessionState: FfiSessionState,
     stats: FfiSessionStats,
+    touchSettings: TouchSettings,
     drawerExpanded: Boolean,
     keyboardBarVisible: Boolean,
     showConnectionHud: Boolean,
+    onSendMouseWheel: (Short, Short) -> Unit,
+    onScrollStripStateChanged: (scrolling: Boolean, fingerYPx: Float, trackHeightPx: Float) -> Unit,
     onToggleDrawer: () -> Unit,
     onToggleKeyboard: () -> Unit,
     onShowDesktop: () -> Unit,
@@ -553,6 +693,22 @@ private fun RightRemoteSidebar(
     onCollapseSidebar: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val density = LocalDensity.current
+    val scrollSlopPx = with(density) { RightBarScrollHelper.SCROLL_SLOP_DP.dp.toPx() }
+    val scrollStepPx = with(density) { 14.dp.toPx() }
+    var trackHeightPx by remember { mutableFloatStateOf(0f) }
+
+    val latestTouchSettings by rememberUpdatedState(touchSettings)
+    val latestDrawerExpanded by rememberUpdatedState(drawerExpanded)
+    val latestOnSendWheel by rememberUpdatedState(onSendMouseWheel)
+    val latestOnScrollState by rememberUpdatedState(onScrollStripStateChanged)
+
+    DisposableEffect(Unit) {
+        onDispose {
+            latestOnScrollState(false, 0f, trackHeightPx)
+        }
+    }
+
     val activeTransport = resolveActiveTransport(sessionState, stats)
     val lanDirect = isLanDirectTransport(activeTransport)
     val rttMs = stats.lastRttMs.toLong()
@@ -575,6 +731,79 @@ private fun RightRemoteSidebar(
             .width(RIGHT_SIDEBAR_WIDTH_DP)
             .fillMaxHeight()
             .background(Color(0xD605070B))
+            .onSizeChanged { sz -> trackHeightPx = sz.height.toFloat() }
+            .pointerInput(scrollSlopPx, scrollStepPx) {
+                // Initial pass disambiguates tap (<12dp -> child clickable fires) vs vertical scroll (>=12dp -> cancels tap!)
+                awaitPointerEventScope {
+                    while (true) {
+                        val downEv = awaitPointerEvent(PointerEventPass.Initial)
+                        val down = downEv.changes.firstOrNull { it.pressed } ?: continue
+                        val pointerId = down.id
+                        val downY = down.position.y
+                        var prevY = downY
+                        var scrolling = false
+                        var scrollAccum = 0f
+                        try {
+                            while (true) {
+                                val ev = awaitPointerEvent(PointerEventPass.Initial)
+                                val ch = ev.changes.firstOrNull { it.id == pointerId } ?: break
+                                if (!ch.pressed) {
+                                    if (scrolling) {
+                                        ch.consume()
+                                    }
+                                    break
+                                }
+                                val curY = ch.position.y
+                                val dyFromDown = curY - downY
+                                if (!scrolling &&
+                                    !latestDrawerExpanded &&
+                                    RightBarScrollHelper.shouldEnterScrollMode(dyFromDown, scrollSlopPx)
+                                ) {
+                                    scrolling = true
+                                    prevY = curY
+                                    latestOnScrollState(true, curY, trackHeightPx)
+                                    val ts = latestTouchSettings
+                                    val (wheelDy, rem) = RightBarScrollHelper.accumulateWheelDelta(
+                                        prevAccumPx = scrollAccum,
+                                        dyPx = dyFromDown,
+                                        stepPx = scrollStepPx,
+                                        naturalScroll = ts.naturalScroll,
+                                        scrollSpeed = ts.scrollSpeed,
+                                    )
+                                    scrollAccum = rem
+                                    if (wheelDy.toInt() != 0) {
+                                        latestOnSendWheel(0, wheelDy)
+                                    }
+                                    ch.consume()
+                                } else if (scrolling) {
+                                    val dy = curY - prevY
+                                    prevY = curY
+                                    latestOnScrollState(true, curY, trackHeightPx)
+                                    if (dy != 0f) {
+                                        val ts = latestTouchSettings
+                                        val (wheelDy, rem) = RightBarScrollHelper.accumulateWheelDelta(
+                                            prevAccumPx = scrollAccum,
+                                            dyPx = dy,
+                                            stepPx = scrollStepPx,
+                                            naturalScroll = ts.naturalScroll,
+                                            scrollSpeed = ts.scrollSpeed,
+                                        )
+                                        scrollAccum = rem
+                                        if (wheelDy.toInt() != 0) {
+                                            latestOnSendWheel(0, wheelDy)
+                                        }
+                                    }
+                                    ch.consume()
+                                }
+                            }
+                        } finally {
+                            if (scrolling) {
+                                latestOnScrollState(false, 0f, trackHeightPx)
+                            }
+                        }
+                    }
+                }
+            }
             .pointerInput(Unit) {
                 awaitPointerEventScope {
                     while (true) {
@@ -1014,7 +1243,7 @@ private fun UuRightControlDrawer(
                                         fontWeight = FontWeight.Medium,
                                     )
                                     Text(
-                                        text = "左手按住左键、右手滑移轮盘拖选",
+                                        text = "拖动轮盘 ✛ 时在左侧黑边动态显示",
                                         color = Color(0xFF94A3B8),
                                         fontSize = 10.sp,
                                     )

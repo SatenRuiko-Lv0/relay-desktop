@@ -1,21 +1,29 @@
 package com.remotedesktop.client.bridge
 
+import com.remotedesktop.client.ui.RemoteDisplayInfo
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import uniffi.core_client_ffi.FfiDisplayConfig
 import uniffi.core_client_ffi.FfiException
+import uniffi.core_client_ffi.FfiIdrReason
+import uniffi.core_client_ffi.FfiMouseButton
 import uniffi.core_client_ffi.FfiPairedHost
 import uniffi.core_client_ffi.FfiPairingBundle
 import uniffi.core_client_ffi.FfiRelayConfig
@@ -436,6 +444,200 @@ class RustBridgeTest {
             assertEquals(1, activeCalls.get())
             allowFirstFinish.countDown()
             assertTrue("both deep links did not finish", bothFinished.await(3, TimeUnit.SECONDS))
+            assertEquals(1, maxConcurrent.get())
+        } finally {
+            bridge.close()
+        }
+    }
+
+    @Test
+    fun `flooding high-rate mouse moves never evicts mouse button UP, requestIdr, or DisplayConfig`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val controller = mockk<CloseableController>(relaxed = true)
+        every { controller.deviceId() } returns "dev-reliable"
+        every { controller.listPairedHosts() } returns emptyList()
+        every { controller.transportMode() } returns FfiTransportMode.AUTO
+        every { controller.state() } returns FfiSessionState.Connected(FfiTransportKind.WSS)
+
+        val bridge = RustBridge(
+            controllerFactory = SessionControllerFactory { _, _ -> controller },
+            uriParser = DefaultUriParser,
+            ioDispatcher = dispatcher,
+        )
+        bridge.initialize("/tmp/test-reliable")
+        advanceUntilIdle()
+
+        // Enqueue critical button DOWN/UP, DisplayConfig, and requestIdr amidst a 600-move burst
+        // BEFORE the IO dispatcher gets a turn to drain!
+        bridge.sendMouseButton(FfiMouseButton.LEFT, true)
+        for (i in 0 until 300) {
+            bridge.sendMouseMoveAbs((i * 10).toUShort(), 100u)
+        }
+        val dispCfg = FfiDisplayConfig(1920u, 1080u, 60u, false, false)
+        bridge.sendDisplayConfig(dispCfg)
+        bridge.requestIdr(FfiIdrReason.RECOVERY)
+        bridge.sendMouseButton(FfiMouseButton.LEFT, false)
+        for (i in 0 until 300) {
+            bridge.sendMouseMoveAbs((i * 10).toUShort(), 200u)
+        }
+
+        advanceUntilIdle()
+
+        verify(exactly = 1) { controller.sendMouseButton(FfiMouseButton.LEFT, true) }
+        verify(exactly = 1) { controller.sendMouseButton(FfiMouseButton.LEFT, false) }
+        verify(exactly = 1) { controller.requestIdr(FfiIdrReason.RECOVERY) }
+        verify(exactly = 1) { controller.sendDisplayConfig(dispCfg) }
+
+        bridge.close()
+    }
+
+    @Test
+    fun `sendMouseClick does not block requestIdr during 45ms hold window`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val controller = mockk<CloseableController>(relaxed = true)
+        every { controller.deviceId() } returns "dev-click"
+        every { controller.listPairedHosts() } returns emptyList()
+        every { controller.transportMode() } returns FfiTransportMode.AUTO
+        every { controller.state() } returns FfiSessionState.Connected(FfiTransportKind.WSS)
+
+        val bridge = RustBridge(
+            controllerFactory = SessionControllerFactory { _, _ -> controller },
+            uriParser = DefaultUriParser,
+            ioDispatcher = dispatcher,
+        )
+        bridge.initialize("/tmp/test-click")
+        advanceUntilIdle()
+
+        bridge.sendMouseClick(FfiMouseButton.LEFT, holdMs = 45L)
+        bridge.requestIdr(FfiIdrReason.RECOVERY)
+        runCurrent()
+
+        // At t=0: DOWN and requestIdr already fired immediately without waiting 45ms; UP not sent yet
+        verify(exactly = 1) { controller.sendMouseButton(FfiMouseButton.LEFT, true) }
+        verify(exactly = 1) { controller.requestIdr(FfiIdrReason.RECOVERY) }
+        verify(exactly = 0) { controller.sendMouseButton(FfiMouseButton.LEFT, false) }
+
+        advanceTimeBy(45L)
+        runCurrent()
+        verify(exactly = 1) { controller.sendMouseButton(FfiMouseButton.LEFT, false) }
+
+        bridge.close()
+    }
+
+    @Test
+    fun `Reconnecting clears stale videoConfig and notifies videoSink synchronously, plus suppresses superseded connect errors`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val controller = mockk<CloseableController>(relaxed = true)
+        every { controller.deviceId() } returns "dev-reconn"
+        every { controller.listPairedHosts() } returns emptyList()
+        every { controller.transportMode() } returns FfiTransportMode.AUTO
+        every { controller.state() } returns FfiSessionState.Disconnected
+        every { controller.connect("room-superseded") } throws
+            FfiException.Transport("connect superseded by newer request")
+
+        val seenTransitions = CopyOnWriteArrayList<FfiSessionState>()
+        val bridge = RustBridge(
+            controllerFactory = SessionControllerFactory { _, _ -> controller },
+            uriParser = DefaultUriParser,
+            ioDispatcher = dispatcher,
+        )
+        bridge.attachVideoSink(object : VideoEventSink {
+            override fun onVideoConfig(config: FfiVideoConfig) = Unit
+            override fun onVideoFrame(frame: FfiVideoFrame) = Unit
+            override fun onSessionStateTransition(state: FfiSessionState) {
+                seenTransitions.add(state)
+            }
+        })
+        bridge.initialize("/tmp/test-reconn")
+        advanceUntilIdle()
+
+        val cfg = FfiVideoConfig(FfiVideoCodec.H264, 1920u, 1080u, 60u, ByteArray(0))
+        bridge.listener.onVideoConfig(cfg)
+        bridge.updateMonitorList(
+            listOf(
+                RemoteDisplayInfo(0, "Display 1", width = 1920, height = 1080, isPrimary = true),
+                RemoteDisplayInfo(1, "Display 2", left = 1920, width = 1920, height = 1080),
+            ),
+            activeIndex = 1,
+        )
+        assertEquals(cfg, bridge.videoConfig.value)
+        assertEquals(2, bridge.monitors.value.size)
+        assertEquals(1, bridge.activeMonitorIndex.value)
+
+        // Rapid state transitions (which StateFlow would conflate) all reach videoSink synchronously
+        bridge.listener.onStateChanged(FfiSessionState.Reconnecting(1u, 500uL))
+        assertNull(bridge.videoConfig.value)
+        assertTrue(bridge.monitors.value.isEmpty())
+        assertEquals(0, bridge.activeMonitorIndex.value)
+        bridge.listener.onStateChanged(FfiSessionState.Disconnected)
+        bridge.listener.onStateChanged(FfiSessionState.Connecting)
+        assertEquals(3, seenTransitions.size)
+
+        // Superseded connect errors must never pollute lastError
+        bridge.connect("room-superseded")
+        advanceUntilIdle()
+        assertNull(bridge.lastError.value)
+        bridge.listener.onStateChanged(FfiSessionState.Failed("connect superseded by disconnect"))
+        assertNull(bridge.lastError.value)
+
+        bridge.close()
+    }
+
+    @Test
+    fun `concurrent connect, reconnect, and disconnect serialize cleanly`() {
+        val controller = mockk<CloseableController>(relaxed = true)
+        val initDone = CountDownLatch(1)
+        val firstEntered = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val allDone = CountDownLatch(3)
+        val active = AtomicInteger(0)
+        val maxConcurrent = AtomicInteger(0)
+
+        every { controller.deviceId() } returns "dev-serial-ops"
+        every { controller.listPairedHosts() } returns emptyList()
+        every { controller.transportMode() } returns FfiTransportMode.AUTO
+        every { controller.state() } answers {
+            initDone.countDown()
+            FfiSessionState.Disconnected
+        }
+        every { controller.connect("room-a") } answers {
+            val cur = active.incrementAndGet()
+            maxConcurrent.accumulateAndGet(cur, Math::max)
+            firstEntered.countDown()
+            releaseFirst.await(2, TimeUnit.SECONDS)
+            active.decrementAndGet()
+            allDone.countDown()
+        }
+        every { controller.reconnect() } answers {
+            val cur = active.incrementAndGet()
+            maxConcurrent.accumulateAndGet(cur, Math::max)
+            active.decrementAndGet()
+            allDone.countDown()
+        }
+        every { controller.disconnect() } answers {
+            val cur = active.incrementAndGet()
+            maxConcurrent.accumulateAndGet(cur, Math::max)
+            active.decrementAndGet()
+            allDone.countDown()
+        }
+
+        val bridge = RustBridge(
+            controllerFactory = SessionControllerFactory { _, _ -> controller },
+            uriParser = DefaultUriParser,
+            ioDispatcher = kotlinx.coroutines.Dispatchers.IO,
+        )
+        try {
+            bridge.initialize("/tmp/test-serial-ops")
+            assertTrue(initDone.await(2, TimeUnit.SECONDS))
+
+            bridge.connect("room-a")
+            assertTrue(firstEntered.await(2, TimeUnit.SECONDS))
+            bridge.reconnect()
+            bridge.disconnect()
+            Thread.sleep(40)
+            assertEquals(1, active.get())
+            releaseFirst.countDown()
+            assertTrue(allDone.await(2, TimeUnit.SECONDS))
             assertEquals(1, maxConcurrent.get())
         } finally {
             bridge.close()

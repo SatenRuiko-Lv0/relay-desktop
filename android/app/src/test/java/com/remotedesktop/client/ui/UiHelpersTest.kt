@@ -1,5 +1,6 @@
 package com.remotedesktop.client.ui
 
+import androidx.compose.ui.geometry.Offset
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -7,6 +8,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import uniffi.core_client_ffi.FfiAuthRejectCode
+import uniffi.core_client_ffi.FfiMouseButton
 import uniffi.core_client_ffi.FfiSessionState
 import uniffi.core_client_ffi.FfiTransportKind
 
@@ -248,5 +250,258 @@ class UiHelpersTest {
         val ids = ShortcutCatalog.systemQuickActions.map { it.id }.toSet()
         assertTrue(ids.containsAll(listOf("ctrl_x", "ctrl_c", "ctrl_v", "ctrl_a", "ctrl_z", "task_mgr", "snip", "win_l")))
         assertEquals(14, ShortcutCatalog.systemQuickActions.size)
+    }
+
+    @Test
+    fun `left edge 3-zone hit classification covers boundaries and invalid fractions`() {
+        assertEquals(LeftEdgeZone.TOP_SHORTCUTS, WujieLeftEdgeHelper.classifyZone(-0.5f))
+        assertEquals(LeftEdgeZone.TOP_SHORTCUTS, WujieLeftEdgeHelper.classifyZone(0.0f))
+        assertEquals(LeftEdgeZone.TOP_SHORTCUTS, WujieLeftEdgeHelper.classifyZone(0.279f))
+        assertEquals(LeftEdgeZone.MIDDLE_DISPLAYS, WujieLeftEdgeHelper.classifyZone(0.28f))
+        assertEquals(LeftEdgeZone.MIDDLE_DISPLAYS, WujieLeftEdgeHelper.classifyZone(0.50f))
+        assertEquals(LeftEdgeZone.MIDDLE_DISPLAYS, WujieLeftEdgeHelper.classifyZone(0.719f))
+        assertEquals(LeftEdgeZone.BOTTOM_SYSTEM, WujieLeftEdgeHelper.classifyZone(0.72f))
+        assertEquals(LeftEdgeZone.BOTTOM_SYSTEM, WujieLeftEdgeHelper.classifyZone(1.0f))
+        assertEquals(LeftEdgeZone.BOTTOM_SYSTEM, WujieLeftEdgeHelper.classifyZone(1.5f))
+        assertEquals(LeftEdgeZone.MIDDLE_DISPLAYS, WujieLeftEdgeHelper.classifyZone(Float.NaN))
+
+        assertEquals(28f, WujieLeftEdgeHelper.computeLeftStripWidthDp(0f), 1e-4f)
+        assertEquals(28f, WujieLeftEdgeHelper.computeLeftStripWidthDp(12f), 1e-4f)
+        assertEquals(48f, WujieLeftEdgeHelper.computeLeftStripWidthDp(48f), 1e-4f)
+        assertEquals(64f, WujieLeftEdgeHelper.computeLeftStripWidthDp(120f), 1e-4f)
+        assertEquals(28f, WujieLeftEdgeHelper.computeLeftStripWidthDp(Float.NaN), 1e-4f)
+    }
+
+    @Test
+    fun `left edge gesture disambiguates right-swipe drawer, left-swipe dismiss, vertical monitor switch, and diagonals`() {
+        val slop = 28f
+
+        // Sub-slop tap/jitter remains UNDECIDED
+        assertEquals(LeftEdgeGesture.UNDECIDED, WujieLeftEdgeHelper.classifyGesture(10f, 4f, slop))
+        assertEquals(LeftEdgeGesture.UNDECIDED, WujieLeftEdgeHelper.classifyGesture(0f, -20f, slop))
+        assertEquals(LeftEdgeGesture.UNDECIDED, WujieLeftEdgeHelper.classifyGesture(Float.NaN, 50f, slop))
+
+        // Right-swipe: dx > slop && dx > |dy| * 1.2
+        assertEquals(LeftEdgeGesture.SWIPE_RIGHT_DRAWER, WujieLeftEdgeHelper.classifyGesture(40f, 10f, slop))
+        assertEquals(LeftEdgeGesture.SWIPE_RIGHT_DRAWER, WujieLeftEdgeHelper.classifyGesture(40f, -30f, slop))
+        // Ambiguous ~45-degree diagonal stays UNDECIDED
+        assertEquals(LeftEdgeGesture.UNDECIDED, WujieLeftEdgeHelper.classifyGesture(40f, 38f, slop))
+
+        // Left-swipe dismiss: dx < -slop && |dx| > |dy| * 1.2
+        assertEquals(LeftEdgeGesture.SWIPE_LEFT_DISMISS, WujieLeftEdgeHelper.classifyGesture(-42f, 12f, slop))
+
+        // Vertical monitor switch: |dy| > slop && |dy| > |dx| * 1.3
+        assertEquals(LeftEdgeGesture.SWIPE_VERTICAL_MONITOR, WujieLeftEdgeHelper.classifyGesture(15f, -50f, slop))
+        assertEquals(LeftEdgeGesture.SWIPE_VERTICAL_MONITOR, WujieLeftEdgeHelper.classifyGesture(10f, 55f, slop))
+        assertEquals(LeftEdgeGesture.UNDECIDED, WujieLeftEdgeHelper.classifyGesture(35f, 40f, slop))
+
+        // Monitor switch delta threshold (up = +1, down = -1)
+        assertEquals(0, WujieLeftEdgeHelper.resolveMonitorSwitchDelta(-40f, 100f))
+        assertEquals(1, WujieLeftEdgeHelper.resolveMonitorSwitchDelta(-100f, 100f))
+        assertEquals(-1, WujieLeftEdgeHelper.resolveMonitorSwitchDelta(120f, 100f))
+
+        // Instant cross-zone drawer switching and left-swipe dismissal
+        var open: LeftEdgeZone? = null
+        open = WujieLeftEdgeHelper.resolveDrawerTransition(open, LeftEdgeZone.TOP_SHORTCUTS, LeftEdgeGesture.SWIPE_RIGHT_DRAWER)
+        assertEquals(LeftEdgeZone.TOP_SHORTCUTS, open)
+        open = WujieLeftEdgeHelper.resolveDrawerTransition(open, LeftEdgeZone.BOTTOM_SYSTEM, LeftEdgeGesture.SWIPE_RIGHT_DRAWER)
+        assertEquals(LeftEdgeZone.BOTTOM_SYSTEM, open)
+        open = WujieLeftEdgeHelper.resolveDrawerTransition(open, LeftEdgeZone.BOTTOM_SYSTEM, LeftEdgeGesture.SWIPE_VERTICAL_MONITOR)
+        assertEquals(LeftEdgeZone.BOTTOM_SYSTEM, open)
+        open = WujieLeftEdgeHelper.resolveDrawerTransition(open, LeftEdgeZone.BOTTOM_SYSTEM, LeftEdgeGesture.SWIPE_LEFT_DISMISS)
+        assertNull(open)
+
+        // Single-monitor fallback & toast vs multi-monitor wrap-around
+        val fallback = WujieLeftEdgeHelper.effectiveDisplays(emptyList(), 2560, 1600)
+        assertEquals(1, fallback.size)
+        assertEquals(2560, fallback[0].width)
+        val singleOutcome = WujieLeftEdgeHelper.computeNextMonitor(fallback, activeIndex = 0, delta = 1)
+        assertFalse(singleOutcome.changed)
+        assertEquals(0, singleOutcome.nextIndex)
+        assertEquals("当前主机仅 1 台显示器", singleOutcome.toastMessage)
+
+        val dual = listOf(
+            RemoteDisplayInfo(index = 0, name = "Primary", width = 1920, height = 1080, isPrimary = true),
+            RemoteDisplayInfo(index = 1, name = "Secondary", left = -1920, top = 0, width = 1920, height = 1080, isPrimary = false),
+        )
+        val nextUp = WujieLeftEdgeHelper.computeNextMonitor(dual, activeIndex = 0, delta = 1)
+        assertTrue(nextUp.changed)
+        assertEquals(1, nextUp.nextIndex)
+        assertEquals("已切换至显示器 2", nextUp.toastMessage)
+        val wrapUp = WujieLeftEdgeHelper.computeNextMonitor(dual, activeIndex = 1, delta = 1)
+        assertEquals(0, wrapUp.nextIndex)
+        assertEquals("已切换至显示器 1", wrapUp.toastMessage)
+        val wrapDown = WujieLeftEdgeHelper.computeNextMonitor(dual, activeIndex = 0, delta = -1)
+        assertEquals(1, wrapDown.nextIndex)
+    }
+
+    @Test
+    fun `right sidebar scroll strip disambiguates tap vs scroll, scales delta, flips natural scroll, and clamps thumb`() {
+        val slopPx = 36f // 12dp @ 3x density
+        assertFalse(RightBarScrollHelper.shouldEnterScrollMode(0f, slopPx))
+        assertFalse(RightBarScrollHelper.shouldEnterScrollMode(35.9f, slopPx))
+        assertFalse(RightBarScrollHelper.shouldEnterScrollMode(-35.9f, slopPx))
+        assertTrue(RightBarScrollHelper.shouldEnterScrollMode(36f, slopPx))
+        assertTrue(RightBarScrollHelper.shouldEnterScrollMode(-48f, slopPx))
+        assertFalse(RightBarScrollHelper.shouldEnterScrollMode(Float.NaN, slopPx))
+
+        // Natural scroll = true: dragging UP (dy < 0) yields negative wheel delta; DOWN (dy > 0) positive
+        val (natUp, remUp) = RightBarScrollHelper.accumulateWheelDelta(
+            prevAccumPx = 0f,
+            dyPx = -30f,
+            stepPx = 14f,
+            naturalScroll = true,
+            scrollSpeed = 1.0f,
+            notchDelta = 90,
+        )
+        assertEquals((-180).toShort(), natUp)
+        assertEquals(-2f, remUp, 1e-3f)
+
+        // Natural scroll = false: dragging UP (dy < 0) flips to positive wheel delta
+        val (classicUp, _) = RightBarScrollHelper.accumulateWheelDelta(
+            prevAccumPx = 0f,
+            dyPx = -30f,
+            stepPx = 14f,
+            naturalScroll = false,
+            scrollSpeed = 1.0f,
+            notchDelta = 90,
+        )
+        assertEquals(180.toShort(), classicUp)
+
+        // Scroll speed multiplier scales notch emission and clamps at ±600
+        val (fastDown, _) = RightBarScrollHelper.accumulateWheelDelta(
+            prevAccumPx = 0f,
+            dyPx = 28f,
+            stepPx = 14f,
+            naturalScroll = true,
+            scrollSpeed = 2.0f,
+            notchDelta = 90,
+        )
+        assertEquals(360.toShort(), fastDown)
+        val (clamped, _) = RightBarScrollHelper.accumulateWheelDelta(
+            prevAccumPx = 0f,
+            dyPx = 5000f,
+            stepPx = 14f,
+            naturalScroll = true,
+            scrollSpeed = 3.0f,
+            notchDelta = 90,
+        )
+        assertEquals(RightBarScrollHelper.MAX_WHEEL_DELTA.toShort(), clamped)
+
+        // Thumb Y clamping inside track
+        assertEquals(20f, RightBarScrollHelper.computeThumbTopPx(0f, 1000f, 180f, 20f), 1e-3f)
+        assertEquals(410f, RightBarScrollHelper.computeThumbTopPx(500f, 1000f, 180f, 20f), 1e-3f)
+        assertEquals(800f, RightBarScrollHelper.computeThumbTopPx(1200f, 1000f, 180f, 20f), 1e-3f)
+    }
+
+    @Test
+    fun `radial mouse raw drag tracker isolates active pointerId and button ref-counter avoids stuck buttons`() {
+        val tracker = RadialMouseRawDragTracker()
+        assertFalse(tracker.isActive())
+        assertTrue(tracker.begin(pointerId = 1, rawX = 500f, rawY = 400f))
+        // Secondary finger landing simultaneously must NOT hijack active pointer
+        assertFalse(tracker.begin(pointerId = 2, rawX = 100f, rawY = 100f))
+        assertNull(tracker.move(pointerId = 2, rawX = 250f, rawY = 250f))
+        assertEquals(Offset(15f, -10f), tracker.move(pointerId = 1, rawX = 515f, rawY = 390f))
+        // Lifting secondary finger does NOT end primary drag
+        assertFalse(tracker.endIfMatches(2))
+        assertTrue(tracker.isActive())
+        assertTrue(tracker.endIfMatches(1))
+        assertFalse(tracker.isActive())
+
+        // All three button petals support held-petal dragging
+        assertTrue(RadialMouseHitTest.isDraggableButtonZone(RadialMouseZone.LEFT_BUTTON))
+        assertTrue(RadialMouseHitTest.isDraggableButtonZone(RadialMouseZone.RIGHT_BUTTON))
+        assertTrue(RadialMouseHitTest.isDraggableButtonZone(RadialMouseZone.MIDDLE_BUTTON))
+        assertFalse(RadialMouseHitTest.isDraggableButtonZone(RadialMouseZone.SCROLL_TOP))
+        assertEquals(FfiMouseButton.MIDDLE, RadialMouseHitTest.mouseButtonForZone(RadialMouseZone.MIDDLE_BUTTON))
+
+        // Ref-counted overlapping widget + left-bar triggers emit matched DOWN/UP with zero stuck buttons
+        val dispatched = mutableListOf<Pair<FfiMouseButton, Boolean>>()
+        val refCounter = RadialMouseButtonRefCounter()
+        assertTrue(refCounter.setSource("widget", FfiMouseButton.LEFT) { b, p -> dispatched.add(b to p) })
+        assertTrue(refCounter.setSource("leftbar_left", FfiMouseButton.LEFT) { b, p -> dispatched.add(b to p) })
+        assertEquals(listOf(FfiMouseButton.LEFT to true), dispatched)
+        // Releasing widget while left thumb holds leftbar_left keeps LEFT down
+        assertTrue(refCounter.setSource("widget", null) { b, p -> dispatched.add(b to p) })
+        assertEquals(1, dispatched.size)
+        // Simultaneous RIGHT press on leftbar_right tracks independently
+        assertTrue(refCounter.setSource("leftbar_right", FfiMouseButton.RIGHT) { b, p -> dispatched.add(b to p) })
+        assertTrue(refCounter.isButtonHeld(FfiMouseButton.LEFT))
+        assertTrue(refCounter.isButtonHeld(FfiMouseButton.RIGHT))
+        // releaseAll (e.g. ACTION_CANCEL / collapse / dispose) releases both cleanly
+        refCounter.releaseAll { b, p -> dispatched.add(b to p) }
+        assertFalse(refCounter.isAnyPressed())
+        assertTrue(dispatched.contains(FfiMouseButton.LEFT to false))
+        assertTrue(dispatched.contains(FfiMouseButton.RIGHT to false))
+    }
+
+    @Test
+    fun `radial mouse drag preserves rigid offset with zero teleport and auto-lifts canvas near taskbar`() {
+        val containerW = 2400f
+        val containerH = 1080f
+        val wheelSize = 400f
+        val sidebarW = 160f
+        val margin = 16f
+        val maxLift = RadialMouseLayoutHelper.computeMaxLiftPx(wheelSize, containerH)
+        assertEquals(wheelSize * 0.72f, maxLift, 1e-3f)
+
+        // Open wheel near center; cursor moved elsewhere (500, 200) later via trackpad
+        val parkedWheel = Offset(1100f, 360f)
+        // Grabbing ✛ and dragging (+25, -15) moves strictly by applied delta (NEVER yanks to cursor + lead!)
+        val dragged = RadialMouseLayoutHelper.applyWheelDragDelta(
+            prevUnliftedWheelTopLeft = parkedWheel,
+            appliedCursorDx = 25f,
+            appliedCursorDy = -15f,
+            wheelSizePx = wheelSize,
+            containerWidthPx = containerW,
+            containerHeightPx = containerH,
+            rightSidebarWidthPx = sidebarW,
+            marginPx = margin,
+            maxLiftPx = maxLift,
+        )
+        assertEquals(1125f, dragged.x, 1e-3f)
+        assertEquals(345f, dragged.y, 1e-3f)
+
+        // Safe mid-screen position -> canvasLiftY == 0f
+        assertEquals(
+            0f,
+            RadialMouseLayoutHelper.computeCanvasLiftY(345f, wheelSize, containerH, margin, maxLift, expanded = true),
+            1e-3f,
+        )
+
+        // Dragging down toward Windows taskbar -> monotonic negative shift clamped to -maxLift
+        val liftEarly = RadialMouseLayoutHelper.computeCanvasLiftY(700f, wheelSize, containerH, margin, maxLift, expanded = true)
+        val liftDeep = RadialMouseLayoutHelper.computeCanvasLiftY(850f, wheelSize, containerH, margin, maxLift, expanded = true)
+        val liftTaskbar = RadialMouseLayoutHelper.computeCanvasLiftY(1080f, wheelSize, containerH, margin, maxLift, expanded = true)
+        assertEquals(-36f, liftEarly, 1e-3f) // 700 + 400 + 16 - 1080 = 36
+        assertTrue(liftDeep < liftEarly)
+        assertEquals(-maxLift, liftTaskbar, 1e-3f)
+
+        // Entire wheel remains inside screen bounds while lifted at taskbar bottom
+        val visualAtTaskbar = RadialMouseLayoutHelper.computeVisualWheelTopLeft(
+            unliftedWheelTopLeft = Offset(1125f, 952f),
+            effectiveLiftY = liftTaskbar,
+            wheelSizePx = wheelSize,
+            containerWidthPx = containerW,
+            containerHeightPx = containerH,
+            rightSidebarWidthPx = sidebarW,
+            marginPx = margin,
+        )
+        assertTrue(visualAtTaskbar.y + wheelSize <= containerH - margin + 1e-3f)
+        assertTrue(visualAtTaskbar.y >= 0f)
+
+        // Collapsing wheel immediately returns target lift to 0f
+        assertEquals(
+            0f,
+            RadialMouseLayoutHelper.computeCanvasLiftY(1080f, wheelSize, containerH, margin, maxLift, expanded = false),
+            1e-3f,
+        )
+        // Dragging back up above bottom threshold returns target lift to 0f
+        assertEquals(
+            0f,
+            RadialMouseLayoutHelper.computeCanvasLiftY(500f, wheelSize, containerH, margin, maxLift, expanded = true),
+            1e-3f,
+        )
     }
 }

@@ -233,6 +233,18 @@ class TouchEngine(
         dispatcher.onViewportTransformChanged(viewportTransform)
     }
 
+    fun setVerticalCanvasOffset(offsetPx: Float) {
+        val updated = viewportTransform.withVerticalOffset(offsetPx)
+        if (updated != viewportTransform) {
+            viewportTransform = updated
+            dispatcher.onViewportTransformChanged(viewportTransform)
+        }
+    }
+
+    /** Returns `true` when actively performing a single-finger left-button pointer drag. */
+    fun isPointerDragActive(): Boolean =
+        mode == InputMode.TRACKPAD && gesture == PointerGesture.ONE_FINGER_DRAG
+
     fun setInputMode(newMode: InputMode) {
         if (mode == newMode) return
         cancelAllActiveInputs()
@@ -369,10 +381,30 @@ class TouchEngine(
         return fallbackCursorNormX to fallbackCursorNormY
     }
 
-    /** Returns the current cursor position in Android screen pixels. */
+    /** Returns the current cursor position in Android screen pixels (including canvas lift). */
     fun currentCursorScreenPos(): Pair<Float, Float> {
         val (nx, ny) = currentCursorNormalized()
         return viewportTransform.normalizedToScreen(nx, ny)
+    }
+
+    /** Returns the current cursor position in un-lifted Android screen pixels (excluding canvas lift). */
+    fun currentCursorUnliftedScreenPos(): Pair<Float, Float> {
+        val (nx, ny) = currentCursorNormalized()
+        return viewportTransform.normalizedToUnliftedScreen(nx, ny)
+    }
+
+    /**
+     * Moves the remote cursor directly by screen-pixel delta `(dxPx, dyPx)` (used by the
+     * Wujie-style Radial Virtual Mouse Wheel center handle and held-petal drag) with 1:1
+     * visual tracking, returning the updated un-lifted screen position and exact applied
+     * screen-pixel delta `(appliedDx, appliedDy)` after `[0, 1]` edge clamping.
+     */
+    fun moveCursorDirectScreenDeltaApplied(dxPx: Float, dyPx: Float): Pair<Float, Float> {
+        if (!dxPx.isFinite() || !dyPx.isFinite()) return 0f to 0f
+        val (prevSx, prevSy) = currentCursorUnliftedScreenPos()
+        moveCursorDirectScreenDelta(dxPx, dyPx)
+        val (nextSx, nextSy) = currentCursorUnliftedScreenPos()
+        return (nextSx - prevSx) to (nextSy - prevSy)
     }
 
     /**

@@ -1,18 +1,20 @@
 package com.remotedesktop.client.ui
 
+import android.os.Build
+import android.view.MotionEvent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -33,8 +35,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
@@ -49,11 +53,10 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.LayoutCoordinates
-import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -66,6 +69,7 @@ import uniffi.core_client_ffi.FfiMouseButton
 import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.hypot
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /** Pure hit-testing zones for the Wujie-style (`无界趣连`) 5-zone Radial Virtual Mouse Wheel. */
@@ -99,41 +103,315 @@ internal object RadialMouseHitTest {
             else -> RadialMouseZone.RIGHT_BUTTON
         }
     }
+
+    fun isDraggableButtonZone(zone: RadialMouseZone): Boolean =
+        zone == RadialMouseZone.LEFT_BUTTON ||
+            zone == RadialMouseZone.RIGHT_BUTTON ||
+            zone == RadialMouseZone.MIDDLE_BUTTON
+
+    fun mouseButtonForZone(zone: RadialMouseZone): FfiMouseButton? = when (zone) {
+        RadialMouseZone.LEFT_BUTTON -> FfiMouseButton.LEFT
+        RadialMouseZone.RIGHT_BUTTON -> FfiMouseButton.RIGHT
+        RadialMouseZone.MIDDLE_BUTTON -> FfiMouseButton.MIDDLE
+        else -> null
+    }
 }
 
 /**
- * Wujie-style (`无界趣连`) Radial Virtual Mouse Overlay:
- *
- * - **All drag tracking uses `LayoutCoordinates.localToRoot()`**, completely eliminating the
- *   Jetpack Compose self-offset coordinate feedback loop (zero jitter, zero bounce, 1:1 thumb lock).
- * - **Collapsed**: translucent circular mouse icon (draggable anywhere, tap to expand).
- * - **Expanded**: frosted 5-zone radial wheel (`滚动 / 左键 / 右键 / 中键 / ✛`) with sky-blue press
- *   glow, 1:1 thumb-locked dragging, single-thumb left-drag (hold `左键` + slide >10dp), smooth
- *   wheel scrolling, and top-right `×` collapse button. Allowed to hang partially into the black bars
- *   so bottom taskbar & corner `[×]` buttons are always reachable.
- * - **Left Black-Bar Dual-Thumb Trigger Buttons**: when expanded (and `showLeftMouseButtons == true`),
- *   shows crisp `右键` (upper) & `左键` (lower) triggers in the **left black bar** with independent
- *   multi-touch: hold `左键` with your left thumb while gliding the wheel with your right thumb.
+ * Tracks one active `pointerId` strictly in raw Android kernel screen pixel coordinates so
+ * Compose placement passes (`Modifier.offset`) can never induce a 120Hz delta feedback loop.
  */
+internal class RadialMouseRawDragTracker {
+    var activePointerId: Int = MotionEvent.INVALID_POINTER_ID
+        private set
+    private var prevRawX: Float = 0f
+    private var prevRawY: Float = 0f
+    var totalMovedPx: Float = 0f
+        private set
+
+    fun isActive(): Boolean = activePointerId != MotionEvent.INVALID_POINTER_ID
+
+    fun begin(pointerId: Int, rawX: Float, rawY: Float): Boolean {
+        if (activePointerId != MotionEvent.INVALID_POINTER_ID) return false
+        if (pointerId == MotionEvent.INVALID_POINTER_ID || !rawX.isFinite() || !rawY.isFinite()) {
+            return false
+        }
+        activePointerId = pointerId
+        prevRawX = rawX
+        prevRawY = rawY
+        totalMovedPx = 0f
+        return true
+    }
+
+    /** Returns raw screen-space delta `(dx, dy)` for [pointerId], or `null` if it is not the active pointer. */
+    fun move(pointerId: Int, rawX: Float, rawY: Float): Offset? {
+        if (pointerId != activePointerId || !rawX.isFinite() || !rawY.isFinite()) return null
+        val dx = rawX - prevRawX
+        val dy = rawY - prevRawY
+        prevRawX = rawX
+        prevRawY = rawY
+        if (dx == 0f && dy == 0f) return Offset.Zero
+        totalMovedPx += hypot(dx, dy)
+        return Offset(dx, dy)
+    }
+
+    /** Ends tracking if [pointerId] matches the active pointer, returning `true` when ended. */
+    fun endIfMatches(pointerId: Int): Boolean {
+        if (activePointerId == MotionEvent.INVALID_POINTER_ID || pointerId != activePointerId) {
+            return false
+        }
+        reset()
+        return true
+    }
+
+    fun reset() {
+        activePointerId = MotionEvent.INVALID_POINTER_ID
+        prevRawX = 0f
+        prevRawY = 0f
+        totalMovedPx = 0f
+    }
+}
+
+/**
+ * Ref-counted physical mouse button dispatcher so simultaneous left-bar `左键/右键` triggers and
+ * right-thumb radial wheel petals never fight each other or leave stuck buttons on `ACTION_CANCEL`.
+ */
+internal class RadialMouseButtonRefCounter {
+    private val heldSources = LinkedHashMap<String, FfiMouseButton>()
+
+    fun setSource(
+        source: String,
+        button: FfiMouseButton?,
+        dispatch: (FfiMouseButton, Boolean) -> Unit,
+    ): Boolean {
+        val prev = heldSources.remove(source)
+        if (prev != null && !heldSources.values.contains(prev)) {
+            dispatch(prev, false)
+        }
+        if (button != null) {
+            val alreadyDown = heldSources.values.contains(button)
+            heldSources[source] = button
+            if (!alreadyDown) {
+                dispatch(button, true)
+            }
+        }
+        return heldSources.isNotEmpty()
+    }
+
+    fun releaseAll(dispatch: (FfiMouseButton, Boolean) -> Unit) {
+        if (heldSources.isEmpty()) return
+        val toRelease = heldSources.values.toSet()
+        heldSources.clear()
+        for (btn in toRelease) {
+            dispatch(btn, false)
+        }
+    }
+
+    fun isAnyPressed(): Boolean = heldSources.isNotEmpty()
+
+    fun isButtonHeld(button: FfiMouseButton): Boolean = heldSources.values.contains(button)
+}
+
+/** Pure coordinate clamping, zero-teleport drag stepping, and bottom canvas auto-lift math. */
+internal object RadialMouseLayoutHelper {
+    const val MAX_LIFT_WHEEL_RATIO = 0.72f
+    const val MAX_LIFT_VIEWPORT_RATIO = 0.42f
+
+    fun computeMaxLiftPx(wheelSizePx: Float, containerHeightPx: Float): Float {
+        if (!wheelSizePx.isFinite() || !containerHeightPx.isFinite()) return 0f
+        if (wheelSizePx <= 0f || containerHeightPx <= 0f) return 0f
+        return min(wheelSizePx * MAX_LIFT_WHEEL_RATIO, containerHeightPx * MAX_LIFT_VIEWPORT_RATIO)
+            .coerceAtLeast(0f)
+    }
+
+    fun clampWheelX(
+        x: Float,
+        wheelSizePx: Float,
+        containerWidthPx: Float,
+        rightSidebarWidthPx: Float,
+        marginPx: Float,
+    ): Float {
+        val safeW = if (containerWidthPx.isFinite() && containerWidthPx > 0f) containerWidthPx else wheelSizePx
+        val safeRight = (safeW - rightSidebarWidthPx.coerceAtLeast(0f)).coerceAtLeast(wheelSizePx * 0.5f)
+        val minX = marginPx.coerceAtLeast(0f)
+        val maxX = (safeRight - wheelSizePx * 0.72f).coerceAtLeast(minX)
+        return (if (x.isFinite()) x else minX).coerceIn(minX, maxX)
+    }
+
+    fun clampUnliftedWheelY(
+        y: Float,
+        wheelSizePx: Float,
+        containerHeightPx: Float,
+        marginPx: Float,
+        maxLiftPx: Float,
+    ): Float {
+        val safeH = if (containerHeightPx.isFinite() && containerHeightPx > 0f) containerHeightPx else wheelSizePx
+        val minY = marginPx.coerceAtLeast(0f) * 0.5f
+        val safeLift = if (maxLiftPx.isFinite()) maxLiftPx.coerceAtLeast(0f) else 0f
+        val maxUnliftedY = (safeH + safeLift - wheelSizePx - marginPx).coerceAtLeast(minY)
+        return (if (y.isFinite()) y else minY).coerceIn(minY, maxUnliftedY)
+    }
+
+    fun computeInitialWheelTopLeft(
+        cursorUnliftedX: Float,
+        cursorUnliftedY: Float,
+        leadX: Float,
+        leadY: Float,
+        wheelSizePx: Float,
+        containerWidthPx: Float,
+        containerHeightPx: Float,
+        rightSidebarWidthPx: Float,
+        marginPx: Float,
+        maxLiftPx: Float,
+    ): Offset {
+        val rawX = if (cursorUnliftedX.isFinite()) cursorUnliftedX + leadX else marginPx
+        val rawY = if (cursorUnliftedY.isFinite()) cursorUnliftedY + leadY else marginPx
+        return Offset(
+            x = clampWheelX(rawX, wheelSizePx, containerWidthPx, rightSidebarWidthPx, marginPx),
+            y = clampUnliftedWheelY(rawY, wheelSizePx, containerHeightPx, marginPx, maxLiftPx),
+        )
+    }
+
+    /**
+     * Advances the expanded wheel strictly by the applied cursor delta `(appliedDx, appliedDy)`,
+     * preserving the exact rigid visual offset on grab with zero teleporting back to `cursor + lead`.
+     */
+    fun applyWheelDragDelta(
+        prevUnliftedWheelTopLeft: Offset,
+        appliedCursorDx: Float,
+        appliedCursorDy: Float,
+        wheelSizePx: Float,
+        containerWidthPx: Float,
+        containerHeightPx: Float,
+        rightSidebarWidthPx: Float,
+        marginPx: Float,
+        maxLiftPx: Float,
+    ): Offset {
+        val dx = if (appliedCursorDx.isFinite()) appliedCursorDx else 0f
+        val dy = if (appliedCursorDy.isFinite()) appliedCursorDy else 0f
+        return Offset(
+            x = clampWheelX(prevUnliftedWheelTopLeft.x + dx, wheelSizePx, containerWidthPx, rightSidebarWidthPx, marginPx),
+            y = clampUnliftedWheelY(prevUnliftedWheelTopLeft.y + dy, wheelSizePx, containerHeightPx, marginPx, maxLiftPx),
+        )
+    }
+
+    /**
+     * Computes temporary upward canvas lift (`<= 0f`) when dragging the wheel near the bottom edge
+     * so the entire radial wheel remains inside the screen while the cursor tip reaches the
+     * very bottom pixel (`y = 1.0f`) of the Windows taskbar.
+     */
+    fun computeCanvasLiftY(
+        unliftedWheelTopY: Float,
+        wheelSizePx: Float,
+        containerHeightPx: Float,
+        bottomMarginPx: Float,
+        maxLiftPx: Float,
+        expanded: Boolean,
+    ): Float {
+        if (!expanded ||
+            !unliftedWheelTopY.isFinite() ||
+            !wheelSizePx.isFinite() ||
+            !containerHeightPx.isFinite() ||
+            containerHeightPx <= 0f
+        ) {
+            return 0f
+        }
+        val safeMaxLift = if (maxLiftPx.isFinite()) maxLiftPx.coerceAtLeast(0f) else 0f
+        if (safeMaxLift <= 0f) return 0f
+        val overflow = (unliftedWheelTopY + wheelSizePx + bottomMarginPx - containerHeightPx).coerceAtLeast(0f)
+        return -overflow.coerceIn(0f, safeMaxLift)
+    }
+
+    fun computeVisualWheelTopLeft(
+        unliftedWheelTopLeft: Offset,
+        effectiveLiftY: Float,
+        wheelSizePx: Float,
+        containerWidthPx: Float,
+        containerHeightPx: Float,
+        rightSidebarWidthPx: Float,
+        marginPx: Float,
+    ): Offset {
+        val safeLift = if (effectiveLiftY.isFinite()) effectiveLiftY else 0f
+        val minY = marginPx.coerceAtLeast(0f) * 0.5f
+        val maxVisualY = (containerHeightPx - wheelSizePx - marginPx).coerceAtLeast(minY)
+        return Offset(
+            x = clampWheelX(unliftedWheelTopLeft.x, wheelSizePx, containerWidthPx, rightSidebarWidthPx, marginPx),
+            y = (unliftedWheelTopLeft.y + safeLift).coerceIn(minY, maxVisualY),
+        )
+    }
+
+    fun clampCollapsedPos(
+        pos: Offset,
+        collapsedSizePx: Float,
+        containerWidthPx: Float,
+        containerHeightPx: Float,
+        rightSidebarWidthPx: Float,
+        marginPx: Float,
+    ): Offset {
+        val safeRight = (containerWidthPx - rightSidebarWidthPx.coerceAtLeast(0f))
+            .coerceAtLeast(collapsedSizePx + marginPx)
+        val safeBottom = containerHeightPx.coerceAtLeast(collapsedSizePx + marginPx)
+        return Offset(
+            x = pos.x.coerceIn(marginPx, (safeRight - collapsedSizePx - 4f).coerceAtLeast(marginPx)),
+            y = pos.y.coerceIn(marginPx, (safeBottom - collapsedSizePx - marginPx).coerceAtLeast(marginPx)),
+        )
+    }
+}
+
+/** Extracts Android kernel raw display coordinates for [pointerIndex] without Compose `localToRoot()`. */
+internal fun extractRawScreenPos(event: MotionEvent, pointerIndex: Int): Offset {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        Offset(event.getRawX(pointerIndex), event.getRawY(pointerIndex))
+    } else {
+        val rootOffsetX = event.rawX - event.x
+        val rootOffsetY = event.rawY - event.y
+        Offset(event.getX(pointerIndex) + rootOffsetX, event.getY(pointerIndex) + rootOffsetY)
+    }
+}
+
+/**
+ * Pure 无界趣连 (`Wujie`) 5-Zone Radial Virtual Mouse Overlay:
+ *
+ * - **Raw Android kernel screen coordinates** (`event.getRawX(idx)` / `getRawY(idx)` on API 29+,
+ *   window-offset fallback on API 26–28) via `pointerInteropFilter` with per-`pointerId` tracking
+ *   eliminate 120Hz placement-pass jitter on both the collapsed circular icon and the expanded wheel.
+ * - **Zero teleporting on grab**: dragging `✛` (or any held button petal past `8.dp` slop) moves
+ *   cursor and wheel strictly in `1:1` lockstep by applied delta without yanking `wheelTopLeft`.
+ * - **Bottom canvas auto-lift**: reaching the Windows taskbar smoothly shifts the video canvas +
+ *   local cursor upward (`<= 0f`, up to `wheelSizePx * 0.72f`) so the entire radial wheel stays
+ *   comfortably visible under the user's thumb while the cursor tip reaches `y = 100%`.
+ * - **Held-petal drag for ALL button petals** (`左键`, `右键`, `中键`): highlights the petal and
+ *   turns the local cursor arrow sky-blue (`#3B82F6`), then drags past `8.dp` slop while held.
+ * - **Dynamic left black-bar `右键` (top) & `左键` (bottom) triggers**: appear ONLY while actively
+ *   dragging `✛` (remaining visible until a held left-bar trigger is released), keeping the left
+ *   black bar unobstructed for the 3-zone edge drawers at idle.
+ */
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun RadialVirtualMouseOverlay(
     containerWidthPx: Float,
     containerHeightPx: Float,
+    leftBarWidthPx: Float,
     rightSidebarWidthPx: Float,
     showLeftMouseButtons: Boolean,
     showLeftTelemetry: Boolean,
     touchSettings: TouchSettings,
     expanded: Boolean,
+    effectiveCanvasLiftY: Float,
+    onTargetCanvasLiftYChange: (Float) -> Unit,
     onExpandedChange: (Boolean) -> Unit,
     onAnyButtonPressedChange: (Boolean) -> Unit,
-    getCursorScreenPos: () -> Pair<Float, Float>,
-    onMoveCursorByScreenDelta: (dxPx: Float, dyPx: Float) -> Pair<Float, Float>,
+    onPointerDragActiveChange: (Boolean) -> Unit,
+    onLeftBarTriggersVisibleChange: (Boolean) -> Unit,
+    getCursorUnliftedScreenPos: () -> Pair<Float, Float>,
+    onMoveCursorByScreenDeltaApplied: (dxPx: Float, dyPx: Float) -> Pair<Float, Float>,
     onSendMouseButton: (FfiMouseButton, Boolean) -> Unit,
     onSendMouseWheel: (Short, Short) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
+    val hostView = LocalView.current
 
     val collapsedSizeDp = 46.dp
     val collapsedSizePx = with(density) { collapsedSizeDp.toPx() }
@@ -145,64 +423,86 @@ fun RadialVirtualMouseOverlay(
     val closeBtnSizeDp = 26.dp
     val marginPx = with(density) { 8.dp.toPx() }
     val tapSlopPx = with(density) { 8.dp.toPx() }
-    val leftDragSlopPx = with(density) { 10.dp.toPx() }
+    val buttonDragSlopPx = with(density) { 8.dp.toPx() }
     val scrollStepPx = with(density) { 14.dp.toPx() }
 
-    // Allow the wheel to hang partially into the black bars so every desktop corner is reachable.
-    val safeRightEdge = (containerWidthPx - rightSidebarWidthPx).coerceAtLeast(collapsedSizePx + marginPx)
-    val safeBottomEdge = containerHeightPx.coerceAtLeast(collapsedSizePx + marginPx)
+    // Places the arrow tip cleanly outside the wheel's top-left outer shoulder with zero overlap
+    // across the full vertical range [0%, 100%], even at maximum bottom taskbar auto-lift.
+    val radialLeadX = with(density) { 6.dp.toPx() }
+    val radialLeadY = with(density) { (-6).dp.toPx() }
 
-    // Cursor sits cleanly at top-left outside the wheel so your thumb never blocks the tip.
-    val radialLeadX = with(density) { 14.dp.toPx() }
-    val radialLeadY = with(density) { 10.dp.toPx() }
+    val maxLiftPx = RadialMouseLayoutHelper.computeMaxLiftPx(wheelSizePx, containerHeightPx)
+
+    val latestContainerW by rememberUpdatedState(containerWidthPx)
+    val latestContainerH by rememberUpdatedState(containerHeightPx)
+    val latestRightSidebarW by rememberUpdatedState(rightSidebarWidthPx)
+    val latestMaxLiftPx by rememberUpdatedState(maxLiftPx)
+    val latestTouchSettings by rememberUpdatedState(touchSettings)
+    val latestGetCursorUnlifted by rememberUpdatedState(getCursorUnliftedScreenPos)
+    val latestMoveCursorApplied by rememberUpdatedState(onMoveCursorByScreenDeltaApplied)
+    val latestSendButton by rememberUpdatedState(onSendMouseButton)
+    val latestSendWheel by rememberUpdatedState(onSendMouseWheel)
+    val latestOnExpandedChange by rememberUpdatedState(onExpandedChange)
+    val latestOnAnyButtonPressed by rememberUpdatedState(onAnyButtonPressedChange)
+    val latestOnTargetLiftChange by rememberUpdatedState(onTargetCanvasLiftYChange)
 
     var lastInteractMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var dimmed by remember { mutableStateOf(false) }
 
     var activeRadialZone by remember { mutableStateOf(RadialMouseZone.OUTSIDE) }
+    var isCenterDragging by remember { mutableStateOf(false) }
+    var isPetalDragging by remember { mutableStateOf(false) }
     var leftBarLeftHeld by remember { mutableStateOf(false) }
     var leftBarRightHeld by remember { mutableStateOf(false) }
-    var widgetHeldButton by remember { mutableStateOf<FfiMouseButton?>(null) }
 
-    // Ref-counted physical mouse button dispatcher so left-bar & widget buttons never fight or stick
-    val heldSources = remember { mutableMapOf<String, FfiMouseButton>() }
+    val buttonRefCounter = remember { RadialMouseButtonRefCounter() }
+    val collapsedDragTracker = remember { RadialMouseRawDragTracker() }
+    val wheelDragTracker = remember { RadialMouseRawDragTracker() }
+    val wheelGestureState = remember {
+        object {
+            var zone: RadialMouseZone = RadialMouseZone.OUTSIDE
+            var downLocalY: Float = 0f
+            var scrollAccum: Float = 0f
+            var didScrollDrag: Boolean = false
+        }
+    }
+
     fun setSourceButton(source: String, button: FfiMouseButton?) {
-        val prev = heldSources.remove(source)
-        if (prev != null && !heldSources.values.contains(prev)) {
-            onSendMouseButton(prev, false)
+        val anyHeld = buttonRefCounter.setSource(source, button) { btn, pressed ->
+            latestSendButton(btn, pressed)
         }
-        if (button != null) {
-            val alreadyDown = heldSources.values.contains(button)
-            heldSources[source] = button
-            if (!alreadyDown) {
-                onSendMouseButton(button, true)
-            }
-        }
-        onAnyButtonPressedChange(heldSources.isNotEmpty())
+        latestOnAnyButtonPressed(anyHeld)
+    }
+
+    fun endWheelGesture() {
+        wheelDragTracker.reset()
+        wheelGestureState.zone = RadialMouseZone.OUTSIDE
+        wheelGestureState.scrollAccum = 0f
+        wheelGestureState.didScrollDrag = false
+        activeRadialZone = RadialMouseZone.OUTSIDE
+        isCenterDragging = false
+        isPetalDragging = false
+        setSourceButton("widget", null)
     }
 
     fun releaseAllButtons() {
-        val toRelease = heldSources.values.toSet()
-        heldSources.clear()
-        widgetHeldButton = null
+        buttonRefCounter.releaseAll { btn, pressed ->
+            latestSendButton(btn, pressed)
+        }
+        collapsedDragTracker.reset()
+        wheelDragTracker.reset()
+        wheelGestureState.zone = RadialMouseZone.OUTSIDE
+        wheelGestureState.scrollAccum = 0f
+        wheelGestureState.didScrollDrag = false
+        activeRadialZone = RadialMouseZone.OUTSIDE
+        isCenterDragging = false
+        isPetalDragging = false
         leftBarLeftHeld = false
         leftBarRightHeld = false
-        for (btn in toRelease) {
-            onSendMouseButton(btn, false)
-        }
-        onAnyButtonPressedChange(false)
+        latestOnAnyButtonPressed(false)
     }
 
-    DisposableEffect(Unit) {
-        onDispose { releaseAllButtons() }
-    }
-
-    LaunchedEffect(expanded) {
-        if (!expanded) {
-            releaseAllButtons()
-            activeRadialZone = RadialMouseZone.OUTSIDE
-        }
-    }
+    val safeRightEdge = (containerWidthPx - rightSidebarWidthPx).coerceAtLeast(collapsedSizePx + marginPx)
 
     var collapsedPos by remember {
         mutableStateOf(
@@ -212,26 +512,98 @@ fun RadialVirtualMouseOverlay(
             )
         )
     }
-    var wheelTopLeft by remember {
+
+    var unliftedWheelTopLeft by remember {
         mutableStateOf(
             Offset(
-                x = (containerWidthPx * 0.55f).coerceIn(marginPx, (safeRightEdge - wheelSizePx).coerceAtLeast(marginPx)),
-                y = (containerHeightPx * 0.40f).coerceIn(marginPx, (safeBottomEdge - wheelSizePx).coerceAtLeast(marginPx)),
+                x = RadialMouseLayoutHelper.clampWheelX(
+                    x = containerWidthPx * 0.55f,
+                    wheelSizePx = wheelSizePx,
+                    containerWidthPx = containerWidthPx,
+                    rightSidebarWidthPx = rightSidebarWidthPx,
+                    marginPx = marginPx,
+                ),
+                y = RadialMouseLayoutHelper.clampUnliftedWheelY(
+                    y = containerHeightPx * 0.40f,
+                    wheelSizePx = wheelSizePx,
+                    containerHeightPx = containerHeightPx,
+                    marginPx = marginPx,
+                    maxLiftPx = maxLiftPx,
+                ),
             )
         )
     }
 
-    fun clampWheel(x: Float, y: Float): Offset = Offset(
-        x = x.coerceIn(-wheelRadiusPx * 0.25f, (safeRightEdge - wheelSizePx * 0.72f).coerceAtLeast(marginPx)),
-        y = y.coerceIn(-wheelRadiusPx * 0.15f, (safeBottomEdge - wheelSizePx * 0.72f).coerceAtLeast(marginPx)),
-    )
-
-    LaunchedEffect(containerWidthPx, containerHeightPx, rightSidebarWidthPx) {
-        collapsedPos = Offset(
-            x = collapsedPos.x.coerceIn(marginPx, (safeRightEdge - collapsedSizePx - 4f).coerceAtLeast(marginPx)),
-            y = collapsedPos.y.coerceIn(marginPx, (safeBottomEdge - collapsedSizePx - marginPx).coerceAtLeast(marginPx)),
+    fun syncLiftForWheel(topY: Float, isExpanded: Boolean) {
+        val target = RadialMouseLayoutHelper.computeCanvasLiftY(
+            unliftedWheelTopY = topY,
+            wheelSizePx = wheelSizePx,
+            containerHeightPx = latestContainerH,
+            bottomMarginPx = marginPx,
+            maxLiftPx = latestMaxLiftPx,
+            expanded = isExpanded,
         )
-        wheelTopLeft = clampWheel(wheelTopLeft.x, wheelTopLeft.y)
+        latestOnTargetLiftChange(target)
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            releaseAllButtons()
+            onPointerDragActiveChange(false)
+            onLeftBarTriggersVisibleChange(false)
+            latestOnTargetLiftChange(0f)
+        }
+    }
+
+    LaunchedEffect(expanded) {
+        if (!expanded) {
+            releaseAllButtons()
+            latestOnTargetLiftChange(0f)
+        } else {
+            syncLiftForWheel(unliftedWheelTopLeft.y, isExpanded = true)
+        }
+    }
+
+    LaunchedEffect(containerWidthPx, containerHeightPx, rightSidebarWidthPx, expanded) {
+        collapsedPos = RadialMouseLayoutHelper.clampCollapsedPos(
+            pos = collapsedPos,
+            collapsedSizePx = collapsedSizePx,
+            containerWidthPx = containerWidthPx,
+            containerHeightPx = containerHeightPx,
+            rightSidebarWidthPx = rightSidebarWidthPx,
+            marginPx = marginPx,
+        )
+        val reclamped = Offset(
+            x = RadialMouseLayoutHelper.clampWheelX(
+                x = unliftedWheelTopLeft.x,
+                wheelSizePx = wheelSizePx,
+                containerWidthPx = containerWidthPx,
+                rightSidebarWidthPx = rightSidebarWidthPx,
+                marginPx = marginPx,
+            ),
+            y = RadialMouseLayoutHelper.clampUnliftedWheelY(
+                y = unliftedWheelTopLeft.y,
+                wheelSizePx = wheelSizePx,
+                containerHeightPx = containerHeightPx,
+                marginPx = marginPx,
+                maxLiftPx = maxLiftPx,
+            ),
+        )
+        unliftedWheelTopLeft = reclamped
+        syncLiftForWheel(reclamped.y, isExpanded = expanded)
+    }
+
+    val leftTriggersVisible = expanded &&
+        showLeftMouseButtons &&
+        (isCenterDragging || leftBarLeftHeld || leftBarRightHeld)
+
+    LaunchedEffect(leftTriggersVisible) {
+        onLeftBarTriggersVisibleChange(leftTriggersVisible)
+    }
+
+    val pointerDragActive = expanded && (isPetalDragging || (isCenterDragging && leftBarLeftHeld))
+    LaunchedEffect(pointerDragActive) {
+        onPointerDragActiveChange(pointerDragActive)
     }
 
     val isInteracting = activeRadialZone != RadialMouseZone.OUTSIDE ||
@@ -257,23 +629,38 @@ fun RadialVirtualMouseOverlay(
         label = "virtual_mouse_alpha",
     )
 
+    val visualWheelTopLeft = RadialMouseLayoutHelper.computeVisualWheelTopLeft(
+        unliftedWheelTopLeft = unliftedWheelTopLeft,
+        effectiveLiftY = effectiveCanvasLiftY,
+        wheelSizePx = wheelSizePx,
+        containerWidthPx = containerWidthPx,
+        containerHeightPx = containerHeightPx,
+        rightSidebarWidthPx = rightSidebarWidthPx,
+        marginPx = marginPx,
+    )
+
+    val triggerColumnWidthDp = with(density) { leftBarWidthPx.coerceAtLeast(52.dp.toPx()).toDp() }
+    val topTriggerPaddingDp = if (showLeftTelemetry) 122.dp else 44.dp
+
     Box(modifier = modifier.fillMaxSize()) {
-        // Wujie-style Left Black-Bar Dual-Thumb `右键 / 左键` quick triggers (appear when mouse expanded!)
+        // Dynamic 无界趣连 Left Black-Bar Dual-Thumb `右键` (top) & `左键` (bottom) triggers:
+        // Appear ONLY while actively dragging `✛` (or holding a trigger) so the left black bar stays
+        // completely free for the 3-zone edge drawers at idle.
         AnimatedVisibility(
-            visible = expanded && showLeftMouseButtons,
-            enter = fadeIn(),
-            exit = fadeOut(),
+            visible = leftTriggersVisible,
+            enter = fadeIn(animationSpec = tween(durationMillis = 120)),
+            exit = fadeOut(animationSpec = tween(durationMillis = 140)),
             modifier = Modifier
-                .align(if (showLeftTelemetry) Alignment.BottomStart else Alignment.CenterStart)
-                .padding(
-                    start = 6.dp,
-                    bottom = if (showLeftTelemetry) 22.dp else 0.dp,
-                ),
+                .align(Alignment.CenterStart)
+                .fillMaxHeight()
+                .width(triggerColumnWidthDp),
         ) {
             Column(
-                modifier = Modifier.width(52.dp),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(top = topTriggerPaddingDp, bottom = 44.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(if (showLeftTelemetry) 18.dp else 44.dp),
+                verticalArrangement = Arrangement.SpaceBetween,
             ) {
                 LeftBarMouseTrigger(
                     label = "右键",
@@ -301,61 +688,120 @@ fun RadialVirtualMouseOverlay(
         }
 
         if (!expanded) {
-            // Collapsed floating circular mouse toggle (Wujie style) — jitter-free localToRoot drag
-            var toggleCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+            // Collapsed floating circular mouse icon — raw kernel screen coords (zero jitter!)
             Box(
                 modifier = Modifier
                     .offset { IntOffset(collapsedPos.x.roundToInt(), collapsedPos.y.roundToInt()) }
                     .size(collapsedSizeDp)
-                    .onGloballyPositioned { toggleCoords = it }
                     .alpha(idleAlpha)
                     .clip(CircleShape)
                     .background(Color(0xBD545C68))
                     .border(1.dp, Color.White.copy(alpha = 0.28f), CircleShape)
                     .semantics { contentDescription = "VirtualMouseToggle" }
-                    .pointerInput(containerWidthPx, containerHeightPx, rightSidebarWidthPx) {
-                        awaitEachGesture {
-                            val down = awaitFirstDown(requireUnconsumed = true)
-                            down.consume()
-                            lastInteractMs = System.currentTimeMillis()
-                            var prevRoot = toggleCoords?.localToRoot(down.position)
-                                ?: (collapsedPos + down.position)
-                            var totalMoved = 0f
-                            while (true) {
-                                val ev = awaitPointerEvent()
-                                val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
-                                if (!ch.pressed) {
-                                    ch.consume()
-                                    if (totalMoved <= tapSlopPx) {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        val (cx, cy) = getCursorScreenPos()
-                                        wheelTopLeft = clampWheel(cx + radialLeadX, cy + radialLeadY)
-                                        onExpandedChange(true)
-                                    }
-                                    break
+                    .pointerInteropFilter { event ->
+                        when (event.actionMasked) {
+                            MotionEvent.ACTION_DOWN,
+                            MotionEvent.ACTION_POINTER_DOWN -> {
+                                if (collapsedDragTracker.isActive()) {
+                                    return@pointerInteropFilter true
                                 }
-                                val curRoot = toggleCoords?.localToRoot(ch.position)
-                                    ?: (collapsedPos + ch.position)
-                                val delta = curRoot - prevRoot
-                                if (delta != Offset.Zero) {
-                                    ch.consume()
-                                    prevRoot = curRoot
-                                    totalMoved += hypot(delta.x, delta.y)
-                                    if (totalMoved > tapSlopPx) {
-                                        lastInteractMs = System.currentTimeMillis()
-                                        collapsedPos = Offset(
-                                            x = (collapsedPos.x + delta.x).coerceIn(
-                                                marginPx,
-                                                (safeRightEdge - collapsedSizePx - 4f).coerceAtLeast(marginPx),
-                                            ),
-                                            y = (collapsedPos.y + delta.y).coerceIn(
-                                                marginPx,
-                                                (safeBottomEdge - collapsedSizePx - marginPx).coerceAtLeast(marginPx),
-                                            ),
-                                        )
-                                    }
+                                val idx = event.actionIndex
+                                if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                                    hostView.requestUnbufferedDispatch(event)
+                                }
+                                val raw = extractRawScreenPos(event, idx)
+                                val pid = event.getPointerId(idx)
+                                if (collapsedDragTracker.begin(pid, raw.x, raw.y)) {
+                                    lastInteractMs = System.currentTimeMillis()
+                                    true
+                                } else {
+                                    false
                                 }
                             }
+
+                            MotionEvent.ACTION_MOVE -> {
+                                val pid = collapsedDragTracker.activePointerId
+                                if (pid == MotionEvent.INVALID_POINTER_ID) return@pointerInteropFilter false
+                                val idx = event.findPointerIndex(pid)
+                                if (idx < 0) {
+                                    collapsedDragTracker.reset()
+                                    return@pointerInteropFilter false
+                                }
+                                val raw = extractRawScreenPos(event, idx)
+                                val delta = collapsedDragTracker.move(pid, raw.x, raw.y)
+                                    ?: return@pointerInteropFilter true
+                                if (delta != Offset.Zero && collapsedDragTracker.totalMovedPx > tapSlopPx) {
+                                    lastInteractMs = System.currentTimeMillis()
+                                    collapsedPos = RadialMouseLayoutHelper.clampCollapsedPos(
+                                        pos = collapsedPos + delta,
+                                        collapsedSizePx = collapsedSizePx,
+                                        containerWidthPx = latestContainerW,
+                                        containerHeightPx = latestContainerH,
+                                        rightSidebarWidthPx = latestRightSidebarW,
+                                        marginPx = marginPx,
+                                    )
+                                }
+                                true
+                            }
+
+                            MotionEvent.ACTION_POINTER_UP -> {
+                                val pid = event.getPointerId(event.actionIndex)
+                                val moved = collapsedDragTracker.totalMovedPx
+                                if (collapsedDragTracker.endIfMatches(pid) && moved <= tapSlopPx) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    val (cx, cy) = latestGetCursorUnlifted()
+                                    val initial = RadialMouseLayoutHelper.computeInitialWheelTopLeft(
+                                        cursorUnliftedX = cx,
+                                        cursorUnliftedY = cy,
+                                        leadX = radialLeadX,
+                                        leadY = radialLeadY,
+                                        wheelSizePx = wheelSizePx,
+                                        containerWidthPx = latestContainerW,
+                                        containerHeightPx = latestContainerH,
+                                        rightSidebarWidthPx = latestRightSidebarW,
+                                        marginPx = marginPx,
+                                        maxLiftPx = latestMaxLiftPx,
+                                    )
+                                    unliftedWheelTopLeft = initial
+                                    syncLiftForWheel(initial.y, isExpanded = true)
+                                    latestOnExpandedChange(true)
+                                }
+                                true
+                            }
+
+                            MotionEvent.ACTION_UP -> {
+                                val wasActive = collapsedDragTracker.isActive()
+                                val moved = collapsedDragTracker.totalMovedPx
+                                collapsedDragTracker.reset()
+                                if (wasActive && moved <= tapSlopPx) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    val (cx, cy) = latestGetCursorUnlifted()
+                                    val initial = RadialMouseLayoutHelper.computeInitialWheelTopLeft(
+                                        cursorUnliftedX = cx,
+                                        cursorUnliftedY = cy,
+                                        leadX = radialLeadX,
+                                        leadY = radialLeadY,
+                                        wheelSizePx = wheelSizePx,
+                                        containerWidthPx = latestContainerW,
+                                        containerHeightPx = latestContainerH,
+                                        rightSidebarWidthPx = latestRightSidebarW,
+                                        marginPx = marginPx,
+                                        maxLiftPx = latestMaxLiftPx,
+                                    )
+                                    unliftedWheelTopLeft = initial
+                                    syncLiftForWheel(initial.y, isExpanded = true)
+                                    latestOnExpandedChange(true)
+                                }
+                                wasActive
+                            }
+
+                            MotionEvent.ACTION_CANCEL -> {
+                                val wasActive = collapsedDragTracker.isActive()
+                                collapsedDragTracker.reset()
+                                wasActive
+                            }
+
+                            else -> collapsedDragTracker.isActive()
                         }
                     },
                 contentAlignment = Alignment.Center,
@@ -368,11 +814,15 @@ fun RadialVirtualMouseOverlay(
                 )
             }
         } else {
-            // 无界趣连 Five-Zone Frosted Radial Mouse Wheel
-            var wheelCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+            // 无界趣连 Five-Zone Frosted Radial Mouse Wheel — raw kernel screen coords (zero jitter!)
             Box(
                 modifier = Modifier
-                    .offset { IntOffset(wheelTopLeft.x.roundToInt(), wheelTopLeft.y.roundToInt()) }
+                    .offset {
+                        IntOffset(
+                            visualWheelTopLeft.x.roundToInt(),
+                            visualWheelTopLeft.y.roundToInt(),
+                        )
+                    }
                     .size(wheelSizeDp)
                     .alpha(idleAlpha)
                     .semantics { contentDescription = "RadialVirtualMouseWheel" },
@@ -380,111 +830,175 @@ fun RadialVirtualMouseOverlay(
                 Canvas(
                     modifier = Modifier
                         .fillMaxSize()
-                        .onGloballyPositioned { wheelCoords = it }
-                        .pointerInput(containerWidthPx, containerHeightPx, rightSidebarWidthPx, touchSettings) {
-                            awaitEachGesture {
-                                val down = awaitFirstDown(requireUnconsumed = true)
-                                val zone = RadialMouseHitTest.hitZone(
-                                    dx = down.position.x - wheelRadiusPx,
-                                    dy = down.position.y - wheelRadiusPx,
-                                    centerRadiusPx = wheelCenterRadiusPx,
-                                    outerRadiusPx = wheelRadiusPx,
-                                )
-                                if (zone == RadialMouseZone.OUTSIDE) {
-                                    // Pass touches outside the circular wheel directly to desktop
-                                    return@awaitEachGesture
-                                }
-
-                                down.consume()
-                                lastInteractMs = System.currentTimeMillis()
-                                activeRadialZone = zone
-
-                                when (zone) {
-                                    RadialMouseZone.LEFT_BUTTON -> {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        widgetHeldButton = FfiMouseButton.LEFT
-                                        setSourceButton("widget", FfiMouseButton.LEFT)
+                        .pointerInteropFilter { event ->
+                            when (event.actionMasked) {
+                                MotionEvent.ACTION_DOWN,
+                                MotionEvent.ACTION_POINTER_DOWN -> {
+                                    if (wheelDragTracker.isActive()) {
+                                        return@pointerInteropFilter true
                                     }
-                                    RadialMouseZone.RIGHT_BUTTON -> {
-                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        widgetHeldButton = FfiMouseButton.RIGHT
-                                        setSourceButton("widget", FfiMouseButton.RIGHT)
+                                    val idx = event.actionIndex
+                                    val localX = event.getX(idx)
+                                    val localY = event.getY(idx)
+                                    val zone = RadialMouseHitTest.hitZone(
+                                        dx = localX - wheelRadiusPx,
+                                        dy = localY - wheelRadiusPx,
+                                        centerRadiusPx = wheelCenterRadiusPx,
+                                        outerRadiusPx = wheelRadiusPx,
+                                    )
+                                    if (zone == RadialMouseZone.OUTSIDE) {
+                                        // Pass touches outside the circular wheel directly through to desktop
+                                        return@pointerInteropFilter false
                                     }
-                                    RadialMouseZone.MIDDLE_BUTTON -> {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        widgetHeldButton = FfiMouseButton.MIDDLE
-                                        setSourceButton("widget", FfiMouseButton.MIDDLE)
+                                    if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                                        hostView.requestUnbufferedDispatch(event)
                                     }
-                                    else -> Unit
-                                }
+                                    val raw = extractRawScreenPos(event, idx)
+                                    val pid = event.getPointerId(idx)
+                                    if (!wheelDragTracker.begin(pid, raw.x, raw.y)) {
+                                        return@pointerInteropFilter false
+                                    }
 
-                                // Root-window coordinates prevent ANY self-offset oscillation feedback loop!
-                                var prevRoot = wheelCoords?.localToRoot(down.position)
-                                    ?: (wheelTopLeft + down.position)
-                                var totalDragDist = 0f
-                                var scrollAccum = 0f
-                                var didScrollDrag = false
+                                    lastInteractMs = System.currentTimeMillis()
+                                    wheelGestureState.zone = zone
+                                    wheelGestureState.downLocalY = localY
+                                    wheelGestureState.scrollAccum = 0f
+                                    wheelGestureState.didScrollDrag = false
+                                    activeRadialZone = zone
+                                    isCenterDragging = (zone == RadialMouseZone.CENTER_MOVE)
+                                    isPetalDragging = false
 
-                                try {
-                                    while (true) {
-                                        val event = awaitPointerEvent()
-                                        val change = event.changes.firstOrNull { it.id == down.id }
-                                            ?: break
-
-                                        if (!change.pressed) {
-                                            change.consume()
-                                            if (zone == RadialMouseZone.SCROLL_TOP && !didScrollDrag) {
-                                                val notch: Short = if (change.position.y < wheelRadiusPx * 0.45f) 120 else -120
-                                                onSendMouseWheel(0, notch)
-                                            }
-                                            break
+                                    val btn = RadialMouseHitTest.mouseButtonForZone(zone)
+                                    if (btn != null) {
+                                        val feedback = if (btn == FfiMouseButton.RIGHT) {
+                                            HapticFeedbackType.LongPress
+                                        } else {
+                                            HapticFeedbackType.TextHandleMove
                                         }
+                                        haptic.performHapticFeedback(feedback)
+                                        setSourceButton("widget", btn)
+                                    }
+                                    true
+                                }
 
-                                        val curRoot = wheelCoords?.localToRoot(change.position)
-                                            ?: (wheelTopLeft + change.position)
-                                        val delta = curRoot - prevRoot
-                                        if (delta != Offset.Zero) {
-                                            change.consume()
-                                            prevRoot = curRoot
-                                            lastInteractMs = System.currentTimeMillis()
-                                            totalDragDist += hypot(delta.x, delta.y)
+                                MotionEvent.ACTION_MOVE -> {
+                                    val pid = wheelDragTracker.activePointerId
+                                    if (pid == MotionEvent.INVALID_POINTER_ID) return@pointerInteropFilter false
+                                    val idx = event.findPointerIndex(pid)
+                                    if (idx < 0) {
+                                        endWheelGesture()
+                                        return@pointerInteropFilter false
+                                    }
+                                    val raw = extractRawScreenPos(event, idx)
+                                    val delta = wheelDragTracker.move(pid, raw.x, raw.y)
+                                        ?: return@pointerInteropFilter true
+                                    if (delta != Offset.Zero) {
+                                        lastInteractMs = System.currentTimeMillis()
+                                        val zone = wheelGestureState.zone
+                                        when {
+                                            zone == RadialMouseZone.CENTER_MOVE -> {
+                                                // Strict 1:1 delta gliding — zero teleport on grab!
+                                                val (appliedDx, appliedDy) = latestMoveCursorApplied(delta.x, delta.y)
+                                                val nextTopLeft = RadialMouseLayoutHelper.applyWheelDragDelta(
+                                                    prevUnliftedWheelTopLeft = unliftedWheelTopLeft,
+                                                    appliedCursorDx = appliedDx,
+                                                    appliedCursorDy = appliedDy,
+                                                    wheelSizePx = wheelSizePx,
+                                                    containerWidthPx = latestContainerW,
+                                                    containerHeightPx = latestContainerH,
+                                                    rightSidebarWidthPx = latestRightSidebarW,
+                                                    marginPx = marginPx,
+                                                    maxLiftPx = latestMaxLiftPx,
+                                                )
+                                                unliftedWheelTopLeft = nextTopLeft
+                                                syncLiftForWheel(nextTopLeft.y, isExpanded = true)
+                                            }
 
-                                            when (zone) {
-                                                RadialMouseZone.CENTER_MOVE -> {
-                                                    // True 1:1 thumb-locked cursor + wheel gliding (zero lag, zero drift!)
-                                                    val (nextCx, nextCy) = onMoveCursorByScreenDelta(delta.x, delta.y)
-                                                    wheelTopLeft = clampWheel(nextCx + radialLeadX, nextCy + radialLeadY)
+                                            RadialMouseHitTest.isDraggableButtonZone(zone) -> {
+                                                // Drag while holding ANY button petal (左键 / 右键 / 中键) past 8dp slop
+                                                if (wheelDragTracker.totalMovedPx > buttonDragSlopPx) {
+                                                    isPetalDragging = true
+                                                    val (appliedDx, appliedDy) = latestMoveCursorApplied(delta.x, delta.y)
+                                                    val nextTopLeft = RadialMouseLayoutHelper.applyWheelDragDelta(
+                                                        prevUnliftedWheelTopLeft = unliftedWheelTopLeft,
+                                                        appliedCursorDx = appliedDx,
+                                                        appliedCursorDy = appliedDy,
+                                                        wheelSizePx = wheelSizePx,
+                                                        containerWidthPx = latestContainerW,
+                                                        containerHeightPx = latestContainerH,
+                                                        rightSidebarWidthPx = latestRightSidebarW,
+                                                        marginPx = marginPx,
+                                                        maxLiftPx = latestMaxLiftPx,
+                                                    )
+                                                    unliftedWheelTopLeft = nextTopLeft
+                                                    syncLiftForWheel(nextTopLeft.y, isExpanded = true)
                                                 }
+                                            }
 
-                                                RadialMouseZone.LEFT_BUTTON -> {
-                                                    // Single-thumb left-drag: hold 左键 & slide > 10dp
-                                                    if (totalDragDist > leftDragSlopPx) {
-                                                        val (nextCx, nextCy) = onMoveCursorByScreenDelta(delta.x, delta.y)
-                                                        wheelTopLeft = clampWheel(nextCx + radialLeadX, nextCy + radialLeadY)
-                                                    }
+                                            zone == RadialMouseZone.SCROLL_TOP -> {
+                                                val ts = latestTouchSettings
+                                                val (wheelDy, rem) = RightBarScrollHelper.accumulateWheelDelta(
+                                                    prevAccumPx = wheelGestureState.scrollAccum,
+                                                    dyPx = delta.y,
+                                                    stepPx = scrollStepPx,
+                                                    naturalScroll = ts.naturalScroll,
+                                                    scrollSpeed = ts.scrollSpeed,
+                                                    notchDelta = 90,
+                                                )
+                                                wheelGestureState.scrollAccum = rem
+                                                if (wheelDy.toInt() != 0) {
+                                                    wheelGestureState.didScrollDrag = true
+                                                    latestSendWheel(0, wheelDy)
                                                 }
-
-                                                RadialMouseZone.SCROLL_TOP -> {
-                                                    val dir = if (touchSettings.naturalScroll) 1f else -1f
-                                                    scrollAccum += delta.y * dir * touchSettings.scrollSpeed
-                                                    val notches = (scrollAccum / scrollStepPx).toInt()
-                                                    if (notches != 0) {
-                                                        didScrollDrag = true
-                                                        scrollAccum -= notches * scrollStepPx
-                                                        val wheelDy = (notches * 90).coerceIn(-600, 600).toShort()
-                                                        onSendMouseWheel(0, wheelDy)
-                                                    }
-                                                }
-
-                                                else -> Unit
                                             }
                                         }
                                     }
-                                } finally {
-                                    widgetHeldButton = null
-                                    setSourceButton("widget", null)
-                                    activeRadialZone = RadialMouseZone.OUTSIDE
+                                    true
                                 }
+
+                                MotionEvent.ACTION_POINTER_UP -> {
+                                    val pid = event.getPointerId(event.actionIndex)
+                                    if (pid == wheelDragTracker.activePointerId) {
+                                        if (wheelGestureState.zone == RadialMouseZone.SCROLL_TOP &&
+                                            !wheelGestureState.didScrollDrag
+                                        ) {
+                                            val notch: Short = if (wheelGestureState.downLocalY < wheelRadiusPx * 0.45f) {
+                                                120
+                                            } else {
+                                                -120
+                                            }
+                                            latestSendWheel(0, notch)
+                                        }
+                                        endWheelGesture()
+                                    }
+                                    true
+                                }
+
+                                MotionEvent.ACTION_UP -> {
+                                    val wasActive = wheelDragTracker.isActive()
+                                    if (wasActive) {
+                                        if (wheelGestureState.zone == RadialMouseZone.SCROLL_TOP &&
+                                            !wheelGestureState.didScrollDrag
+                                        ) {
+                                            val notch: Short = if (wheelGestureState.downLocalY < wheelRadiusPx * 0.45f) {
+                                                120
+                                            } else {
+                                                -120
+                                            }
+                                            latestSendWheel(0, notch)
+                                        }
+                                        endWheelGesture()
+                                    }
+                                    wasActive
+                                }
+
+                                MotionEvent.ACTION_CANCEL -> {
+                                    val wasActive = wheelDragTracker.isActive()
+                                    endWheelGesture()
+                                    wasActive
+                                }
+
+                                else -> wheelDragTracker.isActive()
                             }
                         },
                 ) {
@@ -596,7 +1110,8 @@ fun RadialVirtualMouseOverlay(
                         .border(1.dp, Color.White.copy(alpha = 0.35f), CircleShape)
                         .clickable {
                             releaseAllButtons()
-                            onExpandedChange(false)
+                            latestOnTargetLiftChange(0f)
+                            latestOnExpandedChange(false)
                         },
                     contentAlignment = Alignment.Center,
                 ) {
@@ -613,9 +1128,10 @@ fun RadialVirtualMouseOverlay(
 }
 
 /**
- * Dedicated Left Black-Bar Mouse Click Button (exact Wujie `47.0s / 49.0s` dual-thumb ergonomics).
- * Supports independent hold + simultaneous right-thumb cursor dragging!
+ * Dedicated Left Black-Bar Mouse Click Button (exact Wujie `46.53s–50.66s` dual-thumb ergonomics).
+ * Supports independent hold + simultaneous right-thumb cursor dragging with per-`pointerId` tracking.
  */
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 private fun LeftBarMouseTrigger(
     label: String,
@@ -623,6 +1139,22 @@ private fun LeftBarMouseTrigger(
     pressed: Boolean,
     onPressedChange: (Boolean) -> Unit,
 ) {
+    val latestOnPressedChange by rememberUpdatedState(onPressedChange)
+    val pointerTracker = remember {
+        object {
+            var activeId: Int = MotionEvent.INVALID_POINTER_ID
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            if (pointerTracker.activeId != MotionEvent.INVALID_POINTER_ID) {
+                pointerTracker.activeId = MotionEvent.INVALID_POINTER_ID
+                latestOnPressedChange(false)
+            }
+        }
+    }
+
     Column(
         modifier = Modifier
             .width(48.dp)
@@ -633,23 +1165,36 @@ private fun LeftBarMouseTrigger(
                 if (pressed) Color(0xFF93C5FD) else Color.White.copy(alpha = 0.14f),
                 RoundedCornerShape(12.dp),
             )
-            .pointerInput(isRightButton) {
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = true)
-                    down.consume()
-                    onPressedChange(true)
-                    try {
-                        while (true) {
-                            val ev = awaitPointerEvent()
-                            val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
-                            if (!ch.pressed) {
-                                ch.consume()
-                                break
-                            }
+            .pointerInteropFilter { event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN,
+                    MotionEvent.ACTION_POINTER_DOWN -> {
+                        if (pointerTracker.activeId == MotionEvent.INVALID_POINTER_ID) {
+                            pointerTracker.activeId = event.getPointerId(event.actionIndex)
+                            latestOnPressedChange(true)
                         }
-                    } finally {
-                        onPressedChange(false)
+                        true
                     }
+
+                    MotionEvent.ACTION_POINTER_UP -> {
+                        val pid = event.getPointerId(event.actionIndex)
+                        if (pid == pointerTracker.activeId) {
+                            pointerTracker.activeId = MotionEvent.INVALID_POINTER_ID
+                            latestOnPressedChange(false)
+                        }
+                        true
+                    }
+
+                    MotionEvent.ACTION_UP,
+                    MotionEvent.ACTION_CANCEL -> {
+                        if (pointerTracker.activeId != MotionEvent.INVALID_POINTER_ID) {
+                            pointerTracker.activeId = MotionEvent.INVALID_POINTER_ID
+                            latestOnPressedChange(false)
+                        }
+                        true
+                    }
+
+                    else -> pointerTracker.activeId != MotionEvent.INVALID_POINTER_ID
                 }
             }
             .padding(vertical = 8.dp),
