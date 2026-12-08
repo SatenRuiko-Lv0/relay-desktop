@@ -44,6 +44,9 @@ pub enum TransportMode {
     Auto,
     ForceWss,
     ForceQuic,
+    /// RustDesk-style zero-copy Raw TCP relay (`RPT1`) multiplexed on the relay TCP port,
+    /// with automatic P2P/LAN upgrade and transparent WSS fallback for legacy servers/proxies.
+    TcpRelay,
 }
 
 /// Active transport path kind.
@@ -51,8 +54,10 @@ pub enum TransportMode {
 pub enum TransportKind {
     Wss,
     Quic,
+    TcpRelay,
     WssLanDirect,
     QuicLanDirect,
+    TcpLanDirect,
     Mock,
 }
 

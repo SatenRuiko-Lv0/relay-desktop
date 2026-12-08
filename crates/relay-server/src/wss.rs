@@ -52,8 +52,23 @@ pub async fn run_wss_listener(
                 let hub = Arc::clone(&hub);
                 let expected_path = wss_path.clone();
                 tokio::spawn(async move {
-                    if let Err(err) = handle_wss_connection(stream, acceptor, hub, &expected_path).await {
-                        debug!(peer = %peer_addr, error = %err, "wss connection closed");
+                    let mut first = [0u8; 1];
+                    match tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.peek(&mut first)).await {
+                        Ok(Ok(1)) if first[0] == core_proto::RAW_TCP_MAGIC[0] => {
+                            if let Err(err) =
+                                crate::tcp_relay::handle_raw_tcp_connection(stream, hub).await
+                            {
+                                debug!(peer = %peer_addr, error = %err, "raw tcp relay connection closed");
+                            }
+                        }
+                        Ok(Ok(1)) => {
+                            if let Err(err) =
+                                handle_wss_connection(stream, acceptor, hub, &expected_path).await
+                            {
+                                debug!(peer = %peer_addr, error = %err, "wss connection closed");
+                            }
+                        }
+                        _ => {}
                     }
                 });
             }

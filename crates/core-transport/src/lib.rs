@@ -6,6 +6,7 @@ pub mod auto;
 pub mod error;
 pub mod lan;
 pub mod quic;
+pub mod tcp_relay;
 pub mod tls;
 pub mod traits;
 pub mod wss;
@@ -19,6 +20,7 @@ pub use lan::{
     LanTransport, LanUpgradeConfig, QuicDirectMedia, STUN_REQ_MAGIC, STUN_RESP_MAGIC,
 };
 pub use quic::QuicTransport;
+pub use tcp_relay::RawTcpTransport;
 pub use tls::{
     build_private_lan_rustls_client_config, build_rustls_client_config, is_local_host_str,
     is_local_ip, is_local_server_name, is_private_lan_ip, leaf_cert_sha256, PinnedOrLocalVerifier,

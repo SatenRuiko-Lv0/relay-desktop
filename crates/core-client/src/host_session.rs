@@ -1453,7 +1453,9 @@ async fn run_active_host_loop(
                 if let Ok(Some(cands)) = stun_res {
                     let already_direct = matches!(
                         transport.kind(),
-                        TransportKind::QuicLanDirect | TransportKind::WssLanDirect
+                        TransportKind::QuicLanDirect
+                            | TransportKind::WssLanDirect
+                            | TransportKind::TcpLanDirect
                     );
                     if !already_direct && initial_lan_cands.as_ref() != Some(&cands) {
                         let _ = host_send_encrypted(
@@ -1800,7 +1802,9 @@ async fn dispatch_host_control_frame(
         FramePayload::LanCandidates(cands) => {
             let already_direct = matches!(
                 transport.kind(),
-                TransportKind::QuicLanDirect | TransportKind::WssLanDirect
+                TransportKind::QuicLanDirect
+                    | TransportKind::WssLanDirect
+                    | TransportKind::TcpLanDirect
             );
             if shared.config.enable_lan_probe
                 && shared.config.transport_mode != TransportMode::ForceWss

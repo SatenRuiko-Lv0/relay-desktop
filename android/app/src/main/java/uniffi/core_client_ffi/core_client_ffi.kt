@@ -1160,7 +1160,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_core_client_ffi_checksum_func_parse_relay_config() and 0xFFFF) != 13096) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_core_client_ffi_checksum_func_parse_transport_mode() and 0xFFFF) != 18410) {
+    if ((lib.uniffi_core_client_ffi_checksum_func_parse_transport_mode() and 0xFFFF) != 9895) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_clear_route_cache() and 0xFFFF) != 62898) {
@@ -4475,8 +4475,10 @@ enum class FfiTransportKind {
     
     WSS,
     QUIC,
+    TCP_RELAY,
     WSS_LAN_DIRECT,
     QUIC_LAN_DIRECT,
+    TCP_LAN_DIRECT,
     MOCK;
 
     
@@ -4512,7 +4514,8 @@ enum class FfiTransportMode {
     
     AUTO,
     FORCE_WSS,
-    FORCE_QUIC;
+    FORCE_QUIC,
+    TCP_RELAY;
 
     
 
@@ -5087,7 +5090,7 @@ public object FfiConverterSequenceTypeFfiVideoCodec: FfiConverterRustBuffer<List
     
 
         /**
-         * Converts a raw integer transport mode (`0 = Auto`, `1 = ForceWss`, `2 = ForceQuic`) safely.
+         * Converts a raw integer transport mode (`0 = Auto`, `1 = ForceWss`, `2 = ForceQuic`, `3 = TcpRelay`) safely.
          */
     @Throws(FfiException::class) fun `parseTransportMode`(`raw`: kotlin.Int): FfiTransportMode {
             return FfiConverterTypeFfiTransportMode.lift(

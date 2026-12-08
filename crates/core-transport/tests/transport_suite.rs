@@ -3560,3 +3560,108 @@ async fn p2p_cert_pin_mismatch_rejected_and_valid_pin_upgrades() {
     listener.close();
     let _ = wss_shutdown.send(true);
 }
+
+#[tokio::test]
+async fn tcp_relay_mode_zero_copy_pipe_and_legacy_wss_fallback() {
+    let cert = generate_test_cert();
+    let tls_cfg = build_server_tls(&cert, vec![]);
+    let hub = relay_server::hub::RelayHub::new("tok-raw-tcp".to_string());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let srv_task = tokio::spawn(relay_server::wss::run_wss_listener(
+        listener,
+        tls_cfg,
+        hub,
+        "/v1/connect".to_string(),
+        shutdown_rx,
+    ));
+
+    let endpoint = RelayEndpointConfig {
+        wss_url: format!("wss://127.0.0.1:{}/v1/connect", relay_addr.port()),
+        quic_addr: None,
+        relay_token: "tok-raw-tcp".into(),
+        tls_sha256: Some(cert.sha256),
+        allow_insecure_local: false,
+    };
+
+    let cache = NetworkRouteCache::default();
+    let mut host_cfg = TransportConnectConfig::new(Role::Host, "room-rt-e2e", 0, endpoint.clone());
+    host_cfg.mode = TransportMode::TcpRelay;
+    let host = AutoTransport::connect(host_cfg, &cache).await.unwrap();
+    assert_eq!(host.kind(), TransportKind::TcpRelay);
+    assert_eq!(host.initial_control_status(), RelayStatus::RegisteredWaiting);
+
+    let mut client_cfg =
+        TransportConnectConfig::new(Role::Client, "room-rt-e2e", 777, endpoint.clone());
+    client_cfg.mode = TransportMode::TcpRelay;
+    let client = AutoTransport::connect(client_cfg, &cache).await.unwrap();
+    assert_eq!(client.kind(), TransportKind::TcpRelay);
+    assert_eq!(client.initial_control_status(), RelayStatus::PeerPaired);
+
+    let host_notice = host.recv(Channel::Control).await.unwrap();
+    assert!(matches!(
+        host_notice,
+        TransportMessage::RelayNotice(r) if r.status == RelayStatus::PeerPaired
+    ));
+
+    // Control record roundtrip
+    client.send(Channel::Control, b"ctrl-ping-raw").await.unwrap();
+    assert_eq!(
+        host.recv(Channel::Control).await.unwrap(),
+        TransportMessage::WireRecord(Bytes::from_static(b"ctrl-ping-raw"))
+    );
+
+    // Media zero-copy pipe: burst 32 x 16 KiB frames Host -> Client
+    host.open_media().await.unwrap();
+    client.open_media().await.unwrap();
+
+    let payload = vec![0xA5u8; 16 * 1024];
+    for i in 0..32u8 {
+        let mut frame = payload.clone();
+        frame[0] = i;
+        host.send(Channel::Media, &frame).await.unwrap();
+    }
+    for i in 0..32u8 {
+        match client.recv(Channel::Media).await.unwrap() {
+            TransportMessage::WireRecord(b) => {
+                assert_eq!(b.len(), 16 * 1024);
+                assert_eq!(b[0], i);
+            }
+            other => panic!("unexpected media message: {other:?}"),
+        }
+    }
+
+    host.close().await.unwrap();
+    client.close().await.unwrap();
+    let _ = shutdown_tx.send(true);
+    let _ = srv_task.await;
+
+    // Legacy WSS-only server (no RPT1 support) -> TransportMode::TcpRelay falls back to Wss!
+    let legacy_cert = generate_test_cert();
+    let legacy_tls = build_server_tls(&legacy_cert, vec![]);
+    let (legacy_addr, legacy_shutdown, _) = spawn_mock_wss_server(
+        Some(legacy_tls),
+        MockWssConfig {
+            expected_token: "tok".into(),
+            expected_path: "/v1/connect".into(),
+            emit_notice_on_ctrl: None,
+            ctrl_echo: false,
+            media_echo: false,
+        },
+    )
+    .await;
+    let legacy_ep = RelayEndpointConfig {
+        wss_url: format!("wss://127.0.0.1:{}/v1/connect", legacy_addr.port()),
+        quic_addr: None,
+        relay_token: "tok".into(),
+        tls_sha256: Some(legacy_cert.sha256),
+        allow_insecure_local: false,
+    };
+    let mut legacy_cfg = TransportConnectConfig::new(Role::Client, "r-legacy", 9, legacy_ep);
+    legacy_cfg.mode = TransportMode::TcpRelay;
+    let legacy_tr = AutoTransport::connect(legacy_cfg, &cache).await.unwrap();
+    assert_eq!(legacy_tr.kind(), TransportKind::Wss);
+    legacy_tr.close().await.unwrap();
+    let _ = legacy_shutdown.send(true);
+}

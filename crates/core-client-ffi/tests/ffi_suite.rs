@@ -642,7 +642,8 @@ fn uri_and_transport_mode_parsers_handle_valid_and_malformed_inputs_without_pani
     assert_eq!(parse_transport_mode(0), Ok(FfiTransportMode::Auto));
     assert_eq!(parse_transport_mode(1), Ok(FfiTransportMode::ForceWss));
     assert_eq!(parse_transport_mode(2), Ok(FfiTransportMode::ForceQuic));
-    for bad_mode in [-1, 3, 255, i32::MIN, i32::MAX] {
+    assert_eq!(parse_transport_mode(3), Ok(FfiTransportMode::TcpRelay));
+    for bad_mode in [-1, 4, 255, i32::MIN, i32::MAX] {
         assert_eq!(
             parse_transport_mode(bad_mode),
             Err(FfiError::InvalidTransportMode { value: bad_mode })

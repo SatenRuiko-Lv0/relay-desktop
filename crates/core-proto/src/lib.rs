@@ -35,9 +35,10 @@ pub use pairing::{
     VPS_KEY_AUTO_PAIR_CODE,
 };
 pub use relay::{
-    Channel, RelayRegisterPacket, RelayRegisterPayload, RelayReply, RelayReplyStatus, RelayStatus,
-    Role, MAX_RELAY_REGISTER_LEN, MAX_RELAY_REPLY_MSG_LEN, MAX_RELAY_TOKEN_LEN, MAX_ROOM_ID_LEN,
-    RELAY_REGISTER_HEADER_LEN, RELAY_REGISTER_MAGIC, RELAY_REPLY_HEADER_LEN, RELAY_REPLY_MAGIC,
-    RELAY_VERSION,
+    compute_raw_tcp_mac, Channel, RawTcpChallenge, RawTcpRegisterPacket, RelayRegisterPacket,
+    RelayRegisterPayload, RelayReply, RelayReplyStatus, RelayStatus, Role, MAX_RELAY_REGISTER_LEN,
+    MAX_RELAY_REPLY_MSG_LEN, MAX_RELAY_TOKEN_LEN, MAX_ROOM_ID_LEN, RAW_TCP_CHALLENGE_MAGIC,
+    RAW_TCP_MAGIC, RAW_TCP_REGISTER_HEADER_LEN, RAW_TCP_REGISTER_MAGIC, RELAY_REGISTER_HEADER_LEN,
+    RELAY_REGISTER_MAGIC, RELAY_REPLY_HEADER_LEN, RELAY_REPLY_MAGIC, RELAY_VERSION,
 };
 pub use trust::{TrustStore, TrustedDevice};

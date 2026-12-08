@@ -317,11 +317,15 @@ impl SessionController {
             Arc::new(FileCredentialStore::new(dir.join("credentials.postcard")));
         let connector: Arc<dyn TransportConnector> =
             Arc::new(DefaultTransportConnector::new(Arc::new(NetworkRouteCache::default())));
+        let cfg = SessionConfig {
+            transport_mode: core_transport::TransportMode::TcpRelay,
+            ..SessionConfig::default()
+        };
         Self::new_with_storage_and_connector(
             Some(dir),
             store,
             connector,
-            SessionConfig::default(),
+            cfg,
             listener,
         )
     }

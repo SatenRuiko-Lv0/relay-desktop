@@ -14,6 +14,7 @@ pub enum FfiTransportMode {
     Auto,
     ForceWss,
     ForceQuic,
+    TcpRelay,
 }
 
 impl From<TransportMode> for FfiTransportMode {
@@ -22,6 +23,7 @@ impl From<TransportMode> for FfiTransportMode {
             TransportMode::Auto => Self::Auto,
             TransportMode::ForceWss => Self::ForceWss,
             TransportMode::ForceQuic => Self::ForceQuic,
+            TransportMode::TcpRelay => Self::TcpRelay,
         }
     }
 }
@@ -32,6 +34,7 @@ impl From<FfiTransportMode> for TransportMode {
             FfiTransportMode::Auto => Self::Auto,
             FfiTransportMode::ForceWss => Self::ForceWss,
             FfiTransportMode::ForceQuic => Self::ForceQuic,
+            FfiTransportMode::TcpRelay => Self::TcpRelay,
         }
     }
 }
@@ -40,8 +43,10 @@ impl From<FfiTransportMode> for TransportMode {
 pub enum FfiTransportKind {
     Wss,
     Quic,
+    TcpRelay,
     WssLanDirect,
     QuicLanDirect,
+    TcpLanDirect,
     Mock,
 }
 
@@ -50,8 +55,10 @@ impl From<TransportKind> for FfiTransportKind {
         match value {
             TransportKind::Wss => Self::Wss,
             TransportKind::Quic => Self::Quic,
+            TransportKind::TcpRelay => Self::TcpRelay,
             TransportKind::WssLanDirect => Self::WssLanDirect,
             TransportKind::QuicLanDirect => Self::QuicLanDirect,
+            TransportKind::TcpLanDirect => Self::TcpLanDirect,
             TransportKind::Mock => Self::Mock,
         }
     }

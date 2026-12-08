@@ -2462,7 +2462,10 @@ impl Transport for LanTransport {
     fn kind(&self) -> TransportKind {
         if self.is_lan_direct_active() {
             match self.inner.kind() {
-                TransportKind::Quic | TransportKind::QuicLanDirect => TransportKind::QuicLanDirect,
+                TransportKind::Quic
+                | TransportKind::QuicLanDirect
+                | TransportKind::TcpRelay
+                | TransportKind::TcpLanDirect => TransportKind::QuicLanDirect,
                 TransportKind::Wss | TransportKind::WssLanDirect => TransportKind::WssLanDirect,
                 TransportKind::Mock => TransportKind::QuicLanDirect,
             }

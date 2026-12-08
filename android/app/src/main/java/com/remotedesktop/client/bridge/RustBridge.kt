@@ -212,7 +212,7 @@ class RustBridge internal constructor(
     private val _deviceId = MutableStateFlow("")
     val deviceId: StateFlow<String> = _deviceId.asStateFlow()
 
-    private val _transportMode = MutableStateFlow(FfiTransportMode.AUTO)
+    private val _transportMode = MutableStateFlow(FfiTransportMode.TCP_RELAY)
     val transportMode: StateFlow<FfiTransportMode> = _transportMode.asStateFlow()
 
     private val _videoConfig = MutableStateFlow<FfiVideoConfig?>(null)

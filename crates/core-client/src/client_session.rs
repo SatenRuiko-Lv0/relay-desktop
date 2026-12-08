@@ -81,7 +81,9 @@ async fn set_state(
 const fn is_lan_direct_kind(kind: core_transport::TransportKind) -> bool {
     matches!(
         kind,
-        core_transport::TransportKind::WssLanDirect | core_transport::TransportKind::QuicLanDirect
+        core_transport::TransportKind::WssLanDirect
+            | core_transport::TransportKind::QuicLanDirect
+            | core_transport::TransportKind::TcpLanDirect
     )
 }
 

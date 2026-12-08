@@ -184,13 +184,14 @@ pub fn parse_pairing_bundle(uri: String) -> Result<FfiPairingBundle, FfiError> {
     Ok(bundle.into())
 }
 
-/// Converts a raw integer transport mode (`0 = Auto`, `1 = ForceWss`, `2 = ForceQuic`) safely.
+/// Converts a raw integer transport mode (`0 = Auto`, `1 = ForceWss`, `2 = ForceQuic`, `3 = TcpRelay`) safely.
 #[uniffi::export]
 pub fn parse_transport_mode(raw: i32) -> Result<FfiTransportMode, FfiError> {
     match raw {
         0 => Ok(FfiTransportMode::Auto),
         1 => Ok(FfiTransportMode::ForceWss),
         2 => Ok(FfiTransportMode::ForceQuic),
+        3 => Ok(FfiTransportMode::TcpRelay),
         other => Err(FfiError::InvalidTransportMode { value: other }),
     }
 }

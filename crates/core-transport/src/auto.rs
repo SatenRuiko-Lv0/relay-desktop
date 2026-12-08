@@ -11,6 +11,7 @@ use rand::Rng;
 use crate::error::TransportError;
 use crate::lan::LanTransport;
 use crate::quic::{DialedQuicControl, QuicTransport};
+use crate::tcp_relay::RawTcpTransport;
 use crate::traits::{
     Transport, TransportConnectConfig, TransportConnector, TransportMode,
     DEFAULT_ROUTE_CACHE_TTL_SECS,
@@ -140,6 +141,23 @@ impl AutoTransport {
                 let lan_cfg = config.clone();
                 let quic = QuicTransport::connect_control(config).await?;
                 Ok(wrap_lan(quic, &lan_cfg))
+            }
+            TransportMode::TcpRelay => {
+                let lan_cfg = config.clone();
+                let raw_cfg = config.clone();
+                match RawTcpTransport::connect_control(raw_cfg).await {
+                    Ok(raw) => Ok(wrap_lan(raw, &lan_cfg)),
+                    Err(e @ TransportError::RelayAuthRejected { .. })
+                    | Err(e @ TransportError::InsecureNonLocalRejected(_)) => Err(e),
+                    Err(raw_err) => {
+                        tracing::info!(
+                            error = %raw_err,
+                            "RawTcpTransport (RPT1) unavailable on relay endpoint; transparently falling back to WSS"
+                        );
+                        let wss = WssTransport::connect_control(config).await?;
+                        Ok(wrap_lan(wss, &lan_cfg))
+                    }
+                }
             }
             TransportMode::Auto => {
                 let now = Instant::now();

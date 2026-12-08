@@ -2193,3 +2193,306 @@ async fn relay_hub_single_committed_host_registration_never_kicks_pending_client
     let _ = running.shutdown_tx.send(true);
     let _ = running.join_handle.await;
 }
+
+async fn read_raw_tcp_challenge(
+    stream: &mut tokio::net::TcpStream,
+) -> core_proto::RawTcpChallenge {
+    use tokio::io::AsyncReadExt;
+    let mut head = [0u8; 21];
+    stream.read_exact(&mut head).await.unwrap();
+    let extra = match head[20] {
+        0 => 0,
+        4 => 6,
+        6 => 18,
+        other => panic!("unexpected challenge family {other}"),
+    };
+    let mut full = Vec::with_capacity(21 + extra);
+    full.extend_from_slice(&head);
+    if extra > 0 {
+        let mut tail = vec![0u8; extra];
+        stream.read_exact(&mut tail).await.unwrap();
+        full.extend_from_slice(&tail);
+    }
+    core_proto::RawTcpChallenge::decode(&full).unwrap()
+}
+
+async fn read_raw_tcp_reply(stream: &mut tokio::net::TcpStream) -> RelayReply {
+    use tokio::io::AsyncReadExt;
+    let mut hdr = [0u8; core_proto::RELAY_REPLY_HEADER_LEN];
+    stream.read_exact(&mut hdr).await.unwrap();
+    let msg_len = u16::from_be_bytes([hdr[4], hdr[5]]) as usize;
+    let mut full = Vec::with_capacity(core_proto::RELAY_REPLY_HEADER_LEN + msg_len);
+    full.extend_from_slice(&hdr);
+    if msg_len > 0 {
+        let mut reason = vec![0u8; msg_len];
+        stream.read_exact(&mut reason).await.unwrap();
+        full.extend_from_slice(&reason);
+    }
+    RelayReply::decode(&full).unwrap()
+}
+
+async fn read_raw_tcp_framed(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf).await.unwrap();
+    let len = u32::from_be_bytes(len_buf) as usize;
+    let mut body = vec![0u8; len];
+    stream.read_exact(&mut body).await.unwrap();
+    body
+}
+
+async fn raw_tcp_register(
+    addr: SocketAddr,
+    role: Role,
+    channel: Channel,
+    room: &str,
+    token: &str,
+    conn_id: u64,
+) -> (tokio::net::TcpStream, core_proto::RawTcpChallenge, RelayReply) {
+    use tokio::io::AsyncWriteExt;
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream.set_nodelay(true).unwrap();
+    stream.write_all(&core_proto::RAW_TCP_MAGIC).await.unwrap();
+    let challenge = read_raw_tcp_challenge(&mut stream).await;
+    let pkt = core_proto::RawTcpRegisterPacket::new_signed(
+        role,
+        channel,
+        conn_id,
+        room,
+        token,
+        &challenge.nonce,
+    )
+    .unwrap();
+    stream.write_all(&pkt.encode().unwrap()).await.unwrap();
+    let reply = read_raw_tcp_reply(&mut stream).await;
+    (stream, challenge, reply)
+}
+
+#[tokio::test]
+async fn raw_tcp_multiplexed_hmac_zero_copy_media_and_standby_pairing() {
+    use tokio::io::AsyncWriteExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, running, _) = spawn_test_relay(dir.path()).await;
+
+    // Wrong HMAC token rejected cleanly without plaintext token on the wire
+    let (_bad, ch_bad, bad_rep) = raw_tcp_register(
+        running.wss_addr,
+        Role::Client,
+        Channel::Control,
+        "room-raw",
+        "wrong-token",
+        1,
+    )
+    .await;
+    assert_eq!(bad_rep.status, RelayStatus::AuthRejected);
+    assert!(ch_bad.reflected_addr.is_some());
+
+    // Host standby + Client Control pairing on the exact same port as WSS
+    let (mut h_ctrl, ch_h, h_rep) = raw_tcp_register(
+        running.wss_addr,
+        Role::Host,
+        Channel::Control,
+        "room-raw",
+        &cfg.relay_token,
+        0,
+    )
+    .await;
+    assert_eq!(h_rep.status, RelayStatus::RegisteredWaiting);
+    assert!(ch_h.reflected_addr.is_some());
+
+    let (mut c_ctrl, _, c_rep) = raw_tcp_register(
+        running.wss_addr,
+        Role::Client,
+        Channel::Control,
+        "room-raw",
+        &cfg.relay_token,
+        88,
+    )
+    .await;
+    assert_eq!(c_rep.status, RelayStatus::PeerPaired);
+    let h_notice = RelayReply::decode(&read_raw_tcp_framed(&mut h_ctrl).await).unwrap();
+    assert_eq!(h_notice.status, RelayStatus::PeerPaired);
+
+    // Control opaque forwarding
+    let ctrl_msg = b"e2ee-auth-hello-raw".to_vec();
+    c_ctrl
+        .write_all(&encode_quic_record(&ctrl_msg).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(read_raw_tcp_framed(&mut h_ctrl).await, ctrl_msg);
+
+    // Zero-copy Media pipe: Host arrives FIRST with conn_id=0 and immediately sends early frames
+    let (mut h_media, _, hm_rep) = raw_tcp_register(
+        running.wss_addr,
+        Role::Host,
+        Channel::Media,
+        "room-raw",
+        &cfg.relay_token,
+        0,
+    )
+    .await;
+    assert_eq!(hm_rep.status, RelayStatus::RegisteredWaiting);
+    let early_cfg = b"e2ee-sps-pps-config".to_vec();
+    let early_idr = vec![0x77u8; 32 * 1024];
+    h_media
+        .write_all(&encode_quic_record(&early_cfg).unwrap())
+        .await
+        .unwrap();
+    h_media
+        .write_all(&encode_quic_record(&early_idr).unwrap())
+        .await
+        .unwrap();
+
+    // Client arrives SECOND -> gets MediaBound and receives both early frames via zero-copy pipe!
+    let (mut c_media, _, cm_rep) = raw_tcp_register(
+        running.wss_addr,
+        Role::Client,
+        Channel::Media,
+        "room-raw",
+        &cfg.relay_token,
+        88,
+    )
+    .await;
+    assert_eq!(cm_rep.status, RelayStatus::MediaBound);
+    assert_eq!(read_raw_tcp_framed(&mut c_media).await, early_cfg);
+    assert_eq!(read_raw_tcp_framed(&mut c_media).await, early_idr);
+
+    // Reverse direction (MediaAck from Client -> Host) over the same zero-copy pipe
+    let ack_msg = b"e2ee-media-ack-1".to_vec();
+    c_media
+        .write_all(&encode_quic_record(&ack_msg).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(read_raw_tcp_framed(&mut h_media).await, ack_msg);
+
+    // Client-first Media bind with Host standby conn_id=0 on a second room
+    let (mut h2_ctrl, _, _) = raw_tcp_register(
+        running.wss_addr,
+        Role::Host,
+        Channel::Control,
+        "room-raw-2",
+        &cfg.relay_token,
+        0,
+    )
+    .await;
+    let (_c2_ctrl, _, c2_rep) = raw_tcp_register(
+        running.wss_addr,
+        Role::Client,
+        Channel::Control,
+        "room-raw-2",
+        &cfg.relay_token,
+        99,
+    )
+    .await;
+    assert_eq!(c2_rep.status, RelayStatus::PeerPaired);
+    let _ = read_raw_tcp_framed(&mut h2_ctrl).await;
+
+    let (mut c2_media, _, c2m_rep) = raw_tcp_register(
+        running.wss_addr,
+        Role::Client,
+        Channel::Media,
+        "room-raw-2",
+        &cfg.relay_token,
+        99,
+    )
+    .await;
+    assert_eq!(c2m_rep.status, RelayStatus::RegisteredWaiting);
+    let (mut h2_media, _, h2m_rep) = raw_tcp_register(
+        running.wss_addr,
+        Role::Host,
+        Channel::Media,
+        "room-raw-2",
+        &cfg.relay_token,
+        0,
+    )
+    .await;
+    assert_eq!(h2m_rep.status, RelayStatus::MediaBound);
+    let f2 = b"client-first-zero-copy-frame".to_vec();
+    h2_media
+        .write_all(&encode_quic_record(&f2).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(read_raw_tcp_framed(&mut c2_media).await, f2);
+
+    // Host drop delivers PeerDisconnected to Client
+    drop(h_ctrl);
+    let disc = RelayReply::decode(&read_raw_tcp_framed(&mut c_ctrl).await).unwrap();
+    assert_eq!(disc.status, RelayStatus::PeerDisconnected);
+
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+}
+
+#[tokio::test]
+async fn raw_tcp_host_cross_stack_wss_client_interop() {
+    use tokio::io::AsyncWriteExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, running, _) = spawn_test_relay(dir.path()).await;
+    let sha = cfg.tls_sha256_bytes().unwrap();
+
+    let (mut h_ctrl, _, h_rep) = raw_tcp_register(
+        running.wss_addr,
+        Role::Host,
+        Channel::Control,
+        "room-raw-wss",
+        &cfg.relay_token,
+        0,
+    )
+    .await;
+    assert_eq!(h_rep.status, RelayStatus::RegisteredWaiting);
+
+    let (mut c_ctrl, c_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Control,
+        "room-raw-wss",
+        &cfg.relay_token,
+        55,
+    )
+    .await;
+    assert_eq!(c_rep.status, RelayStatus::PeerPaired);
+    let h_notice = RelayReply::decode(&read_raw_tcp_framed(&mut h_ctrl).await).unwrap();
+    assert_eq!(h_notice.status, RelayStatus::PeerPaired);
+
+    // Cross-stack Media: Raw TCP Host <-> WSS Client automatically uses framed fallback!
+    let (mut h_media, _, hm_rep) = raw_tcp_register(
+        running.wss_addr,
+        Role::Host,
+        Channel::Media,
+        "room-raw-wss",
+        &cfg.relay_token,
+        0,
+    )
+    .await;
+    assert_eq!(hm_rep.status, RelayStatus::RegisteredWaiting);
+
+    let (mut c_media, cm_rep) = wss_register(
+        running.wss_addr,
+        sha,
+        Role::Client,
+        Channel::Media,
+        "room-raw-wss",
+        &cfg.relay_token,
+        55,
+    )
+    .await;
+    assert_eq!(cm_rep.status, RelayStatus::MediaBound);
+
+    let frame = b"cross-stack-raw-to-wss-frame".to_vec();
+    h_media
+        .write_all(&encode_quic_record(&frame).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(read_wss_binary(&mut c_media).await, frame);
+
+    let ctrl_back = b"wss-to-raw-ctrl".to_vec();
+    c_ctrl
+        .send(Message::Binary(ctrl_back.clone().into()))
+        .await
+        .unwrap();
+    assert_eq!(read_raw_tcp_framed(&mut h_ctrl).await, ctrl_back);
+
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+}

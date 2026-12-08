@@ -161,6 +161,7 @@ fun PairingOnboardingScreen(
                             label = {
                                 Text(
                                     when (mode) {
+                                        FfiTransportMode.TCP_RELAY -> "TcpRelay"
                                         FfiTransportMode.AUTO -> "Auto"
                                         FfiTransportMode.FORCE_WSS -> "ForceWss"
                                         FfiTransportMode.FORCE_QUIC -> "ForceQuic"

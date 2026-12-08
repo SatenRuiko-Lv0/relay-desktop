@@ -1496,16 +1496,18 @@ private fun SettingsTabScreen(
                         fontWeight = FontWeight.Medium,
                     )
                     TabRow(
-                        tabs = listOf("自动优选", "WSS", "QUIC"),
+                        tabs = listOf("极速TCP", "智能", "WSS", "QUIC"),
                         selectedTabIndex = when (transportMode) {
-                            FfiTransportMode.AUTO -> 0
-                            FfiTransportMode.FORCE_WSS -> 1
-                            FfiTransportMode.FORCE_QUIC -> 2
+                            FfiTransportMode.TCP_RELAY -> 0
+                            FfiTransportMode.AUTO -> 1
+                            FfiTransportMode.FORCE_WSS -> 2
+                            FfiTransportMode.FORCE_QUIC -> 3
                         },
                         onTabSelected = { idx ->
                             val mode = when (idx) {
-                                0 -> FfiTransportMode.AUTO
-                                1 -> FfiTransportMode.FORCE_WSS
+                                0 -> FfiTransportMode.TCP_RELAY
+                                1 -> FfiTransportMode.AUTO
+                                2 -> FfiTransportMode.FORCE_WSS
                                 else -> FfiTransportMode.FORCE_QUIC
                             }
                             onSetTransportMode(mode)

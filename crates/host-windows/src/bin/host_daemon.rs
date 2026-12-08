@@ -67,6 +67,7 @@ impl From<CliInputMode> for InputMode {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliTransportMode {
+    Tcp,
     Auto,
     Wss,
     Quic,
@@ -75,6 +76,7 @@ enum CliTransportMode {
 impl From<CliTransportMode> for TransportMode {
     fn from(v: CliTransportMode) -> Self {
         match v {
+            CliTransportMode::Tcp => Self::TcpRelay,
             CliTransportMode::Auto => Self::Auto,
             CliTransportMode::Wss => Self::ForceWss,
             CliTransportMode::Quic => Self::ForceQuic,
@@ -121,8 +123,8 @@ struct Args {
     #[arg(long, default_value_t = false)]
     dry_run_input: bool,
 
-    /// Transport mode (`auto`, `wss`, or `quic`)
-    #[arg(long, value_enum, default_value_t = CliTransportMode::Auto)]
+    /// Transport mode (`tcp`, `auto`, `wss`, or `quic`)
+    #[arg(long, value_enum, default_value_t = CliTransportMode::Tcp)]
     transport_mode: CliTransportMode,
 
     /// Enable direct LAN probe and offload

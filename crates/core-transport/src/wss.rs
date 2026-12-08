@@ -178,7 +178,7 @@ async fn connect_tcp_across_addrs(addrs: &[SocketAddr]) -> Result<TcpStream, Tra
     ))
 }
 
-async fn resolve_ws_addrs(
+pub(crate) async fn resolve_ws_addrs(
     url: &Url,
     endpoint: &RelayEndpointConfig,
 ) -> Result<(Vec<SocketAddr>, bool), TransportError> {
@@ -215,7 +215,7 @@ async fn resolve_ws_addrs(
     Ok((addrs, enforce_local_ip))
 }
 
-async fn connect_tcp_verified_addrs(
+pub(crate) async fn connect_tcp_verified_addrs(
     addrs: &[SocketAddr],
     enforce_local_ip: bool,
 ) -> Result<TcpStream, TransportError> {

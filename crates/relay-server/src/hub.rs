@@ -6,7 +6,8 @@ use bytes::Bytes;
 use core_proto::{Channel, RelayRegisterPacket, RelayReply, RelayStatus, Role, RELAY_REPLY_MAGIC};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
-use tokio::sync::{mpsc, watch};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot, watch};
 
 const CONTROL_OUTBOUND_CAP: usize = 128;
 /// Tight anti-bufferbloat media queue cap (20 frames ≈ 330ms @ 60fps):
@@ -45,6 +46,7 @@ struct PeerHandle {
     channel: Channel,
     conn_id: u64,
     quic_conn_id: Option<u64>,
+    is_raw_tcp: bool,
     tx: mpsc::Sender<RelayOutbound>,
     target_slot: Arc<Mutex<RouteTarget>>,
 }
@@ -116,6 +118,8 @@ struct RoomState {
     waiting_host_media: HashMap<u64, PeerHandle>,
     waiting_client_media: HashMap<u64, PeerHandle>,
     media_pairs: HashMap<u64, (PeerHandle, PeerHandle)>,
+    raw_media_waiters: HashMap<(u64, Role), oneshot::Sender<TcpStream>>,
+    raw_media_cancels: HashMap<u64, watch::Sender<bool>>,
 }
 
 impl RoomState {
@@ -128,6 +132,8 @@ impl RoomState {
             && self.waiting_host_media.is_empty()
             && self.waiting_client_media.is_empty()
             && self.media_pairs.is_empty()
+            && self.raw_media_waiters.is_empty()
+            && self.raw_media_cancels.is_empty()
     }
 
     fn has_control_context(&self, role: Role, conn_id: u64) -> bool {
@@ -183,7 +189,37 @@ impl RoomState {
         if let Some(c) = self.waiting_client_media.remove(&conn_id) {
             c.send_close(None);
         }
+        self.raw_media_waiters.remove(&(conn_id, Role::Host));
+        self.raw_media_waiters.remove(&(conn_id, Role::Client));
+        if let Some(cancel_tx) = self.raw_media_cancels.remove(&conn_id) {
+            let _ = cancel_tx.send(true);
+        }
     }
+
+    fn control_pair_for_conn(&self, conn_id: u64) -> Option<&ControlPair> {
+        if let Some(ref p) = self.active_pair {
+            if p.conn_id == conn_id {
+                return Some(p);
+            }
+        }
+        self.extra_pairs.get(&conn_id)
+    }
+}
+
+/// Outcome of attempting to bind a Raw TCP (`RPT1`) Media socket into a zero-copy `hbbr`-style pipe.
+pub enum RawTcpMediaBind {
+    /// Second peer arrived: the first peer's waiter received `stream` and will run `copy_bidirectional`.
+    HandedOff,
+    /// First peer arrived: wait on `peer_rx` for the matching peer's `TcpStream`, then run `copy_bidirectional`.
+    Waiting {
+        eff_conn_id: u64,
+        peer_rx: oneshot::Receiver<TcpStream>,
+        cancel_rx: watch::Receiver<bool>,
+    },
+    /// At least one peer is on legacy WSS/QUIC; fall back to framed `RelayHub` forwarding for cross-stack interop.
+    FallbackFramed,
+    /// Rejected (unpaired `conn_id` or duplicate media bind).
+    Rejected(RelayReply),
 }
 
 pub struct RegisteredPeer {
@@ -424,18 +460,8 @@ impl RelayHub {
         pkt: &RelayRegisterPacket,
         quic_conn_id: Option<u64>,
     ) -> RegisteredPeer {
-        self.total_registrations.fetch_add(1, Ordering::Relaxed);
-        let initial_target = if pkt.role == Role::Host && pkt.channel == Channel::Media {
-            RouteTarget::BufferingHostMedia {
-                frames: VecDeque::new(),
-                total_bytes: 0,
-            }
-        } else {
-            RouteTarget::Unlinked
-        };
-        let target_slot = Arc::new(Mutex::new(initial_target));
-
         if !self.token_matches(&pkt.payload.relay_token) {
+            self.total_registrations.fetch_add(1, Ordering::Relaxed);
             self.rejected_auth.fetch_add(1, Ordering::Relaxed);
             let (_tx, rx) = mpsc::channel(1);
             return RegisteredPeer {
@@ -449,8 +475,48 @@ impl RelayHub {
                 accepted: false,
             };
         }
+        self.register_authenticated(
+            pkt.role,
+            pkt.channel,
+            &pkt.payload.room_id,
+            pkt.payload.conn_id,
+            quic_conn_id,
+            false,
+        )
+    }
 
-        let cap = match pkt.channel {
+    /// Registers a peer whose HMAC-SHA256 challenge-response has ALREADY been verified (Raw TCP `RPT1`).
+    pub fn register_raw_tcp(
+        &self,
+        role: Role,
+        channel: Channel,
+        room_id: &str,
+        conn_id: u64,
+    ) -> RegisteredPeer {
+        self.register_authenticated(role, channel, room_id, conn_id, None, true)
+    }
+
+    fn register_authenticated(
+        &self,
+        role: Role,
+        channel: Channel,
+        room_id: &str,
+        conn_id: u64,
+        quic_conn_id: Option<u64>,
+        is_raw_tcp: bool,
+    ) -> RegisteredPeer {
+        self.total_registrations.fetch_add(1, Ordering::Relaxed);
+        let initial_target = if role == Role::Host && channel == Channel::Media {
+            RouteTarget::BufferingHostMedia {
+                frames: VecDeque::new(),
+                total_bytes: 0,
+            }
+        } else {
+            RouteTarget::Unlinked
+        };
+        let target_slot = Arc::new(Mutex::new(initial_target));
+
+        let cap = match channel {
             Channel::Control => CONTROL_OUTBOUND_CAP,
             Channel::Media => MEDIA_OUTBOUND_CAP,
         };
@@ -458,18 +524,19 @@ impl RelayHub {
         let peer_id = self.next_peer_id.fetch_add(1, Ordering::Relaxed);
         let handle = PeerHandle {
             peer_id,
-            role: pkt.role,
-            channel: pkt.channel,
-            conn_id: pkt.payload.conn_id,
+            role,
+            channel,
+            conn_id,
             quic_conn_id,
+            is_raw_tcp,
             tx,
             target_slot: Arc::clone(&target_slot),
         };
 
         let mut inner = self.inner.lock().unwrap();
         let initial_reply = {
-            let room = inner.rooms.entry(pkt.payload.room_id.clone()).or_default();
-            match pkt.channel {
+            let room = inner.rooms.entry(room_id.to_owned()).or_default();
+            match channel {
                 Channel::Control => Self::register_control(room, handle.clone(), &self.bytes_relayed),
                 Channel::Media => Self::register_media(room, handle.clone(), &self.bytes_relayed),
             }
@@ -479,10 +546,10 @@ impl RelayHub {
             self.rejected_auth.fetch_add(1, Ordering::Relaxed);
             if inner
                 .rooms
-                .get(&pkt.payload.room_id)
+                .get(room_id)
                 .is_some_and(RoomState::is_empty)
             {
-                inner.rooms.remove(&pkt.payload.room_id);
+                inner.rooms.remove(room_id);
             }
             return RegisteredPeer {
                 peer_id: 0,
@@ -493,9 +560,7 @@ impl RelayHub {
             };
         }
 
-        inner
-            .peer_room
-            .insert(peer_id, pkt.payload.room_id.clone());
+        inner.peer_room.insert(peer_id, room_id.to_owned());
         inner.all_peers.insert(peer_id, handle);
 
         RegisteredPeer {
@@ -504,6 +569,160 @@ impl RelayHub {
             rx,
             target_slot,
             accepted: true,
+        }
+    }
+
+    /// Attempts to pair an authenticated Raw TCP (`RPT1`) Media socket directly into a zero-copy
+    /// `tokio::io::copy_bidirectional` pipe (`hbbr` architecture) whenever both Control peers are
+    /// on Raw TCP. Returns `Ok((stream_opt, outcome))` so the caller retains `stream` when
+    /// `Waiting` or `FallbackFramed`.
+    pub fn try_bind_raw_tcp_media(
+        &self,
+        room_id: &str,
+        role: Role,
+        conn_id: u64,
+        stream: TcpStream,
+    ) -> (Option<TcpStream>, RawTcpMediaBind) {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(room) = inner.rooms.get_mut(room_id) else {
+            self.rejected_auth.fetch_add(1, Ordering::Relaxed);
+            return (
+                Some(stream),
+                RawTcpMediaBind::Rejected(RelayReply {
+                    status: RelayStatus::AuthRejected,
+                    reason: "unpaired conn_id for media channel".to_string(),
+                }),
+            );
+        };
+        if !room.has_control_context(role, conn_id) {
+            self.rejected_auth.fetch_add(1, Ordering::Relaxed);
+            return (
+                Some(stream),
+                RawTcpMediaBind::Rejected(RelayReply {
+                    status: RelayStatus::AuthRejected,
+                    reason: "unpaired conn_id for media channel".to_string(),
+                }),
+            );
+        }
+
+        let eff_conn_id = match role {
+            Role::Client => conn_id,
+            Role::Host => {
+                if conn_id != 0 {
+                    conn_id
+                } else {
+                    let mut candidates: Vec<u64> = Vec::new();
+                    let eligible = |room: &RoomState, p: &ControlPair| -> bool {
+                        p.from_standby
+                            && p.host.is_raw_tcp
+                            && !room.media_pairs.contains_key(&p.conn_id)
+                            && (!room.raw_media_cancels.contains_key(&p.conn_id)
+                                || room.raw_media_waiters.contains_key(&(p.conn_id, Role::Client)))
+                    };
+                    if let Some(p) = room.active_pair.as_ref() {
+                        if eligible(room, p) {
+                            candidates.push(p.conn_id);
+                        }
+                    }
+                    let mut extra: Vec<(u64, u64)> = room
+                        .extra_pairs
+                        .values()
+                        .filter(|p| eligible(room, p))
+                        .map(|p| (p.host.peer_id, p.conn_id))
+                        .collect();
+                    extra.sort_by_key(|(pid, _)| *pid);
+                    for (_, cid) in extra {
+                        if !candidates.contains(&cid) {
+                            candidates.push(cid);
+                        }
+                    }
+                    // Prefer a pair whose client is already waiting on Raw TCP Media.
+                    let resolved = candidates
+                        .iter()
+                        .copied()
+                        .find(|cid| room.raw_media_waiters.contains_key(&(*cid, Role::Client)))
+                        .or_else(|| candidates.first().copied());
+                    match resolved {
+                        Some(cid) => cid,
+                        None => return (Some(stream), RawTcpMediaBind::FallbackFramed),
+                    }
+                }
+            }
+        };
+
+        let both_raw_tcp = room
+            .control_pair_for_conn(eff_conn_id)
+            .is_some_and(|p| p.host.is_raw_tcp && p.client.is_raw_tcp);
+        if !both_raw_tcp {
+            return (Some(stream), RawTcpMediaBind::FallbackFramed);
+        }
+
+        let other_role = match role {
+            Role::Host => Role::Client,
+            Role::Client => Role::Host,
+        };
+
+        if let Some(waiter_tx) = room.raw_media_waiters.remove(&(eff_conn_id, other_role)) {
+            self.total_registrations.fetch_add(1, Ordering::Relaxed);
+            match waiter_tx.send(stream) {
+                Ok(()) => return (None, RawTcpMediaBind::HandedOff),
+                Err(returned_stream) => {
+                    // Waiter vanished concurrently; fall through and wait cleanly.
+                    room.raw_media_cancels.remove(&eff_conn_id);
+                    let (tx, peer_rx) = oneshot::channel();
+                    let (cancel_tx, cancel_rx) = watch::channel(false);
+                    room.raw_media_waiters.insert((eff_conn_id, role), tx);
+                    room.raw_media_cancels.insert(eff_conn_id, cancel_tx);
+                    return (
+                        Some(returned_stream),
+                        RawTcpMediaBind::Waiting {
+                            eff_conn_id,
+                            peer_rx,
+                            cancel_rx,
+                        },
+                    );
+                }
+            }
+        }
+
+        if room.raw_media_waiters.contains_key(&(eff_conn_id, role))
+            || room.raw_media_cancels.contains_key(&eff_conn_id)
+        {
+            self.rejected_auth.fetch_add(1, Ordering::Relaxed);
+            return (
+                Some(stream),
+                RawTcpMediaBind::Rejected(RelayReply {
+                    status: RelayStatus::AuthRejected,
+                    reason: "media channel already bound for conn_id".to_string(),
+                }),
+            );
+        }
+
+        self.total_registrations.fetch_add(1, Ordering::Relaxed);
+        let (tx, peer_rx) = oneshot::channel();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        room.raw_media_waiters.insert((eff_conn_id, role), tx);
+        room.raw_media_cancels.insert(eff_conn_id, cancel_tx);
+        (
+            Some(stream),
+            RawTcpMediaBind::Waiting {
+                eff_conn_id,
+                peer_rx,
+                cancel_rx,
+            },
+        )
+    }
+
+    pub fn cleanup_raw_tcp_media(&self, room_id: &str, eff_conn_id: u64, role: Role) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(room) = inner.rooms.get_mut(room_id) {
+            room.raw_media_waiters.remove(&(eff_conn_id, role));
+            if let Some(cancel_tx) = room.raw_media_cancels.remove(&eff_conn_id) {
+                let _ = cancel_tx.send(true);
+            }
+            if room.is_empty() {
+                inner.rooms.remove(room_id);
+            }
         }
     }
 

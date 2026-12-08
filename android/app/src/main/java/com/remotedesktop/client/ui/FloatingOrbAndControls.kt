@@ -169,11 +169,15 @@ private fun resolveActiveTransport(
     stats.activeTransport ?: (sessionState as? FfiSessionState.Connected)?.transport
 
 private fun isLanDirectTransport(kind: FfiTransportKind?): Boolean =
-    kind == FfiTransportKind.WSS_LAN_DIRECT || kind == FfiTransportKind.QUIC_LAN_DIRECT
+    kind == FfiTransportKind.WSS_LAN_DIRECT ||
+        kind == FfiTransportKind.QUIC_LAN_DIRECT ||
+        kind == FfiTransportKind.TCP_LAN_DIRECT
 
 private fun formatTransportLabel(kind: FfiTransportKind?): String = when (kind) {
+    FfiTransportKind.TCP_RELAY -> "极速 TCP"
     FfiTransportKind.WSS -> "中继 WSS"
     FfiTransportKind.QUIC -> "中继 QUIC"
+    FfiTransportKind.TCP_LAN_DIRECT -> "P2P TCP"
     FfiTransportKind.WSS_LAN_DIRECT,
     FfiTransportKind.QUIC_LAN_DIRECT -> "P2P 直连"
     FfiTransportKind.MOCK -> "MOCK"
@@ -181,8 +185,10 @@ private fun formatTransportLabel(kind: FfiTransportKind?): String = when (kind) 
 }
 
 private fun formatShortTransportLabel(kind: FfiTransportKind?): String = when (kind) {
+    FfiTransportKind.TCP_RELAY -> "极速 TCP"
     FfiTransportKind.WSS -> "WSS"
     FfiTransportKind.QUIC -> "QUIC"
+    FfiTransportKind.TCP_LAN_DIRECT -> "P2P TCP"
     FfiTransportKind.WSS_LAN_DIRECT,
     FfiTransportKind.QUIC_LAN_DIRECT -> "P2P QUIC"
     FfiTransportKind.MOCK -> "MOCK"
@@ -1287,8 +1293,9 @@ private fun UuRightControlDrawer(
                             icon = Icons.Default.Settings,
                             title = "操控与网络",
                             subtitle = when (transportMode) {
+                                FfiTransportMode.TCP_RELAY -> "极速 TCP · 灵敏度 ${"%.1f".format(touchSettings.pointerSensitivity)}x"
                                 FfiTransportMode.AUTO -> "智能通道 · 灵敏度 ${"%.1f".format(touchSettings.pointerSensitivity)}x"
-                                FfiTransportMode.FORCE_WSS -> "TCP 中继 · 灵敏度 ${"%.1f".format(touchSettings.pointerSensitivity)}x"
+                                FfiTransportMode.FORCE_WSS -> "WSS 中继 · 灵敏度 ${"%.1f".format(touchSettings.pointerSensitivity)}x"
                                 FfiTransportMode.FORCE_QUIC -> "仅 QUIC · 灵敏度 ${"%.1f".format(touchSettings.pointerSensitivity)}x"
                             },
                             onClick = { currentPage = DrawerPage.CONTROL_NET },
@@ -1597,18 +1604,24 @@ private fun UuRightControlDrawer(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        FfiTransportMode.entries.forEach { mode ->
+                        listOf(
+                            FfiTransportMode.TCP_RELAY,
+                            FfiTransportMode.AUTO,
+                            FfiTransportMode.FORCE_WSS,
+                            FfiTransportMode.FORCE_QUIC,
+                        ).forEach { mode ->
                             FilterChip(
                                 selected = transportMode == mode,
                                 onClick = { onSetTransportMode(mode) },
                                 label = {
                                     Text(
                                         when (mode) {
+                                            FfiTransportMode.TCP_RELAY -> "极速TCP"
                                             FfiTransportMode.AUTO -> "智能"
-                                            FfiTransportMode.FORCE_WSS -> "TCP中继"
-                                            FfiTransportMode.FORCE_QUIC -> "仅QUIC"
+                                            FfiTransportMode.FORCE_WSS -> "WSS"
+                                            FfiTransportMode.FORCE_QUIC -> "QUIC"
                                         },
-                                        fontSize = 11.5.sp,
+                                        fontSize = 11.sp,
                                     )
                                 },
                             )

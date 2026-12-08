@@ -49,7 +49,10 @@ const ENCODED_TX_CHANNEL_CAP: usize = 8;
 const PRE_ENCODE_BACKPRESSURE_DEPTH: usize = 2;
 
 fn is_lan_direct_kind(kind: TransportKind) -> bool {
-    matches!(kind, TransportKind::QuicLanDirect | TransportKind::WssLanDirect)
+    matches!(
+        kind,
+        TransportKind::QuicLanDirect | TransportKind::WssLanDirect | TransportKind::TcpLanDirect
+    )
 }
 
 fn codec_to_u8(codec: VideoCodec) -> u8 {
