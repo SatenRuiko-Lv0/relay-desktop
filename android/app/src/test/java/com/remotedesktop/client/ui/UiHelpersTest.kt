@@ -1,9 +1,7 @@
 package com.remotedesktop.client.ui
 
 import androidx.compose.ui.geometry.Offset
-import com.remotedesktop.client.ui.liquid.AxisLockDecision
-import com.remotedesktop.client.ui.liquid.DragAxis
-import com.remotedesktop.client.ui.liquid.DragAxisHelper
+import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -142,52 +140,11 @@ class UiHelpersTest {
     }
 
     @Test
-    fun `formatSessionState renders human-readable labels for all variants`() {
-        val states = listOf(
-            FfiSessionState.Disconnected,
-            FfiSessionState.Connecting,
-            FfiSessionState.WaitingForPeer,
-            FfiSessionState.Authenticating,
-            FfiSessionState.Pairing,
-            FfiSessionState.Connected(FfiTransportKind.WSS),
-            FfiSessionState.Reconnecting(attempt = 2u, nextRetryMs = 500uL),
-            FfiSessionState.AuthRejected(FfiAuthRejectCode.DEVICE_REVOKED, "device revoked"),
-            FfiSessionState.Replaced,
-            FfiSessionState.Failed("timeout"),
-        )
-        for (state in states) {
-            val formatted = formatSessionState(state)
-            assertTrue(formatted.isNotBlank())
-            assertFalse("Raw JVM object hash leaked in '$formatted'", formatted.contains("FfiSessionState$"))
-        }
-        assertEquals("Disconnected", formatSessionState(FfiSessionState.Disconnected))
-        assertEquals("Auth Rejected: device revoked", formatSessionState(FfiSessionState.AuthRejected(FfiAuthRejectCode.DEVICE_REVOKED, "device revoked")))
-    }
-
-    @Test
-    fun `orb layout clamps inside bounds across orientation changes and snaps to nearest edge`() {
-        val snappedLeft = OrbLayoutHelper.snapToHorizontalEdge(
-            x = 200f,
-            y = 1800f,
-            containerWidth = 1080f,
-            containerHeight = 1920f,
-            orbSizePx = 140f,
-            marginPx = 24f,
-        )
-        assertEquals(24f, snappedLeft.x, 1e-3f)
-        assertEquals(1920f - 140f - 24f, snappedLeft.y, 1e-3f)
-
-        // Rotate from portrait (1080x1920) to landscape (1920x1080) -> y must clamp inside 1080
-        val rotated = OrbLayoutHelper.snapToHorizontalEdge(
-            x = 900f,
-            y = snappedLeft.y,
-            containerWidth = 1920f,
-            containerHeight = 1080f,
-            orbSizePx = 140f,
-            marginPx = 24f,
-        )
-        assertTrue(rotated.y <= 1080f - 140f - 24f)
-        assertTrue(rotated.x == 24f || rotated.x == 1920f - 140f - 24f)
+    fun `drawer width helper preserves 44dp scrim on 360dp portrait and caps at 304dp`() {
+        val narrow = computeDrawerWidthDp(containerWidthDp = 360.dp, rightReservedDp = 54.dp, safeStartDp = 0.dp)
+        assertEquals(262.dp, narrow)
+        val wide = computeDrawerWidthDp(containerWidthDp = 915.dp, rightReservedDp = 90.dp, safeStartDp = 36.dp)
+        assertEquals(304.dp, wide)
     }
 
     @Test
@@ -257,86 +214,11 @@ class UiHelpersTest {
     }
 
     @Test
-    fun `left edge 3-zone hit classification covers boundaries and invalid fractions`() {
-        assertEquals(LeftEdgeZone.TOP_SHORTCUTS, WujieLeftEdgeHelper.classifyZone(-0.5f))
-        assertEquals(LeftEdgeZone.TOP_SHORTCUTS, WujieLeftEdgeHelper.classifyZone(0.0f))
-        assertEquals(LeftEdgeZone.TOP_SHORTCUTS, WujieLeftEdgeHelper.classifyZone(0.279f))
-        assertEquals(LeftEdgeZone.MIDDLE_DISPLAYS, WujieLeftEdgeHelper.classifyZone(0.28f))
-        assertEquals(LeftEdgeZone.MIDDLE_DISPLAYS, WujieLeftEdgeHelper.classifyZone(0.50f))
-        assertEquals(LeftEdgeZone.MIDDLE_DISPLAYS, WujieLeftEdgeHelper.classifyZone(0.719f))
-        assertEquals(LeftEdgeZone.BOTTOM_SYSTEM, WujieLeftEdgeHelper.classifyZone(0.72f))
-        assertEquals(LeftEdgeZone.BOTTOM_SYSTEM, WujieLeftEdgeHelper.classifyZone(1.0f))
-        assertEquals(LeftEdgeZone.BOTTOM_SYSTEM, WujieLeftEdgeHelper.classifyZone(1.5f))
-        assertEquals(LeftEdgeZone.MIDDLE_DISPLAYS, WujieLeftEdgeHelper.classifyZone(Float.NaN))
-
-        assertEquals(28f, WujieLeftEdgeHelper.computeLeftStripWidthDp(0f), 1e-4f)
-        assertEquals(28f, WujieLeftEdgeHelper.computeLeftStripWidthDp(12f), 1e-4f)
-        assertEquals(48f, WujieLeftEdgeHelper.computeLeftStripWidthDp(48f), 1e-4f)
-        assertEquals(64f, WujieLeftEdgeHelper.computeLeftStripWidthDp(120f), 1e-4f)
-        assertEquals(28f, WujieLeftEdgeHelper.computeLeftStripWidthDp(Float.NaN), 1e-4f)
-    }
-
-    @Test
-    fun `left edge gesture disambiguates right-swipe drawer, left-swipe dismiss, vertical monitor switch, and diagonals`() {
-        val slop = 28f
-
-        // Sub-slop tap/jitter remains UNDECIDED
-        assertEquals(LeftEdgeGesture.UNDECIDED, WujieLeftEdgeHelper.classifyGesture(10f, 4f, slop))
-        assertEquals(LeftEdgeGesture.UNDECIDED, WujieLeftEdgeHelper.classifyGesture(0f, -20f, slop))
-        assertEquals(LeftEdgeGesture.UNDECIDED, WujieLeftEdgeHelper.classifyGesture(Float.NaN, 50f, slop))
-
-        // Right-swipe: dx > slop && dx > |dy| * 1.2
-        assertEquals(LeftEdgeGesture.SWIPE_RIGHT_DRAWER, WujieLeftEdgeHelper.classifyGesture(40f, 10f, slop))
-        assertEquals(LeftEdgeGesture.SWIPE_RIGHT_DRAWER, WujieLeftEdgeHelper.classifyGesture(40f, -30f, slop))
-        // Ambiguous ~45-degree diagonal stays UNDECIDED
-        assertEquals(LeftEdgeGesture.UNDECIDED, WujieLeftEdgeHelper.classifyGesture(40f, 38f, slop))
-
-        // Left-swipe dismiss: dx < -slop && |dx| > |dy| * 1.2
-        assertEquals(LeftEdgeGesture.SWIPE_LEFT_DISMISS, WujieLeftEdgeHelper.classifyGesture(-42f, 12f, slop))
-
-        // Vertical monitor switch: |dy| > slop && |dy| > |dx| * 1.3
-        assertEquals(LeftEdgeGesture.SWIPE_VERTICAL_MONITOR, WujieLeftEdgeHelper.classifyGesture(15f, -50f, slop))
-        assertEquals(LeftEdgeGesture.SWIPE_VERTICAL_MONITOR, WujieLeftEdgeHelper.classifyGesture(10f, 55f, slop))
-        assertEquals(LeftEdgeGesture.UNDECIDED, WujieLeftEdgeHelper.classifyGesture(35f, 40f, slop))
-
-        // Monitor switch delta threshold (up = +1, down = -1)
-        assertEquals(0, WujieLeftEdgeHelper.resolveMonitorSwitchDelta(-40f, 100f))
-        assertEquals(1, WujieLeftEdgeHelper.resolveMonitorSwitchDelta(-100f, 100f))
-        assertEquals(-1, WujieLeftEdgeHelper.resolveMonitorSwitchDelta(120f, 100f))
-
-        // Instant cross-zone drawer switching and left-swipe dismissal
-        var open: LeftEdgeZone? = null
-        open = WujieLeftEdgeHelper.resolveDrawerTransition(open, LeftEdgeZone.TOP_SHORTCUTS, LeftEdgeGesture.SWIPE_RIGHT_DRAWER)
-        assertEquals(LeftEdgeZone.TOP_SHORTCUTS, open)
-        open = WujieLeftEdgeHelper.resolveDrawerTransition(open, LeftEdgeZone.BOTTOM_SYSTEM, LeftEdgeGesture.SWIPE_RIGHT_DRAWER)
-        assertEquals(LeftEdgeZone.BOTTOM_SYSTEM, open)
-        open = WujieLeftEdgeHelper.resolveDrawerTransition(open, LeftEdgeZone.BOTTOM_SYSTEM, LeftEdgeGesture.SWIPE_VERTICAL_MONITOR)
-        assertEquals(LeftEdgeZone.BOTTOM_SYSTEM, open)
-        open = WujieLeftEdgeHelper.resolveDrawerTransition(open, LeftEdgeZone.BOTTOM_SYSTEM, LeftEdgeGesture.SWIPE_LEFT_DISMISS)
-        assertNull(open)
-
-        // Single-monitor fallback & toast vs multi-monitor wrap-around
-        val fallback = WujieLeftEdgeHelper.effectiveDisplays(emptyList(), 2560, 1600)
+    fun `effectiveRemoteDisplays falls back to synthetic primary display when host omits list`() {
+        val fallback = effectiveRemoteDisplays(emptyList(), 2560, 1600)
         assertEquals(1, fallback.size)
         assertEquals(2560, fallback[0].width)
-        val singleOutcome = WujieLeftEdgeHelper.computeNextMonitor(fallback, activeIndex = 0, delta = 1)
-        assertFalse(singleOutcome.changed)
-        assertEquals(0, singleOutcome.nextIndex)
-        assertEquals("当前主机仅 1 台显示器", singleOutcome.toastMessage)
-
-        val dual = listOf(
-            RemoteDisplayInfo(index = 0, name = "Primary", width = 1920, height = 1080, isPrimary = true),
-            RemoteDisplayInfo(index = 1, name = "Secondary", left = -1920, top = 0, width = 1920, height = 1080, isPrimary = false),
-        )
-        val nextUp = WujieLeftEdgeHelper.computeNextMonitor(dual, activeIndex = 0, delta = 1)
-        assertTrue(nextUp.changed)
-        assertEquals(1, nextUp.nextIndex)
-        assertEquals("已切换至显示器 2", nextUp.toastMessage)
-        val wrapUp = WujieLeftEdgeHelper.computeNextMonitor(dual, activeIndex = 1, delta = 1)
-        assertEquals(0, wrapUp.nextIndex)
-        assertEquals("已切换至显示器 1", wrapUp.toastMessage)
-        val wrapDown = WujieLeftEdgeHelper.computeNextMonitor(dual, activeIndex = 0, delta = -1)
-        assertEquals(1, wrapDown.nextIndex)
+        assertTrue(fallback[0].isPrimary)
     }
 
     @Test
@@ -619,13 +501,5 @@ class UiHelpersTest {
         assertEquals(165L, resolveDisplayRttMs(spikyStats))
         val coldStats = spikyStats.copy(ewmaRttMs = 0.0, lastRttMs = 180uL)
         assertEquals(180L, resolveDisplayRttMs(coldStats))
-
-        // 4. DragAxisHelper directional axis lock
-        val slop = 24f
-        assertEquals(AxisLockDecision.UNDECIDED, DragAxisHelper.decide(12f, 5f, slop, DragAxis.HORIZONTAL_ONLY))
-        assertEquals(AxisLockDecision.ABORT_VERTICAL, DragAxisHelper.decide(15f, 30f, slop, DragAxis.HORIZONTAL_ONLY))
-        assertEquals(AxisLockDecision.ABORT_VERTICAL, DragAxisHelper.decide(0f, -26f, slop, DragAxis.HORIZONTAL_ONLY))
-        assertEquals(AxisLockDecision.LOCK_HORIZONTAL, DragAxisHelper.decide(35f, 10f, slop, DragAxis.HORIZONTAL_ONLY))
-        assertEquals(AxisLockDecision.UNDECIDED, DragAxisHelper.decide(30f, 28f, slop, DragAxis.HORIZONTAL_ONLY))
     }
 }

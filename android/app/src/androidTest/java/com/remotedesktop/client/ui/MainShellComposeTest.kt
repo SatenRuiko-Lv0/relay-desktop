@@ -7,6 +7,8 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithTag
@@ -42,9 +44,7 @@ class MainShellComposeTest {
             AppTheme(
                 themeMode = ThemeMode.DARK,
                 useMonet = false,
-                enableBlur = false,
                 enableFloatingBottomBar = true,
-                enableLiquidGlass = false,
             ) {
                 MainShell(
                     deviceId = "DEV-INSTR-01",
@@ -75,20 +75,20 @@ class MainShellComposeTest {
             }
         }
 
-        // Switch tabs via FloatingBottomBar
-        composeRule.onNodeWithText("记录").performClick()
+        // Switch tabs via FloatingPillNavBar
+        composeRule.onNode(hasContentDescription("记录") and hasClickAction()).performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithText("设备与记录").assertIsDisplayed()
 
-        composeRule.onNodeWithText("设置").performClick()
+        composeRule.onNode(hasContentDescription("设置") and hasClickAction()).performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("界面与液态玻璃").assertIsDisplayed()
+        composeRule.onNodeWithText("外观与导航").assertIsDisplayed()
 
-        val initialLiquidGlass = uiSettings.enableLiquidGlass
+        val initialFloatingBar = uiSettings.enableFloatingBottomBar
         val initialSensitivity = uiSettings.cursorSensitivity
 
-        // Vertical swipe starting directly on Role.Switch (LiquidToggle) must scroll strictly upward without toggling
-        val anchorBefore = composeRule.onNodeWithText("界面与液态玻璃").fetchSemanticsNode().boundsInRoot.top
+        // Vertical swipe starting directly on Role.Switch must scroll strictly upward without toggling
+        val anchorBefore = composeRule.onNodeWithText("外观与导航").fetchSemanticsNode().boundsInRoot.top
         composeRule.onAllNodes(
             SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Switch),
             useUnmergedTree = true,
@@ -98,12 +98,12 @@ class MainShellComposeTest {
                 swipeUp(startY = centerY, endY = centerY - 360f)
             }
         composeRule.waitForIdle()
-        val anchorAfter = composeRule.onNodeWithText("界面与液态玻璃").fetchSemanticsNode().boundsInRoot.top
+        val anchorAfter = composeRule.onNodeWithText("外观与导航").fetchSemanticsNode().boundsInRoot.top
         assertTrue(
-            "Vertical swipe over LiquidToggle must strictly scroll LazyColumn upward ($anchorAfter < $anchorBefore)",
+            "Vertical swipe over Switch must strictly scroll LazyColumn upward ($anchorAfter < $anchorBefore)",
             anchorAfter < anchorBefore,
         )
-        assertEquals(initialLiquidGlass, uiSettings.enableLiquidGlass)
+        assertEquals(initialFloatingBar, uiSettings.enableFloatingBottomBar)
 
         // Vertical swipe directly on LiquidSteppedSlider track scrolls strictly upward without mutating sensitivity
         composeRule.onNodeWithText("触控板指针灵敏度").performScrollTo().assertIsDisplayed()

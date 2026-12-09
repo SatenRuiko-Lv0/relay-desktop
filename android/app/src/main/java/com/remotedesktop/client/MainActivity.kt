@@ -88,7 +88,6 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         isLandscapeUi = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
         rustBridge = RustBridge()
@@ -295,6 +294,7 @@ class MainActivity : ComponentActivity() {
         immersiveAutoLandscape = autoLandscape
         val controller = WindowCompat.getInsetsController(window, window.decorView)
         if (enabled) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             controller.systemBarsBehavior =
                 WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             controller.hide(WindowInsetsCompat.Type.systemBars())
@@ -302,6 +302,7 @@ class MainActivity : ComponentActivity() {
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             }
         } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             controller.show(WindowInsetsCompat.Type.systemBars())
             if (requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) {
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED

@@ -3,6 +3,7 @@ package com.remotedesktop.client.ui.theme
 import android.app.Activity
 import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
@@ -17,13 +18,8 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.view.WindowInsetsControllerCompat
-import top.yukonga.miuix.kmp.shader.isRenderEffectSupported
-import top.yukonga.miuix.kmp.theme.ColorSchemeMode
-import top.yukonga.miuix.kmp.theme.LocalContentColor
-import top.yukonga.miuix.kmp.theme.MiuixTheme
-import top.yukonga.miuix.kmp.theme.ThemeController
 
-/** Apple Human Interface Guidelines standard iOS System Blue. */
+/** Clean neutral-accent System Blue tokens. */
 val AppleSystemBlueLight = Color(0xFF007AFF)
 val AppleSystemBlueDark = Color(0xFF0A84FF)
 
@@ -38,9 +34,7 @@ enum class ThemeMode(val id: Int) {
 }
 
 val LocalThemeMode = staticCompositionLocalOf { ThemeMode.SYSTEM }
-val LocalEnableBlur = staticCompositionLocalOf { true }
 val LocalEnableFloatingBottomBar = staticCompositionLocalOf { true }
-val LocalEnableLiquidGlass = staticCompositionLocalOf { true }
 val LocalUseMonet = staticCompositionLocalOf { false }
 
 @Composable
@@ -55,7 +49,7 @@ fun isInDarkTheme(): Boolean = when (LocalThemeMode.current) {
 @ReadOnlyComposable
 fun appleAccentColor(): Color {
     return if (LocalUseMonet.current) {
-        MiuixTheme.colorScheme.primary
+        MaterialTheme.colorScheme.primary
     } else {
         if (isInDarkTheme()) AppleSystemBlueDark else AppleSystemBlueLight
     }
@@ -65,9 +59,7 @@ fun appleAccentColor(): Color {
 fun AppTheme(
     themeMode: ThemeMode,
     useMonet: Boolean,
-    enableBlur: Boolean,
     enableFloatingBottomBar: Boolean,
-    enableLiquidGlass: Boolean,
     immersiveDarkStatus: Boolean = false,
     content: @Composable () -> Unit,
 ) {
@@ -79,60 +71,66 @@ fun AppTheme(
         ThemeMode.SYSTEM -> systemDark
     }
 
-    val defaultAppleBlue = if (darkTheme) AppleSystemBlueDark else AppleSystemBlueLight
-    val resolvedKeyColor: Color = if (useMonet && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-        if (darkTheme) dynamicDarkColorScheme(context).primary
-        else dynamicLightColorScheme(context).primary
-    } else {
-        defaultAppleBlue
+    val colorScheme = remember(darkTheme, useMonet, context) {
+        val baseAccent = if (darkTheme) AppleSystemBlueDark else AppleSystemBlueLight
+        if (useMonet && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+        } else if (darkTheme) {
+            darkColorScheme(
+                primary = baseAccent,
+                onPrimary = Color.White,
+                primaryContainer = Color(0xFF132A4A),
+                onPrimaryContainer = Color(0xFFD6E6FF),
+                secondary = Color(0xFF5E5CE6),
+                background = Color(0xFF0B0E14),
+                onBackground = Color(0xFFF2F5FA),
+                surface = Color(0xFF0B0E14),
+                onSurface = Color(0xFFF2F5FA),
+                surfaceContainer = Color(0xFF151B25),
+                surfaceContainerHigh = Color(0xFF1E2634),
+                surfaceContainerHighest = Color(0xFF283244),
+                onSurfaceVariant = Color(0xFF94A3B8),
+                outline = Color(0xFF334155),
+                outlineVariant = Color(0xFF232C3B),
+                error = Color(0xFFFF453A),
+            )
+        } else {
+            lightColorScheme(
+                primary = baseAccent,
+                onPrimary = Color.White,
+                primaryContainer = Color(0xFFDCEBFF),
+                onPrimaryContainer = Color(0xFF002B5C),
+                secondary = Color(0xFF5856D6),
+                background = Color(0xFFF2F3F7),
+                onBackground = Color(0xFF111827),
+                surface = Color(0xFFF2F3F7),
+                onSurface = Color(0xFF111827),
+                surfaceContainer = Color(0xFFFFFFFF),
+                surfaceContainerHigh = Color(0xFFE6E9F0),
+                surfaceContainerHighest = Color(0xFFD9DEE8),
+                onSurfaceVariant = Color(0xFF5B6472),
+                outline = Color(0xFFC5CBD6),
+                outlineVariant = Color(0xFFE5E7EB),
+                error = Color(0xFFDC2626),
+            )
+        }
     }
 
-    val colorSchemeMode = when {
-        useMonet && themeMode == ThemeMode.SYSTEM -> ColorSchemeMode.MonetSystem
-        useMonet && themeMode == ThemeMode.LIGHT -> ColorSchemeMode.MonetLight
-        useMonet && themeMode == ThemeMode.DARK -> ColorSchemeMode.MonetDark
-        themeMode == ThemeMode.LIGHT -> ColorSchemeMode.Light
-        themeMode == ThemeMode.DARK -> ColorSchemeMode.Dark
-        else -> ColorSchemeMode.System
-    }
-
-    val controller = remember(colorSchemeMode, resolvedKeyColor, darkTheme) {
-        ThemeController(
-            colorSchemeMode = colorSchemeMode,
-            keyColor = resolvedKeyColor,
-            isDark = darkTheme,
-        )
-    }
-
-    val glassReady =
-        enableLiquidGlass && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && isRenderEffectSupported()
-    val blurReady = enableBlur && isRenderEffectSupported()
-
-    val m3Scheme = if (darkTheme) {
-        darkColorScheme(primary = resolvedKeyColor, secondary = resolvedKeyColor)
-    } else {
-        lightColorScheme(primary = resolvedKeyColor, secondary = resolvedKeyColor)
-    }
-
-    MiuixTheme(controller = controller) {
-        MaterialTheme(colorScheme = m3Scheme) {
-            LaunchedEffect(darkTheme, immersiveDarkStatus) {
-                val window = (context as? Activity)?.window ?: return@LaunchedEffect
-                WindowInsetsControllerCompat(window, window.decorView).apply {
-                    isAppearanceLightStatusBars = !darkTheme && !immersiveDarkStatus
-                    isAppearanceLightNavigationBars = !darkTheme && !immersiveDarkStatus
-                }
+    MaterialTheme(colorScheme = colorScheme) {
+        LaunchedEffect(darkTheme, immersiveDarkStatus) {
+            val window = (context as? Activity)?.window ?: return@LaunchedEffect
+            WindowInsetsControllerCompat(window, window.decorView).apply {
+                isAppearanceLightStatusBars = !darkTheme && !immersiveDarkStatus
+                isAppearanceLightNavigationBars = !darkTheme && !immersiveDarkStatus
             }
-            CompositionLocalProvider(
-                LocalThemeMode provides themeMode,
-                LocalEnableBlur provides blurReady,
-                LocalEnableFloatingBottomBar provides enableFloatingBottomBar,
-                LocalEnableLiquidGlass provides glassReady,
-                LocalUseMonet provides useMonet,
-                LocalContentColor provides MiuixTheme.colorScheme.onBackground,
-            ) {
-                content()
-            }
+        }
+        CompositionLocalProvider(
+            LocalThemeMode provides themeMode,
+            LocalEnableFloatingBottomBar provides enableFloatingBottomBar,
+            LocalUseMonet provides useMonet,
+            LocalContentColor provides MaterialTheme.colorScheme.onBackground,
+        ) {
+            content()
         }
     }
 }

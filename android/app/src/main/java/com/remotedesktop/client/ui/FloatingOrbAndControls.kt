@@ -16,6 +16,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -95,6 +96,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -107,13 +109,14 @@ import androidx.compose.ui.unit.sp
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
-import com.kyant.capsule.ContinuousCapsule
 import com.remotedesktop.client.input.InputMode
 import com.remotedesktop.client.input.TouchSettings
+import com.remotedesktop.client.input.WheelScrollIntegrator
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import uniffi.core_client_ffi.FfiDisplayConfig
+import uniffi.core_client_ffi.FfiOnlineHost
 import uniffi.core_client_ffi.FfiQualityConfig
 import uniffi.core_client_ffi.FfiSessionState
 import uniffi.core_client_ffi.FfiSessionStats
@@ -121,7 +124,7 @@ import uniffi.core_client_ffi.FfiTransportKind
 import uniffi.core_client_ffi.FfiTransportMode
 import uniffi.core_client_ffi.FfiVideoCodec
 
-val RIGHT_SIDEBAR_WIDTH_DP = 58.dp
+val RIGHT_SIDEBAR_WIDTH_DP = 54.dp
 
 /** Pure JVM-testable helper for vertical right black-bar scrollbar thumb & wheel deltas. */
 internal object RightBarScrollHelper {
@@ -147,20 +150,14 @@ internal object RightBarScrollHelper {
         naturalScroll: Boolean = true,
         scrollSpeed: Float = 1.0f,
         notchDelta: Int = DEFAULT_NOTCH_DELTA,
-    ): Pair<Short, Float> {
-        val safePrev = if (prevAccumPx.isFinite()) prevAccumPx else 0f
-        if (!dyPx.isFinite() || !stepPx.isFinite() || stepPx <= 0f || !scrollSpeed.isFinite()) {
-            return 0.toShort() to safePrev
-        }
-        val dir = if (naturalScroll) 1f else -1f
-        val safeSpeed = scrollSpeed.coerceIn(0.4f, 3.5f)
-        val total = safePrev + dyPx * dir * safeSpeed
-        val notches = (total / stepPx).toInt()
-        if (notches == 0) return 0.toShort() to total
-        val rem = total - notches * stepPx
-        val wheelDy = (notches * notchDelta).coerceIn(-MAX_WHEEL_DELTA, MAX_WHEEL_DELTA).toShort()
-        return wheelDy to rem
-    }
+    ): Pair<Short, Float> = WheelScrollIntegrator.accumulate(
+        prevAccumPx = prevAccumPx,
+        dyPx = dyPx,
+        stepPx = stepPx,
+        naturalScroll = naturalScroll,
+        scrollSpeed = scrollSpeed,
+        notchDelta = notchDelta,
+    )
 
     /** Computes top Y pixel offset for the centered white capsule scrollbar thumb clamped inside the track. */
     fun computeThumbTopPx(
@@ -259,8 +256,8 @@ fun ConnectingStatusChip(
         is FfiSessionState.Connected -> "等待首帧..."
     }
     Surface(
-        modifier = modifier.border(0.75.dp, Color.White.copy(alpha = 0.20f), ContinuousCapsule),
-        shape = ContinuousCapsule,
+        modifier = modifier.border(0.75.dp, Color.White.copy(alpha = 0.20f), CircleShape),
+        shape = CircleShape,
         color = Color(0xCC0C1018),
         tonalElevation = 6.dp,
     ) {
@@ -375,10 +372,10 @@ fun ZoomResetChip(
     modifier: Modifier = Modifier,
 ) {
     Surface(
-        shape = ContinuousCapsule,
+        shape = CircleShape,
         color = Color(0xDD0A84FF),
         modifier = modifier
-            .border(0.75.dp, Color.White.copy(alpha = 0.28f), ContinuousCapsule)
+            .border(0.75.dp, Color.White.copy(alpha = 0.28f), CircleShape)
             .clickable(onClick = onResetZoom),
     ) {
         Text(
@@ -452,20 +449,39 @@ fun FloatingOrbAndControls(
     sidebarVerticalBias: Float = 0.5f,
     onAdjustVerticalBias: (Float) -> Unit = {},
     onSetZoomScale: (Float) -> Unit = {},
+    safeInsets: SafeEdgeInsets = SafeEdgeInsets(),
+    displays: List<RemoteDisplayInfo> = emptyList(),
+    activeMonitorIndex: Int = 0,
+    onCycleMonitor: () -> Unit = {},
+    onSelectMonitor: (Int) -> Unit = {},
+    onlineHosts: List<FfiOnlineHost> = emptyList(),
+    activeRoomId: String? = null,
+    onSwitchHost: (FfiOnlineHost) -> Unit = {},
+    renderedFps: Double? = null,
+    drawerExpandedOverride: Boolean? = null,
     excessRttMs: Long = 0L,
     renderStalled: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
-    var drawerExpanded by remember { mutableStateOf(false) }
+    var internalDrawerExpanded by remember { mutableStateOf(false) }
+    val drawerExpanded = drawerExpandedOverride ?: internalDrawerExpanded
+    fun setDrawerExpanded(next: Boolean) {
+        if (drawerExpandedOverride == null) {
+            internalDrawerExpanded = next
+        }
+        onRightDrawerExpandedChange(next)
+    }
     var rightBarScrolling by remember { mutableStateOf(false) }
     var scrollThumbFingerYPx by remember { mutableFloatStateOf(0f) }
     var scrollTrackHeightPx by remember { mutableFloatStateOf(0f) }
     val pressTracker = remember(keySender) { ShortcutPressTracker(keySender) }
 
     LaunchedEffect(drawerExpanded) {
-        onRightDrawerExpandedChange(drawerExpanded)
+        if (drawerExpandedOverride == null) {
+            onRightDrawerExpandedChange(drawerExpanded)
+        }
         if (drawerExpanded) {
             rightBarScrolling = false
         }
@@ -496,19 +512,27 @@ fun FloatingOrbAndControls(
         }
     }
 
-    Box(modifier = modifier.fillMaxSize()) {
+    val rightReservedEndDp = if (sidebarVisible) RIGHT_SIDEBAR_WIDTH_DP + safeInsets.end else 0.dp
+
+    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+        val drawerWidthDp = computeDrawerWidthDp(
+            containerWidthDp = maxWidth,
+            rightReservedDp = rightReservedEndDp,
+            safeStartDp = safeInsets.start,
+        )
+
         // Scrim behind the right slide-over drawer so tapping the desktop closes the drawer
         if (drawerExpanded) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.28f))
+                    .background(Color.Black.copy(alpha = 0.30f))
                     .clickable(
                         indication = null,
                         interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
                     ) {
                         pressTracker.releaseAll()
-                        drawerExpanded = false
+                        setDrawerExpanded(false)
                     },
             )
         }
@@ -520,13 +544,16 @@ fun FloatingOrbAndControls(
             exit = fadeOut(),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
-                .padding(bottom = if (keyboardBarVisible && !keyboardDockedTop) 104.dp else 18.dp),
+                .padding(
+                    start = safeInsets.start + 12.dp,
+                    end = rightReservedEndDp + 12.dp,
+                    bottom = safeInsets.bottom + if (keyboardBarVisible && !keyboardDockedTop) 98.dp else 18.dp,
+                ),
         ) {
             Surface(
-                shape = ContinuousCapsule,
+                shape = CircleShape,
                 color = Color(0xCC0F172A),
-                modifier = Modifier.border(0.75.dp, Color.White.copy(alpha = 0.22f), ContinuousCapsule),
+                modifier = Modifier.border(0.75.dp, Color.White.copy(alpha = 0.22f), CircleShape),
             ) {
                 Text(
                     text = bannerText.orEmpty(),
@@ -538,33 +565,48 @@ fun FloatingOrbAndControls(
             }
         }
 
-        // Floating Quick Keyboard + Sticky Modifiers Bar (dockable Top or Bottom)
-        if (keyboardBarVisible) {
+        // Floating Quick Keyboard + Sticky Modifiers Bar (mutually exclusive with right drawer)
+        if (keyboardBarVisible && !drawerExpanded) {
             FloatingKeyboardBar(
                 keySender = keySender,
                 directCommitEnabled = panelUiState.directCommitEnabled,
                 dockedTop = keyboardDockedTop,
+                safeInsets = safeInsets,
+                sidebarReservedEndDp = rightReservedEndDp,
                 onToggleDockPosition = onToggleKeyboardDock,
                 onClose = onToggleKeyboardBar,
                 modifier = Modifier
                     .align(if (keyboardDockedTop) Alignment.TopCenter else Alignment.BottomCenter)
-                    .padding(end = if (sidebarVisible) RIGHT_SIDEBAR_WIDTH_DP else 0.dp),
+                    .padding(end = rightReservedEndDp),
             )
         }
 
-        // UU Remote-style Right Slide-Over Control Drawer (adjacent to the Right Sidebar)
+        // Right Slide-Over Control Drawer (adjacent to the Right Sidebar, bounded <= 304.dp with >= 44.dp scrim)
         AnimatedVisibility(
             visible = drawerExpanded,
             enter = slideInHorizontally(initialOffsetX = { it }) + fadeIn(),
             exit = slideOutHorizontally(targetOffsetX = { it }) + fadeOut(),
             modifier = Modifier
                 .align(Alignment.CenterEnd)
-                .padding(end = if (sidebarVisible) RIGHT_SIDEBAR_WIDTH_DP else 0.dp)
+                .padding(end = rightReservedEndDp)
                 .fillMaxHeight(),
         ) {
             UuRightControlDrawer(
                 sessionState = sessionState,
                 stats = stats,
+                renderedFps = renderedFps,
+                drawerWidthDp = drawerWidthDp,
+                safeInsets = safeInsets,
+                sidebarVisible = sidebarVisible,
+                displays = displays,
+                activeMonitorIndex = activeMonitorIndex,
+                onSelectMonitor = onSelectMonitor,
+                onlineHosts = onlineHosts,
+                activeRoomId = activeRoomId,
+                onSwitchHost = { host ->
+                    setDrawerExpanded(false)
+                    onSwitchHost(host)
+                },
                 inputMode = inputMode,
                 touchSettings = touchSettings,
                 zoomScale = zoomScale,
@@ -575,48 +617,47 @@ fun FloatingOrbAndControls(
                 onToggleVirtualMouseWheel = onToggleVirtualMouseWheel,
                 showLeftMouseButtons = showLeftMouseButtons,
                 onToggleLeftMouseButtons = onToggleLeftMouseButtons,
-                keyboardDockedTop = keyboardDockedTop,
-                onToggleKeyboardDock = onToggleKeyboardDock,
-                sidebarVerticalBias = sidebarVerticalBias,
-                onAdjustVerticalBias = onAdjustVerticalBias,
                 panelUiState = panelUiState,
                 onPanelUiStateChange = onPanelUiStateChange,
                 pressTracker = pressTracker,
                 onToggleInputMode = onToggleInputMode,
                 onUpdateTouchSettings = onUpdateTouchSettings,
                 onToggleOrientation = {
-                    drawerExpanded = false
+                    setDrawerExpanded(false)
                     onToggleOrientation()
                 },
                 onSetZoomScale = onSetZoomScale,
                 onResetZoom = onResetZoom,
-                onSendMouseWheel = onSendMouseWheel,
                 onSendQualityConfig = onSendQualityConfig,
                 onSendDisplayConfig = onSendDisplayConfig,
                 onSetTransportMode = onSetTransportMode,
                 onPushClipboard = onPushClipboard,
                 onRequestIdr = onRequestIdr,
                 onToggleSidebarVisible = {
-                    drawerExpanded = false
+                    setDrawerExpanded(false)
                     onToggleSidebarVisible()
                 },
                 onDisconnect = {
-                    drawerExpanded = false
+                    setDrawerExpanded(false)
                     pressTracker.releaseAll()
                     onDisconnect()
                 },
                 onClose = {
                     pressTracker.releaseAll()
-                    drawerExpanded = false
+                    setDrawerExpanded(false)
                 },
             )
         }
 
-        // UU Remote & Wujie-style Right Black-Bar Sidebar (supports BOTH tap & vertical scroll strip!)
+        // Right Black-Bar Sidebar (background extends across right cutout; content always 54.dp wide)
         if (sidebarVisible) {
             RightRemoteSidebar(
                 sessionState = sessionState,
                 stats = stats,
+                safeInsets = safeInsets,
+                displays = displays,
+                activeMonitorIndex = activeMonitorIndex,
+                onCycleMonitor = onCycleMonitor,
                 excessRttMs = excessRttMs,
                 renderStalled = renderStalled,
                 touchSettings = touchSettings,
@@ -634,18 +675,26 @@ fun FloatingOrbAndControls(
                 onToggleDrawer = {
                     if (drawerExpanded) {
                         pressTracker.releaseAll()
+                        setDrawerExpanded(false)
+                    } else {
+                        if (keyboardBarVisible) {
+                            onToggleKeyboardBar()
+                        }
+                        setDrawerExpanded(true)
                     }
-                    drawerExpanded = !drawerExpanded
                 },
                 onToggleKeyboard = {
-                    drawerExpanded = false
+                    if (drawerExpanded) {
+                        pressTracker.releaseAll()
+                        setDrawerExpanded(false)
+                    }
                     onToggleKeyboardBar()
                 },
                 onShowDesktop = { fireOneShotShortcut(winDShortcut) },
                 onShowAllWindows = { fireOneShotShortcut(winTabShortcut) },
                 onToggleTelemetry = { onToggleShowConnectionHud(!showConnectionHud) },
                 onCollapseSidebar = {
-                    drawerExpanded = false
+                    setDrawerExpanded(false)
                     onToggleSidebarVisible()
                 },
                 modifier = Modifier.align(Alignment.CenterEnd),
@@ -656,13 +705,14 @@ fun FloatingOrbAndControls(
             Box(
                 modifier = Modifier
                     .align(BiasAlignment(horizontalBias = 1f, verticalBias = edgeVerticalBias))
-                    .statusBarsPadding()
-                    .navigationBarsPadding()
-                    .displayCutoutPadding()
+                    .padding(
+                        top = safeInsets.top,
+                        bottom = safeInsets.bottom,
+                        end = safeInsets.end + 2.dp,
+                    )
                     .defaultMinSize(minWidth = 48.dp, minHeight = 56.dp)
                     .semantics { contentDescription = "FloatingOrb" }
-                    .clickable { onToggleSidebarVisible() }
-                    .padding(end = 2.dp),
+                    .clickable { onToggleSidebarVisible() },
                 contentAlignment = Alignment.CenterEnd,
             ) {
                 Box(
@@ -702,9 +752,11 @@ fun FloatingOrbAndControls(
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .statusBarsPadding()
-                    .navigationBarsPadding()
-                    .padding(end = RIGHT_SIDEBAR_WIDTH_DP - 3.dp)
+                    .padding(
+                        top = safeInsets.top,
+                        bottom = safeInsets.bottom,
+                        end = rightReservedEndDp - 3.dp,
+                    )
                     .offset { IntOffset(0, thumbTopPx.roundToInt()) }
                     .size(width = 6.dp, height = thumbHeightDp)
                     .clip(RoundedCornerShape(3.dp))
@@ -714,13 +766,12 @@ fun FloatingOrbAndControls(
             )
 
             Surface(
-                shape = ContinuousCapsule,
+                shape = CircleShape,
                 color = Color(0xB02B303A),
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .statusBarsPadding()
-                    .padding(top = 8.dp)
-                    .border(0.6.dp, Color.White.copy(alpha = 0.22f), ContinuousCapsule)
+                    .padding(top = safeInsets.top + 8.dp)
+                    .border(0.6.dp, Color.White.copy(alpha = 0.22f), CircleShape)
                     .semantics { contentDescription = "TransientScrollPill" },
             ) {
                 Text(
@@ -744,6 +795,10 @@ fun FloatingOrbAndControls(
 private fun RightRemoteSidebar(
     sessionState: FfiSessionState,
     stats: FfiSessionStats,
+    safeInsets: SafeEdgeInsets,
+    displays: List<RemoteDisplayInfo>,
+    activeMonitorIndex: Int,
+    onCycleMonitor: () -> Unit,
     excessRttMs: Long = 0L,
     renderStalled: Boolean = false,
     touchSettings: TouchSettings,
@@ -763,7 +818,8 @@ private fun RightRemoteSidebar(
     val density = LocalDensity.current
     val coroutineScope = rememberCoroutineScope()
     val scrollSlopPx = with(density) { RightBarScrollHelper.SCROLL_SLOP_DP.dp.toPx() }
-    val scrollStepPx = with(density) { 10.dp.toPx() }
+    val scrollStepPx = WheelScrollIntegrator.stepPxForDensity(density.density)
+    val densityScale = density.density
     var trackHeightPx by remember { mutableFloatStateOf(0f) }
 
     val latestTouchSettings by rememberUpdatedState(touchSettings)
@@ -798,14 +854,17 @@ private fun RightRemoteSidebar(
 
     Column(
         modifier = modifier
-            .width(RIGHT_SIDEBAR_WIDTH_DP)
+            .testTag("RightRemoteSidebar")
+            .width(RIGHT_SIDEBAR_WIDTH_DP + safeInsets.end)
             .fillMaxHeight()
-            .background(Color(0xD605070B))
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .displayCutoutPadding()
+            .background(Color(0xDC05070B))
+            .padding(
+                top = safeInsets.top,
+                bottom = safeInsets.bottom,
+                end = safeInsets.end,
+            )
             .onSizeChanged { sz -> trackHeightPx = sz.height.toFloat() }
-            .pointerInput(scrollSlopPx, scrollStepPx) {
+            .pointerInput(scrollSlopPx, scrollStepPx, densityScale) {
                 // Initial pass disambiguates tap (<12dp -> child clickable fires) vs vertical scroll (>=12dp -> cancels tap!)
                 awaitPointerEventScope {
                     while (true) {
@@ -816,6 +875,8 @@ private fun RightRemoteSidebar(
                         val downY = down.position.y
                         var prevY = downY
                         var prevMoveMs = down.uptimeMillis
+                        var lastNonZeroMoveMs = down.uptimeMillis
+                        var lastEventMs = down.uptimeMillis
                         var velYPxPerSec = 0f
                         var scrolling = false
                         var scrollAccum = 0f
@@ -823,6 +884,7 @@ private fun RightRemoteSidebar(
                             while (true) {
                                 val ev = awaitPointerEvent(PointerEventPass.Initial)
                                 val ch = ev.changes.firstOrNull { it.id == pointerId } ?: break
+                                lastEventMs = ch.uptimeMillis
                                 if (!ch.pressed) {
                                     if (scrolling) {
                                         ch.consume()
@@ -838,15 +900,15 @@ private fun RightRemoteSidebar(
                                     scrolling = true
                                     prevY = curY
                                     prevMoveMs = ch.uptimeMillis
+                                    lastNonZeroMoveMs = ch.uptimeMillis
                                     latestOnScrollState(true, curY, trackHeightPx)
                                     val ts = latestTouchSettings
-                                    val (wheelDy, rem) = RightBarScrollHelper.accumulateWheelDelta(
+                                    val (wheelDy, rem) = WheelScrollIntegrator.accumulate(
                                         prevAccumPx = scrollAccum,
                                         dyPx = dyFromDown,
                                         stepPx = scrollStepPx,
                                         naturalScroll = ts.naturalScroll,
                                         scrollSpeed = ts.scrollSpeed,
-                                        notchDelta = 60,
                                     )
                                     scrollAccum = rem
                                     if (wheelDy.toInt() != 0) {
@@ -859,17 +921,17 @@ private fun RightRemoteSidebar(
                                     prevY = curY
                                     prevMoveMs = ch.uptimeMillis
                                     latestOnScrollState(true, curY, trackHeightPx)
-                                    if (dy != 0f) {
+                                    if (abs(dy) > 0.25f) {
+                                        lastNonZeroMoveMs = ch.uptimeMillis
                                         val instVel = dy / (dtMs / 1000f)
                                         velYPxPerSec = velYPxPerSec * 0.45f + instVel * 0.55f
                                         val ts = latestTouchSettings
-                                        val (wheelDy, rem) = RightBarScrollHelper.accumulateWheelDelta(
+                                        val (wheelDy, rem) = WheelScrollIntegrator.accumulate(
                                             prevAccumPx = scrollAccum,
                                             dyPx = dy,
                                             stepPx = scrollStepPx,
                                             naturalScroll = ts.naturalScroll,
                                             scrollSpeed = ts.scrollSpeed,
-                                            notchDelta = 60,
                                         )
                                         scrollAccum = rem
                                         if (wheelDy.toInt() != 0) {
@@ -882,31 +944,34 @@ private fun RightRemoteSidebar(
                         } finally {
                             if (scrolling) {
                                 latestOnScrollState(false, 0f, trackHeightPx)
-                                val releaseVel = velYPxPerSec
-                                if (abs(releaseVel) >= 120f && !latestDrawerExpanded) {
+                                val pauseMs = (lastEventMs - lastNonZeroMoveMs).coerceAtLeast(0L)
+                                val maxVel = WheelScrollIntegrator.MAX_INERTIA_VEL_DP_PER_SEC * densityScale
+                                val minStopVel = 22f * densityScale
+                                if (!latestDrawerExpanded &&
+                                    WheelScrollIntegrator.shouldLaunchInertia(velYPxPerSec, pauseMs, densityScale)
+                                ) {
                                     inertiaJob = coroutineScope.launch {
-                                        var v = releaseVel.coerceIn(-2800f, 2800f)
+                                        var v = velYPxPerSec.coerceIn(-maxVel, maxVel)
                                         var rem = scrollAccum
                                         var lastFrameNs = 0L
-                                        while (abs(v) >= 55f && !latestDrawerExpanded) {
+                                        while (abs(v) >= minStopVel && !latestDrawerExpanded) {
                                             withFrameNanos { ns ->
-                                                val dtSec = if (lastFrameNs == 0L) 0.016f
-                                                else ((ns - lastFrameNs) / 1_000_000_000f).coerceIn(0.004f, 0.04f)
+                                                val dtSec = if (lastFrameNs == 0L) 1f / 60f
+                                                else ((ns - lastFrameNs) / 1_000_000_000f).coerceIn(0.002f, 0.04f)
                                                 lastFrameNs = ns
                                                 val ts = latestTouchSettings
-                                                val (wheelDy, nextRem) = RightBarScrollHelper.accumulateWheelDelta(
+                                                val (wheelDy, nextRem) = WheelScrollIntegrator.accumulate(
                                                     prevAccumPx = rem,
                                                     dyPx = v * dtSec,
                                                     stepPx = scrollStepPx,
                                                     naturalScroll = ts.naturalScroll,
                                                     scrollSpeed = ts.scrollSpeed,
-                                                    notchDelta = 60,
                                                 )
                                                 rem = nextRem
                                                 if (wheelDy.toInt() != 0) {
                                                     latestOnSendWheel(0, wheelDy)
                                                 }
-                                                v *= 0.86f
+                                                v = WheelScrollIntegrator.decayVelocity(v, dtSec)
                                             }
                                         }
                                     }
@@ -924,14 +989,15 @@ private fun RightRemoteSidebar(
                     }
                 }
             }
-            .padding(vertical = 6.dp),
+            .verticalScroll(rememberScrollState())
+            .padding(vertical = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.SpaceBetween,
     ) {
-        // Top collapse chevron (>= 48.dp touch target + safe insets)
+        // Top collapse chevron (>= 40.dp compact height so all 5-6 items fit comfortably in 360dp landscape)
         Box(
             modifier = Modifier
-                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                .defaultMinSize(minWidth = 46.dp, minHeight = 36.dp)
                 .clip(RoundedCornerShape(10.dp))
                 .clickable(onClick = onCollapseSidebar),
             contentAlignment = Alignment.Center,
@@ -944,7 +1010,6 @@ private fun RightRemoteSidebar(
             )
         }
 
-        // Main 4 vertical controls matching UU Remote & Wujie Screenshots 2 & 3
         SidebarActionItem(
             icon = Icons.Default.Tune,
             label = "操作",
@@ -958,6 +1023,15 @@ private fun RightRemoteSidebar(
             active = keyboardBarVisible,
             onClick = onToggleKeyboard,
         )
+        if (displays.size > 1) {
+            SidebarActionItem(
+                icon = Icons.Default.Monitor,
+                label = "屏${activeMonitorIndex + 1}/${displays.size}",
+                active = false,
+                contentDesc = "切换显示器",
+                onClick = onCycleMonitor,
+            )
+        }
         SidebarActionItem(
             icon = Icons.Default.DesktopWindows,
             label = "桌面",
@@ -1008,27 +1082,28 @@ private fun SidebarActionItem(
 ) {
     Column(
         modifier = Modifier
-            .width(50.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .width(48.dp)
+            .clip(RoundedCornerShape(10.dp))
             .background(if (active) Color(0xCC2563EB) else Color.Transparent)
             .semantics { contentDescription = contentDesc }
             .clickable(onClick = onClick)
-            .padding(vertical = 6.dp),
+            .padding(vertical = 5.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         Icon(
             imageVector = icon,
             contentDescription = null,
             tint = if (active) Color.White else Color(0xFFD5DCE6),
-            modifier = Modifier.size(21.dp),
+            modifier = Modifier.size(20.dp),
         )
         Text(
             text = label,
             color = if (active) Color.White else Color(0xFFB8C2D0),
-            fontSize = 10.5.sp,
+            fontSize = 10.sp,
             fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -1084,6 +1159,16 @@ private enum class DrawerPage {
 private fun UuRightControlDrawer(
     sessionState: FfiSessionState,
     stats: FfiSessionStats,
+    renderedFps: Double?,
+    drawerWidthDp: androidx.compose.ui.unit.Dp,
+    safeInsets: SafeEdgeInsets,
+    sidebarVisible: Boolean,
+    displays: List<RemoteDisplayInfo>,
+    activeMonitorIndex: Int,
+    onSelectMonitor: (Int) -> Unit,
+    onlineHosts: List<FfiOnlineHost>,
+    activeRoomId: String?,
+    onSwitchHost: (FfiOnlineHost) -> Unit,
     inputMode: InputMode,
     touchSettings: TouchSettings,
     zoomScale: Float,
@@ -1094,10 +1179,6 @@ private fun UuRightControlDrawer(
     onToggleVirtualMouseWheel: (Boolean) -> Unit,
     showLeftMouseButtons: Boolean,
     onToggleLeftMouseButtons: (Boolean) -> Unit,
-    keyboardDockedTop: Boolean,
-    onToggleKeyboardDock: () -> Unit,
-    sidebarVerticalBias: Float,
-    onAdjustVerticalBias: (Float) -> Unit,
     panelUiState: ControlPanelUiState,
     onPanelUiStateChange: (ControlPanelUiState) -> Unit,
     pressTracker: ShortcutPressTracker,
@@ -1106,7 +1187,6 @@ private fun UuRightControlDrawer(
     onToggleOrientation: () -> Unit,
     onSetZoomScale: (Float) -> Unit,
     onResetZoom: () -> Unit,
-    onSendMouseWheel: (Short, Short) -> Unit,
     onSendQualityConfig: (FfiQualityConfig) -> Unit,
     onSendDisplayConfig: (FfiDisplayConfig) -> Unit,
     onSetTransportMode: (FfiTransportMode) -> Unit,
@@ -1123,6 +1203,7 @@ private fun UuRightControlDrawer(
     val transportLabel = formatTransportLabel(activeTransport)
     val totalTrafficMb = formatBytesMb(stats.rxBytes + stats.txBytes)
     val displayRttMs = resolveDisplayRttMs(stats)
+    val displayFps = renderedFps?.takeIf { it > 0.0 } ?: stats.rxFps
 
     fun applyDisplayUpdate(updated: ControlPanelUiState) {
         onPanelUiStateChange(updated)
@@ -1137,18 +1218,22 @@ private fun UuRightControlDrawer(
         )
     }
 
+    val drawerEndInset = if (sidebarVisible) 0.dp else safeInsets.end
+
     Surface(
         modifier = Modifier
-            .width(312.dp)
+            .width(drawerWidthDp + drawerEndInset)
             .fillMaxHeight()
+            .testTag("RightControlDrawer")
             .pointerInput(Unit) {
                 awaitPointerEventScope {
                     while (true) {
-                        awaitPointerEvent(PointerEventPass.Final)
+                        val ev = awaitPointerEvent(PointerEventPass.Main)
+                        ev.changes.forEach { it.consume() }
                     }
                 }
             },
-        color = Color(0xED171A21),
+        color = Color(0xF0171A21),
         tonalElevation = 8.dp,
     ) {
         AnimatedContent(
@@ -1165,12 +1250,14 @@ private fun UuRightControlDrawer(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .statusBarsPadding()
-                    .navigationBarsPadding()
-                    .displayCutoutPadding()
+                    .padding(
+                        top = safeInsets.top,
+                        bottom = safeInsets.bottom,
+                        end = drawerEndInset,
+                    )
                     .verticalScroll(pageScrollState)
                     .padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(11.dp),
             ) {
                 when (page) {
                     DrawerPage.HOME -> {
@@ -1192,10 +1279,12 @@ private fun UuRightControlDrawer(
                                             .background(if (lanDirect) Color(0xFF34D399) else Color(0xFF60A5FA)),
                                     )
                                     Text(
-                                        text = "$transportLabel · ${displayRttMs}ms · ${"%.0f".format(stats.rxFps)}fps",
+                                        text = "$transportLabel · ${displayRttMs}ms · ${"%.0f".format(displayFps)}fps",
                                         color = if (lanDirect) Color(0xFF34D399) else Color.White,
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
                                 Text(
@@ -1412,82 +1501,58 @@ private fun UuRightControlDrawer(
                         }
                     }
 
-                    // Post-open Vertical & Top/Bottom Position Adjustment Controls (>= 48.dp touch targets)
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(Color(0xFF232732))
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            text = "上下调整与停靠位置",
-                            color = Color.White,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
+                    // Optional compact Monitor / Host switcher when multiple targets exist
+                    if (displays.size > 1 || onlineHosts.size > 1) {
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            DrawerAdjustButton(
-                                icon = Icons.Default.KeyboardArrowUp,
-                                label = "▲ 上移",
-                                contentDesc = "向上调整位置",
-                                onClick = {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onAdjustVerticalBias((sidebarVerticalBias - 0.25f).coerceIn(0f, 1f))
-                                },
-                                modifier = Modifier.weight(1f),
-                            )
-                            DrawerAdjustButton(
-                                icon = Icons.Default.KeyboardArrowDown,
-                                label = "▼ 下移",
-                                contentDesc = "向下调整位置",
-                                onClick = {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onAdjustVerticalBias((sidebarVerticalBias + 0.25f).coerceIn(0f, 1f))
-                                },
-                                modifier = Modifier.weight(1f),
-                            )
+                            if (displays.size > 1) {
+                                displays.forEach { disp ->
+                                    val selected = disp.index == activeMonitorIndex
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(if (selected) Color(0xFF2563EB) else Color(0xFF232732))
+                                            .clickable {
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                onSelectMonitor(disp.index)
+                                            }
+                                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    ) {
+                                        Text(
+                                            text = "屏 ${disp.index + 1}",
+                                            color = if (selected) Color.White else Color(0xFFCBD5E1),
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
+                                }
+                            }
+                            if (onlineHosts.size > 1) {
+                                onlineHosts.filter { it.roomId != activeRoomId }.forEach { host ->
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(Color(0xFF232732))
+                                            .border(0.75.dp, Color(0xFF384152), CircleShape)
+                                            .clickable { onSwitchHost(host) }
+                                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    ) {
+                                        Text(
+                                            text = host.hostName.take(12),
+                                            color = Color(0xFF93C5FD),
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                            }
                         }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            DrawerAdjustButton(
-                                icon = Icons.Default.KeyboardArrowUp,
-                                label = "▲ 上滚",
-                                contentDesc = "向上滚动一格",
-                                onClick = {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onSendMouseWheel(0, 120)
-                                },
-                                modifier = Modifier.weight(1f),
-                            )
-                            DrawerAdjustButton(
-                                icon = Icons.Default.KeyboardArrowDown,
-                                label = "▼ 下滚",
-                                contentDesc = "向下滚动一格",
-                                onClick = {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onSendMouseWheel(0, -120)
-                                },
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                        DrawerAdjustButton(
-                            icon = if (keyboardDockedTop) Icons.Default.VerticalAlignBottom else Icons.Default.VerticalAlignTop,
-                            label = if (keyboardDockedTop) "键盘当前置顶 · 点击置底" else "键盘当前置底 · 点击置顶",
-                            contentDesc = if (keyboardDockedTop) "置底键盘" else "置顶键盘",
-                            active = keyboardDockedTop,
-                            onClick = {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onToggleKeyboardDock()
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
                     }
 
                     // 3 Clean Sub-Page Navigation Rows (matching UU Remote `显示 / 快捷操作 / 更多`)

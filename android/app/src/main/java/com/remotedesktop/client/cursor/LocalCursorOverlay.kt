@@ -161,9 +161,12 @@ class LocalCursorOverlayView(
                 )
                 bitmapCache.put(cached.cursorHash, bmp)
             }
-            val drawX = sx - cached.hotspotX.toFloat()
-            val drawY = sy - cached.hotspotY.toFloat()
-            canvas.drawBitmap(bmp, drawX, drawY, bitmapPaint)
+            val scale = (resources.displayMetrics.density / 2.0f).coerceIn(0.85f, 2.0f)
+            canvas.save()
+            canvas.translate(sx, sy)
+            canvas.scale(scale, scale)
+            canvas.drawBitmap(bmp, -cached.hotspotX.toFloat(), -cached.hotspotY.toFloat(), bitmapPaint)
+            canvas.restore()
         } else {
             drawFallbackCursor(canvas, sx, sy, pressed = buttonPressedHighlight)
         }

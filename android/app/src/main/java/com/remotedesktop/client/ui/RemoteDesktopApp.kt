@@ -6,6 +6,7 @@ import android.os.SystemClock
 import android.view.Choreographer
 import android.view.MotionEvent
 import android.view.SurfaceView
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -76,7 +77,6 @@ fun RemoteDesktopApp(
     onPushClipboard: () -> Unit,
 ) {
     val sessionState by rustBridge.sessionState.collectAsState()
-    val stats by rustBridge.stats.collectAsState()
     val deviceId by rustBridge.deviceId.collectAsState()
     val pairedHosts by rustBridge.pairedHosts.collectAsState()
     val onlineHosts by rustBridge.onlineHosts.collectAsState()
@@ -119,9 +119,7 @@ fun RemoteDesktopApp(
     AppTheme(
         themeMode = uiSettings.themeMode,
         useMonet = uiSettings.useMonet,
-        enableBlur = uiSettings.enableBlur,
         enableFloatingBottomBar = uiSettings.enableFloatingBottomBar,
-        enableLiquidGlass = uiSettings.enableLiquidGlass,
         immersiveDarkStatus = showStreamView,
     ) {
         if (showStreamView) {
@@ -132,7 +130,6 @@ fun RemoteDesktopApp(
                 touchEngine = touchEngine,
                 touchFeedbackEvents = touchFeedbackEvents,
                 sessionState = sessionState,
-                stats = stats,
                 transportMode = transportMode,
                 isLandscape = isLandscape,
                 onToggleOrientation = onToggleOrientation,
@@ -230,7 +227,6 @@ private fun RemoteSessionScreen(
     touchEngine: TouchEngine,
     touchFeedbackEvents: SharedFlow<TouchFeedbackEvent>,
     sessionState: FfiSessionState,
-    stats: uniffi.core_client_ffi.FfiSessionStats,
     transportMode: uniffi.core_client_ffi.FfiTransportMode,
     isLandscape: Boolean,
     onToggleOrientation: () -> Unit,
@@ -259,6 +255,8 @@ private fun RemoteSessionScreen(
 ) {
     val haptic = LocalHapticFeedback.current
     val hostView = LocalView.current
+    val safeInsets = rememberSafeEdgeInsets()
+    val stats by rustBridge.stats.collectAsState()
     var inputMode by remember { mutableStateOf(touchEngine.mode) }
     var touchSettings by remember { mutableStateOf(touchEngine.settings) }
     var viewportTransform by remember { mutableStateOf(touchEngine.viewportTransform) }
@@ -269,14 +267,12 @@ private fun RemoteSessionScreen(
     val renderStalled by mediaPipeline.renderStalledFlow.collectAsState()
     val excessRttMs by rustBridge.excessRttMs.collectAsState()
     var panelUiState by remember { mutableStateOf(ControlPanelUiState()) }
+    var drawerExpanded by remember { mutableStateOf(false) }
     var keyboardBarVisible by remember { mutableStateOf(false) }
     var sidebarVisible by remember { mutableStateOf(true) }
     var virtualMouseExpanded by remember { mutableStateOf(false) }
     var virtualMouseBtnPressed by remember { mutableStateOf(false) }
-    var virtualMousePointerDragging by remember { mutableStateOf(false) }
-    var trackpadPointerDragging by remember { mutableStateOf(false) }
-    var leftBarTriggersVisible by remember { mutableStateOf(false) }
-    var activeLeftDrawer by remember { mutableStateOf<LeftEdgeZone?>(null) }
+    var lastBackPressMs by remember { mutableStateOf(0L) }
     var cursorUnshiftedPos by remember { mutableStateOf(touchEngine.currentCursorUnliftedScreenPos()) }
     var surfaceViewRef by remember { mutableStateOf<SurfaceView?>(null) }
     var cursorViewRef by remember { mutableStateOf<LocalCursorOverlayView?>(null) }
@@ -312,8 +308,6 @@ private fun RemoteSessionScreen(
     LaunchedEffect(showVirtualMouseWheel, virtualMouseExpanded) {
         if (!showVirtualMouseWheel || !virtualMouseExpanded) {
             virtualMouseBtnPressed = false
-            virtualMousePointerDragging = false
-            leftBarTriggersVisible = false
             touchEngine.setCanvasEdgeOffsets(0f, 0f)
             syncTransformAndCursorImmediately()
         } else {
@@ -323,10 +317,8 @@ private fun RemoteSessionScreen(
 
     LaunchedEffect(sessionState is FfiSessionState.Connected) {
         if (sessionState !is FfiSessionState.Connected) {
-            activeLeftDrawer = null
-            trackpadPointerDragging = false
-            virtualMousePointerDragging = false
-            leftBarTriggersVisible = false
+            drawerExpanded = false
+            keyboardBarVisible = false
             touchEngine.setCanvasEdgeOffsets(0f, 0f)
             syncTransformAndCursorImmediately()
         }
@@ -366,8 +358,10 @@ private fun RemoteSessionScreen(
 
                 TouchFeedbackType.THREE_FINGER_KEYBOARD -> {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    keyboardBarVisible = !keyboardBarVisible
-                    showBanner(if (keyboardBarVisible) "三指轻点：已打开快捷键盘" else "三指轻点：已收起键盘")
+                    val nextOpen = !keyboardBarVisible
+                    if (nextOpen) drawerExpanded = false
+                    keyboardBarVisible = nextOpen
+                    showBanner(if (nextOpen) "三指轻点：已打开快捷键盘" else "三指轻点：已收起键盘")
                 }
 
                 TouchFeedbackType.LEFT_CLICK -> Unit
@@ -380,15 +374,59 @@ private fun RemoteSessionScreen(
     val longPressRunnable = remember(touchEngine) {
         Runnable {
             touchEngine.checkLongPress(SystemClock.uptimeMillis())
-            trackpadPointerDragging = touchEngine.isPointerDragActive()
             viewportTransform = touchEngine.viewportTransform
         }
     }
     val doubleTapHoldRunnable = remember(touchEngine) {
         Runnable {
             touchEngine.checkDoubleTapHold(SystemClock.uptimeMillis())
-            trackpadPointerDragging = touchEngine.isPointerDragActive()
             viewportTransform = touchEngine.viewportTransform
+        }
+    }
+
+    DisposableEffect(cursorModel) {
+        cursorModel.setHostJumpListener { _, _ ->
+            mainHandler.post {
+                cursorUnshiftedPos = touchEngine.currentCursorUnliftedScreenPos()
+            }
+        }
+        onDispose {
+            cursorModel.setHostJumpListener(null)
+        }
+    }
+
+    fun performDisconnect() {
+        mainHandler.removeCallbacks(longPressRunnable)
+        mainHandler.removeCallbacks(doubleTapHoldRunnable)
+        drawerExpanded = false
+        keyboardBarVisible = false
+        virtualMouseExpanded = false
+        virtualMouseBtnPressed = false
+        touchEngine.setCanvasEdgeOffsets(0f, 0f)
+        syncTransformAndCursorImmediately()
+        touchEngine.cancelAllActiveInputs()
+        rustBridge.disconnect()
+    }
+
+    // Priority back-gesture stack prevents Android edge-back swipe from abruptly dropping the session.
+    BackHandler(enabled = true) {
+        when {
+            drawerExpanded -> drawerExpanded = false
+            keyboardBarVisible -> keyboardBarVisible = false
+            virtualMouseExpanded -> {
+                virtualMouseExpanded = false
+                touchEngine.setCanvasEdgeOffsets(0f, 0f)
+                syncTransformAndCursorImmediately()
+            }
+            else -> {
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastBackPressMs in 1L..2_000L) {
+                    performDisconnect()
+                } else {
+                    lastBackPressMs = now
+                    showBanner("再次返回退出远控")
+                }
+            }
         }
     }
 
@@ -471,11 +509,12 @@ private fun RemoteSessionScreen(
     val density = LocalDensity.current
     val svWidthDp = with(density) { fitRect.width.toDp() }
     val svHeightDp = with(density) { fitRect.height.toDp() }
-    val leftStripWidthDp = WujieLeftEdgeHelper.computeLeftStripWidthDp(with(density) { fitRect.left.toDp().value }).dp
+    val leftStripWidthDp = with(density) { fitRect.left.toDp().value.coerceIn(52f, 64f) }.dp
     val leftStripWidthPx = with(density) { leftStripWidthDp.toPx() }
-    val rightSidebarWidthPx = if (sidebarVisible) with(density) { RIGHT_SIDEBAR_WIDTH_DP.toPx() } else 0f
+    val rightReservedEndDp = if (sidebarVisible) RIGHT_SIDEBAR_WIDTH_DP + safeInsets.end else safeInsets.end
+    val rightSidebarWidthPx = with(density) { rightReservedEndDp.toPx() }
     val effectiveDisplays = remember(reportedMonitors, videoWidth, videoHeight) {
-        WujieLeftEdgeHelper.effectiveDisplays(reportedMonitors, videoWidth, videoHeight)
+        effectiveRemoteDisplays(reportedMonitors, videoWidth, videoHeight)
     }
 
     Box(
@@ -520,11 +559,11 @@ private fun RemoteSessionScreen(
             },
             modifier = Modifier
                 .offset { IntOffset(fitRect.left.roundToInt(), fitRect.top.roundToInt()) }
-                .size(svWidthDp, svHeightDp),
+                .size(svWidthDp, svHeightDp)
+                .zIndex(0f),
         )
 
-        // 120Hz local cursor overlay shown in Pointer mode OR whenever the Virtual Mouse is expanded
-        // (matching UU Remote: Virtual Mouse works seamlessly even while in Direct Touch mode!).
+        // 120Hz local cursor overlay rendered at z = 6f strictly ABOVE the radial virtual mouse (z = 5f)
         val showLocalCursor = inputMode == InputMode.TRACKPAD || (showVirtualMouseWheel && virtualMouseExpanded)
         if (showLocalCursor) {
             AndroidView(
@@ -540,7 +579,9 @@ private fun RemoteSessionScreen(
                     view.setButtonPressedHighlight(virtualMouseBtnPressed)
                     view.requestCursorRedraw()
                 },
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(6f),
             )
         }
 
@@ -551,7 +592,9 @@ private fun RemoteSessionScreen(
                 onPruneExpired = { nowMs ->
                     activeRipples = activeRipples.filter { (nowMs - it.timestampMs) < 460L }
                 },
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(1f),
             )
         }
 
@@ -562,16 +605,16 @@ private fun RemoteSessionScreen(
                 .semantics { contentDescription = "RemoteSurfaceView" },
         )
 
-        // Dedicated sibling touch capture layer placed below TelemetryHud & FloatingOrbAndControls in Z-order
+        // Dedicated sibling touch capture layer placed below chrome & virtual mouse in Z-order
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .zIndex(2f)
                 .pointerInteropFilter { motionEvent ->
                     if (motionEvent.actionMasked == MotionEvent.ACTION_DOWN) {
                         hostView.requestUnbufferedDispatch(motionEvent)
                     }
                     val handled = touchEngine.onAndroidMotionEvent(motionEvent)
-                    trackpadPointerDragging = touchEngine.isPointerDragActive()
                     syncTransformAndCursorImmediately()
                     mainHandler.removeCallbacks(longPressRunnable)
                     mainHandler.removeCallbacks(doubleTapHoldRunnable)
@@ -581,7 +624,7 @@ private fun RemoteSessionScreen(
                         mainHandler.postDelayed(longPressRunnable, remainingMs)
                     } else if (touchEngine.isWaitingForDoubleTapHold()) {
                         val remainingMs = (touchEngine.doubleTapHoldDeadlineMs() - motionEvent.eventTime)
-                            .coerceIn(16L, 120L)
+                            .coerceIn(16L, 180L)
                         mainHandler.postDelayed(doubleTapHoldRunnable, remainingMs)
                     }
                     if (touchEngine.isInertialScrollActive()) {
@@ -591,14 +634,13 @@ private fun RemoteSessionScreen(
                 },
         )
 
-        // UU Remote & Wujie-style clean landscape overlays:
-        // - ZERO persistent bar at TopCenter when Connected!
-        // - Left black-bar vertical monospace stats when toggled on via Signal Bars / Drawer.
         val isConnected = sessionState is FfiSessionState.Connected
         if (!isConnected || !firstFrameRendered) {
             ConnectingStatusChip(
                 sessionState = sessionState,
-                modifier = Modifier.align(Alignment.Center),
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .zIndex(4f),
             )
         }
         if (isConnected) {
@@ -606,8 +648,8 @@ private fun RemoteSessionScreen(
                 Surface(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
-                        .statusBarsPadding()
-                        .padding(top = 10.dp),
+                        .zIndex(4f)
+                        .padding(top = safeInsets.top + 10.dp),
                     shape = androidx.compose.foundation.shape.RoundedCornerShape(999.dp),
                     color = Color(0xCC0C1018),
                 ) {
@@ -630,8 +672,8 @@ private fun RemoteSessionScreen(
                     renderStalled = renderStalled,
                     modifier = Modifier
                         .align(Alignment.TopStart)
-                        .statusBarsPadding()
-                        .padding(start = 10.dp, top = 16.dp),
+                        .zIndex(3f)
+                        .padding(start = safeInsets.start + 10.dp, top = safeInsets.top + 14.dp),
                 )
             }
             if (viewportTransform.scale > 1.05f) {
@@ -644,29 +686,28 @@ private fun RemoteSessionScreen(
                     },
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .statusBarsPadding()
+                        .zIndex(3f)
                         .padding(
-                            top = 8.dp,
-                            end = if (sidebarVisible) RIGHT_SIDEBAR_WIDTH_DP + 10.dp else 12.dp,
+                            top = safeInsets.top + 8.dp,
+                            end = rightReservedEndDp + 10.dp,
                         ),
                 )
             }
         }
 
-        // Wujie-style 5-zone radial virtual mouse wheel + dynamic left black-bar dual-thumb triggers.
-        // Available independently in BOTH Touch & Pointer modes!
+        // Rigid 5-zone radial virtual mouse wheel + left-edge dual-thumb triggers (z = 5f, below cursor z = 6f).
         if (isConnected && showVirtualMouseWheel) {
             RadialVirtualMouseOverlay(
                 containerWidthPx = viewSizeW,
                 containerHeightPx = viewSizeH,
                 leftBarWidthPx = leftStripWidthPx,
                 rightSidebarWidthPx = rightSidebarWidthPx,
+                safeInsets = safeInsets,
                 showLeftMouseButtons = showLeftMouseButtons,
                 showLeftTelemetry = showConnectionHud,
                 touchSettings = touchSettings,
                 expanded = virtualMouseExpanded,
                 cursorUnshiftedScreenPos = cursorUnshiftedPos,
-                hasActiveLeftDrawer = activeLeftDrawer != null,
                 initialCollapsedNormX = radialMouseNormX,
                 initialCollapsedNormY = radialMouseNormY,
                 verticalBias = sidebarVerticalBias,
@@ -675,9 +716,6 @@ private fun RemoteSessionScreen(
                 onExpandedChange = { expanded ->
                     virtualMouseExpanded = expanded
                     if (expanded) {
-                        if (showLeftMouseButtons) {
-                            activeLeftDrawer = null
-                        }
                         touchEngine.syncCursorForVirtualMouseOpen()
                         syncTransformAndCursorImmediately()
                     } else {
@@ -686,8 +724,8 @@ private fun RemoteSessionScreen(
                     }
                 },
                 onAnyButtonPressedChange = { pressed -> virtualMouseBtnPressed = pressed },
-                onPointerDragActiveChange = { dragging -> virtualMousePointerDragging = dragging },
-                onLeftBarTriggersVisibleChange = { visible -> leftBarTriggersVisible = visible },
+                onPointerDragActiveChange = {},
+                onLeftBarTriggersVisibleChange = {},
                 getCursorUnliftedScreenPos = { touchEngine.currentCursorUnliftedScreenPos() },
                 onMoveCursorByScreenDeltaApplied = { dx, dy ->
                     val applied = touchEngine.moveCursorDirectScreenDeltaApplied(dx, dy)
@@ -702,79 +740,48 @@ private fun RemoteSessionScreen(
                 },
                 modifier = Modifier
                     .fillMaxSize()
-                    .zIndex(1.5f),
+                    .zIndex(5f),
             )
         }
 
-        // Pure 无界趣连 Left Black-Bar 3-Zone Edge Drawers + Vertical Monitor Swipe + `拖动` badge.
-        // Idle strip stays at zIndex 0.5f (above desktop touch capture, below radial virtual mouse so
-        // it can never trap the collapsed icon or steal `左键` petal taps); lifts to zIndex 2.5f
-        // whenever a left drawer is open without remounting the active swipe gesture stream!
-        if (isConnected) {
-            WujieLeftEdgePanelsOverlay(
-                stripWidthDp = leftStripWidthDp,
-                suppressedByMouseTriggers = leftBarTriggersVisible,
-                showLeftTelemetry = showConnectionHud,
-                isPointerDragging = trackpadPointerDragging || virtualMousePointerDragging,
-                activeDrawer = activeLeftDrawer,
-                onActiveDrawerChange = { zone -> activeLeftDrawer = zone },
-                currentHostName = currentHostName,
-                activeRoomId = activeRoomId,
-                displays = effectiveDisplays,
-                activeMonitorIndex = activeMonitorIndex,
-                onlineHosts = onlineHosts,
-                keySender = keySender,
-                onSelectMonitor = { targetIndex ->
-                    if (effectiveDisplays.size <= 1) {
-                        showBanner("当前主机仅 1 台显示器")
-                    } else if (targetIndex != activeMonitorIndex) {
-                        touchEngine.cancelAllActiveInputs()
-                        trackpadPointerDragging = false
-                        rustBridge.switchMonitor(targetIndex)
-                        showBanner("已切换至显示器 ${targetIndex + 1}")
-                    }
-                },
-                onSwitchMonitorByDelta = { delta ->
-                    val outcome = WujieLeftEdgeHelper.computeNextMonitor(
-                        displays = effectiveDisplays,
-                        activeIndex = activeMonitorIndex,
-                        delta = delta,
-                    )
-                    if (outcome.changed) {
-                        touchEngine.cancelAllActiveInputs()
-                        trackpadPointerDragging = false
-                        rustBridge.switchMonitor(outcome.nextIndex)
-                    }
-                    if (outcome.toastMessage.isNotEmpty()) {
-                        showBanner(outcome.toastMessage)
-                    }
-                },
-                onSwitchHost = { host ->
-                    mainHandler.removeCallbacks(longPressRunnable)
-                    mainHandler.removeCallbacks(doubleTapHoldRunnable)
-                    keyboardBarVisible = false
-                    activeLeftDrawer = null
-                    virtualMouseExpanded = false
-                    virtualMouseBtnPressed = false
-                    virtualMousePointerDragging = false
-                    trackpadPointerDragging = false
-                    leftBarTriggersVisible = false
-                    touchEngine.setCanvasEdgeOffsets(0f, 0f)
-                    syncTransformAndCursorImmediately()
-                    touchEngine.cancelAllActiveInputs()
-                    rustBridge.connectOnlineHost(host)
-                },
-                onShowBanner = { msg -> showBanner(msg) },
-                modifier = Modifier
-                    .fillMaxSize()
-                    .zIndex(if (activeLeftDrawer != null) 2.5f else 0.5f),
-            )
-        }
-
-        // UU Remote & Wujie Right Sidebar (+ vertical scroll strip), Slide-Over Drawer, Keyboard Bar & Toast
+        // Right Sidebar (with conditional `屏1/2` button), Slide-Over Drawer, Keyboard Bar & Toast (z = 7f)
         FloatingOrbAndControls(
             sessionState = sessionState,
             stats = stats,
+            safeInsets = safeInsets,
+            displays = effectiveDisplays,
+            activeMonitorIndex = activeMonitorIndex,
+            onCycleMonitor = {
+                if (effectiveDisplays.size > 1) {
+                    val next = (activeMonitorIndex + 1) % effectiveDisplays.size
+                    touchEngine.cancelAllActiveInputs()
+                    rustBridge.switchMonitor(next)
+                    showBanner("已切换至显示器 ${next + 1}")
+                }
+            },
+            onSelectMonitor = { targetIndex ->
+                if (effectiveDisplays.size > 1 && targetIndex != activeMonitorIndex) {
+                    touchEngine.cancelAllActiveInputs()
+                    rustBridge.switchMonitor(targetIndex)
+                    showBanner("已切换至显示器 ${targetIndex + 1}")
+                }
+            },
+            onlineHosts = onlineHosts,
+            activeRoomId = activeRoomId,
+            onSwitchHost = { host ->
+                mainHandler.removeCallbacks(longPressRunnable)
+                mainHandler.removeCallbacks(doubleTapHoldRunnable)
+                drawerExpanded = false
+                keyboardBarVisible = false
+                virtualMouseExpanded = false
+                virtualMouseBtnPressed = false
+                touchEngine.setCanvasEdgeOffsets(0f, 0f)
+                syncTransformAndCursorImmediately()
+                touchEngine.cancelAllActiveInputs()
+                rustBridge.connectOnlineHost(host)
+            },
+            renderedFps = renderedFps,
+            drawerExpandedOverride = drawerExpanded,
             inputMode = inputMode,
             touchSettings = touchSettings,
             zoomScale = viewportTransform.scale,
@@ -787,8 +794,6 @@ private fun RemoteSessionScreen(
                 if (!enabled) {
                     virtualMouseExpanded = false
                     virtualMouseBtnPressed = false
-                    virtualMousePointerDragging = false
-                    leftBarTriggersVisible = false
                     touchEngine.setCanvasEdgeOffsets(0f, 0f)
                     syncTransformAndCursorImmediately()
                 }
@@ -805,7 +810,6 @@ private fun RemoteSessionScreen(
             keySender = keySender,
             onToggleInputMode = { newMode ->
                 touchEngine.setInputMode(newMode)
-                trackpadPointerDragging = false
                 inputMode = touchEngine.mode
                 onPersistTouchSettings(inputMode, touchSettings)
                 showBanner(
@@ -821,7 +825,9 @@ private fun RemoteSessionScreen(
                 onPersistTouchSettings(inputMode, touchSettings)
             },
             onToggleKeyboardBar = {
-                keyboardBarVisible = !keyboardBarVisible
+                val next = !keyboardBarVisible
+                if (next) drawerExpanded = false
+                keyboardBarVisible = next
             },
             onToggleOrientation = {
                 onToggleOrientation()
@@ -851,34 +857,21 @@ private fun RemoteSessionScreen(
                 mediaPipeline.requestManualRefreshIdr()
                 showBanner("已请求刷新关键帧")
             },
-            onDisconnect = {
-                mainHandler.removeCallbacks(longPressRunnable)
-                mainHandler.removeCallbacks(doubleTapHoldRunnable)
-                keyboardBarVisible = false
-                activeLeftDrawer = null
-                virtualMouseExpanded = false
-                virtualMouseBtnPressed = false
-                virtualMousePointerDragging = false
-                trackpadPointerDragging = false
-                leftBarTriggersVisible = false
-                touchEngine.setCanvasEdgeOffsets(0f, 0f)
-                syncTransformAndCursorImmediately()
-                touchEngine.cancelAllActiveInputs()
-                rustBridge.disconnect()
-            },
+            onDisconnect = ::performDisconnect,
             onSendMouseWheel = { dx, dy ->
                 touchEngine.sendSyncedMouseWheel(dx, dy)
             },
             onRightDrawerExpandedChange = { expanded ->
                 if (expanded) {
-                    activeLeftDrawer = null
+                    keyboardBarVisible = false
                 }
+                drawerExpanded = expanded
             },
             excessRttMs = excessRttMs,
             renderStalled = renderStalled,
             modifier = Modifier
                 .fillMaxSize()
-                .zIndex(3.5f),
+                .zIndex(7f),
         )
     }
 }

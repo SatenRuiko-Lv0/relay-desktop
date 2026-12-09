@@ -1,5 +1,6 @@
 package com.remotedesktop.client.input
 
+import android.os.Build
 import android.view.MotionEvent
 import uniffi.core_client_ffi.FfiMouseButton
 import uniffi.core_client_ffi.FfiTouchPhase
@@ -123,7 +124,7 @@ class TouchEngine(
         private const val TWO_FINGER_TAP_TIMEOUT_MS = 300L
         private const val THREE_FINGER_TAP_TIMEOUT_MS = 320L
         private const val DOUBLE_TAP_WINDOW_MS = 260L
-        private const val DOUBLE_TAP_HOLD_DRAG_MS = 90L
+        private const val DOUBLE_TAP_HOLD_DRAG_MS = 180L
         private const val DOUBLE_TAP_DRAG_SLOP_RATIO = 0.35f
         private const val PINCH_ACTIVATION_PX = 28f
         private const val PINCH_ACTIVATION_RATIO = 0.14f
@@ -211,6 +212,7 @@ class TouchEngine(
     // Inertial scroll state
     private var inertiaVelX = 0f
     private var inertiaVelY = 0f
+    private var lastScrollMoveTimeMs = 0L
     private var inertiaActive = false
 
     // Held button state (for gestures)
@@ -388,17 +390,44 @@ class TouchEngine(
     }
 
     fun onAndroidMotionEvent(event: MotionEvent): Boolean {
-        val action = when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> TouchActionType.DOWN
-            MotionEvent.ACTION_POINTER_DOWN -> TouchActionType.POINTER_DOWN
-            MotionEvent.ACTION_MOVE -> TouchActionType.MOVE
-            MotionEvent.ACTION_POINTER_UP -> TouchActionType.POINTER_UP
-            MotionEvent.ACTION_UP -> TouchActionType.UP
-            MotionEvent.ACTION_CANCEL -> TouchActionType.CANCEL
+        val canceledPointerUp = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            event.actionMasked == MotionEvent.ACTION_POINTER_UP &&
+            (event.flags and MotionEvent.FLAG_CANCELED) != 0
+        val action = when {
+            canceledPointerUp -> TouchActionType.CANCEL
+            event.actionMasked == MotionEvent.ACTION_DOWN -> TouchActionType.DOWN
+            event.actionMasked == MotionEvent.ACTION_POINTER_DOWN -> TouchActionType.POINTER_DOWN
+            event.actionMasked == MotionEvent.ACTION_MOVE -> TouchActionType.MOVE
+            event.actionMasked == MotionEvent.ACTION_POINTER_UP -> TouchActionType.POINTER_UP
+            event.actionMasked == MotionEvent.ACTION_UP -> TouchActionType.UP
+            event.actionMasked == MotionEvent.ACTION_CANCEL -> TouchActionType.CANCEL
             else -> return false
         }
-        val pointers = ArrayList<PointerSample>(event.pointerCount.coerceAtMost(MAX_TOUCH_POINTERS))
-        for (i in 0 until event.pointerCount) {
+        val pointerCount = event.pointerCount.coerceAtMost(MAX_TOUCH_POINTERS)
+        if (action == TouchActionType.MOVE && event.historySize > 0) {
+            for (h in 0 until event.historySize) {
+                val histPointers = ArrayList<PointerSample>(pointerCount)
+                for (i in 0 until pointerCount) {
+                    histPointers.add(
+                        PointerSample(
+                            id = event.getPointerId(i),
+                            x = event.getHistoricalX(i, h),
+                            y = event.getHistoricalY(i, h),
+                        )
+                    )
+                }
+                onTouchFrame(
+                    TouchFrame(
+                        action = TouchActionType.MOVE,
+                        actionIndex = event.actionIndex,
+                        eventTimeMs = event.getHistoricalEventTime(h),
+                        pointers = histPointers,
+                    )
+                )
+            }
+        }
+        val pointers = ArrayList<PointerSample>(pointerCount)
+        for (i in 0 until pointerCount) {
             pointers.add(
                 PointerSample(
                     id = event.getPointerId(i),
@@ -596,6 +625,9 @@ class TouchEngine(
         prevPinchSpan = span
         accumScrollX = 0f
         accumScrollY = 0f
+        inertiaVelX = 0f
+        inertiaVelY = 0f
+        lastScrollMoveTimeMs = t
         gesture = PointerGesture.TWO_FINGER_MAYBE_TAP_OR_SCROLL
     }
 
@@ -644,11 +676,14 @@ class TouchEngine(
             dispatcher.onViewportTransformChanged(viewportTransform)
         } else if (gesture == PointerGesture.TWO_FINGER_SCROLL) {
             emitWheelDelta(dMidX, dMidY)
-            val dtSec = dt / 1000f
-            val instVx = dMidX / dtSec
-            val instVy = dMidY / dtSec
-            inertiaVelX = inertiaVelX * 0.4f + instVx * 0.6f
-            inertiaVelY = inertiaVelY * 0.4f + instVy * 0.6f
+            if (hypot(dMidX, dMidY) > 0.5f) {
+                lastScrollMoveTimeMs = lastEventTimeMs
+                val dtSec = dt / 1000f
+                val instVx = dMidX / dtSec
+                val instVy = dMidY / dtSec
+                inertiaVelX = inertiaVelX * 0.4f + instVx * 0.6f
+                inertiaVelY = inertiaVelY * 0.4f + instVy * 0.6f
+            }
         }
 
         prevMidX = mx
@@ -689,7 +724,10 @@ class TouchEngine(
             }
 
             PointerGesture.TWO_FINGER_SCROLL -> {
-                if (hypot(inertiaVelX, inertiaVelY) >= INERTIA_MIN_VEL_PX_PER_SEC) {
+                val pauseMs = (t - lastScrollMoveTimeMs).coerceAtLeast(0L)
+                if (pauseMs < WheelScrollIntegrator.PAUSE_CANCEL_MS &&
+                    hypot(inertiaVelX, inertiaVelY) >= INERTIA_MIN_VEL_PX_PER_SEC
+                ) {
                     inertiaActive = true
                 }
                 gesture = PointerGesture.WAIT_ALL_UP
@@ -891,7 +929,10 @@ class TouchEngine(
                     }
 
                     PointerGesture.TWO_FINGER_SCROLL -> {
-                        if (hypot(inertiaVelX, inertiaVelY) >= INERTIA_MIN_VEL_PX_PER_SEC) {
+                        val pauseMs = (t - lastScrollMoveTimeMs).coerceAtLeast(0L)
+                        if (pauseMs < WheelScrollIntegrator.PAUSE_CANCEL_MS &&
+                            hypot(inertiaVelX, inertiaVelY) >= INERTIA_MIN_VEL_PX_PER_SEC
+                        ) {
                             inertiaActive = true
                         }
                     }

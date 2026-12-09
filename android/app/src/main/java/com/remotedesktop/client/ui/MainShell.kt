@@ -17,20 +17,22 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
-import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AddLink
 import androidx.compose.material.icons.rounded.Close
@@ -47,7 +49,18 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.VpnKey
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -63,42 +76,25 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.kyant.capsule.ContinuousCapsule
-import com.kyant.capsule.ContinuousRoundedRectangle
 import com.remotedesktop.client.input.InputMode
-import com.remotedesktop.client.ui.liquid.ColorBackdrop
-import com.remotedesktop.client.ui.liquid.FloatingBottomBar
-import com.remotedesktop.client.ui.liquid.FloatingBottomBarItem
-import com.remotedesktop.client.ui.liquid.LiquidGlassIconButton
-import com.remotedesktop.client.ui.liquid.LiquidSteppedSlider
-import com.remotedesktop.client.ui.liquid.LiquidToggle
-import com.remotedesktop.client.ui.liquid.ProvideSharedGravityLighting
-import com.remotedesktop.client.ui.theme.LocalEnableBlur
 import com.remotedesktop.client.ui.theme.LocalEnableFloatingBottomBar
-import com.remotedesktop.client.ui.theme.LocalEnableLiquidGlass
 import com.remotedesktop.client.ui.theme.ThemeMode
 import com.remotedesktop.client.ui.theme.appleAccentColor
 import com.remotedesktop.client.ui.theme.isInDarkTheme
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import top.yukonga.miuix.kmp.basic.Card
-import top.yukonga.miuix.kmp.basic.HorizontalDivider
-import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.NavigationBar
-import top.yukonga.miuix.kmp.basic.NavigationBarItem
-import top.yukonga.miuix.kmp.basic.TabRow
-import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.blur.Backdrop
-import top.yukonga.miuix.kmp.blur.LayerBackdrop
-import top.yukonga.miuix.kmp.blur.layerBackdrop
-import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
-import top.yukonga.miuix.kmp.theme.MiuixTheme
 import uniffi.core_client_ffi.FfiOnlineHost
 import uniffi.core_client_ffi.FfiPairedHost
 import uniffi.core_client_ffi.FfiRelayConfig
@@ -107,6 +103,7 @@ import uniffi.core_client_ffi.FfiTransportMode
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private enum class RootTab(val label: String, val icon: ImageVector) {
@@ -144,44 +141,14 @@ fun MainShell(
 ) {
     val scope = rememberCoroutineScope()
     val pagerState = rememberPagerState(initialPage = 0) { RootTab.entries.size }
-    val surfaceColor = MiuixTheme.colorScheme.surface
-    val enableBlur = LocalEnableBlur.current
     val enableFloatingBar = LocalEnableFloatingBottomBar.current
-    val enableLiquidGlass = LocalEnableLiquidGlass.current
-    val captureBackdrop = enableLiquidGlass || enableBlur
+    val accent = appleAccentColor()
+    val isDark = isInDarkTheme()
+    val layoutDir = LocalLayoutDirection.current
+    val tabs = remember { RootTab.entries.map { PillNavTab(it.label, it.icon) } }
 
     var showVpsDialog by remember { mutableStateOf(false) }
 
-    val hostsBackdrop = if (captureBackdrop) {
-        rememberLayerBackdrop {
-            drawRect(surfaceColor)
-            drawContent()
-        }
-    } else null
-    val recordsBackdrop = if (captureBackdrop) {
-        rememberLayerBackdrop {
-            drawRect(surfaceColor)
-            drawContent()
-        }
-    } else null
-    val settingsBackdrop = if (captureBackdrop) {
-        rememberLayerBackdrop {
-            drawRect(surfaceColor)
-            drawContent()
-        }
-    } else null
-
-    val activeBackdrop = if (captureBackdrop) {
-        when (pagerState.settledPage) {
-            0 -> hostsBackdrop
-            1 -> recordsBackdrop
-            else -> settingsBackdrop
-        }
-    } else {
-        null
-    }
-
-    // Periodically refresh online PCs while on the Hosts tab and VPS is configured
     LaunchedEffect(importedRelayConfig, pagerState.currentPage) {
         if (importedRelayConfig != null && pagerState.currentPage == 0) {
             onRefreshOnlineHosts()
@@ -192,137 +159,147 @@ fun MainShell(
         }
     }
 
-    val navBottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-    val floatingBottomPadding = if (navBottomInset > 0.dp) 8.dp + navBottomInset else 20.dp
+    val safePadding = WindowInsets.navigationBars.union(WindowInsets.displayCutout).asPaddingValues()
+    val statusTopInset = WindowInsets.statusBars.union(WindowInsets.displayCutout).asPaddingValues().calculateTopPadding()
+    val startInset = safePadding.calculateLeftPadding(layoutDir)
+    val endInset = safePadding.calculateRightPadding(layoutDir)
+    val bottomInset = safePadding.calculateBottomPadding()
+    val floatingBottomPadding = if (bottomInset > 0.dp) bottomInset + 10.dp else 18.dp
     val bottomBarClearance =
-        if (enableFloatingBar) 64.dp + floatingBottomPadding + 10.dp else 74.dp + navBottomInset
+        if (enableFloatingBar) 60.dp + floatingBottomPadding + 14.dp else 80.dp + bottomInset
+    val surfaceBg = MaterialTheme.colorScheme.surface
 
-    ProvideSharedGravityLighting(enabled = enableLiquidGlass) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(MiuixTheme.colorScheme.surface),
-        ) {
-            HorizontalPager(
-                state = pagerState,
-                beyondViewportPageCount = 1,
-                modifier = Modifier.fillMaxSize(),
-            ) { page ->
-                when (page) {
-                    0 -> HostsTabScreen(
-                        contentBackdrop = hostsBackdrop,
-                        captureBackdrop = enableLiquidGlass || enableBlur,
-                        bottomBarClearance = bottomBarClearance,
-                        importedRelayConfig = importedRelayConfig,
-                        onlineHosts = onlineHosts,
-                        isDiscoveringHosts = isDiscoveringHosts,
-                        pairedHosts = pairedHosts,
-                        sessionState = sessionState,
-                        statusMessage = statusMessage,
-                        lastError = lastError,
-                        onOpenVpsConfig = { showVpsDialog = true },
-                        onPasteVpsKey = { uri -> onSaveRelayUri(uri) },
-                        onRefreshOnlineHosts = onRefreshOnlineHosts,
-                        onConnectOnlineHost = onConnectOnlineHost,
-                        onConnectPairedHost = onConnectPairedHost,
-                        onRemovePairedHost = onRemovePairedHost,
-                        onDismissError = onDismissError,
-                    )
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(surfaceBg),
+    ) {
+        HorizontalPager(
+            state = pagerState,
+            beyondViewportPageCount = 1,
+            modifier = Modifier.fillMaxSize(),
+        ) { page ->
+            when (page) {
+                0 -> HostsTabScreen(
+                    topInset = statusTopInset,
+                    startInset = startInset,
+                    endInset = endInset,
+                    bottomBarClearance = bottomBarClearance,
+                    importedRelayConfig = importedRelayConfig,
+                    onlineHosts = onlineHosts,
+                    isDiscoveringHosts = isDiscoveringHosts,
+                    pairedHosts = pairedHosts,
+                    sessionState = sessionState,
+                    statusMessage = statusMessage,
+                    lastError = lastError,
+                    onOpenVpsConfig = { showVpsDialog = true },
+                    onPasteVpsKey = onSaveRelayUri,
+                    onRefreshOnlineHosts = onRefreshOnlineHosts,
+                    onConnectOnlineHost = onConnectOnlineHost,
+                    onConnectPairedHost = onConnectPairedHost,
+                    onRemovePairedHost = onRemovePairedHost,
+                    onDismissError = onDismissError,
+                )
 
-                    1 -> Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .then(
-                                if (captureBackdrop && recordsBackdrop != null) Modifier.layerBackdrop(recordsBackdrop)
-                                else Modifier
-                            ),
-                    ) {
-                        RecordsTabScreen(
-                            deviceId = deviceId,
-                            importedRelayConfig = importedRelayConfig,
-                            connectionHistory = connectionHistory,
-                            pairedHosts = pairedHosts,
-                            bottomBarClearance = bottomBarClearance,
-                            onConnectRoom = onConnectPairedHost,
-                            onClearHistory = onClearHistory,
-                            onImportLegacyUri = onImportLegacyUri,
-                            onPairWithCode = onPairWithCode,
-                        )
-                    }
+                1 -> RecordsTabScreen(
+                    deviceId = deviceId,
+                    importedRelayConfig = importedRelayConfig,
+                    connectionHistory = connectionHistory,
+                    pairedHosts = pairedHosts,
+                    topInset = statusTopInset,
+                    startInset = startInset,
+                    endInset = endInset,
+                    bottomBarClearance = bottomBarClearance,
+                    onConnectRoom = onConnectPairedHost,
+                    onClearHistory = onClearHistory,
+                    onImportLegacyUri = onImportLegacyUri,
+                    onPairWithCode = onPairWithCode,
+                )
 
-                    else -> Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .then(
-                                if (captureBackdrop && settingsBackdrop != null) Modifier.layerBackdrop(settingsBackdrop)
-                                else Modifier
-                            ),
-                    ) {
-                        SettingsTabScreen(
-                            uiSettings = uiSettings,
-                            transportMode = transportMode,
-                            importedRelayConfig = importedRelayConfig,
-                            bottomBarClearance = bottomBarClearance,
-                            onUpdateUiSettings = onUpdateUiSettings,
-                            onSetTransportMode = onSetTransportMode,
-                            onOpenVpsConfig = { showVpsDialog = true },
-                            onClearRelayUri = onClearRelayUri,
-                        )
-                    }
-                }
+                else -> SettingsTabScreen(
+                    uiSettings = uiSettings,
+                    transportMode = transportMode,
+                    importedRelayConfig = importedRelayConfig,
+                    topInset = statusTopInset,
+                    startInset = startInset,
+                    endInset = endInset,
+                    bottomBarClearance = bottomBarClearance,
+                    onUpdateUiSettings = onUpdateUiSettings,
+                    onSetTransportMode = onSetTransportMode,
+                    onOpenVpsConfig = { showVpsDialog = true },
+                    onClearRelayUri = onClearRelayUri,
+                )
             }
+        }
 
-            // Bottom Navigation: authentic iOS 26 Liquid Glass floating capsule bar (or classic Miuix bar)
-            if (enableFloatingBar) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = floatingBottomPadding),
-                ) {
-                    FloatingBottomBar(
-                        selectedIndex = pagerState.currentPage,
-                        onSelected = { idx ->
-                            scope.launch { pagerState.animateScrollToPage(idx) }
-                        },
-                        backdrop = activeBackdrop,
-                        tabsCount = RootTab.entries.size,
-                        isGlassEnabled = enableLiquidGlass,
-                    ) { activateTab ->
-                        RootTab.entries.forEachIndexed { idx, tab ->
-                            val selected = pagerState.currentPage == idx
-                            FloatingBottomBarItem(
-                                selected = selected,
-                                onClick = { activateTab(idx) },
-                                modifier = Modifier.defaultMinSize(minWidth = 84.dp),
-                            ) {
-                                Icon(
-                                    imageVector = tab.icon,
-                                    contentDescription = tab.label,
-                                    modifier = Modifier.size(22.dp),
-                                )
-                                Text(
-                                    text = tab.label,
-                                    fontSize = 11.sp,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                    }
-                }
-            } else {
-                NavigationBar(
-                    modifier = Modifier.align(Alignment.BottomCenter),
-                ) {
-                    RootTab.entries.forEachIndexed { idx, tab ->
-                        NavigationBarItem(
-                            selected = pagerState.currentPage == idx,
-                            onClick = { scope.launch { pagerState.animateScrollToPage(idx) } },
-                            icon = tab.icon,
-                            label = tab.label,
+        // Soft top veil so scrolled cards fade smoothly beneath the status bar icons
+        if (statusTopInset > 0.dp) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .height(statusTopInset + 14.dp)
+                    .background(
+                        Brush.verticalGradient(
+                            0f to surfaceBg.copy(alpha = 0.94f),
+                            0.65f to surfaceBg.copy(alpha = 0.72f),
+                            1f to Color.Transparent,
                         )
-                    }
+                    ),
+            )
+        }
+
+        if (enableFloatingBar) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .height(bottomBarClearance + 18.dp)
+                    .background(
+                        Brush.verticalGradient(
+                            0f to Color.Transparent,
+                            0.45f to surfaceBg.copy(alpha = 0.78f),
+                            1f to surfaceBg.copy(alpha = 0.96f),
+                        )
+                    ),
+            )
+            FloatingPillNavBar(
+                tabs = tabs,
+                selectedIndex = pagerState.currentPage,
+                pagePosition = pagerState.currentPage + pagerState.currentPageOffsetFraction,
+                accentColor = accent,
+                isDark = isDark,
+                onSelectTab = { idx ->
+                    scope.launch { pagerState.animateScrollToPage(idx) }
+                },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(
+                        start = startInset + 16.dp,
+                        end = endInset + 16.dp,
+                        bottom = floatingBottomPadding,
+                    ),
+            )
+        } else {
+            NavigationBar(
+                containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                tonalElevation = 2.dp,
+                modifier = Modifier.align(Alignment.BottomCenter),
+            ) {
+                RootTab.entries.forEachIndexed { idx, tab ->
+                    val selected = pagerState.currentPage == idx
+                    NavigationBarItem(
+                        selected = selected,
+                        onClick = { scope.launch { pagerState.animateScrollToPage(idx) } },
+                        icon = { Icon(imageVector = tab.icon, contentDescription = tab.label) },
+                        label = {
+                            Text(
+                                text = tab.label,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                    )
                 }
             }
         }
@@ -345,9 +322,121 @@ fun MainShell(
 }
 
 @Composable
+private fun ShellCard(
+    modifier: Modifier = Modifier,
+    cornerRadius: Dp = 20.dp,
+    content: @Composable () -> Unit,
+) {
+    val isDark = isInDarkTheme()
+    val shape = RoundedCornerShape(cornerRadius)
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .then(
+                if (isDark) Modifier.border(0.7.dp, Color.White.copy(alpha = 0.06f), shape)
+                else Modifier.border(0.7.dp, Color.Black.copy(alpha = 0.04f), shape)
+            ),
+        shape = shape,
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        shadowElevation = if (isDark) 0.dp else 1.5.dp,
+        tonalElevation = 0.dp,
+        content = content,
+    )
+}
+
+@Composable
+private fun SectionHeader(text: String) {
+    Text(
+        text = text,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        fontSize = 12.5.sp,
+        fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+    )
+}
+
+@Composable
+private fun HeaderIconButton(
+    onClick: () -> Unit,
+    contentDescription: String,
+    content: @Composable () -> Unit,
+) {
+    val isDark = isInDarkTheme()
+    Surface(
+        onClick = onClick,
+        shape = CircleShape,
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        shadowElevation = if (isDark) 0.dp else 2.dp,
+        modifier = Modifier
+            .size(42.dp)
+            .border(
+                width = 0.75.dp,
+                color = if (isDark) Color.White.copy(alpha = 0.10f) else Color.Black.copy(alpha = 0.06f),
+                shape = CircleShape,
+            )
+            .semantics { this.contentDescription = contentDescription },
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            content()
+        }
+    }
+}
+
+@Composable
+private fun SegmentedOptionRow(
+    options: List<String>,
+    selectedIndex: Int,
+    accent: Color,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val trackShape = RoundedCornerShape(12.dp)
+    val thumbShape = RoundedCornerShape(9.dp)
+    val isDark = isInDarkTheme()
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(trackShape)
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+            .padding(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        options.forEachIndexed { idx, label ->
+            val isSelected = idx == selectedIndex
+            Surface(
+                shape = thumbShape,
+                color = if (isSelected) MaterialTheme.colorScheme.surfaceContainer else Color.Transparent,
+                shadowElevation = if (isSelected && !isDark) 1.5.dp else 0.dp,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(36.dp)
+                    .clip(thumbShape)
+                    .semantics { selected = isSelected }
+                    .clickable(role = Role.Tab) { onSelect(idx) },
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                ) {
+                    Text(
+                        text = label,
+                        color = if (isSelected) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 12.5.sp,
+                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun HostsTabScreen(
-    contentBackdrop: LayerBackdrop?,
-    captureBackdrop: Boolean,
+    topInset: Dp,
+    startInset: Dp,
+    endInset: Dp,
     bottomBarClearance: Dp,
     importedRelayConfig: FfiRelayConfig?,
     onlineHosts: List<FfiOnlineHost>,
@@ -369,33 +458,96 @@ private fun HostsTabScreen(
     val isDark = isInDarkTheme()
     val okGreen = if (isDark) Color(0xFF30D158) else Color(0xFF16A34A)
     val warnAmber = if (isDark) Color(0xFFFF9F0A) else Color(0xFFD97706)
-    val errRed = if (isDark) Color(0xFFFF453A) else Color(0xFFDC2626)
+    val errRed = MaterialTheme.colorScheme.error
+    val colors = MaterialTheme.colorScheme
 
     val onlineRoomIds = remember(onlineHosts) { onlineHosts.map { it.roomId }.toSet() }
     val offlinePaired = remember(pairedHosts, onlineRoomIds) {
         pairedHosts.filterNot { it.roomId in onlineRoomIds }
     }
 
-    // Sibling layering: LazyColumn records `contentBackdrop`; floating Liquid Glass top buttons
-    // sit ABOVE it as siblings so there is NEVER a RenderNode self-draw recursion cycle!
-    Box(modifier = Modifier.fillMaxSize()) {
-        LazyColumn(
-            contentPadding = PaddingValues(
-                start = 16.dp,
-                end = 16.dp,
-                top = 84.dp,
-                bottom = bottomBarClearance + 24.dp,
-            ),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-            modifier = Modifier
-                .fillMaxSize()
-                .then(if (captureBackdrop && contentBackdrop != null) Modifier.layerBackdrop(contentBackdrop) else Modifier)
-                .statusBarsPadding(),
-        ) {
-            // Error Banner
+    LazyColumn(
+        contentPadding = PaddingValues(
+            start = startInset + 16.dp,
+            end = endInset + 16.dp,
+            top = topInset + 12.dp,
+            bottom = bottomBarClearance + 16.dp,
+        ),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        item {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 2.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "我的电脑",
+                        color = colors.onBackground,
+                        fontSize = 28.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = if (importedRelayConfig != null) {
+                            "私有节点 · ${extractRelayHost(importedRelayConfig.wssUrl)}"
+                        } else {
+                            "Relay Desktop · 端到端加密远控"
+                        },
+                        color = colors.onSurfaceVariant,
+                        fontSize = 12.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                Spacer(Modifier.width(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (importedRelayConfig != null) {
+                        HeaderIconButton(
+                            onClick = onRefreshOnlineHosts,
+                            contentDescription = "刷新在线电脑",
+                        ) {
+                            if (isDiscoveringHosts) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = accent,
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = "刷新",
+                                    tint = colors.onSurface,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    HeaderIconButton(
+                        onClick = onOpenVpsConfig,
+                        contentDescription = "配置 VPS 接入码",
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.VpnKey,
+                            contentDescription = "VPS 接入码",
+                            tint = accent,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+            }
+        }
+
         if (!lastError.isNullOrBlank()) {
             item {
-                val shape = ContinuousRoundedRectangle(18.dp)
+                val shape = RoundedCornerShape(16.dp)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -418,6 +570,7 @@ private fun HostsTabScreen(
                         contentDescription = "关闭提示",
                         tint = errRed,
                         modifier = Modifier
+                            .padding(start = 8.dp)
                             .size(20.dp)
                             .clickable(onClick = onDismissError),
                     )
@@ -425,13 +578,9 @@ private fun HostsTabScreen(
             }
         }
 
-        // Case 1: No VPS Key configured yet -> Clean Apple-style Hero Onboarding Card
         if (importedRelayConfig == null) {
             item {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    cornerRadius = 24.dp,
-                ) {
+                ShellCard(cornerRadius = 22.dp) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -441,36 +590,32 @@ private fun HostsTabScreen(
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(64.dp)
-                                .clip(ContinuousRoundedRectangle(20.dp))
-                                .background(
-                                    Brush.linearGradient(
-                                        listOf(accent, Color(0xFF5856D6))
-                                    )
-                                ),
+                                .size(60.dp)
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(Brush.linearGradient(listOf(accent, Color(0xFF5856D6)))),
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Computer,
                                 contentDescription = null,
                                 tint = Color.White,
-                                modifier = Modifier.size(34.dp),
+                                modifier = Modifier.size(32.dp),
                             )
                         }
                         Text(
                             text = "绑定个人 VPS 接入码",
-                            color = MiuixTheme.colorScheme.onSurface,
+                            color = colors.onSurface,
                             fontSize = 19.sp,
                             fontWeight = FontWeight.Bold,
                         )
                         Text(
                             text = "电脑端和手机端输入同一份长期有效的 VPS 接入码，即可自动发现你的所有在线电脑，一键横屏直控，无需每次输入过期配对码。",
-                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            color = colors.onSurfaceVariant,
                             fontSize = 13.sp,
                             lineHeight = 19.sp,
                         )
-                        Spacer(Modifier.height(4.dp))
-                        GlassAccentButton(
+                        Spacer(Modifier.height(2.dp))
+                        AccentPillButton(
                             label = "从剪贴板一键粘贴接入码",
                             icon = Icons.Rounded.ContentPaste,
                             accent = accent,
@@ -484,13 +629,13 @@ private fun HostsTabScreen(
                                     Toast.makeText(
                                         context,
                                         "剪贴板中没有检测到 rp-cfg:// 接入码，请手动输入",
-                                        Toast.LENGTH_SHORT
+                                        Toast.LENGTH_SHORT,
                                     ).show()
                                     onOpenVpsConfig()
                                 }
                             },
                         )
-                        GlassAccentButton(
+                        AccentPillButton(
                             label = "手动输入 VPS 接入码",
                             icon = Icons.Rounded.VpnKey,
                             accent = accent,
@@ -502,12 +647,8 @@ private fun HostsTabScreen(
                 }
             }
         } else {
-            // VPS Node Status Bar
             item {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    cornerRadius = 20.dp,
-                ) {
+                ShellCard {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -529,68 +670,51 @@ private fun HostsTabScreen(
                             Column {
                                 Text(
                                     text = "个人 VPS 已连接",
-                                    color = MiuixTheme.colorScheme.onSurface,
+                                    color = colors.onSurface,
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.SemiBold,
                                 )
                                 Text(
                                     text = statusMessage ?: extractRelayHost(importedRelayConfig.wssUrl),
-                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                    color = colors.onSurfaceVariant,
                                     fontSize = 12.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         }
-                        Box(
-                            modifier = Modifier
-                                .clip(ContinuousCapsule)
-                                .background(accent.copy(alpha = 0.13f))
-                                .clickable(onClick = onOpenVpsConfig)
-                                .padding(horizontal = 12.dp, vertical = 6.dp),
-                        ) {
-                            Text(
-                                text = "切换节点",
-                                color = accent,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
+                        SmallActionPill(
+                            label = "切换节点",
+                            color = accent,
+                            onClick = onOpenVpsConfig,
+                        )
                     }
                 }
             }
 
-            // Online Hosts Section
             item {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 4.dp),
+                        .padding(horizontal = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text(
                         text = "在线电脑 (${onlineHosts.size})",
-                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        color = colors.onSurfaceVariant,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
                     if (isDiscoveringHosts) {
-                        Text(
-                            text = "扫描中...",
-                            color = accent,
-                            fontSize = 12.sp,
-                        )
+                        Text(text = "扫描中...", color = accent, fontSize = 12.sp)
                     }
                 }
             }
 
             if (onlineHosts.isEmpty()) {
                 item {
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        cornerRadius = 22.dp,
-                    ) {
+                    ShellCard {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -601,23 +725,23 @@ private fun HostsTabScreen(
                             Icon(
                                 imageVector = Icons.Rounded.Computer,
                                 contentDescription = null,
-                                tint = MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.55f),
-                                modifier = Modifier.size(40.dp),
+                                tint = colors.onSurfaceVariant.copy(alpha = 0.55f),
+                                modifier = Modifier.size(38.dp),
                             )
                             Text(
                                 text = "暂无在线电脑",
-                                color = MiuixTheme.colorScheme.onSurface,
+                                color = colors.onSurface,
                                 fontSize = 16.sp,
                                 fontWeight = FontWeight.SemiBold,
                             )
                             Text(
                                 text = "请在 Windows 电脑上打开 Relay Desktop 主机端，并填入同一份 VPS 接入码，上线后会自动出现在这里。",
-                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                color = colors.onSurfaceVariant,
                                 fontSize = 12.5.sp,
                                 lineHeight = 18.sp,
                             )
                             Spacer(Modifier.height(4.dp))
-                            GlassAccentButton(
+                            AccentPillButton(
                                 label = "立即刷新",
                                 icon = Icons.Rounded.Refresh,
                                 accent = accent,
@@ -641,22 +765,10 @@ private fun HostsTabScreen(
             }
         }
 
-        // Offline / Legacy Paired Hosts (if any)
         if (offlinePaired.isNotEmpty()) {
-            item {
-                Text(
-                    text = "已保存主机 (${offlinePaired.size})",
-                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
-                )
-            }
+            item { SectionHeader("已保存主机 (${offlinePaired.size})") }
             items(offlinePaired, key = { it.roomId }) { paired ->
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    cornerRadius = 20.dp,
-                ) {
+                ShellCard {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -667,7 +779,7 @@ private fun HostsTabScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = paired.roomId,
-                                color = MiuixTheme.colorScheme.onSurface,
+                                color = colors.onSurface,
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
@@ -675,32 +787,25 @@ private fun HostsTabScreen(
                             )
                             Text(
                                 text = extractRelayHost(paired.relayConfig.wssUrl),
-                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                color = colors.onSurfaceVariant,
                                 fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(ContinuousCapsule)
-                                    .background(accent.copy(alpha = 0.14f))
-                                    .clickable { onConnectPairedHost(paired.roomId) }
-                                    .padding(horizontal = 14.dp, vertical = 8.dp),
-                            ) {
-                                Text(
-                                    text = "连接",
-                                    color = accent,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                            }
+                            SmallActionPill(
+                                label = "连接",
+                                color = accent,
+                                onClick = { onConnectPairedHost(paired.roomId) },
+                            )
                             Icon(
                                 imageVector = Icons.Rounded.DeleteOutline,
                                 contentDescription = "移除主机",
-                                tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                tint = colors.onSurfaceVariant,
                                 modifier = Modifier
                                     .size(22.dp)
                                     .clickable { onRemovePairedHost(paired.roomId) },
@@ -711,94 +816,14 @@ private fun HostsTabScreen(
             }
         }
 
-        // Subtle connection state footer if rejected/failed
         if (sessionState is FfiSessionState.AuthRejected || sessionState is FfiSessionState.Failed) {
             item {
                 Text(
                     text = "状态: ${sessionState::class.simpleName}",
-                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    color = colors.onSurfaceVariant,
                     fontSize = 11.5.sp,
                     modifier = Modifier.padding(horizontal = 6.dp),
                 )
-            }
-        }
-        }
-
-        // Floating Top Header (sibling OUTSIDE contentBackdrop -> real refraction, zero recursion!)
-        Row(
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .fillMaxWidth()
-                .background(
-                    Brush.verticalGradient(
-                        0f to MiuixTheme.colorScheme.surface.copy(alpha = 0.96f),
-                        0.75f to MiuixTheme.colorScheme.surface.copy(alpha = 0.80f),
-                        1f to Color.Transparent,
-                    )
-                )
-                .statusBarsPadding()
-                .padding(start = 18.dp, end = 16.dp, top = 12.dp, bottom = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "我的电脑",
-                    color = MiuixTheme.colorScheme.onBackground,
-                    fontSize = 28.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-                Text(
-                    text = if (importedRelayConfig != null) {
-                        "私有节点 · ${extractRelayHost(importedRelayConfig.wssUrl)}"
-                    } else {
-                        "Relay Desktop · 端到端加密远控"
-                    },
-                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                    fontSize = 12.5.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                if (importedRelayConfig != null) {
-                    LiquidGlassIconButton(
-                        onClick = onRefreshOnlineHosts,
-                        backdrop = if (captureBackdrop) contentBackdrop else null,
-                        contentDescription = "刷新在线电脑",
-                        size = 42.dp,
-                    ) {
-                        if (isDiscoveringHosts) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                strokeWidth = 2.dp,
-                                color = accent,
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Rounded.Refresh,
-                                contentDescription = "刷新",
-                                tint = MiuixTheme.colorScheme.onSurface,
-                                modifier = Modifier.size(20.dp),
-                            )
-                        }
-                    }
-                }
-
-                LiquidGlassIconButton(
-                    onClick = onOpenVpsConfig,
-                    backdrop = if (captureBackdrop) contentBackdrop else null,
-                    contentDescription = "配置 VPS 接入码",
-                    size = 42.dp,
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.VpnKey,
-                        contentDescription = "VPS 接入码",
-                        tint = accent,
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
             }
         }
     }
@@ -813,6 +838,7 @@ private fun OnlineHostCard(
     isDark: Boolean,
     onConnect: () -> Unit,
 ) {
+    val colors = MaterialTheme.colorScheme
     val badgeColor = if (host.inSession) warnAmber else okGreen
     val badgeLabel = if (host.inSession) {
         val by = host.activeClientName?.take(14)
@@ -821,10 +847,7 @@ private fun OnlineHostCard(
         "在线可连接"
     }
 
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        cornerRadius = 22.dp,
-    ) {
+    ShellCard {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -838,13 +861,13 @@ private fun OnlineHostCard(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(48.dp)
-                        .clip(ContinuousRoundedRectangle(15.dp))
+                        .size(46.dp)
+                        .clip(RoundedCornerShape(14.dp))
                         .background(
                             Brush.linearGradient(
                                 listOf(
-                                    accent.copy(alpha = if (isDark) 0.30f else 0.18f),
-                                    Color(0xFF5856D6).copy(alpha = if (isDark) 0.25f else 0.14f),
+                                    accent.copy(alpha = if (isDark) 0.28f else 0.16f),
+                                    Color(0xFF5856D6).copy(alpha = if (isDark) 0.24f else 0.12f),
                                 )
                             )
                         ),
@@ -854,25 +877,20 @@ private fun OnlineHostCard(
                         imageVector = Icons.Rounded.Computer,
                         contentDescription = null,
                         tint = accent,
-                        modifier = Modifier.size(26.dp),
+                        modifier = Modifier.size(24.dp),
                     )
                 }
 
                 Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            text = host.hostName,
-                            color = MiuixTheme.colorScheme.onSurface,
-                            fontSize = 17.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        text = host.hostName,
+                        color = colors.onSurface,
+                        fontSize = 16.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.height(2.dp))
                     Text(
                         text = buildString {
                             if (host.width.toInt() > 0 && host.height.toInt() > 0) {
@@ -882,38 +900,38 @@ private fun OnlineHostCard(
                             }
                             append(" · E2EE")
                         },
-                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                        fontSize = 12.5.sp,
+                        color = colors.onSurfaceVariant,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
 
-                Box(
+                Row(
                     modifier = Modifier
-                        .clip(ContinuousCapsule)
+                        .clip(CircleShape)
                         .background(badgeColor.copy(alpha = 0.14f))
-                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                        .padding(horizontal = 9.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(6.dp)
-                                .clip(CircleShape)
-                                .background(badgeColor),
-                        )
-                        Text(
-                            text = badgeLabel,
-                            color = badgeColor,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(badgeColor),
+                    )
+                    Text(
+                        text = badgeLabel,
+                        color = badgeColor,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
                 }
             }
 
-            GlassAccentButton(
+            AccentPillButton(
                 label = "立即控制",
                 icon = Icons.Rounded.PlayArrow,
                 accent = accent,
@@ -931,6 +949,9 @@ private fun RecordsTabScreen(
     importedRelayConfig: FfiRelayConfig?,
     connectionHistory: List<ConnectionHistoryEntry>,
     pairedHosts: List<FfiPairedHost>,
+    topInset: Dp,
+    startInset: Dp,
+    endInset: Dp,
     bottomBarClearance: Dp,
     onConnectRoom: (String) -> Unit,
     onClearHistory: () -> Unit,
@@ -939,6 +960,7 @@ private fun RecordsTabScreen(
 ) {
     val context = LocalContext.current
     val accent = appleAccentColor()
+    val colors = MaterialTheme.colorScheme
     var showLegacyPair by remember { mutableStateOf(false) }
     var legacyUriInput by remember { mutableStateOf("") }
     var legacyRoomId by remember { mutableStateOf("") }
@@ -947,29 +969,26 @@ private fun RecordsTabScreen(
 
     LazyColumn(
         contentPadding = PaddingValues(
-            start = 16.dp,
-            end = 16.dp,
-            top = 12.dp,
-            bottom = bottomBarClearance + 24.dp,
+            start = startInset + 16.dp,
+            end = endInset + 16.dp,
+            top = topInset + 12.dp,
+            bottom = bottomBarClearance + 16.dp,
         ),
         verticalArrangement = Arrangement.spacedBy(14.dp),
-        modifier = Modifier
-            .fillMaxSize()
-            .statusBarsPadding(),
+        modifier = Modifier.fillMaxSize(),
     ) {
         item {
             Text(
                 text = "设备与记录",
-                color = MiuixTheme.colorScheme.onBackground,
+                color = colors.onBackground,
                 fontSize = 28.sp,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.padding(horizontal = 2.dp, vertical = 4.dp),
             )
         }
 
-        // Local Device Identity Card
         item {
-            Card(modifier = Modifier.fillMaxWidth(), cornerRadius = 22.dp) {
+            ShellCard {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -984,7 +1003,7 @@ private fun RecordsTabScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = "本机安全标识 (Device ID)",
-                                color = MiuixTheme.colorScheme.onSurface,
+                                color = colors.onSurface,
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.SemiBold,
                             )
@@ -992,14 +1011,17 @@ private fun RecordsTabScreen(
                             Text(
                                 text = deviceId.ifBlank { "初始化中..." },
                                 color = accent,
-                                fontSize = 14.sp,
+                                fontSize = 13.5.sp,
                                 fontFamily = FontFamily.Monospace,
                                 fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        Box(
+                        Spacer(Modifier.width(8.dp))
+                        Row(
                             modifier = Modifier
-                                .clip(ContinuousCapsule)
+                                .clip(CircleShape)
                                 .background(accent.copy(alpha = 0.14f))
                                 .clickable {
                                     if (deviceId.isNotBlank()) {
@@ -1008,24 +1030,21 @@ private fun RecordsTabScreen(
                                     }
                                 }
                                 .padding(horizontal = 12.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.ContentCopy,
-                                    contentDescription = "复制",
-                                    tint = accent,
-                                    modifier = Modifier.size(15.dp),
-                                )
-                                Text("复制", color = accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                            }
+                            Icon(
+                                imageVector = Icons.Rounded.ContentCopy,
+                                contentDescription = "复制",
+                                tint = accent,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Text("复制", color = accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
                     Text(
                         text = "由本机 Ed25519 私钥唯一派生。在 Windows 主机端「设备与记录」中可实时审计本机连接次数，并随时拉黑或解封。",
-                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        color = colors.onSurfaceVariant,
                         fontSize = 12.sp,
                         lineHeight = 17.sp,
                     )
@@ -1033,18 +1052,17 @@ private fun RecordsTabScreen(
             }
         }
 
-        // Connection History Section
         item {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 4.dp),
+                    .padding(horizontal = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
                     text = "最近连接记录",
-                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    color = colors.onSurfaceVariant,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
@@ -1061,7 +1079,7 @@ private fun RecordsTabScreen(
         }
 
         item {
-            Card(modifier = Modifier.fillMaxWidth(), cornerRadius = 22.dp) {
+            ShellCard {
                 if (connectionHistory.isEmpty()) {
                     Box(
                         modifier = Modifier
@@ -1071,7 +1089,7 @@ private fun RecordsTabScreen(
                     ) {
                         Text(
                             text = "暂无远控连接记录",
-                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            color = colors.onSurfaceVariant,
                             fontSize = 13.sp,
                         )
                     }
@@ -1092,7 +1110,7 @@ private fun RecordsTabScreen(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = entry.hostName,
-                                        color = MiuixTheme.colorScheme.onSurface,
+                                        color = colors.onSurface,
                                         fontSize = 15.sp,
                                         fontWeight = FontWeight.Medium,
                                         maxLines = 1,
@@ -1100,19 +1118,24 @@ private fun RecordsTabScreen(
                                     )
                                     Text(
                                         text = "Room: ${entry.roomId}",
-                                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                        color = colors.onSurfaceVariant,
                                         fontSize = 11.5.sp,
                                         fontFamily = FontFamily.Monospace,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
                                 Text(
                                     text = timeFormat.format(Date(entry.connectedAtMs)),
-                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                    color = colors.onSurfaceVariant,
                                     fontSize = 12.sp,
                                 )
                             }
                             if (idx < connectionHistory.lastIndex) {
-                                HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                                HorizontalDivider(
+                                    color = colors.outlineVariant,
+                                    modifier = Modifier.padding(horizontal = 16.dp),
+                                )
                             }
                         }
                     }
@@ -1120,9 +1143,8 @@ private fun RecordsTabScreen(
             }
         }
 
-        // Collapsible Legacy One-Time Pairing Fallback
         item {
-            Card(modifier = Modifier.fillMaxWidth(), cornerRadius = 22.dp) {
+            ShellCard {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     Row(
                         modifier = Modifier
@@ -1135,20 +1157,20 @@ private fun RecordsTabScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = "传统一次性配对（备用）",
-                                color = MiuixTheme.colorScheme.onSurface,
+                                color = colors.onSurface,
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Medium,
                             )
                             Text(
                                 text = "当主机关闭「同 VPS 密钥免码直连」时使用",
-                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                color = colors.onSurfaceVariant,
                                 fontSize = 12.sp,
                             )
                         }
                         Icon(
                             imageVector = if (showLegacyPair) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
                             contentDescription = null,
-                            tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            tint = colors.onSurfaceVariant,
                         )
                     }
                     AnimatedVisibility(visible = showLegacyPair) {
@@ -1158,7 +1180,7 @@ private fun RecordsTabScreen(
                                 .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            HorizontalDivider()
+                            HorizontalDivider(color = colors.outlineVariant)
                             OutlinedTextField(
                                 value = legacyUriInput,
                                 onValueChange = { legacyUriInput = it },
@@ -1166,7 +1188,7 @@ private fun RecordsTabScreen(
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth(),
                             )
-                            GlassAccentButton(
+                            AccentPillButton(
                                 label = "导入配对链接并连接",
                                 icon = Icons.Rounded.AddLink,
                                 accent = accent,
@@ -1195,7 +1217,7 @@ private fun RecordsTabScreen(
                                         modifier = Modifier.weight(1f),
                                     )
                                 }
-                                GlassAccentButton(
+                                AccentPillButton(
                                     label = "使用配对码连接",
                                     icon = Icons.Rounded.PlayArrow,
                                     accent = accent,
@@ -1226,6 +1248,9 @@ private fun SettingsTabScreen(
     uiSettings: AppUiSettings,
     transportMode: FfiTransportMode,
     importedRelayConfig: FfiRelayConfig?,
+    topInset: Dp,
+    startInset: Dp,
+    endInset: Dp,
     bottomBarClearance: Dp,
     onUpdateUiSettings: ((AppUiSettings) -> AppUiSettings) -> Unit,
     onSetTransportMode: (FfiTransportMode) -> Unit,
@@ -1233,95 +1258,72 @@ private fun SettingsTabScreen(
     onClearRelayUri: () -> Unit,
 ) {
     val accent = appleAccentColor()
-    val cardColor = MiuixTheme.colorScheme.surfaceContainer
-    val controlBackdrop = remember(cardColor) { ColorBackdrop(cardColor) }
+    val colors = MaterialTheme.colorScheme
 
     val sensitivitySteps = remember { listOf(60, 100, 125, 160, 220) }
-    val nearestSensitivity = remember(uiSettings.cursorSensitivity) {
+    val sensitivityIndex = remember(uiSettings.cursorSensitivity) {
         val current = (uiSettings.cursorSensitivity * 100f).roundToInt()
-        sensitivitySteps.minByOrNull { kotlin.math.abs(it - current) } ?: 125
+        sensitivitySteps.indices.minByOrNull { abs(sensitivitySteps[it] - current) } ?: 2
     }
     val scrollSteps = remember { listOf(60, 100, 150, 200) }
-    val nearestScroll = remember(uiSettings.scrollSpeed) {
+    val scrollIndex = remember(uiSettings.scrollSpeed) {
         val current = (uiSettings.scrollSpeed * 100f).roundToInt()
-        scrollSteps.minByOrNull { kotlin.math.abs(it - current) } ?: 100
+        scrollSteps.indices.minByOrNull { abs(scrollSteps[it] - current) } ?: 1
     }
 
     LazyColumn(
         contentPadding = PaddingValues(
-            start = 16.dp,
-            end = 16.dp,
-            top = 12.dp,
-            bottom = bottomBarClearance + 24.dp,
+            start = startInset + 16.dp,
+            end = endInset + 16.dp,
+            top = topInset + 12.dp,
+            bottom = bottomBarClearance + 16.dp,
         ),
         verticalArrangement = Arrangement.spacedBy(12.dp),
-        modifier = Modifier
-            .fillMaxSize()
-            .statusBarsPadding(),
+        modifier = Modifier.fillMaxSize(),
     ) {
         item {
             Text(
                 text = "设置",
-                color = MiuixTheme.colorScheme.onBackground,
+                color = colors.onBackground,
                 fontSize = 28.sp,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.padding(horizontal = 2.dp, vertical = 4.dp),
             )
         }
 
-        // Theme Mode Segmented TabRow (Exact qp-glass pattern)
         item {
-            TabRow(
-                tabs = listOf("跟随系统", "浅色", "深色"),
-                selectedTabIndex = uiSettings.themeMode.id.coerceIn(0, 2),
-                onTabSelected = { idx ->
+            SegmentedOptionRow(
+                options = listOf("跟随系统", "浅色", "深色"),
+                selectedIndex = uiSettings.themeMode.id.coerceIn(0, 2),
+                accent = accent,
+                onSelect = { idx ->
                     onUpdateUiSettings { it.copy(themeMode = ThemeMode.fromId(idx)) }
                 },
             )
         }
 
-        // Liquid Glass & Visual Effects Card
         item {
-            Text(
-                text = "界面与液态玻璃",
-                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-            )
+            SectionHeader("外观与导航")
             Spacer(Modifier.height(4.dp))
-            Card(modifier = Modifier.fillMaxWidth(), cornerRadius = 22.dp) {
+            ShellCard {
                 Column(modifier = Modifier.fillMaxWidth()) {
-                    LiquidSwitchRow(
-                        title = "iOS 26 液态玻璃折射",
-                        summary = "启用 AGSL 实时光学折射、色散高光与果冻回弹",
-                        checked = uiSettings.enableLiquidGlass,
-                        backdrop = controlBackdrop,
-                        onCheckedChange = { on -> onUpdateUiSettings { it.copy(enableLiquidGlass = on) } },
-                    )
-                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-                    LiquidSwitchRow(
-                        title = "背景实时模糊",
-                        summary = "底栏与悬浮组件透视下方画面",
-                        checked = uiSettings.enableBlur,
-                        backdrop = controlBackdrop,
-                        onCheckedChange = { on -> onUpdateUiSettings { it.copy(enableBlur = on) } },
-                    )
-                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-                    LiquidSwitchRow(
-                        title = "悬浮液态胶囊底栏",
+                    SettingSwitchRow(
+                        title = "悬浮胶囊底栏",
                         summary = "关闭后切换为贴底导航栏",
                         checked = uiSettings.enableFloatingBottomBar,
-                        backdrop = controlBackdrop,
+                        accent = accent,
                         onCheckedChange = { on -> onUpdateUiSettings { it.copy(enableFloatingBottomBar = on) } },
                     )
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-                        LiquidSwitchRow(
+                        HorizontalDivider(
+                            color = colors.outlineVariant,
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        )
+                        SettingSwitchRow(
                             title = "莫奈动态取色",
-                            summary = "跟随壁纸主色；关闭则使用 Apple 系统蓝",
+                            summary = "跟随壁纸主色；关闭则使用系统蓝",
                             checked = uiSettings.useMonet,
-                            backdrop = controlBackdrop,
+                            accent = accent,
                             onCheckedChange = { on -> onUpdateUiSettings { it.copy(useMonet = on) } },
                         )
                     }
@@ -1329,42 +1331,35 @@ private fun SettingsTabScreen(
             }
         }
 
-        // Remote Desktop Orientation & Touch Controls Card
         item {
-            Text(
-                text = "远控画面与触控体验",
-                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-            )
+            SectionHeader("远控画面与触控体验")
             Spacer(Modifier.height(4.dp))
-            Card(modifier = Modifier.fillMaxWidth(), cornerRadius = 22.dp) {
+            ShellCard {
                 Column(modifier = Modifier.fillMaxWidth()) {
-                    LiquidSwitchRow(
+                    SettingSwitchRow(
                         title = "进入远控自动横屏",
                         summary = "连接桌面后自动旋转为全屏横屏，断开后自动还原",
                         checked = uiSettings.autoLandscape,
-                        backdrop = controlBackdrop,
+                        accent = accent,
                         onCheckedChange = { on -> onUpdateUiSettings { it.copy(autoLandscape = on) } },
                     )
-                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-                    LiquidSwitchRow(
+                    HorizontalDivider(color = colors.outlineVariant, modifier = Modifier.padding(horizontal = 16.dp))
+                    SettingSwitchRow(
                         title = "左侧黑边网络统计",
-                        summary = "仿网易 UU 远程风格，在左侧黑边竖排显示时长、延迟、帧率与码率，不遮挡桌面",
+                        summary = "在左侧安全区竖排显示时长、延迟、渲染帧率与码率",
                         checked = uiSettings.showConnectionHud,
-                        backdrop = controlBackdrop,
+                        accent = accent,
                         onCheckedChange = { on -> onUpdateUiSettings { it.copy(showConnectionHud = on) } },
                     )
-                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-                    LiquidSwitchRow(
-                        title = "鼠标模式显示虚拟鼠标轮盘",
-                        summary = "仿无界趣连虚拟鼠标，展开后支持十字拖动、左/右/中键与滚轮精细操作",
+                    HorizontalDivider(color = colors.outlineVariant, modifier = Modifier.padding(horizontal = 16.dp))
+                    SettingSwitchRow(
+                        title = "显示虚拟鼠标轮盘",
+                        summary = "展开后支持刚性跟随拖动、左/右/中键与滚轮精细操作",
                         checked = uiSettings.showVirtualMouseWheel,
-                        backdrop = controlBackdrop,
+                        accent = accent,
                         onCheckedChange = { on -> onUpdateUiSettings { it.copy(showVirtualMouseWheel = on) } },
                     )
-                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    HorizontalDivider(color = colors.outlineVariant, modifier = Modifier.padding(horizontal = 16.dp))
 
                     Column(
                         modifier = Modifier
@@ -1374,128 +1369,75 @@ private fun SettingsTabScreen(
                     ) {
                         Text(
                             text = "默认控制方案",
-                            color = MiuixTheme.colorScheme.onSurface,
+                            color = colors.onSurface,
                             fontSize = 15.sp,
                             fontWeight = FontWeight.Medium,
                         )
-                        TabRow(
-                            tabs = listOf("传统鼠标", "Win 触控"),
-                            selectedTabIndex = when (uiSettings.defaultInputMode) {
-                                InputMode.TRACKPAD -> 0
-                                InputMode.DIRECT_TOUCH -> 1
-                            },
-                            onTabSelected = { idx ->
+                        SegmentedOptionRow(
+                            options = listOf("传统鼠标", "Win 触控"),
+                            selectedIndex = if (uiSettings.defaultInputMode == InputMode.TRACKPAD) 0 else 1,
+                            accent = accent,
+                            onSelect = { idx ->
                                 val mode = if (idx == 0) InputMode.TRACKPAD else InputMode.DIRECT_TOUCH
                                 onUpdateUiSettings { it.copy(defaultInputMode = mode) }
                             },
                         )
                     }
 
-                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    HorizontalDivider(color = colors.outlineVariant, modifier = Modifier.padding(horizontal = 16.dp))
+                    SteppedSliderRow(
+                        title = "触控板指针灵敏度",
+                        valueLabel = String.format(Locale.US, "%.2fx", uiSettings.cursorSensitivity),
+                        steps = sensitivitySteps,
+                        selectedIndex = sensitivityIndex,
+                        accent = accent,
+                        stepLabel = {
+                            if (it % 10 == 0) String.format(Locale.US, "%.1fx", it / 100f)
+                            else String.format(Locale.US, "%.2fx", it / 100f)
+                        },
+                        trackTestTag = "SensitivitySliderTrack",
+                        onStepSelected = { v -> onUpdateUiSettings { it.copy(cursorSensitivity = v / 100f) } },
+                    )
 
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 14.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                text = "触控板指针灵敏度",
-                                color = MiuixTheme.colorScheme.onSurface,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Medium,
-                            )
-                            Text(
-                                text = String.format(Locale.US, "%.2fx", uiSettings.cursorSensitivity),
-                                color = accent,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Bold,
-                            )
-                        }
-                        LiquidSteppedSlider(
-                            steps = sensitivitySteps,
-                            selectedValue = nearestSensitivity,
-                            onValueSelected = { v ->
-                                onUpdateUiSettings { it.copy(cursorSensitivity = v / 100f) }
-                            },
-                            backdrop = controlBackdrop,
-                            stepLabel = { String.format(Locale.US, "%.1fx", it / 100f) },
-                            trackTestTag = "SensitivitySliderTrack",
-                        )
-                    }
+                    HorizontalDivider(color = colors.outlineVariant, modifier = Modifier.padding(horizontal = 16.dp))
+                    SteppedSliderRow(
+                        title = "双指滚轮速度",
+                        valueLabel = String.format(Locale.US, "%.1fx", uiSettings.scrollSpeed),
+                        steps = scrollSteps,
+                        selectedIndex = scrollIndex,
+                        accent = accent,
+                        stepLabel = {
+                            if (it % 10 == 0) String.format(Locale.US, "%.1fx", it / 100f)
+                            else String.format(Locale.US, "%.2fx", it / 100f)
+                        },
+                        trackTestTag = "ScrollSpeedSliderTrack",
+                        onStepSelected = { v -> onUpdateUiSettings { it.copy(scrollSpeed = v / 100f) } },
+                    )
 
-                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 14.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                text = "双指滚轮速度",
-                                color = MiuixTheme.colorScheme.onSurface,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Medium,
-                            )
-                            Text(
-                                text = String.format(Locale.US, "%.1fx", uiSettings.scrollSpeed),
-                                color = accent,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Bold,
-                            )
-                        }
-                        LiquidSteppedSlider(
-                            steps = scrollSteps,
-                            selectedValue = nearestScroll,
-                            onValueSelected = { v ->
-                                onUpdateUiSettings { it.copy(scrollSpeed = v / 100f) }
-                            },
-                            backdrop = controlBackdrop,
-                            stepLabel = { String.format(Locale.US, "%.1fx", it / 100f) },
-                            trackTestTag = "ScrollSpeedSliderTrack",
-                        )
-                    }
-
-                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-                    LiquidSwitchRow(
+                    HorizontalDivider(color = colors.outlineVariant, modifier = Modifier.padding(horizontal = 16.dp))
+                    SettingSwitchRow(
                         title = "自然滚动方向",
                         summary = "与手机滑动习惯一致；关闭则为传统鼠标滚轮方向",
                         checked = uiSettings.naturalScroll,
-                        backdrop = controlBackdrop,
+                        accent = accent,
                         onCheckedChange = { on -> onUpdateUiSettings { it.copy(naturalScroll = on) } },
                     )
-                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-                    LiquidSwitchRow(
+                    HorizontalDivider(color = colors.outlineVariant, modifier = Modifier.padding(horizontal = 16.dp))
+                    SettingSwitchRow(
                         title = "放大画面时视野跟随光标",
                         summary = "双指放大后移动指针会自动平移视野边缘",
                         checked = uiSettings.zoomFollowsCursor,
-                        backdrop = controlBackdrop,
+                        accent = accent,
                         onCheckedChange = { on -> onUpdateUiSettings { it.copy(zoomFollowsCursor = on) } },
                     )
                 }
             }
         }
 
-        // Network & VPS Node Card
         item {
-            Text(
-                text = "网络与私有 VPS 节点",
-                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-            )
+            SectionHeader("网络与私有 VPS 节点")
             Spacer(Modifier.height(4.dp))
-            Card(modifier = Modifier.fillMaxWidth(), cornerRadius = 22.dp) {
+            ShellCard {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1504,19 +1446,20 @@ private fun SettingsTabScreen(
                 ) {
                     Text(
                         text = "传输协议模式",
-                        color = MiuixTheme.colorScheme.onSurface,
+                        color = colors.onSurface,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Medium,
                     )
-                    TabRow(
-                        tabs = listOf("极速TCP", "智能", "WSS", "QUIC"),
-                        selectedTabIndex = when (transportMode) {
+                    SegmentedOptionRow(
+                        options = listOf("极速TCP", "智能", "WSS", "QUIC"),
+                        selectedIndex = when (transportMode) {
                             FfiTransportMode.TCP_RELAY -> 0
                             FfiTransportMode.AUTO -> 1
                             FfiTransportMode.FORCE_WSS -> 2
                             FfiTransportMode.FORCE_QUIC -> 3
                         },
-                        onTabSelected = { idx ->
+                        accent = accent,
+                        onSelect = { idx ->
                             val mode = when (idx) {
                                 0 -> FfiTransportMode.TCP_RELAY
                                 1 -> FfiTransportMode.AUTO
@@ -1526,7 +1469,7 @@ private fun SettingsTabScreen(
                             onSetTransportMode(mode)
                         },
                     )
-                    HorizontalDivider()
+                    HorizontalDivider(color = colors.outlineVariant)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1535,41 +1478,27 @@ private fun SettingsTabScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = "当前私有 VPS 节点",
-                                color = MiuixTheme.colorScheme.onSurface,
+                                color = colors.onSurface,
                                 fontSize = 14.5.sp,
                                 fontWeight = FontWeight.Medium,
                             )
                             Text(
                                 text = importedRelayConfig?.let { extractRelayHost(it.wssUrl) } ?: "未配置",
-                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                color = colors.onSurfaceVariant,
                                 fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
+                        Spacer(Modifier.width(8.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(ContinuousCapsule)
-                                    .background(accent.copy(alpha = 0.14f))
-                                    .clickable(onClick = onOpenVpsConfig)
-                                    .padding(horizontal = 12.dp, vertical = 7.dp),
-                            ) {
-                                Text("修改", color = accent, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
-                            }
+                            SmallActionPill(label = "修改", color = accent, onClick = onOpenVpsConfig)
                             if (importedRelayConfig != null) {
-                                Box(
-                                    modifier = Modifier
-                                        .clip(ContinuousCapsule)
-                                        .background(Color(0xFFFF453A).copy(alpha = 0.14f))
-                                        .clickable(onClick = onClearRelayUri)
-                                        .padding(horizontal = 12.dp, vertical = 7.dp),
-                                ) {
-                                    Text(
-                                        "断开",
-                                        color = Color(0xFFFF453A),
-                                        fontSize = 12.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                }
+                                SmallActionPill(
+                                    label = "断开",
+                                    color = colors.error,
+                                    onClick = onClearRelayUri,
+                                )
                             }
                         }
                     }
@@ -1580,46 +1509,145 @@ private fun SettingsTabScreen(
 }
 
 @Composable
-private fun LiquidSwitchRow(
+private fun SteppedSliderRow(
+    title: String,
+    valueLabel: String,
+    steps: List<Int>,
+    selectedIndex: Int,
+    accent: Color,
+    stepLabel: (Int) -> String,
+    trackTestTag: String,
+    onStepSelected: (Int) -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = title,
+                color = colors.onSurface,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Medium,
+            )
+            Text(
+                text = valueLabel,
+                color = accent,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+            )
+        }
+        Slider(
+            value = selectedIndex.toFloat(),
+            onValueChange = { raw ->
+                val idx = raw.roundToInt().coerceIn(0, steps.lastIndex)
+                if (idx != selectedIndex) {
+                    onStepSelected(steps[idx])
+                }
+            },
+            valueRange = 0f..steps.lastIndex.toFloat(),
+            steps = (steps.size - 2).coerceAtLeast(0),
+            colors = SliderDefaults.colors(
+                thumbColor = accent,
+                activeTrackColor = accent,
+                inactiveTrackColor = colors.surfaceContainerHighest,
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag(trackTestTag),
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            steps.forEachIndexed { idx, value ->
+                Text(
+                    text = stepLabel(value),
+                    color = if (idx == selectedIndex) accent else colors.onSurfaceVariant,
+                    fontSize = 11.sp,
+                    fontWeight = if (idx == selectedIndex) FontWeight.SemiBold else FontWeight.Normal,
+                    modifier = Modifier.clickable { onStepSelected(value) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingSwitchRow(
     title: String,
     summary: String,
     checked: Boolean,
-    backdrop: Backdrop?,
+    accent: Color,
     onCheckedChange: (Boolean) -> Unit,
 ) {
+    val colors = MaterialTheme.colorScheme
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clickable { onCheckedChange(!checked) }
-            .padding(horizontal = 16.dp, vertical = 14.dp),
+            .padding(horizontal = 16.dp, vertical = 13.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = title,
-                color = MiuixTheme.colorScheme.onSurface,
+                color = colors.onSurface,
                 fontSize = 15.sp,
                 fontWeight = FontWeight.Medium,
             )
             Spacer(Modifier.height(2.dp))
             Text(
                 text = summary,
-                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                color = colors.onSurfaceVariant,
                 fontSize = 12.sp,
                 lineHeight = 16.sp,
             )
         }
-        LiquidToggle(
+        Switch(
             checked = checked,
             onCheckedChange = onCheckedChange,
-            backdrop = backdrop,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color.White,
+                checkedTrackColor = accent,
+            ),
         )
     }
 }
 
 @Composable
-private fun GlassAccentButton(
+private fun SmallActionPill(
+    label: String,
+    color: Color,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(color.copy(alpha = 0.14f))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+    ) {
+        Text(
+            text = label,
+            color = color,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun AccentPillButton(
     label: String,
     icon: ImageVector,
     accent: Color,
@@ -1631,7 +1659,7 @@ private fun GlassAccentButton(
     val fg = if (filled) Color.White else accent
     Row(
         modifier = modifier
-            .clip(ContinuousCapsule)
+            .clip(CircleShape)
             .background(bg)
             .clickable(onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 12.dp),
@@ -1650,6 +1678,8 @@ private fun GlassAccentButton(
             color = fg,
             fontSize = 14.sp,
             fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -1662,6 +1692,7 @@ private fun VpsKeyConfigDialog(
     onClear: () -> Unit,
 ) {
     val context = LocalContext.current
+    val colors = MaterialTheme.colorScheme
     var text by remember(initialUri) { mutableStateOf(initialUri) }
 
     AlertDialog(
@@ -1671,7 +1702,7 @@ private fun VpsKeyConfigDialog(
                 text = "个人 VPS 接入码",
                 fontSize = 18.sp,
                 fontWeight = FontWeight.Bold,
-                color = MiuixTheme.colorScheme.onSurface,
+                color = colors.onSurface,
             )
         },
         text = {
@@ -1679,7 +1710,7 @@ private fun VpsKeyConfigDialog(
                 Text(
                     text = "输入 VPS 安装脚本输出的 rp-cfg://v1/... 接入码（长期有效，电脑与手机共用同一份即可自动发现彼此）。",
                     fontSize = 12.5.sp,
-                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    color = colors.onSurfaceVariant,
                     lineHeight = 18.sp,
                 )
                 OutlinedTextField(
@@ -1700,7 +1731,7 @@ private fun VpsKeyConfigDialog(
                     }
                     if (initialUri.isNotBlank()) {
                         TextButton(onClick = onClear) {
-                            Text("清除节点", color = Color(0xFFFF453A))
+                            Text("清除节点", color = colors.error)
                         }
                     }
                 }
@@ -1727,8 +1758,7 @@ private fun VpsKeyConfigDialog(
 
 private fun extractRelayHost(wssUrl: String): String {
     return runCatching {
-        val noScheme = wssUrl.substringAfter("://")
-        noScheme.substringBefore("/")
+        wssUrl.substringAfter("://").substringBefore("/")
     }.getOrDefault(wssUrl)
 }
 

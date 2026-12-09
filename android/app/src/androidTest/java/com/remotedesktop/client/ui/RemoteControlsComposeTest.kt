@@ -78,9 +78,7 @@ class RemoteControlsComposeTest {
             AppTheme(
                 themeMode = ThemeMode.DARK,
                 useMonet = false,
-                enableBlur = false,
                 enableFloatingBottomBar = false,
-                enableLiquidGlass = false,
             ) {
                 Box(
                     modifier = Modifier
@@ -171,20 +169,14 @@ class RemoteControlsComposeTest {
 
         composeRule.onNodeWithContentDescription("返回").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithContentDescription("向上调整位置").performScrollTo().performClick()
-        composeRule.waitForIdle()
-        assertEquals(0.25f, verticalBias, 1e-3f)
-
         composeRule.onNodeWithContentDescription("关闭抽屉").performClick()
         composeRule.waitForIdle()
 
-        // Open FloatingKeyboardBar -> verify post-open top/bottom dock button
+        // Open FloatingKeyboardBar -> verify compact uniform top/bottom dock button
         composeRule.onNodeWithText("键盘").performClick()
         composeRule.waitForIdle()
         val dockBtn = composeRule.onNodeWithContentDescription("置顶键盘")
         dockBtn.assertIsDisplayed()
-        val min48Px = with(composeRule.density) { 48.dp.toPx() } - 1f
-        assertTrue(dockBtn.fetchSemanticsNode().boundsInRoot.height >= min48Px)
         dockBtn.performClick()
         composeRule.waitForIdle()
         assertTrue(keyboardDockedTop)

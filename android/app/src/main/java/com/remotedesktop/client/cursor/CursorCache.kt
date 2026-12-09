@@ -117,7 +117,7 @@ data class CursorSnapshot(
  */
 class CursorStateModel(
     val cache: CursorLruCache = CursorLruCache(),
-    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
     companion object {
         private const val LOCAL_OVERRIDE_WINDOW_MS = 120L
@@ -137,8 +137,15 @@ class CursorStateModel(
     @Volatile
     private var onInvalidate: (() -> Unit)? = null
 
+    @Volatile
+    private var onHostJump: ((Float, Float) -> Unit)? = null
+
     fun setInvalidateListener(listener: (() -> Unit)?) {
         onInvalidate = listener
+    }
+
+    fun setHostJumpListener(listener: ((Float, Float) -> Unit)?) {
+        onHostJump = listener
     }
 
     fun updateEwmaRttMs(rttMs: Double) {
@@ -166,11 +173,18 @@ class CursorStateModel(
         val now = clockMs()
         visible = state.visible
         cursorHash = state.cursorHash
+        var jumpedTo: Pair<Float, Float>? = null
         if (lastLocalMoveMs == 0L || (now - lastLocalMoveMs) >= currentOverrideWindowMs()) {
-            normX = (state.x.toFloat() / 65535f).coerceIn(0f, 1f)
-            normY = (state.y.toFloat() / 65535f).coerceIn(0f, 1f)
+            val nextX = (state.x.toFloat() / 65535f).coerceIn(0f, 1f)
+            val nextY = (state.y.toFloat() / 65535f).coerceIn(0f, 1f)
+            if (kotlin.math.abs(nextX - normX) > 0.002f || kotlin.math.abs(nextY - normY) > 0.002f) {
+                jumpedTo = nextX to nextY
+            }
+            normX = nextX
+            normY = nextY
         }
         onInvalidate?.invoke()
+        jumpedTo?.let { (jx, jy) -> onHostJump?.invoke(jx, jy) }
     }
 
     @Synchronized

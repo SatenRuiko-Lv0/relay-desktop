@@ -1,12 +1,10 @@
 package com.remotedesktop.client.ui
 
 import android.os.Build
+import android.os.SystemClock
 import android.view.MotionEvent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -40,6 +38,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -63,6 +62,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import com.remotedesktop.client.input.WheelScrollIntegrator
 import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -263,6 +263,10 @@ internal object RadialMouseLayoutHelper {
         rightSidebarWidthPx: Float,
         marginPx: Float,
         expanded: Boolean,
+        leftSafePx: Float = 0f,
+        topSafePx: Float = 0f,
+        bottomSafePx: Float = 0f,
+        wheelPadPx: Float = 0f,
     ): Offset {
         if (!expanded ||
             !cursorUnshiftedX.isFinite() ||
@@ -276,6 +280,10 @@ internal object RadialMouseLayoutHelper {
             return Offset.Zero
         }
         val safeMargin = if (marginPx.isFinite()) marginPx.coerceAtLeast(0f) else 0f
+        val safePad = if (wheelPadPx.isFinite()) wheelPadPx.coerceAtLeast(0f) else 0f
+        val safeLeft = if (leftSafePx.isFinite()) leftSafePx.coerceAtLeast(0f) else 0f
+        val safeTop = if (topSafePx.isFinite()) topSafePx.coerceAtLeast(0f) else 0f
+        val safeBottom = if (bottomSafePx.isFinite()) bottomSafePx.coerceAtLeast(0f) else 0f
         val safeRight = if (rightSidebarWidthPx.isFinite()) rightSidebarWidthPx.coerceAtLeast(0f) else 0f
         val safeLeadX = if (leadX.isFinite()) leadX else 0f
         val safeLeadY = if (leadY.isFinite()) leadY else 0f
@@ -283,10 +291,10 @@ internal object RadialMouseLayoutHelper {
         val rawWheelX = cursorUnshiftedX + safeLeadX
         val rawWheelY = cursorUnshiftedY + safeLeadY
 
-        val minVisibleX = safeMargin
-        val maxVisibleX = (containerWidthPx - safeRight - wheelSizePx - safeMargin).coerceAtLeast(minVisibleX)
-        val minVisibleY = safeMargin
-        val maxVisibleY = (containerHeightPx - wheelSizePx - safeMargin).coerceAtLeast(minVisibleY)
+        val minVisibleX = safeLeft + safeMargin + safePad
+        val maxVisibleX = (containerWidthPx - safeRight - wheelSizePx - safeMargin - safePad).coerceAtLeast(minVisibleX)
+        val minVisibleY = safeTop + safeMargin + safePad
+        val maxVisibleY = (containerHeightPx - safeBottom - wheelSizePx - safeMargin - safePad).coerceAtLeast(minVisibleY)
 
         val rawShiftX = when {
             rawWheelX > maxVisibleX -> -(rawWheelX - maxVisibleX)
@@ -481,6 +489,7 @@ fun RadialVirtualMouseOverlay(
     onSendMouseButton: (FfiMouseButton, Boolean) -> Unit,
     onSendMouseWheel: (Short, Short) -> Unit,
     hasActiveLeftDrawer: Boolean = false,
+    safeInsets: SafeEdgeInsets = SafeEdgeInsets(),
     initialCollapsedNormX: Float = -1f,
     initialCollapsedNormY: Float = -1f,
     verticalBias: Float = 0.5f,
@@ -506,7 +515,10 @@ fun RadialVirtualMouseOverlay(
     val marginPx = with(density) { 12.dp.toPx() }
     val tapSlopPx = with(density) { 8.dp.toPx() }
     val buttonDragSlopPx = with(density) { 8.dp.toPx() }
-    val scrollStepPx = with(density) { 14.dp.toPx() }
+    val scrollStepPx = WheelScrollIntegrator.stepPxForDensity(density.density)
+    val safeLeftPx = with(density) { safeInsets.start.toPx() }
+    val safeTopPx = with(density) { safeInsets.top.toPx() }
+    val safeBottomPx = with(density) { safeInsets.bottom.toPx() }
 
     // Places the arrow tip rigidly outside the wheel's top-left outer shoulder with zero overlap
     // across every point (0..1, 0..1) of the desktop — identical to 无界趣连 (`Wujie`).
@@ -527,7 +539,7 @@ fun RadialVirtualMouseOverlay(
     val latestOnEdgeShiftChange by rememberUpdatedState(onCanvasEdgeShiftChange)
     val latestOnCollapsedNormChanged by rememberUpdatedState(onCollapsedPosNormChanged)
 
-    var lastInteractMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var lastInteractMs by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     var dimmed by remember { mutableStateOf(false) }
 
     var activeRadialZone by remember { mutableStateOf(RadialMouseZone.OUTSIDE) }
@@ -630,8 +642,18 @@ fun RadialVirtualMouseOverlay(
         )
     }
 
-    val edgeShiftAnim = remember { Animatable(Offset.Zero, Offset.VectorConverter) }
-    var activeEdgeShift by remember { mutableStateOf(Offset.Zero) }
+    val leftTriggersVisible = expanded &&
+        showLeftMouseButtons &&
+        !hasActiveLeftDrawer
+    val triggerContentWidthDp = with(density) { leftBarWidthPx.coerceAtLeast(52.dp.toPx()).toDp() }
+    val triggerLeftSafePx = if (leftTriggersVisible) {
+        safeLeftPx + with(density) { triggerContentWidthDp.toPx() }
+    } else {
+        safeLeftPx
+    }
+    val latestTriggerLeftSafePx by rememberUpdatedState(triggerLeftSafePx)
+    val latestSafeTopPx by rememberUpdatedState(safeTopPx)
+    val latestSafeBottomPx by rememberUpdatedState(safeBottomPx)
 
     fun syncEdgeShiftImmediate(ux: Float, uy: Float, isExpanded: Boolean) {
         val shift = RadialMouseLayoutHelper.computeEdgeShift(
@@ -645,8 +667,11 @@ fun RadialVirtualMouseOverlay(
             rightSidebarWidthPx = latestRightSidebarW,
             marginPx = marginPx,
             expanded = isExpanded,
+            leftSafePx = latestTriggerLeftSafePx,
+            topSafePx = latestSafeTopPx,
+            bottomSafePx = latestSafeBottomPx,
+            wheelPadPx = wheelPadPx,
         )
-        activeEdgeShift = shift
         latestOnEdgeShiftChange(shift)
     }
 
@@ -729,7 +754,9 @@ fun RadialVirtualMouseOverlay(
         }
     }
 
-    val targetEdgeShift = RadialMouseLayoutHelper.computeEdgeShift(
+    // Pure synchronous zero-spring rigid edge-shift: lifting a finger or closing the wheel never
+    // whips or rebounds back toward a stale animation target.
+    val activeEdgeShift = RadialMouseLayoutHelper.computeEdgeShift(
         cursorUnshiftedX = cursorUnshiftedScreenPos.first,
         cursorUnshiftedY = cursorUnshiftedScreenPos.second,
         leadX = radialLeadX,
@@ -740,28 +767,19 @@ fun RadialVirtualMouseOverlay(
         rightSidebarWidthPx = rightSidebarWidthPx,
         marginPx = marginPx,
         expanded = expanded,
+        leftSafePx = triggerLeftSafePx,
+        topSafePx = safeTopPx,
+        bottomSafePx = safeBottomPx,
+        wheelPadPx = wheelPadPx,
     )
 
-    val activelyDragging = isCenterDragging || isPetalDragging
-    LaunchedEffect(expanded, targetEdgeShift, activelyDragging) {
-        if (activelyDragging) {
-            edgeShiftAnim.snapTo(targetEdgeShift)
-            activeEdgeShift = targetEdgeShift
-            latestOnEdgeShiftChange(targetEdgeShift)
-        } else {
-            edgeShiftAnim.animateTo(
-                targetValue = targetEdgeShift,
-                animationSpec = spring(dampingRatio = 0.92f, stiffness = 750f),
-            ) {
-                activeEdgeShift = value
-                latestOnEdgeShiftChange(value)
-            }
+    var lastReportedShift by remember { mutableStateOf(Offset.Zero) }
+    SideEffect {
+        if (activeEdgeShift != lastReportedShift) {
+            lastReportedShift = activeEdgeShift
+            latestOnEdgeShiftChange(activeEdgeShift)
         }
     }
-
-    val leftTriggersVisible = expanded &&
-        showLeftMouseButtons &&
-        !hasActiveLeftDrawer
 
     LaunchedEffect(leftTriggersVisible) {
         onLeftBarTriggersVisibleChange(leftTriggersVisible)
@@ -803,12 +821,11 @@ fun RadialVirtualMouseOverlay(
         leadY = radialLeadY,
     )
 
-    val triggerColumnWidthDp = with(density) { leftBarWidthPx.coerceAtLeast(52.dp.toPx()).toDp() }
     val topTriggerPaddingDp = if (showLeftTelemetry) 122.dp else 20.dp
 
     Box(modifier = modifier.fillMaxSize()) {
-        // Persistent Left Black-Bar Dual-Thumb `右键` (top) & `左键` (bottom) triggers while Virtual Mouse is expanded:
-        // stays visible and interactive on open without tearing down on `✛` release!
+        // Left-edge dual-thumb `右键` (top) & `左键` (bottom) triggers while Virtual Mouse is expanded.
+        // Outer width adds `safeInsets.start` so display cutouts never squeeze interactive touch width.
         AnimatedVisibility(
             visible = leftTriggersVisible,
             enter = fadeIn(animationSpec = tween(durationMillis = 120)),
@@ -816,15 +833,16 @@ fun RadialVirtualMouseOverlay(
             modifier = Modifier
                 .align(Alignment.CenterStart)
                 .fillMaxHeight()
-                .width(triggerColumnWidthDp),
+                .width(triggerContentWidthDp + safeInsets.start),
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .statusBarsPadding()
-                    .navigationBarsPadding()
-                    .displayCutoutPadding()
-                    .padding(top = topTriggerPaddingDp, bottom = 20.dp),
+                    .padding(
+                        start = safeInsets.start,
+                        top = safeInsets.top + topTriggerPaddingDp,
+                        bottom = safeInsets.bottom + 20.dp,
+                    ),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.SpaceBetween,
             ) {
@@ -833,7 +851,7 @@ fun RadialVirtualMouseOverlay(
                     isRightButton = true,
                     pressed = leftBarRightHeld,
                     onPressedChange = { down ->
-                        lastInteractMs = System.currentTimeMillis()
+                        lastInteractMs = SystemClock.elapsedRealtime()
                         leftBarRightHeld = down
                         if (down) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         setSourceButton("leftbar_right", if (down) FfiMouseButton.RIGHT else null)
@@ -844,7 +862,7 @@ fun RadialVirtualMouseOverlay(
                     isRightButton = false,
                     pressed = leftBarLeftHeld,
                     onPressedChange = { down ->
-                        lastInteractMs = System.currentTimeMillis()
+                        lastInteractMs = SystemClock.elapsedRealtime()
                         leftBarLeftHeld = down
                         if (down) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         setSourceButton("leftbar_left", if (down) FfiMouseButton.LEFT else null)
@@ -1094,13 +1112,12 @@ fun RadialVirtualMouseOverlay(
 
                                             zone == RadialMouseZone.SCROLL_TOP -> {
                                                 val ts = latestTouchSettings
-                                                val (wheelDy, rem) = RightBarScrollHelper.accumulateWheelDelta(
+                                                val (wheelDy, rem) = WheelScrollIntegrator.accumulate(
                                                     prevAccumPx = wheelGestureState.scrollAccum,
                                                     dyPx = delta.y,
                                                     stepPx = scrollStepPx,
                                                     naturalScroll = ts.naturalScroll,
                                                     scrollSpeed = ts.scrollSpeed,
-                                                    notchDelta = 90,
                                                 )
                                                 wheelGestureState.scrollAccum = rem
                                                 if (wheelDy.toInt() != 0) {

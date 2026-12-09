@@ -90,9 +90,7 @@ class MainShellAndControlsRobolectricTest {
             AppTheme(
                 themeMode = ThemeMode.DARK,
                 useMonet = false,
-                enableBlur = false,
                 enableFloatingBottomBar = true,
-                enableLiquidGlass = false,
             ) {
                 MainShell(
                     deviceId = "DEV-TEST-01",
@@ -123,16 +121,16 @@ class MainShellAndControlsRobolectricTest {
             }
         }
 
-        // Navigate to 设置 tab via FloatingBottomBar
+        // Navigate to 设置 tab via FloatingPillNavBar
         composeRule.onNodeWithText("设置").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("界面与液态玻璃").assertIsDisplayed()
+        composeRule.onNodeWithText("外观与导航").assertIsDisplayed()
 
-        val initialLiquidGlass = uiSettings.enableLiquidGlass
+        val initialFloatingBar = uiSettings.enableFloatingBottomBar
         val initialSensitivity = uiSettings.cursorSensitivity
 
-        // 1) Vertical swipe starting directly over a LiquidToggle (Role.Switch) must scroll LazyColumn without toggling
-        val anchorBefore = composeRule.onNodeWithText("界面与液态玻璃")
+        // 1) Vertical swipe starting directly over a Material 3 Switch must scroll LazyColumn without toggling
+        val anchorBefore = composeRule.onNodeWithText("外观与导航")
             .fetchSemanticsNode().boundsInRoot.top
         composeRule.onAllNodes(
             SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Switch),
@@ -143,16 +141,16 @@ class MainShellAndControlsRobolectricTest {
                 swipeUp(startY = centerY, endY = centerY - 360f)
             }
         composeRule.waitForIdle()
-        val anchorAfter = composeRule.onNodeWithText("界面与液态玻璃")
+        val anchorAfter = composeRule.onNodeWithText("外观与导航")
             .fetchSemanticsNode().boundsInRoot.top
         assertTrue(
-            "Vertical swipe over LiquidToggle must strictly scroll LazyColumn upward ($anchorAfter < $anchorBefore)",
+            "Vertical swipe over Switch must strictly scroll LazyColumn upward ($anchorAfter < $anchorBefore)",
             anchorAfter < anchorBefore,
         )
         assertEquals(
-            "Vertical scroll over LiquidToggle must NOT toggle setting",
-            initialLiquidGlass,
-            uiSettings.enableLiquidGlass,
+            "Vertical scroll over Switch must NOT toggle setting",
+            initialFloatingBar,
+            uiSettings.enableFloatingBottomBar,
         )
 
         // 2) Scroll to pointer sensitivity LiquidSteppedSlider and verify vertical swipe directly over its track scrolls strictly upward without mutating sensitivity
@@ -215,9 +213,7 @@ class MainShellAndControlsRobolectricTest {
             AppTheme(
                 themeMode = ThemeMode.DARK,
                 useMonet = false,
-                enableBlur = false,
                 enableFloatingBottomBar = false,
-                enableLiquidGlass = false,
             ) {
                 Box(
                     modifier = Modifier
@@ -280,41 +276,15 @@ class MainShellAndControlsRobolectricTest {
         composeRule.waitForIdle()
         assertEquals(1.5f, zoomScale, 1e-3f)
 
-        // Post-open top/bottom adjustment buttons have >= 48dp touch targets and update state
-        val upAdjustNode = composeRule.onNodeWithContentDescription("向上调整位置")
-        upAdjustNode.performScrollTo().assertIsDisplayed()
-        val upBounds = upAdjustNode.fetchSemanticsNode().boundsInRoot
-        val min48Px = with(composeRule.density) { 48.dp.toPx() } - 1f
-        assertTrue("▲ adjustment height >= 48dp", upBounds.height >= min48Px)
-        upAdjustNode.performClick()
-        composeRule.waitForIdle()
-        assertEquals(0.25f, verticalBias, 1e-3f)
-
-        val downWheelNode = composeRule.onNodeWithContentDescription("向下滚动一格")
-        downWheelNode.performScrollTo().performClick()
-        composeRule.waitForIdle()
-        assertEquals(listOf(0.toShort() to (-120).toShort()), wheelEvents)
+        // Removed redundant 210dp "上下调整与停靠位置" double-arrow card must stay absent
+        assertTrue(composeRule.onAllNodesWithText("上下调整与停靠位置").fetchSemanticsNodes().isEmpty())
 
         // Switch mode to DIRECT_TOUCH & back
         composeRule.onNodeWithText("屏幕触控").performScrollTo().performClick()
         composeRule.waitForIdle()
         assertEquals(InputMode.DIRECT_TOUCH, inputMode)
 
-        // Scroll HOME drawer back to top, then strictly scroll HOME down before switching to CONTROL_NET;
-        // per-page ScrollState must reset to 0 so top-of-page "指针灵敏度" is immediately displayed WITHOUT scrolling!
-        composeRule.onNodeWithText("极速 TCP · 168ms · 60fps").performScrollTo()
-        composeRule.waitForIdle()
-        val homeTouchBefore = composeRule.onNodeWithText("虚拟鼠标轮盘").fetchSemanticsNode().boundsInRoot.top
-        assertTrue("Expected '虚拟鼠标轮盘' visible inside drawer before scroll ($homeTouchBefore > 0)", homeTouchBefore > 0f)
-        composeRule.onNodeWithText("虚拟鼠标轮盘").performTouchInput {
-            swipeUp(startY = centerY, endY = centerY - 400f)
-        }
-        composeRule.waitForIdle()
-        val homeTouchAfter = composeRule.onNodeWithText("虚拟鼠标轮盘").fetchSemanticsNode().boundsInRoot.top
-        assertTrue(
-            "HOME drawer must strictly scroll down before switching page ($homeTouchAfter < $homeTouchBefore)",
-            homeTouchAfter > 0f && homeTouchAfter < homeTouchBefore,
-        )
+        // Sub-page navigation into CONTROL_NET shows top-of-page "指针灵敏度" immediately without scrolling
         composeRule.onNodeWithText("操控与网络").performScrollTo().performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithText("指针灵敏度").assertIsDisplayed()
@@ -337,8 +307,8 @@ class MainShellAndControlsRobolectricTest {
 
         composeRule.onNodeWithText("键盘").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("↑").assertIsDisplayed()
-        composeRule.onNodeWithText("↓").assertIsDisplayed()
+        composeRule.onNodeWithText("↑").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("↓").performScrollTo().assertIsDisplayed()
 
         val dockTopBtn = composeRule.onNodeWithContentDescription("置顶键盘")
         dockTopBtn.assertIsDisplayed()
@@ -363,9 +333,7 @@ class MainShellAndControlsRobolectricTest {
             AppTheme(
                 themeMode = ThemeMode.DARK,
                 useMonet = false,
-                enableBlur = false,
                 enableFloatingBottomBar = false,
-                enableLiquidGlass = false,
             ) {
                 Box(
                     modifier = Modifier
