@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use crate::error::ProtoError;
 use crate::frame::{MAX_BITRATE_KBPS, MIN_BITRATE_KBPS};
 
@@ -259,5 +261,689 @@ impl FlowController {
             force_idr: false,
             bitrate_changed: self.target_bitrate_kbps != prev_bitrate,
         }
+    }
+}
+
+/// Rolling split-window minimum RTT baseline tracker (20 non-stalled samples).
+///
+/// Tracks decreases downward immediately, freezes the baseline while the recent half exceeds the
+/// older half by more than `10 ms` (preventing standing queues from being absorbed as baseline),
+/// and otherwise nudges upward smoothly (`clamp(rise / 2, 1, 50) ms`) to follow genuine route shifts.
+#[derive(Debug, Clone, Default)]
+pub struct RttBaselineTracker {
+    samples: VecDeque<u64>,
+    baseline_ms: Option<u64>,
+}
+
+impl RttBaselineTracker {
+    pub const WINDOW_LEN: usize = 20;
+    const RISE_FREEZE_MARGIN_MS: u64 = 10;
+    const MAX_UPWARD_STEP_MS: u64 = 50;
+
+    pub const fn new() -> Self {
+        Self {
+            samples: VecDeque::new(),
+            baseline_ms: None,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.samples.clear();
+        self.baseline_ms = None;
+    }
+
+    pub const fn baseline_ms(&self) -> Option<u64> {
+        self.baseline_ms
+    }
+
+    /// Records a monotonic RTT measurement (`ms`) and returns the active baseline (`ms`).
+    pub fn record(&mut self, rtt_ms: u64, is_stalled: bool) -> u64 {
+        if rtt_ms == 0 {
+            return self.baseline_ms.unwrap_or(0);
+        }
+        if !is_stalled {
+            if self.samples.len() >= Self::WINDOW_LEN {
+                self.samples.pop_front();
+            }
+            self.samples.push_back(rtt_ms);
+        }
+        let Some(window_min) = self.samples.iter().copied().min() else {
+            self.baseline_ms = Some(rtt_ms);
+            return rtt_ms;
+        };
+        let next = match self.baseline_ms {
+            None => window_min,
+            Some(prev) if window_min < prev => window_min,
+            Some(prev) if window_min > prev && self.samples.len() >= Self::WINDOW_LEN / 2 => {
+                let mid = self.samples.len() / 2;
+                let older_min = self.samples.iter().take(mid).copied().min().unwrap_or(prev);
+                let recent_min = self.samples.iter().skip(mid).copied().min().unwrap_or(prev);
+                if recent_min <= older_min.saturating_add(Self::RISE_FREEZE_MARGIN_MS) {
+                    let rise = window_min.saturating_sub(prev);
+                    prev.saturating_add((rise / 2).clamp(1, Self::MAX_UPWARD_STEP_MS))
+                } else {
+                    prev
+                }
+            }
+            Some(prev) => prev,
+        };
+        self.baseline_ms = Some(next);
+        next
+    }
+
+    pub fn excess_ms(&self, rtt_ms: u64) -> u64 {
+        match self.baseline_ms {
+            Some(base) if rtt_ms > 0 => rtt_ms.saturating_sub(base),
+            _ => 0,
+        }
+    }
+}
+
+/// Configuration for [`ExcessDelayQos`] over reliable streams (Raw TCP / WSS / QUIC stream).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExcessDelayQosConfig {
+    pub min_bitrate_kbps: u32,
+    pub max_bitrate_kbps: u32,
+    pub initial_bitrate_kbps: u32,
+    pub ceiling_fps: u8,
+    pub startup_fps: u8,
+    pub is_lan_direct: bool,
+}
+
+impl ExcessDelayQosConfig {
+    pub fn wan_default(ceiling_fps: u8) -> Self {
+        let cap = ceiling_fps.max(ExcessDelayQos::MIN_AUTO_FPS);
+        Self {
+            min_bitrate_kbps: 800,
+            max_bitrate_kbps: 12_000,
+            initial_bitrate_kbps: 1_500,
+            ceiling_fps: cap,
+            startup_fps: ExcessDelayQos::WAN_STARTUP_FPS.min(cap),
+            is_lan_direct: false,
+        }
+    }
+
+    pub fn lan_default(ceiling_fps: u8) -> Self {
+        let cap = ceiling_fps.max(ExcessDelayQos::MIN_AUTO_FPS);
+        Self {
+            min_bitrate_kbps: 8_000,
+            max_bitrate_kbps: 35_000,
+            initial_bitrate_kbps: 16_000,
+            ceiling_fps: cap,
+            startup_fps: cap,
+            is_lan_direct: true,
+        }
+    }
+}
+
+/// Snapshot output produced by [`ExcessDelayQos`].
+///
+/// Over reliable ordered transports, congestion backoff adapts bitrate and pre-encode FPS
+/// smoothly and **never** drops mid-GOP P-frames or forces congestion-induced IDR keyframes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExcessDelayDecision {
+    pub tier: FlowTier,
+    pub target_bitrate_kbps: u32,
+    pub target_fps: u8,
+    pub baseline_rtt_ms: u64,
+    pub excess_rtt_ms: u64,
+    pub bitrate_changed: bool,
+    pub evaluated: bool,
+}
+
+/// Reliable-stream congestion controller driven by baseline-subtracted excess delay.
+///
+/// Key properties (clean-room synthesis):
+/// - Evaluates RTT samples at most once per `max(1000 ms, baseline_rtt_ms)` so high-rate ACKs
+///   cannot exhaust spike tolerance inside a single transient jitter burst.
+/// - Resets bad streaks immediately on any single reply with `excess_rtt_ms < 150 ms`, tolerating
+///   periodic isolated proxy latency spikes (e.g. 1-in-4 `~485 ms` jumps) without backing off.
+/// - Cuts bitrate first (`>= 2` consecutive bad replies per `3 s` window) and defers FPS drops
+///   until bitrate headroom is spent or bad replies persist (`-20%`, or `-50%` when severe).
+/// - Starts WAN sessions gently at `15 fps` / `~1.5 Mbps`, doubling FPS after `2` consecutive
+///   clean replies with `excess_rtt_ms < 50 ms`, and ramps bitrate every `3 s` only while dynamic
+///   frames are actually flowing.
+/// - Tracks sustained client decoder queue depth (`> 4` for `>= 1 s`) strictly as a separate
+///   FPS-only ceiling without cutting bitrate or triggering IDRs.
+#[derive(Debug, Clone)]
+pub struct ExcessDelayQos {
+    pub min_bitrate_kbps: u32,
+    pub max_bitrate_kbps: u32,
+    target_bitrate_kbps: u32,
+    ceiling_fps: u8,
+    network_fps: u8,
+    decoder_fps_cap: Option<u8>,
+    high_depth_since_ms: Option<u64>,
+    last_depth_adjust_ms: Option<u64>,
+    baseline: RttBaselineTracker,
+    last_rtt_ms: u64,
+    last_excess_ms: u64,
+    last_eval_ms: Option<u64>,
+    last_bitrate_adjust_ms: Option<u64>,
+    last_stall_check_ms: Option<u64>,
+    startup_ramping: bool,
+    startup_clean_streak: u8,
+    consecutive_bad: u8,
+    fps_bad_streak: u8,
+    cut_bitrate_this_episode: bool,
+    stall_ticks: u8,
+    stall_reference_fps: Option<u8>,
+    fps_before_congestion: Option<u8>,
+    good_restore_streak: u8,
+    restore_guard_remaining: u8,
+    excess_sum_window: u64,
+    excess_count_window: u32,
+    dynamic_frames_since_adjust: u32,
+    tier: FlowTier,
+}
+
+impl ExcessDelayQos {
+    pub const MIN_AUTO_FPS: u8 = 5;
+    pub const MIN_DECODER_CAP_FPS: u8 = 10;
+    pub const WAN_STARTUP_FPS: u8 = 15;
+    pub const EXCESS_STARTUP_FAST_MS: u64 = 50;
+    pub const EXCESS_YELLOW_DISPLAY_MS: u64 = 60;
+    pub const EXCESS_CONGESTION_MS: u64 = 150;
+    pub const EXCESS_SEVERE_MS: u64 = 1_000;
+    pub const MIN_EVAL_INTERVAL_MS: u64 = 1_000;
+    pub const ADJUST_BITRATE_INTERVAL_MS: u64 = 3_000;
+    pub const PROBE_STALL_BRAKE_MS: u64 = 2_000;
+    pub const RESTORE_GUARD_SAMPLES: u8 = 5;
+    pub const DYNAMIC_SCREEN_MIN_FRAMES: u32 = 6;
+    pub const DECODER_HIGH_DEPTH: u16 = 4;
+    pub const DECODER_LOW_DEPTH: u16 = 2;
+
+    pub fn new(cfg: ExcessDelayQosConfig) -> Self {
+        let min_br = cfg.min_bitrate_kbps.max(MIN_BITRATE_KBPS);
+        let max_br = cfg.max_bitrate_kbps.clamp(min_br, MAX_BITRATE_KBPS);
+        let init_br = cfg.initial_bitrate_kbps.clamp(min_br, max_br);
+        let ceiling = cfg.ceiling_fps.max(Self::MIN_AUTO_FPS);
+        let startup = cfg.startup_fps.clamp(Self::MIN_AUTO_FPS, ceiling);
+        Self {
+            min_bitrate_kbps: min_br,
+            max_bitrate_kbps: max_br,
+            target_bitrate_kbps: init_br,
+            ceiling_fps: ceiling,
+            network_fps: startup,
+            decoder_fps_cap: None,
+            high_depth_since_ms: None,
+            last_depth_adjust_ms: None,
+            baseline: RttBaselineTracker::new(),
+            last_rtt_ms: 0,
+            last_excess_ms: 0,
+            last_eval_ms: None,
+            last_bitrate_adjust_ms: None,
+            last_stall_check_ms: None,
+            startup_ramping: !cfg.is_lan_direct && startup < ceiling,
+            startup_clean_streak: 0,
+            consecutive_bad: 0,
+            fps_bad_streak: 0,
+            cut_bitrate_this_episode: false,
+            stall_ticks: 0,
+            stall_reference_fps: None,
+            fps_before_congestion: None,
+            good_restore_streak: 0,
+            restore_guard_remaining: 0,
+            excess_sum_window: 0,
+            excess_count_window: 0,
+            dynamic_frames_since_adjust: 0,
+            tier: FlowTier::Green,
+        }
+    }
+
+    pub fn set_bitrate_bounds(&mut self, min_kbps: u32, max_kbps: u32) -> Result<(), ProtoError> {
+        let check = FlowConfig {
+            min_bitrate_kbps: min_kbps,
+            max_bitrate_kbps: max_kbps,
+            initial_bitrate_kbps: min_kbps,
+            ..FlowConfig::default()
+        };
+        check.validate()?;
+        self.min_bitrate_kbps = min_kbps;
+        self.max_bitrate_kbps = max_kbps;
+        self.target_bitrate_kbps = self.target_bitrate_kbps.clamp(min_kbps, max_kbps);
+        Ok(())
+    }
+
+    pub fn set_target_bitrate_kbps(&mut self, kbps: u32) {
+        self.target_bitrate_kbps = kbps.clamp(self.min_bitrate_kbps, self.max_bitrate_kbps);
+    }
+
+    pub fn set_ceiling_fps(&mut self, ceiling_fps: u8, immediate_lift: bool) {
+        let cap = ceiling_fps.max(Self::MIN_AUTO_FPS);
+        let prev = self.ceiling_fps;
+        self.ceiling_fps = cap;
+        if immediate_lift || (cap > prev && !self.startup_ramping && self.fps_before_congestion.is_none() && self.stall_ticks == 0 && self.consecutive_bad == 0) {
+            self.network_fps = cap;
+            self.startup_ramping = false;
+        } else {
+            self.network_fps = self.network_fps.min(cap);
+        }
+        if let Some(dec_cap) = self.decoder_fps_cap {
+            if dec_cap >= cap {
+                self.decoder_fps_cap = None;
+            }
+        }
+    }
+
+    pub fn record_dynamic_frame(&mut self) {
+        self.dynamic_frames_since_adjust = self.dynamic_frames_since_adjust.saturating_add(1);
+    }
+
+    pub const fn tier(&self) -> FlowTier {
+        self.tier
+    }
+
+    pub const fn target_bitrate_kbps(&self) -> u32 {
+        self.target_bitrate_kbps
+    }
+
+    pub fn effective_target_fps(&self) -> u8 {
+        match self.decoder_fps_cap {
+            Some(cap) => self.network_fps.min(cap).max(Self::MIN_AUTO_FPS),
+            None => self.network_fps.max(Self::MIN_AUTO_FPS),
+        }
+    }
+
+    pub const fn network_fps(&self) -> u8 {
+        self.network_fps
+    }
+
+    pub const fn decoder_fps_cap(&self) -> Option<u8> {
+        self.decoder_fps_cap
+    }
+
+    pub const fn baseline_rtt_ms(&self) -> u64 {
+        match self.baseline.baseline_ms() {
+            Some(v) => v,
+            None => 0,
+        }
+    }
+
+    pub const fn last_rtt_ms(&self) -> u64 {
+        self.last_rtt_ms
+    }
+
+    pub const fn last_excess_ms(&self) -> u64 {
+        self.last_excess_ms
+    }
+
+    pub fn snapshot(&self) -> ExcessDelayDecision {
+        ExcessDelayDecision {
+            tier: self.tier,
+            target_bitrate_kbps: self.target_bitrate_kbps,
+            target_fps: self.effective_target_fps(),
+            baseline_rtt_ms: self.baseline_rtt_ms(),
+            excess_rtt_ms: self.last_excess_ms,
+            bitrate_changed: false,
+            evaluated: false,
+        }
+    }
+
+    /// Updates the independent FPS-only soft cap when the client decode queue stays elevated.
+    pub fn on_decoder_queue_depth(&mut self, depth: u16, now_ms: u64) {
+        if depth > Self::DECODER_HIGH_DEPTH {
+            let since = *self.high_depth_since_ms.get_or_insert(now_ms);
+            if now_ms.saturating_sub(since) >= Self::MIN_EVAL_INTERVAL_MS
+                && self
+                    .last_depth_adjust_ms
+                    .is_none_or(|t| now_ms.saturating_sub(t) >= Self::MIN_EVAL_INTERVAL_MS)
+            {
+                let cur = self.decoder_fps_cap.unwrap_or(self.network_fps);
+                let next = ((cur as u32 * 80) / 100)
+                    .max(Self::MIN_DECODER_CAP_FPS as u32)
+                    .min(cur.saturating_sub(1).max(Self::MIN_DECODER_CAP_FPS) as u32)
+                    as u8;
+                self.decoder_fps_cap = Some(next);
+                self.last_depth_adjust_ms = Some(now_ms);
+            }
+        } else if depth <= Self::DECODER_LOW_DEPTH {
+            self.high_depth_since_ms = None;
+            if let Some(cur) = self.decoder_fps_cap {
+                if self
+                    .last_depth_adjust_ms
+                    .is_none_or(|t| now_ms.saturating_sub(t) >= Self::MIN_EVAL_INTERVAL_MS)
+                {
+                    let next = ((cur as u32 * 120) / 100)
+                        .max(cur as u32 + 2)
+                        .min(self.ceiling_fps as u32) as u8;
+                    self.decoder_fps_cap = if next >= self.ceiling_fps {
+                        None
+                    } else {
+                        Some(next)
+                    };
+                    self.last_depth_adjust_ms = Some(now_ms);
+                }
+            }
+        } else {
+            self.high_depth_since_ms = None;
+        }
+    }
+
+    /// Applies progressive braking only when the oldest unacknowledged video frame has waited
+    /// strictly longer than `PROBE_STALL_BRAKE_MS` (`2 s`). Evaluated at most once per second.
+    pub fn on_unacked_probe_age(&mut self, oldest_unacked_ms: u64, now_ms: u64) -> ExcessDelayDecision {
+        if oldest_unacked_ms <= Self::PROBE_STALL_BRAKE_MS {
+            return self.snapshot();
+        }
+        if self
+            .last_stall_check_ms
+            .is_some_and(|t| now_ms.saturating_sub(t) < Self::MIN_EVAL_INTERVAL_MS)
+        {
+            return self.snapshot();
+        }
+        self.last_stall_check_ms = Some(now_ms);
+        let prev_br = self.target_bitrate_kbps;
+        self.startup_ramping = false;
+        self.startup_clean_streak = 0;
+        self.good_restore_streak = 0;
+        if self.fps_before_congestion.is_none() {
+            self.fps_before_congestion = Some(self.network_fps);
+        }
+        let ref_fps = *self.stall_reference_fps.get_or_insert(self.network_fps);
+        self.stall_ticks = self.stall_ticks.saturating_add(1);
+        let shift = (self.stall_ticks as u32).min(4);
+        self.network_fps = (ref_fps >> shift).max(Self::MIN_AUTO_FPS);
+        if self.stall_ticks >= 2
+            && self
+                .last_bitrate_adjust_ms
+                .is_none_or(|t| now_ms.saturating_sub(t) >= Self::ADJUST_BITRATE_INTERVAL_MS)
+        {
+            self.target_bitrate_kbps = ((self.target_bitrate_kbps as u64 * 80) / 100)
+                .max(self.min_bitrate_kbps as u64) as u32;
+            self.cut_bitrate_this_episode = true;
+            self.last_bitrate_adjust_ms = Some(now_ms);
+            self.excess_sum_window = 0;
+            self.excess_count_window = 0;
+            self.dynamic_frames_since_adjust = 0;
+        }
+        self.last_excess_ms = oldest_unacked_ms.saturating_sub(self.baseline_rtt_ms());
+        self.tier = if self.stall_ticks >= 2 {
+            FlowTier::Red
+        } else {
+            FlowTier::Yellow
+        };
+        ExcessDelayDecision {
+            tier: self.tier,
+            target_bitrate_kbps: self.target_bitrate_kbps,
+            target_fps: self.effective_target_fps(),
+            baseline_rtt_ms: self.baseline_rtt_ms(),
+            excess_rtt_ms: self.last_excess_ms,
+            bitrate_changed: self.target_bitrate_kbps != prev_br,
+            evaluated: true,
+        }
+    }
+
+    /// Consumes a fresh end-to-end RTT sample (`ms`), downsampling QoS state transitions to at
+    /// most one evaluation per `max(1000 ms, baseline_rtt_ms)`.
+    pub fn on_rtt_sample(&mut self, rtt_ms: u64, now_ms: u64) -> ExcessDelayDecision {
+        if rtt_ms == 0 {
+            return self.snapshot();
+        }
+        self.last_rtt_ms = rtt_ms;
+        let min_gap = self.baseline_rtt_ms().max(Self::MIN_EVAL_INTERVAL_MS);
+        if self
+            .last_eval_ms
+            .is_some_and(|t| now_ms.saturating_sub(t) < min_gap)
+        {
+            self.last_excess_ms = self.baseline.excess_ms(rtt_ms);
+            return self.snapshot();
+        }
+        self.last_eval_ms = Some(now_ms);
+        let was_stalled = self.stall_ticks > 0;
+        self.stall_ticks = 0;
+        self.stall_reference_fps = None;
+        self.last_stall_check_ms = None;
+
+        let baseline_ms = self.baseline.record(rtt_ms, was_stalled);
+        let excess_ms = rtt_ms.saturating_sub(baseline_ms);
+        self.last_excess_ms = excess_ms;
+        let prev_br = self.target_bitrate_kbps;
+
+        self.excess_sum_window = self.excess_sum_window.saturating_add(excess_ms);
+        self.excess_count_window = self.excess_count_window.saturating_add(1);
+        if self.last_bitrate_adjust_ms.is_none() {
+            self.last_bitrate_adjust_ms = Some(now_ms);
+        }
+
+        if excess_ms < Self::EXCESS_CONGESTION_MS {
+            // Single clean reply clears all congestion streaks so isolated proxy jitter spikes
+            // (e.g. 1-in-4 ~485 ms jumps) never compound into bitrate/FPS collapse.
+            self.consecutive_bad = 0;
+            self.fps_bad_streak = 0;
+            self.cut_bitrate_this_episode = false;
+            self.restore_guard_remaining = self.restore_guard_remaining.saturating_sub(1);
+
+            if self.startup_ramping {
+                if excess_ms < Self::EXCESS_STARTUP_FAST_MS {
+                    self.startup_clean_streak = self.startup_clean_streak.saturating_add(1);
+                    if self.startup_clean_streak >= 2 {
+                        self.network_fps = self.network_fps.saturating_mul(2).min(self.ceiling_fps);
+                        self.startup_clean_streak = 0;
+                        if self.network_fps >= self.ceiling_fps {
+                            self.startup_ramping = false;
+                        }
+                    }
+                } else {
+                    self.startup_clean_streak = 0;
+                }
+            } else if let Some(saved) = self.fps_before_congestion {
+                let goal = saved.min(self.ceiling_fps);
+                self.good_restore_streak = self.good_restore_streak.saturating_add(1);
+                if self.good_restore_streak == 1 {
+                    let bump = ((self.network_fps as u32 * 110) / 100)
+                        .max(self.network_fps as u32 + 1)
+                        .min(goal as u32) as u8;
+                    self.network_fps = bump;
+                } else {
+                    self.network_fps = goal;
+                    self.fps_before_congestion = None;
+                    self.good_restore_streak = 0;
+                    self.restore_guard_remaining = Self::RESTORE_GUARD_SAMPLES;
+                }
+            } else if self.network_fps < self.ceiling_fps {
+                self.network_fps = self.network_fps.saturating_add(2).min(self.ceiling_fps);
+            }
+
+            if self
+                .last_bitrate_adjust_ms
+                .is_some_and(|t| now_ms.saturating_sub(t) >= Self::ADJUST_BITRATE_INTERVAL_MS)
+            {
+                let avg_excess = self.excess_sum_window / (self.excess_count_window.max(1) as u64);
+                if avg_excess < Self::EXCESS_CONGESTION_MS
+                    && self.dynamic_frames_since_adjust >= Self::DYNAMIC_SCREEN_MIN_FRAMES
+                    && self.target_bitrate_kbps < self.max_bitrate_kbps
+                {
+                    let pct: u64 = if avg_excess < 50 {
+                        115
+                    } else if avg_excess < 100 {
+                        110
+                    } else {
+                        105
+                    };
+                    let max_step = if self.target_bitrate_kbps >= 2_000 {
+                        300
+                    } else {
+                        150
+                    };
+                    let desired = ((self.target_bitrate_kbps as u64 * pct) / 100)
+                        .max(self.target_bitrate_kbps as u64 + 50);
+                    let capped = desired.min(self.target_bitrate_kbps as u64 + max_step);
+                    self.target_bitrate_kbps = capped.min(self.max_bitrate_kbps as u64) as u32;
+                }
+                self.excess_sum_window = 0;
+                self.excess_count_window = 0;
+                self.dynamic_frames_since_adjust = 0;
+                self.last_bitrate_adjust_ms = Some(now_ms);
+            }
+        } else {
+            self.startup_ramping = false;
+            self.startup_clean_streak = 0;
+            self.good_restore_streak = 0;
+            self.consecutive_bad = self.consecutive_bad.saturating_add(1);
+
+            let can_adjust_br = self
+                .last_bitrate_adjust_ms
+                .is_none_or(|t| now_ms.saturating_sub(t) >= Self::ADJUST_BITRATE_INTERVAL_MS);
+            if self.consecutive_bad >= 2 && can_adjust_br {
+                let pct: u64 = if excess_ms >= Self::EXCESS_SEVERE_MS {
+                    60
+                } else if excess_ms >= 600 {
+                    75
+                } else if excess_ms >= 350 {
+                    85
+                } else {
+                    90
+                };
+                self.target_bitrate_kbps = ((self.target_bitrate_kbps as u64 * pct) / 100)
+                    .max(self.min_bitrate_kbps as u64) as u32;
+                self.cut_bitrate_this_episode = true;
+                self.last_bitrate_adjust_ms = Some(now_ms);
+                self.excess_sum_window = 0;
+                self.excess_count_window = 0;
+                self.dynamic_frames_since_adjust = 0;
+            }
+
+            if self.target_bitrate_kbps <= self.min_bitrate_kbps
+                || self.cut_bitrate_this_episode
+                || excess_ms >= Self::EXCESS_SEVERE_MS
+            {
+                self.fps_bad_streak = self.fps_bad_streak.saturating_add(1);
+                let severe = excess_ms >= Self::EXCESS_SEVERE_MS && self.consecutive_bad >= 2;
+                let failed_restore = self.restore_guard_remaining > 0 && self.consecutive_bad >= 2;
+                let should_cut_fps = severe
+                    || failed_restore
+                    || self.fps_bad_streak >= 3
+                    || (self.cut_bitrate_this_episode && self.fps_bad_streak >= 2);
+                if should_cut_fps {
+                    let remembered = self.fps_before_congestion.unwrap_or(self.network_fps);
+                    self.fps_before_congestion = Some(if failed_restore {
+                        ((remembered as u32 * 75) / 100).max(Self::MIN_AUTO_FPS as u32) as u8
+                    } else {
+                        remembered
+                    });
+                    let keep_pct: u32 = if severe || failed_restore { 50 } else { 80 };
+                    self.network_fps = ((self.network_fps as u32 * keep_pct) / 100)
+                        .max(Self::MIN_AUTO_FPS as u32) as u8;
+                    self.fps_bad_streak = 0;
+                    self.restore_guard_remaining = 0;
+                }
+            }
+        }
+
+        self.tier = if excess_ms >= Self::EXCESS_SEVERE_MS && self.consecutive_bad >= 2 {
+            FlowTier::Red
+        } else if excess_ms >= Self::EXCESS_YELLOW_DISPLAY_MS {
+            FlowTier::Yellow
+        } else {
+            FlowTier::Green
+        };
+
+        ExcessDelayDecision {
+            tier: self.tier,
+            target_bitrate_kbps: self.target_bitrate_kbps,
+            target_fps: self.effective_target_fps(),
+            baseline_rtt_ms: baseline_ms,
+            excess_rtt_ms: excess_ms,
+            bitrate_changed: self.target_bitrate_kbps != prev_br,
+            evaluated: true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod excess_delay_tests {
+    use super::*;
+
+    #[test]
+    fn periodic_one_in_four_proxy_spikes_never_back_off() {
+        let mut qos = ExcessDelayQos::new(ExcessDelayQosConfig::wan_default(30));
+        assert_eq!(qos.target_bitrate_kbps(), 1_500);
+        assert_eq!(qos.effective_target_fps(), 15);
+
+        let pattern = [148u64, 152, 145, 488];
+        for i in 0..40u64 {
+            for _ in 0..10 {
+                qos.record_dynamic_frame();
+            }
+            let rtt = pattern[(i as usize) % pattern.len()];
+            let d = qos.on_rtt_sample(rtt, i * 1_050);
+            assert!(
+                d.target_bitrate_kbps >= 1_500,
+                "isolated spike at step {i} cut bitrate to {}",
+                d.target_bitrate_kbps
+            );
+        }
+        assert_eq!(qos.effective_target_fps(), 30);
+        assert!(qos.target_bitrate_kbps() > 1_500);
+    }
+
+    #[test]
+    fn high_rate_acks_are_downsampled_to_once_per_second() {
+        let mut qos = ExcessDelayQos::new(ExcessDelayQosConfig::wan_default(30));
+        qos.on_rtt_sample(150, 0);
+        qos.on_rtt_sample(150, 1_100);
+        qos.on_rtt_sample(150, 2_200);
+        assert_eq!(qos.effective_target_fps(), 30);
+
+        // Burst of 20 bad samples within 500ms must count as at most 1 evaluation (no cut).
+        for step in 0..20u64 {
+            let d = qos.on_rtt_sample(460, 3_300 + step * 25);
+            assert_eq!(d.target_bitrate_kbps, 1_500);
+            assert_eq!(d.target_fps, 30);
+        }
+    }
+
+    #[test]
+    fn sustained_queue_cuts_bitrate_before_fps_and_recovers_fps() {
+        let mut qos = ExcessDelayQos::new(ExcessDelayQosConfig {
+            min_bitrate_kbps: 800,
+            max_bitrate_kbps: 12_000,
+            initial_bitrate_kbps: 3_000,
+            ceiling_fps: 30,
+            startup_fps: 30,
+            is_lan_direct: false,
+        });
+        qos.on_rtt_sample(160, 0);
+        qos.on_rtt_sample(160, 1_100);
+
+        // Two consecutive congested samples past the 3s bitrate window cut bitrate first.
+        qos.on_rtt_sample(420, 2_200);
+        let d_cut = qos.on_rtt_sample(430, 3_300);
+        assert!(d_cut.target_bitrate_kbps < 3_000);
+        assert_eq!(d_cut.target_fps, 30);
+
+        // Continued congestion lowers FPS smoothly (-20% to 24).
+        let d_fps = qos.on_rtt_sample(440, 4_400);
+        assert_eq!(d_fps.target_fps, 24);
+
+        // Two clean replies restore FPS (+10% then back to 30).
+        let d_r1 = qos.on_rtt_sample(165, 5_500);
+        assert!(d_r1.target_fps > 24 && d_r1.target_fps < 30);
+        let d_r2 = qos.on_rtt_sample(162, 6_600);
+        assert_eq!(d_r2.target_fps, 30);
+    }
+
+    #[test]
+    fn steady_high_baseline_rtt_produces_zero_excess_and_ramps_fps() {
+        let mut qos = ExcessDelayQos::new(ExcessDelayQosConfig::wan_default(30));
+        qos.on_rtt_sample(310, 0);
+        qos.on_rtt_sample(315, 1_100);
+        let d = qos.on_rtt_sample(312, 2_200);
+        assert_eq!(d.tier, FlowTier::Green);
+        assert!(d.excess_rtt_ms < 10);
+        assert_eq!(d.target_fps, 30);
+    }
+
+    #[test]
+    fn decoder_queue_depth_soft_caps_fps_without_cutting_bitrate() {
+        let mut qos = ExcessDelayQos::new(ExcessDelayQosConfig::wan_default(30));
+        qos.set_ceiling_fps(30, true);
+        let br0 = qos.target_bitrate_kbps();
+        qos.on_decoder_queue_depth(8, 0);
+        assert_eq!(qos.effective_target_fps(), 30);
+        qos.on_decoder_queue_depth(8, 1_050);
+        assert!(qos.effective_target_fps() < 30);
+        assert_eq!(qos.target_bitrate_kbps(), br0);
     }
 }

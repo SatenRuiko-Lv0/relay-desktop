@@ -18,7 +18,10 @@ pub use aead::{
 };
 pub use crypto::{derive_device_id, verify_ed25519, ClientAuthHandshake, HostAuthHandshake, IdentityKeypair};
 pub use error::{AuthRejectCode, ProtoError};
-pub use flow::{FlowConfig, FlowController, FlowDecision, FlowInput, FlowTier};
+pub use flow::{
+    ExcessDelayDecision, ExcessDelayQos, ExcessDelayQosConfig, FlowConfig, FlowController,
+    FlowDecision, FlowInput, FlowTier, RttBaselineTracker,
+};
 pub use frame::{
     AudioCodec, AudioConfig, AudioFrame, AuthChallenge, AuthConfirm, AuthHello, AuthReject,
     ClientCapabilities, ClipboardSync, CursorImage, CursorState, DisplayConfig, Frame, FrameHeader,

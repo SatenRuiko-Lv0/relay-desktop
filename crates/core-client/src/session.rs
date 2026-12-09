@@ -114,6 +114,19 @@ impl AeadSession {
         )?)
     }
 
+    pub(crate) fn take_control_sender(&mut self) -> ControlSendCipher {
+        let mut nonce = NonceCounter::new();
+        std::mem::swap(&mut nonce, &mut self.ctrl_tx_nonce);
+        let seq = self.next_ctrl_seq.swap(1, Ordering::Relaxed);
+        ControlSendCipher {
+            key: *self.keys.key_for(Channel::Control, self.local_dir),
+            local_dir: self.local_dir,
+            nonce,
+            session_epoch: self.session_epoch,
+            next_seq: AtomicU32::new(seq),
+        }
+    }
+
     pub(crate) fn take_media_sender(&mut self) -> MediaSendCipher {
         let mut nonce = NonceCounter::new();
         std::mem::swap(&mut nonce, &mut self.media_tx_nonce);
@@ -156,6 +169,40 @@ impl AeadSession {
         }
 
         Ok(frame)
+    }
+}
+
+pub(crate) struct ControlSendCipher {
+    key: [u8; 32],
+    local_dir: Direction,
+    nonce: NonceCounter,
+    session_epoch: Instant,
+    next_seq: AtomicU32,
+}
+
+impl ControlSendCipher {
+    pub(crate) fn build_and_encrypt(
+        &mut self,
+        payload: FramePayload,
+    ) -> Result<Vec<u8>, ClientError> {
+        let ft = payload.frame_type();
+        if ft.expected_channel() != Some(Channel::Control) {
+            return Err(ClientError::ChannelMismatch {
+                frame_type: ft,
+                expected: ft.expected_channel(),
+                actual: Channel::Control,
+            });
+        }
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        let ts = self.session_epoch.elapsed().as_micros() as u64;
+        let frame = Frame::new(seq, ts, payload)?;
+        Ok(encrypt_record(
+            &self.key,
+            Channel::Control,
+            self.local_dir,
+            &mut self.nonce,
+            &frame,
+        )?)
     }
 }
 
@@ -338,6 +385,11 @@ pub enum SessionEvent {
         seq_id: u32,
         timestamp_us: u64,
         frame: VideoFrame,
+    },
+    /// Emitted when an intermediate non-IDR video frame had to be shed before delivery to the
+    /// decoder queue; subsequent non-IDR frames are suppressed until the next IDR arrives.
+    VideoDiscontinuity {
+        last_seq_id: u32,
     },
     AudioConfig(AudioConfig),
     AudioFrame {

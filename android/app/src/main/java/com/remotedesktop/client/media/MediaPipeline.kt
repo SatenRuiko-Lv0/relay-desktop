@@ -2,12 +2,18 @@ package com.remotedesktop.client.media
 
 import android.graphics.SurfaceTexture
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.TextureView
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import uniffi.core_client_ffi.FfiIdrReason
 import uniffi.core_client_ffi.FfiVideoCodec
 import uniffi.core_client_ffi.FfiVideoConfig
@@ -17,6 +23,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingDeque
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 import kotlin.math.min
@@ -38,6 +45,9 @@ internal interface VideoCodecAdapter {
     fun queueInputBuffer(index: Int, offset: Int, size: Int, presentationTimeUs: Long, flags: Int)
     fun dequeueOutputBuffer(timeoutUs: Long): OutputPollResult
     fun releaseOutputBuffer(index: Int, render: Boolean)
+    fun releaseOutputBuffer(index: Int, renderTimestampNs: Long) {
+        releaseOutputBuffer(index, true)
+    }
     fun stopAndRelease()
 }
 
@@ -46,22 +56,56 @@ internal fun interface VideoCodecFactory {
 }
 
 private object AndroidMediaCodecFactory : VideoCodecFactory {
-    override fun createAndStart(config: FfiVideoConfig, surface: Surface): VideoCodecAdapter {
-        val mime = when (config.codec) {
-            FfiVideoCodec.H264 -> MediaFormat.MIMETYPE_VIDEO_AVC
-            FfiVideoCodec.HEVC -> MediaFormat.MIMETYPE_VIDEO_HEVC
-            FfiVideoCodec.AV1 -> "video/av01"
+    private fun isSoftwareDecoder(info: MediaCodecInfo): Boolean {
+        if (Build.VERSION.SDK_INT >= 29 && info.isSoftwareOnly) return true
+        val lower = info.name.lowercase()
+        return lower.startsWith("omx.google.") ||
+            lower.startsWith("c2.android.") ||
+            lower.contains(".sw.") ||
+            lower.contains("software")
+    }
+
+    private fun selectHardwareDecoderName(mime: String): String? {
+        return try {
+            val list = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            var genericHw: String? = null
+            for (info in list) {
+                if (info.isEncoder) continue
+                if (Build.VERSION.SDK_INT >= 29 && info.isAlias) continue
+                if (isSoftwareDecoder(info)) continue
+                val supported = info.supportedTypes.any { it.equals(mime, ignoreCase = true) }
+                if (!supported) continue
+                val caps = runCatching { info.getCapabilitiesForType(mime) }.getOrNull()
+                if (Build.VERSION.SDK_INT >= 30 &&
+                    caps?.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency) == true
+                ) {
+                    return info.name
+                }
+                if (genericHw == null) {
+                    genericHw = info.name
+                }
+            }
+            genericHw
+        } catch (_: Throwable) {
+            null
         }
+    }
+
+    private fun buildFormat(config: FfiVideoConfig, mime: String, includeHints: Boolean): MediaFormat {
         val width = max(16, config.width.toInt())
         val height = max(16, config.height.toInt())
         val format = MediaFormat.createVideoFormat(mime, width, height)
-        if (Build.VERSION.SDK_INT >= 30) {
-            format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+        if (includeHints) {
+            if (Build.VERSION.SDK_INT >= 30) {
+                format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            }
+            format.setInteger(MediaFormat.KEY_PRIORITY, 0)
+            format.setInteger(MediaFormat.KEY_FRAME_RATE, max(1, config.fps.toInt()))
+            format.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+            format.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+            format.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
         }
-        format.setInteger(
-            MediaFormat.KEY_MAX_INPUT_SIZE,
-            max(width * height, 512 * 1024)
-        )
+        format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, max(width * height, 512 * 1024))
         if (config.extradata.isNotEmpty()) {
             when (config.codec) {
                 FfiVideoCodec.HEVC -> {
@@ -75,18 +119,40 @@ private object AndroidMediaCodecFactory : VideoCodecFactory {
                 }
             }
         }
+        return format
+    }
 
-        val created = MediaCodec.createDecoderByType(mime)
+    private fun openAndConfigure(codecName: String?, mime: String, format: MediaFormat, surface: Surface): MediaCodec {
+        val codec = if (codecName != null) {
+            MediaCodec.createByCodecName(codecName)
+        } else {
+            MediaCodec.createDecoderByType(mime)
+        }
         try {
-            created.configure(format, surface, null, 0)
-            created.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT)
-            created.start()
+            codec.configure(format, surface, null, 0)
+            codec.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT)
+            codec.start()
+            return codec
         } catch (t: Throwable) {
-            try {
-                created.release()
-            } catch (_: Throwable) {
-            }
+            runCatching { codec.release() }
             throw t
+        }
+    }
+
+    override fun createAndStart(config: FfiVideoConfig, surface: Surface): VideoCodecAdapter {
+        val mime = when (config.codec) {
+            FfiVideoCodec.H264 -> MediaFormat.MIMETYPE_VIDEO_AVC
+            FfiVideoCodec.HEVC -> MediaFormat.MIMETYPE_VIDEO_HEVC
+            FfiVideoCodec.AV1 -> "video/av01"
+        }
+        val preferredName = selectHardwareDecoderName(mime)
+        val hintedFormat = buildFormat(config, mime, includeHints = true)
+        val created = try {
+            openAndConfigure(preferredName, mime, hintedFormat, surface)
+        } catch (firstErr: Throwable) {
+            Log.w("MediaPipeline", "Hinted MediaCodec configure failed ($preferredName); retrying minimal format", firstErr)
+            val baseFormat = buildFormat(config, mime, includeHints = false)
+            openAndConfigure(null, mime, baseFormat, surface)
         }
 
         val bufferInfo = MediaCodec.BufferInfo()
@@ -137,42 +203,40 @@ private object AndroidMediaCodecFactory : VideoCodecFactory {
                 created.releaseOutputBuffer(index, render)
             }
 
+            override fun releaseOutputBuffer(index: Int, renderTimestampNs: Long) {
+                created.releaseOutputBuffer(index, renderTimestampNs)
+            }
+
             override fun stopAndRelease() {
-                try {
-                    created.stop()
-                } catch (_: Throwable) {
-                }
-                try {
-                    created.release()
-                } catch (_: Throwable) {
-                }
+                runCatching { created.stop() }
+                runCatching { created.release() }
             }
         }
     }
 }
 
 /**
- * Low-latency H.264 MediaCodec + zero-copy SurfaceView decoder pipeline.
+ * Low-latency H.264/HEVC MediaCodec + zero-copy SurfaceView decoder pipeline.
  *
- * - Runs on a dedicated decoder thread so neither `rp-ffi-cb` nor the UI thread ever stalls.
- * - Keeps decoding queue tight (`MAX_QUEUED_FRAMES = 24`); prunes non-IDR frames under backlog
- *   while NEVER dropping `VideoConfig`, `SurfaceChanged`, `Reset`, or IDR keyframes, and re-arms
- *   `awaitingIdrAfterReset` + recovery IDR when dropping mid-GOP P-frames.
- * - Keeps polling `MediaCodec` output buffers up to 500ms while queued inputs are unrendered so
- *   static-desktop first IDRs taking 8–40ms on hardware decoders are NEVER stranded unrendered.
- * - Synchronizes `currentSurface`/`currentConfig`/`pendingPreSurfaceIdr` under [stateLock] to
- *   eliminate lost-IDR races across cold start and portrait↔landscape `SurfaceView` recreation.
- * - Waits up to 200ms in `surfaceDestroyed` for `MediaCodec.stopAndRelease()` before returning.
- * - Bypasses the RTT-aware IDR throttle cooldown (min 350ms, 1.5x EWMA RTT up to 1500ms) on
- *   `SURFACE_RECREATED` and runs a 0-frame recovery IDR watchdog (`600ms / 1500ms / 3000ms`) while
- *   connected with a valid `Surface`.
- * - Prepends Annex-B SPS/PPS from `activeConfig.extradata` inline before H.264 IDRs when absent.
+ * Clean-room synthesis of Moonlight/scrcpy Surface decode-all/render-latest and RustDesk deep
+ * burst runway:
+ * - Bounded `MAX_QUEUED_FRAMES = 180` (`O(1)` counter) absorbs 300–500 ms cross-border TCP burst
+ *   releases without flushing mid-GOP P-frames; overflow jumps to the newest queued IDR if present
+ *   or flushes atomically once with an RTT-scaled cooldown (`>= max(5000 ms, 3 * RTT)`).
+ * - Decodes every queued frame (symmetric P-frame/IDR input-dequeue retry interleaved with output
+ *   drain) and drains all ready outputs releasing superseded frames with `render = false`, stamping
+ *   only the newest ready frame via `releaseOutputBuffer(lastIdx, System.nanoTime())`.
+ * - Sends strict 25 Hz coalesced transport-receipt `MediaAck`s on arrival (even when awaiting IDR
+ *   or without a `Surface`, with no `depth == 0` 60 Hz bypass) so host excess-delay probes measure
+ *   true forward-Media latency without starving.
+ * - Uses monotonic `SystemClock.elapsedRealtime()`, caches parsed SPS/PPS per `VideoConfig`, clamps
+ *   presentation timestamps monotonically, and exposes true rendered FPS / first-frame / stall flows.
  */
 class MediaPipeline internal constructor(
     private val feedback: MediaFeedbackListener,
     private val codecFactory: VideoCodecFactory,
     private val surfaceValidator: (Surface) -> Boolean,
-    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val clockMs: () -> Long = { SystemClock.elapsedRealtime() },
     private val watchdogDelaysMs: LongArray = DEFAULT_WATCHDOG_DELAYS_MS,
     private val outputDrainWindowMs: Long = DEFAULT_OUTPUT_DRAIN_WINDOW_MS,
     private val surfaceDestroySyncTimeoutMs: Long = DEFAULT_SURFACE_DESTROY_SYNC_TIMEOUT_MS,
@@ -182,24 +246,29 @@ class MediaPipeline internal constructor(
         feedback = feedback,
         codecFactory = AndroidMediaCodecFactory,
         surfaceValidator = { it.isValid },
-        clockMs = { System.currentTimeMillis() },
+        clockMs = { SystemClock.elapsedRealtime() },
     )
 
     companion object {
         private const val TAG = "MediaPipeline"
-        internal const val MAX_QUEUED_FRAMES = 12
-        private const val QUEUE_CAPACITY = MAX_QUEUED_FRAMES * 4
+        internal const val MAX_QUEUED_FRAMES = 180
+        private const val QUEUE_CAPACITY = MAX_QUEUED_FRAMES * 2 + 32
+        private const val VIDEO_DISCONTINUITY_SENTINEL_TS = ULong.MAX_VALUE
         private const val MEDIA_ACK_MIN_INTERVAL_MS = 40L
         private const val INPUT_TIMEOUT_US = 8_000L
-        private const val OUTPUT_TIMEOUT_US = 2_000L
-        private const val OUTPUT_RETRY_POLL_MS = 10L
+        private const val INPUT_RETRY_BUDGET_MS = 100L
+        private const val MAX_INPUT_RETRY_ATTEMPTS = 12
+        private const val OUTPUT_TIMEOUT_IDLE_US = 2_000L
+        private const val OUTPUT_RETRY_POLL_MS = 4L
         private const val DEFAULT_OUTPUT_DRAIN_WINDOW_MS = 500L
         private const val DEFAULT_SURFACE_DESTROY_SYNC_TIMEOUT_MS = 200L
-        private const val IDR_REQUEST_COOLDOWN_MS = 350L
-        private const val IDR_REQUEST_MAX_COOLDOWN_MS = 1_500L
-        private const val NO_IDR_REQUEST_YET = Long.MIN_VALUE
+        private const val IDR_REQUEST_MIN_COOLDOWN_MS = 5_000L
+        private const val IDR_REQUEST_MAX_COOLDOWN_MS = 12_000L
+        private const val WATCHDOG_REPEAT_MS = 6_000L
+        private const val RENDER_STALL_THRESHOLD_MS = 1_500L
+        private const val NO_TIMESTAMP_YET = Long.MIN_VALUE
         private const val WATCHDOG_MAX_POLL_MS = 50L
-        private val DEFAULT_WATCHDOG_DELAYS_MS = longArrayOf(600L, 1_500L, 3_000L)
+        private val DEFAULT_WATCHDOG_DELAYS_MS = longArrayOf(1_500L, 3_500L, 7_000L)
 
         private fun sameVideoConfig(a: FfiVideoConfig?, b: FfiVideoConfig?): Boolean {
             if (a === b) return true
@@ -227,11 +296,23 @@ class MediaPipeline internal constructor(
 
     private val stateLock = Any()
     private val queue = LinkedBlockingDeque<DecodeItem>(QUEUE_CAPACITY)
+    private val queuedFrameCount = AtomicInteger(0)
     private val running = AtomicBoolean(false)
     private val sessionConnected = AtomicBoolean(false)
     private val hasSurfaceEverBeenDestroyed = AtomicBoolean(false)
     private var awaitingRecoveryIdrOnEnqueue = false
-    private val lastIdrRequestMs = AtomicLong(NO_IDR_REQUEST_YET)
+    private val lastIdrRequestMs = AtomicLong(NO_TIMESTAMP_YET)
+    private val lastAckSentMs = AtomicLong(NO_TIMESTAMP_YET)
+    private val lastDecodeDurationMs = AtomicInteger(0)
+
+    private val _firstFrameRendered = MutableStateFlow(false)
+    val firstFrameRenderedFlow: StateFlow<Boolean> = _firstFrameRendered.asStateFlow()
+
+    private val _renderedFps = MutableStateFlow(0.0)
+    val renderedFpsFlow: StateFlow<Double> = _renderedFps.asStateFlow()
+
+    private val _renderStalled = MutableStateFlow(false)
+    val renderStalledFlow: StateFlow<Boolean> = _renderStalled.asStateFlow()
 
     @Volatile
     private var ewmaRttMs: Double = 0.0
@@ -245,7 +326,6 @@ class MediaPipeline internal constructor(
     @Volatile
     private var currentConfig: FfiVideoConfig? = null
 
-    /** Caches the latest newly arriving IDR matching [currentConfig] whenever [currentSurface] is null. */
     private var pendingPreSurfaceIdr: FfiVideoFrame? = null
     private var pendingPreSurfaceIdrConfig: FfiVideoConfig? = null
 
@@ -255,11 +335,13 @@ class MediaPipeline internal constructor(
     @Volatile
     private var onVideoSizeChanged: ((width: Int, height: Int) -> Unit)? = null
 
+    private val usesDefaultWatchdog: Boolean = watchdogDelaysMs === DEFAULT_WATCHDOG_DELAYS_MS
+
     fun setOnVideoSizeChangedListener(listener: ((width: Int, height: Int) -> Unit)?) {
         onVideoSizeChanged = listener
     }
 
-    /** Updates smoothed EWMA RTT (ms) so recovery/decode-error IDR cooldown scales with path RTT. */
+    /** Updates smoothed RTT (ms) so recovery IDR cooldown and watchdog scale with path RTT. */
     fun updateEwmaRttMs(rttMs: Double) {
         ewmaRttMs = if (rttMs.isFinite() && rttMs > 0.0) rttMs else 0.0
     }
@@ -267,18 +349,25 @@ class MediaPipeline internal constructor(
     internal fun currentIdrCooldownMs(): Long {
         val rtt = ewmaRttMs
         if (!rtt.isFinite() || rtt <= 0.0) {
-            return IDR_REQUEST_COOLDOWN_MS
+            return IDR_REQUEST_MIN_COOLDOWN_MS
         }
         return max(
-            IDR_REQUEST_COOLDOWN_MS,
-            (rtt * 1.5).toLong().coerceAtMost(IDR_REQUEST_MAX_COOLDOWN_MS),
+            IDR_REQUEST_MIN_COOLDOWN_MS,
+            (rtt * 3.0).toLong().coerceAtMost(IDR_REQUEST_MAX_COOLDOWN_MS),
         )
     }
 
-    /** Notifies the 0-frame recovery watchdog whether the session is currently `Connected`. */
+    /** Manual user-triggered refresh — the sole recovery path permitted to bypass IDR cooldown. */
+    fun requestManualRefreshIdr() {
+        requestIdrThrottled(FfiIdrReason.RECOVERY, bypassCooldown = true)
+    }
+
+    /** Notifies the recovery watchdog whether the session is currently `Connected`. */
     fun setSessionConnected(connected: Boolean) {
         val prev = sessionConnected.getAndSet(connected)
-        if (connected && !prev && running.get()) {
+        if (!connected) {
+            _renderStalled.value = false
+        } else if (!prev && running.get()) {
             queue.offerLast(DecodeItem.WakeWatchdog)
         }
     }
@@ -299,8 +388,13 @@ class MediaPipeline internal constructor(
             currentConfig = null
             hasSurfaceEverBeenDestroyed.set(false)
             awaitingRecoveryIdrOnEnqueue = false
-            lastIdrRequestMs.set(NO_IDR_REQUEST_YET)
+            lastIdrRequestMs.set(NO_TIMESTAMP_YET)
+            lastAckSentMs.set(NO_TIMESTAMP_YET)
+            lastDecodeDurationMs.set(0)
             ewmaRttMs = 0.0
+            _firstFrameRendered.value = false
+            _renderedFps.value = 0.0
+            _renderStalled.value = false
             val it = queue.iterator()
             while (it.hasNext()) {
                 val item = it.next()
@@ -309,6 +403,7 @@ class MediaPipeline internal constructor(
                     item is DecodeItem.Reset ||
                     item is DecodeItem.MarkAwaitingIdr
                 ) {
+                    if (item is DecodeItem.Frame) decrementQueuedFrames()
                     it.remove()
                 }
             }
@@ -327,7 +422,8 @@ class MediaPipeline internal constructor(
             if (!queue.offerFirst(DecodeItem.Shutdown)) {
                 pruneAllNonIdrFramesLocked()
                 if (!queue.offerFirst(DecodeItem.Shutdown)) {
-                    queue.pollLast()
+                    val evicted = queue.pollLast()
+                    if (evicted is DecodeItem.Frame) decrementQueuedFrames()
                     queue.offerFirst(DecodeItem.Shutdown)
                 }
             }
@@ -341,6 +437,7 @@ class MediaPipeline internal constructor(
         decoderThread = null
         releasePendingLatchesInQueue()
         queue.clear()
+        queuedFrameCount.set(0)
     }
 
     fun onVideoConfig(config: FfiVideoConfig) {
@@ -354,18 +451,40 @@ class MediaPipeline internal constructor(
         }
     }
 
+    private fun maybeSendReceiptAck(seqId: UInt, forceImmediate: Boolean) {
+        if (seqId == 0u) return
+        val now = clockMs()
+        val prev = lastAckSentMs.get()
+        val due = forceImmediate || prev == NO_TIMESTAMP_YET || (now - prev) >= MEDIA_ACK_MIN_INTERVAL_MS
+        if (due && lastAckSentMs.compareAndSet(prev, now)) {
+            val depth = queuedFrameCount.get().coerceIn(0, 65535).toUShort()
+            val decodeMs = lastDecodeDurationMs.get().coerceIn(0, 65535).toUShort()
+            feedback.sendMediaAck(seqId, decodeMs, depth)
+        }
+    }
+
     fun onVideoFrame(frame: FfiVideoFrame) {
         if (!running.get()) return
+        val isDiscontinuitySentinel =
+            !frame.isIdr && frame.data.isEmpty() && frame.timestampUs == VIDEO_DISCONTINUITY_SENTINEL_TS
         var requestReason: FfiIdrReason? = null
         synchronized(stateLock) {
+            if (isDiscontinuitySentinel) {
+                val hasQueuedIdr = dropVideoBeforeNewestIdrLocked()
+                if (!hasQueuedIdr) {
+                    pruneAllNonIdrFramesLocked()
+                    awaitingRecoveryIdrOnEnqueue = true
+                    enqueuePriorityLocked(DecodeItem.MarkAwaitingIdr)
+                    requestReason = FfiIdrReason.RECOVERY
+                }
+                return@synchronized
+            }
             val cfg = currentConfig
             if (cfg == null) {
                 requestReason = FfiIdrReason.INITIAL
                 return@synchronized
             }
             if (currentSurface == null) {
-                // Cache the latest newly arriving IDR matching active VideoConfig across BOTH cold start
-                // and rotation (surfaceDestroyed..surfaceCreated). Old IDRs are cleared on surfaceDestroyed/resetSession.
                 if (frame.isIdr && frame.data.isNotEmpty()) {
                     pendingPreSurfaceIdr = frame
                     pendingPreSurfaceIdrConfig = cfg
@@ -374,29 +493,32 @@ class MediaPipeline internal constructor(
             }
 
             if (frame.isIdr) {
-                if (countQueuedFramesLocked() >= MAX_QUEUED_FRAMES) {
+                if (queuedFrameCount.get() >= MAX_QUEUED_FRAMES) {
                     pruneAllNonIdrFramesLocked()
                 }
                 awaitingRecoveryIdrOnEnqueue = false
                 enqueueIdrLocked(frame)
             } else {
                 if (awaitingRecoveryIdrOnEnqueue) {
-                    // Drop remaining P-frames of the truncated GOP until a fresh IDR arrives
                     requestReason = FfiIdrReason.RECOVERY
                     return@synchronized
                 }
-                if (countQueuedFramesLocked() >= MAX_QUEUED_FRAMES) {
-                    val dropped = pruneAllNonIdrFramesLocked()
-                    if (dropped > 0) {
-                        awaitingRecoveryIdrOnEnqueue = true
-                        enqueuePriorityLocked(DecodeItem.MarkAwaitingIdr)
-                        requestReason = FfiIdrReason.RECOVERY
+                if (queuedFrameCount.get() >= MAX_QUEUED_FRAMES) {
+                    // Jump cleanly to the newest queued IDR when available to avoid requesting another IDR.
+                    dropVideoBeforeNewestIdrLocked()
+                    if (queuedFrameCount.get() >= MAX_QUEUED_FRAMES) {
+                        val dropped = pruneAllNonIdrFramesLocked()
+                        if (dropped > 0) {
+                            awaitingRecoveryIdrOnEnqueue = true
+                            enqueuePriorityLocked(DecodeItem.MarkAwaitingIdr)
+                            requestReason = FfiIdrReason.RECOVERY
+                        }
                         return@synchronized
                     }
-                    // Queue is full exclusively of IDRs; drop this P-frame and wait for the latest IDR
-                    return@synchronized
                 }
-                if (!queue.offerLast(DecodeItem.Frame(frame))) {
+                if (offerFrameLocked(frame)) return@synchronized
+                dropVideoBeforeNewestIdrLocked()
+                if (!offerFrameLocked(frame)) {
                     val dropped = pruneAllNonIdrFramesLocked()
                     if (dropped > 0) {
                         awaitingRecoveryIdrOnEnqueue = true
@@ -406,6 +528,9 @@ class MediaPipeline internal constructor(
                 }
             }
         }
+        // Always emit coalesced transport-receipt ACK (even when awaiting IDR or no Surface yet)
+        // so host forward-Media excess-delay probes stay live and never stall.
+        maybeSendReceiptAck(frame.seqId, forceImmediate = frame.isIdr)
         requestReason?.let { requestIdrThrottled(it) }
     }
 
@@ -421,6 +546,7 @@ class MediaPipeline internal constructor(
             pendingPreSurfaceIdr = null
             pendingPreSurfaceIdrConfig = null
             val replayedCachedIdr = if (cachedIdr != null && sameVideoConfig(cachedCfg, currentConfig)) {
+                awaitingRecoveryIdrOnEnqueue = false
                 enqueueIdrLocked(cachedIdr)
                 true
             } else {
@@ -430,7 +556,6 @@ class MediaPipeline internal constructor(
             needIdr = wasRecreated || (currentConfig != null && !replayedCachedIdr)
         }
         if (needIdr) {
-            // Bypass 350ms throttle cooldown so rotation / surface recreation NEVER stays black
             requestIdrThrottled(FfiIdrReason.SURFACE_RECREATED, bypassCooldown = true)
         }
     }
@@ -456,6 +581,7 @@ class MediaPipeline internal constructor(
             val it = queue.iterator()
             while (it.hasNext()) {
                 if (it.next() is DecodeItem.Frame) {
+                    decrementQueuedFrames()
                     it.remove()
                 }
             }
@@ -488,6 +614,7 @@ class MediaPipeline internal constructor(
             pendingPreSurfaceIdr = null
             pendingPreSurfaceIdrConfig = null
             val replayedCachedIdr = if (cachedIdr != null && sameVideoConfig(cachedCfg, currentConfig)) {
+                awaitingRecoveryIdrOnEnqueue = false
                 enqueueIdrLocked(cachedIdr)
                 true
             } else {
@@ -521,6 +648,7 @@ class MediaPipeline internal constructor(
             val it = queue.iterator()
             while (it.hasNext()) {
                 if (it.next() is DecodeItem.Frame) {
+                    decrementQueuedFrames()
                     it.remove()
                 }
             }
@@ -546,12 +674,41 @@ class MediaPipeline internal constructor(
 
     override fun onSurfaceTextureUpdated(surfaceTexture: SurfaceTexture) = Unit
 
-    private fun countQueuedFramesLocked(): Int {
-        var count = 0
-        for (item in queue) {
-            if (item is DecodeItem.Frame) count++
+    private fun offerFrameLocked(frame: FfiVideoFrame): Boolean {
+        return if (queue.offerLast(DecodeItem.Frame(frame))) {
+            queuedFrameCount.incrementAndGet()
+            true
+        } else {
+            false
         }
-        return count
+    }
+
+    private fun decrementQueuedFrames() {
+        while (true) {
+            val cur = queuedFrameCount.get()
+            if (cur <= 0 || queuedFrameCount.compareAndSet(cur, cur - 1)) return
+        }
+    }
+
+    /** Drops all video frames strictly preceding the newest queued IDR. Returns true if an IDR remains. */
+    private fun dropVideoBeforeNewestIdrLocked(): Boolean {
+        var newestIdr: DecodeItem.Frame? = null
+        for (item in queue) {
+            if (item is DecodeItem.Frame && item.frame.isIdr) {
+                newestIdr = item
+            }
+        }
+        if (newestIdr == null) return false
+        val it = queue.iterator()
+        while (it.hasNext()) {
+            val item = it.next()
+            if (item === newestIdr) break
+            if (item is DecodeItem.Frame) {
+                decrementQueuedFrames()
+                it.remove()
+            }
+        }
+        return true
     }
 
     private fun pruneAllNonIdrFramesLocked(): Int {
@@ -560,6 +717,7 @@ class MediaPipeline internal constructor(
         while (it.hasNext()) {
             val item = it.next()
             if (item is DecodeItem.Frame && !item.frame.isIdr) {
+                decrementQueuedFrames()
                 it.remove()
                 removed++
             }
@@ -572,6 +730,7 @@ class MediaPipeline internal constructor(
         while (it.hasNext()) {
             val item = it.next()
             if (item is DecodeItem.Frame && item.frame.isIdr) {
+                decrementQueuedFrames()
                 it.remove()
                 return true
             }
@@ -590,7 +749,6 @@ class MediaPipeline internal constructor(
         if (queue.offerLast(item)) return
         evictOldestIdrFrameLocked()
         if (queue.offerLast(item)) return
-        // Last resort: drop any superseded WakeWatchdog marker
         val it = queue.iterator()
         while (it.hasNext()) {
             if (it.next() is DecodeItem.WakeWatchdog) {
@@ -599,6 +757,7 @@ class MediaPipeline internal constructor(
             }
         }
         queue.pollFirst()?.let { evicted ->
+            if (evicted is DecodeItem.Frame) decrementQueuedFrames()
             if (evicted is DecodeItem.SurfaceChanged) {
                 evicted.releaseLatch?.countDown()
             }
@@ -607,11 +766,11 @@ class MediaPipeline internal constructor(
     }
 
     private fun enqueueIdrLocked(idr: FfiVideoFrame) {
-        if (queue.offerLast(DecodeItem.Frame(idr))) return
+        if (offerFrameLocked(idr)) return
         pruneAllNonIdrFramesLocked()
-        if (queue.offerLast(DecodeItem.Frame(idr))) return
+        if (offerFrameLocked(idr)) return
         evictOldestIdrFrameLocked()
-        queue.offerLast(DecodeItem.Frame(idr))
+        offerFrameLocked(idr)
     }
 
     private fun releasePendingLatchesInQueue() {
@@ -631,10 +790,27 @@ class MediaPipeline internal constructor(
         }
         val cooldownMs = currentIdrCooldownMs()
         val prev = lastIdrRequestMs.get()
-        if ((prev == NO_IDR_REQUEST_YET || now - prev >= cooldownMs) &&
+        if ((prev == NO_TIMESTAMP_YET || now - prev >= cooldownMs) &&
             lastIdrRequestMs.compareAndSet(prev, now)
         ) {
             feedback.requestIdr(reason)
+        }
+    }
+
+    private fun effectiveWatchdogDelayMs(stage: Int): Long {
+        if (!usesDefaultWatchdog) {
+            return if (stage < watchdogDelaysMs.size) {
+                watchdogDelaysMs[stage]
+            } else {
+                WATCHDOG_REPEAT_MS
+            }
+        }
+        val rtt = ewmaRttMs.takeIf { it.isFinite() && it > 0.0 }?.toLong() ?: 0L
+        return when (stage) {
+            0 -> max(1_500L, rtt * 3L)
+            1 -> max(3_500L, rtt * 5L)
+            2 -> max(7_000L, rtt * 8L)
+            else -> max(7_000L, rtt * 8L) + (stage - 2) * WATCHDOG_REPEAT_MS
         }
     }
 
@@ -642,13 +818,31 @@ class MediaPipeline internal constructor(
         var codec: VideoCodecAdapter? = null
         var activeSurface: Surface? = currentSurface
         var activeConfig: FfiVideoConfig? = currentConfig
+        var cachedH264Sets = AnnexBParser.SpsPps(null, null)
+        var cachedHevcSets: ByteArray? = null
         var awaitingIdrAfterReset = true
         var hasRenderedFrame = false
         var unrenderedInputs = 0
         var lastInputQueuedMs = 0L
-        var lastAckSentMs = 0L
+        var lastSubmittedPtsUs = -1L
+        var lastRenderedMs = 0L
+        var fpsWindowStartMs = 0L
+        var fpsWindowCount = 0
         var watchdogStartMs = 0L
         var watchdogStage = 0
+
+        fun updateCachedParameterSets(cfg: FfiVideoConfig?) {
+            if (cfg == null || cfg.extradata.isEmpty()) {
+                cachedH264Sets = AnnexBParser.SpsPps(null, null)
+                cachedHevcSets = null
+            } else if (cfg.codec == FfiVideoCodec.HEVC) {
+                cachedH264Sets = AnnexBParser.SpsPps(null, null)
+                cachedHevcSets = AnnexBParser.extractHevcParameterSets(cfg.extradata)
+            } else {
+                cachedH264Sets = AnnexBParser.extractSpsPps(cfg.extradata)
+                cachedHevcSets = null
+            }
+        }
 
         fun resetWatchdog() {
             watchdogStartMs = 0L
@@ -659,13 +853,56 @@ class MediaPipeline internal constructor(
             val c = codec
             codec = null
             unrenderedInputs = 0
+            lastSubmittedPtsUs = -1L
             runCatching { c?.stopAndRelease() }
+        }
+
+        fun recordRenderedFrame(nowMs: Long) {
+            hasRenderedFrame = true
+            lastRenderedMs = nowMs
+            if (!_firstFrameRendered.value) _firstFrameRendered.value = true
+            if (_renderStalled.value) _renderStalled.value = false
+            resetWatchdog()
+            if (fpsWindowStartMs == 0L) {
+                fpsWindowStartMs = nowMs
+                fpsWindowCount = 1
+            } else {
+                fpsWindowCount++
+                val elapsed = nowMs - fpsWindowStartMs
+                if (elapsed >= 500L) {
+                    _renderedFps.value = (fpsWindowCount * 1_000.0) / elapsed.toDouble()
+                    fpsWindowStartMs = nowMs
+                    fpsWindowCount = 0
+                }
+            }
+        }
+
+        fun refreshIdleFpsAndStall(nowMs: Long) {
+            if (fpsWindowStartMs > 0L && (nowMs - fpsWindowStartMs) >= 1_000L) {
+                val elapsed = nowMs - fpsWindowStartMs
+                _renderedFps.value = if (fpsWindowCount == 0) {
+                    0.0
+                } else {
+                    (fpsWindowCount * 1_000.0) / elapsed.toDouble()
+                }
+                fpsWindowStartMs = nowMs
+                fpsWindowCount = 0
+            }
+            val waitingForRecovery = awaitingIdrAfterReset || unrenderedInputs > 0
+            _renderStalled.value = sessionConnected.get() &&
+                hasRenderedFrame &&
+                waitingForRecovery &&
+                lastRenderedMs > 0L &&
+                (nowMs - lastRenderedMs) >= RENDER_STALL_THRESHOLD_MS
         }
 
         fun ensureConfigured(config: FfiVideoConfig, surface: Surface): VideoCodecAdapter? {
             awaitingIdrAfterReset = true
             hasRenderedFrame = false
+            _firstFrameRendered.value = false
+            _renderStalled.value = false
             resetWatchdog()
+            updateCachedParameterSets(config)
             if (!surfaceValidator(surface)) return null
             releaseCodec()
             return try {
@@ -682,21 +919,29 @@ class MediaPipeline internal constructor(
             }
         }
 
-        fun drainOutputBuffers(c: VideoCodecAdapter) {
-            var drained = false
+        /**
+         * Drains every immediately ready output buffer, discarding superseded frames with
+         * `render = false` and presenting only the newest frame via `releaseOutputBuffer(idx, nanoTime)`.
+         */
+        fun drainOutputBuffers(c: VideoCodecAdapter, immediate: Boolean): Int {
+            var drainedCount = 0
+            var latestRenderIdx = -1
             while (true) {
-                when (val out = c.dequeueOutputBuffer(if (drained) 0L else OUTPUT_TIMEOUT_US)) {
+                val timeoutUs = if (immediate || drainedCount > 0) 0L else OUTPUT_TIMEOUT_IDLE_US
+                when (val out = c.dequeueOutputBuffer(timeoutUs)) {
                     is OutputPollResult.FrameReady -> {
-                        val render = out.size > 0
-                        c.releaseOutputBuffer(out.index, render)
-                        if (render) {
-                            hasRenderedFrame = true
-                            resetWatchdog()
+                        if (out.size > 0) {
+                            if (latestRenderIdx >= 0) {
+                                c.releaseOutputBuffer(latestRenderIdx, false)
+                            }
+                            latestRenderIdx = out.index
+                        } else {
+                            c.releaseOutputBuffer(out.index, false)
                         }
                         if (unrenderedInputs > 0) {
                             unrenderedInputs--
                         }
-                        drained = true
+                        drainedCount++
                     }
                     is OutputPollResult.FormatChanged -> {
                         onVideoSizeChanged?.invoke(out.width, out.height)
@@ -704,24 +949,39 @@ class MediaPipeline internal constructor(
                     is OutputPollResult.TryAgain -> break
                 }
             }
+            if (latestRenderIdx >= 0) {
+                c.releaseOutputBuffer(latestRenderIdx, System.nanoTime())
+                recordRenderedFrame(clockMs())
+            }
+            return drainedCount
+        }
+
+        fun needsWatchdog(): Boolean {
+            if (!sessionConnected.get() || activeSurface == null) return false
+            if (!usesDefaultWatchdog && watchdogStage >= watchdogDelaysMs.size) return false
+            return !hasRenderedFrame || awaitingIdrAfterReset
         }
 
         fun maybeTickWatchdog(now: Long) {
-            if (!sessionConnected.get() || activeSurface == null || hasRenderedFrame) {
-                if (hasRenderedFrame || !sessionConnected.get() || activeSurface == null) {
-                    resetWatchdog()
-                }
+            refreshIdleFpsAndStall(now)
+            if (!needsWatchdog()) {
+                resetWatchdog()
                 return
             }
-            if (watchdogStage >= watchdogDelaysMs.size) return
+            // Do not fire recovery IDRs while frames are actively sitting inside MediaCodec decoding.
+            if (unrenderedInputs > 0) return
             if (watchdogStartMs == 0L) {
                 watchdogStartMs = now
                 return
             }
             val elapsed = now - watchdogStartMs
-            if (elapsed >= watchdogDelaysMs[watchdogStage]) {
+            val targetDelay = effectiveWatchdogDelayMs(watchdogStage)
+            if (elapsed >= targetDelay) {
                 watchdogStage++
-                requestIdrThrottled(FfiIdrReason.RECOVERY, bypassCooldown = true)
+                requestIdrThrottled(
+                    FfiIdrReason.RECOVERY,
+                    bypassCooldown = !usesDefaultWatchdog || !hasRenderedFrame,
+                )
             }
         }
 
@@ -734,25 +994,26 @@ class MediaPipeline internal constructor(
                 outputDrainWindowMs > 0L &&
                 (now - lastInputQueuedMs) < outputDrainWindowMs
 
-            if (needOutputDrain) {
+            val polled = if (needOutputDrain) {
                 val remaining = (outputDrainWindowMs - (now - lastInputQueuedMs)).coerceAtLeast(1L)
-                return queue.poll(min(OUTPUT_RETRY_POLL_MS, remaining), TimeUnit.MILLISECONDS)
-            }
-
-            if (sessionConnected.get() &&
-                activeSurface != null &&
-                !hasRenderedFrame &&
-                watchdogStage < watchdogDelaysMs.size
-            ) {
+                queue.poll(min(OUTPUT_RETRY_POLL_MS, remaining), TimeUnit.MILLISECONDS)
+            } else if (needsWatchdog()) {
                 if (watchdogStartMs == 0L) {
                     watchdogStartMs = now
                 }
-                val remaining = (watchdogDelaysMs[watchdogStage] - (now - watchdogStartMs)).coerceAtLeast(1L)
-                return queue.poll(min(WATCHDOG_MAX_POLL_MS, remaining), TimeUnit.MILLISECONDS)
+                val targetDelay = effectiveWatchdogDelayMs(watchdogStage)
+                val remaining = (targetDelay - (now - watchdogStartMs)).coerceAtLeast(1L)
+                queue.poll(min(WATCHDOG_MAX_POLL_MS, remaining), TimeUnit.MILLISECONDS)
+            } else {
+                queue.take()
             }
-
-            return queue.take()
+            if (polled is DecodeItem.Frame) {
+                decrementQueuedFrames()
+            }
+            return polled
         }
+
+        updateCachedParameterSets(activeConfig)
 
         try {
             while (running.get()) {
@@ -766,7 +1027,7 @@ class MediaPipeline internal constructor(
                     val c = codec
                     if (c != null && activeSurface != null && unrenderedInputs > 0) {
                         try {
-                            drainOutputBuffers(c)
+                            drainOutputBuffers(c, immediate = queuedFrameCount.get() > 0)
                         } catch (ce: MediaCodec.CodecException) {
                             Log.e(TAG, "MediaCodec CodecException during output drain: recoverable=${ce.isRecoverable}", ce)
                             releaseCodec()
@@ -797,10 +1058,16 @@ class MediaPipeline internal constructor(
                     is DecodeItem.Reset -> {
                         releaseCodec()
                         activeConfig = null
+                        updateCachedParameterSets(null)
                         awaitingIdrAfterReset = true
                         hasRenderedFrame = false
                         lastInputQueuedMs = 0L
-                        lastAckSentMs = 0L
+                        lastRenderedMs = 0L
+                        fpsWindowStartMs = 0L
+                        fpsWindowCount = 0
+                        _firstFrameRendered.value = false
+                        _renderedFps.value = 0.0
+                        _renderStalled.value = false
                         resetWatchdog()
                     }
 
@@ -812,10 +1079,14 @@ class MediaPipeline internal constructor(
                             if (nextSurface == null) {
                                 releaseCodec()
                                 hasRenderedFrame = false
+                                _firstFrameRendered.value = false
+                                _renderStalled.value = false
                                 awaitingIdrAfterReset = true
                                 resetWatchdog()
                             } else if (codec == null || prevSurface !== nextSurface) {
                                 hasRenderedFrame = false
+                                _firstFrameRendered.value = false
+                                _renderStalled.value = false
                                 resetWatchdog()
                                 val cfg = activeConfig ?: currentConfig
                                 if (cfg != null) {
@@ -826,8 +1097,6 @@ class MediaPipeline internal constructor(
                                     awaitingIdrAfterReset = true
                                 }
                             }
-                            // Release any detached TextureView Surface strictly AFTER MediaCodec stopped
-                            // referencing it so native BufferQueue never races with release().
                             item.surfaceToRelease?.let { oldSurf ->
                                 if (oldSurf !== activeSurface) {
                                     runCatching { oldSurf.release() }
@@ -841,6 +1110,7 @@ class MediaPipeline internal constructor(
                     is DecodeItem.Config -> {
                         val sameConfig = sameVideoConfig(activeConfig, item.config)
                         activeConfig = item.config
+                        updateCachedParameterSets(item.config)
                         val surf = activeSurface
                         if (surf != null && (!sameConfig || codec == null)) {
                             ensureConfigured(item.config, surf)
@@ -871,13 +1141,16 @@ class MediaPipeline internal constructor(
                         }
 
                         val startNs = System.nanoTime()
+                        val inputDeadlineMs = clockMs() + INPUT_RETRY_BUDGET_MS
                         try {
+                            // Symmetric retry loop for BOTH P-frames and IDRs so a momentarily full
+                            // MediaCodec input queue drains output instead of truncating the GOP.
                             var inIdx = c.dequeueInputBuffer(INPUT_TIMEOUT_US)
-                            if (inIdx < 0) {
-                                drainOutputBuffers(c)
-                                if (item.frame.isIdr) {
-                                    inIdx = c.dequeueInputBuffer(INPUT_TIMEOUT_US)
-                                }
+                            var retryAttempts = 0
+                            while (inIdx < 0 && running.get() && retryAttempts < MAX_INPUT_RETRY_ATTEMPTS && clockMs() < inputDeadlineMs) {
+                                retryAttempts++
+                                drainOutputBuffers(c, immediate = true)
+                                inIdx = c.dequeueInputBuffer(INPUT_TIMEOUT_US)
                             }
 
                             var queued = false
@@ -886,9 +1159,9 @@ class MediaPipeline internal constructor(
                                 if (inputBuf != null) {
                                     inputBuf.clear()
                                     val nalBytes = if (cfg.codec == FfiVideoCodec.H264 && item.frame.isIdr) {
-                                        AnnexBParser.prependSpsPpsIfMissing(item.frame.data, cfg.extradata)
+                                        AnnexBParser.prependSpsPpsIfMissing(item.frame.data, cachedH264Sets)
                                     } else if (cfg.codec == FfiVideoCodec.HEVC && item.frame.isIdr) {
-                                        AnnexBParser.prependHevcParamsIfMissing(item.frame.data, cfg.extradata)
+                                        AnnexBParser.prependHevcParamsIfMissingCached(item.frame.data, cachedHevcSets)
                                     } else if (AnnexBParser.hasStartCode(item.frame.data)) {
                                         item.frame.data
                                     } else {
@@ -900,13 +1173,14 @@ class MediaPipeline internal constructor(
                                     }
                                     inputBuf.put(nalBytes)
                                     val flags = if (item.frame.isIdr) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                                    c.queueInputBuffer(
-                                        inIdx,
-                                        0,
-                                        nalBytes.size,
-                                        item.frame.timestampUs.toLong(),
-                                        flags
-                                    )
+                                    val rawPtsUs = item.frame.timestampUs.toLong().coerceAtLeast(0L)
+                                    val ptsUs = if (rawPtsUs <= lastSubmittedPtsUs) {
+                                        lastSubmittedPtsUs + 1L
+                                    } else {
+                                        rawPtsUs
+                                    }
+                                    lastSubmittedPtsUs = ptsUs
+                                    c.queueInputBuffer(inIdx, 0, nalBytes.size, ptsUs, flags)
                                     queued = true
                                     unrenderedInputs++
                                     lastInputQueuedMs = clockMs()
@@ -916,23 +1190,13 @@ class MediaPipeline internal constructor(
                                 }
                             }
 
-                            drainOutputBuffers(c)
+                            drainOutputBuffers(c, immediate = queuedFrameCount.get() > 0)
 
                             if (queued) {
-                                val nowAckMs = clockMs()
-                                val depth = queue.size.coerceIn(0, 65535).toUShort()
-                                // Always ACK IDRs and queue-drained frames immediately; during 60fps
-                                // P-frame bursts coalesce ACKs to 25Hz so Control stays free for touch/mouse!
-                                if (item.frame.isIdr ||
-                                    depth == 0.toUShort() ||
-                                    (nowAckMs - lastAckSentMs) >= MEDIA_ACK_MIN_INTERVAL_MS
-                                ) {
-                                    lastAckSentMs = nowAckMs
-                                    val decodeMs = ((System.nanoTime() - startNs) / 1_000_000L)
-                                        .coerceIn(0L, 65535L)
-                                        .toUShort()
-                                    feedback.sendMediaAck(item.frame.seqId, decodeMs, depth)
-                                }
+                                val elapsedDecodeMs = ((System.nanoTime() - startNs) / 1_000_000L)
+                                    .coerceIn(0L, 65535L)
+                                    .toInt()
+                                lastDecodeDurationMs.set(elapsedDecodeMs)
                             } else {
                                 awaitingIdrAfterReset = true
                                 requestIdrThrottled(FfiIdrReason.DECODE_ERROR)

@@ -7,8 +7,9 @@ mod win_impl {
     use windows::core::Interface;
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D11::{
-        ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice,
-        ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
+        ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoContext,
+        ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor,
+        ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
         ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
         D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
         D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
@@ -19,15 +20,17 @@ mod win_impl {
         D3D11_VPOV_DIMENSION_TEXTURE2D,
     };
     use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
         DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Media::MediaFoundation::{
-        IMFSample, MFCreateDXGISurfaceBuffer, MFCreateSample,
+        IMF2DBuffer, IMFSample, MFCreateDXGISurfaceBuffer, MFCreateSample,
     };
 
     use crate::error::HostError;
 
-    const NV12_RING_LEN: usize = 3;
+    // 6-slot VRAM ring keeps async hardware MFT queued inputs isolated from the next VideoProcessorBlt.
+    const NV12_RING_LEN: usize = 6;
 
     /// Hardware D3D11 `ID3D11VideoProcessor` converting `BGRA8` frames directly into a ring of
     /// `DXGI_FORMAT_NV12` VRAM textures in BT.709 limited-range color space for zero-readback
@@ -103,16 +106,32 @@ mod win_impl {
                 .CreateVideoProcessor(&enumerator, 0)
                 .map_err(|e| HostError::Encode(format!("CreateVideoProcessor failed: {e}")))?;
 
-            // Configure exact RGB full-range (0-255) -> BT.709 YCbCr limited-range (16-235) color space.
-            let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
-                _bitfield: 0, // Usage=0 (playback), RGB_Range=0 (Full 0-255), YCbCr_Matrix=0, Nominal_Range=0
-            };
-            // YCbCr_Matrix bit (bit 2 = 0x04 -> BT.709), Nominal_Range bits 4..5 = 1 (0x10 -> 16-235 studio).
-            let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
-                _bitfield: (1 << 2) | (1 << 4),
-            };
-            video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &in_cs);
-            video_context.VideoProcessorSetOutputColorSpace(&processor, &out_cs);
+            // Configure exact RGB full-range (0-255) -> BT.709 YCbCr studio-range (16-235) + progressive input.
+            video_context.VideoProcessorSetStreamFrameFormat(
+                &processor,
+                0,
+                D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            );
+            if let Ok(vc1) = video_context.cast::<ID3D11VideoContext1>() {
+                vc1.VideoProcessorSetStreamColorSpace1(
+                    &processor,
+                    0,
+                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                );
+                vc1.VideoProcessorSetOutputColorSpace1(
+                    &processor,
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+                );
+            } else {
+                // RGB_Range=0 (Full 0-255), Nominal_Range bits 4..5 = 2 (0_255 explicit full range).
+                let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 2 << 4 };
+                // YCbCr_Matrix bit 2 = 1 (BT.709), Nominal_Range bits 4..5 = 1 (16-235 studio).
+                let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                    _bitfield: (1 << 2) | (1 << 4),
+                };
+                video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &in_cs);
+                video_context.VideoProcessorSetOutputColorSpace(&processor, &out_cs);
+            }
             video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
 
             let src_rect = RECT {
@@ -311,12 +330,17 @@ mod win_impl {
             std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurface);
             std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurfaceRight);
             blt_res.map_err(|e| HostError::Encode(format!("VideoProcessorBlt failed: {e}")))?;
-            self.context.Flush();
 
             let sample = MFCreateSample()
                 .map_err(|e| HostError::Encode(format!("MFCreateSample(DXGI) failed: {e}")))?;
             let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, nv12_tex, 0, false)
                 .map_err(|e| HostError::Encode(format!("MFCreateDXGISurfaceBuffer failed: {e}")))?;
+            let contig_len = buffer
+                .cast::<IMF2DBuffer>()
+                .ok()
+                .and_then(|b2d| b2d.GetContiguousLength().ok())
+                .unwrap_or((self.dst_width * self.dst_height * 3) / 2);
+            let _ = buffer.SetCurrentLength(contig_len);
             sample
                 .AddBuffer(&buffer)
                 .map_err(|e| HostError::Encode(format!("AddBuffer(DXGI) failed: {e}")))?;

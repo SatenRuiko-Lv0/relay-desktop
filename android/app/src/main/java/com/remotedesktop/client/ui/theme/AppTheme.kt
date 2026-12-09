@@ -12,6 +12,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -95,11 +96,13 @@ fun AppTheme(
         else -> ColorSchemeMode.System
     }
 
-    val controller = ThemeController(
-        colorSchemeMode = colorSchemeMode,
-        keyColor = resolvedKeyColor,
-        isDark = darkTheme,
-    )
+    val controller = remember(colorSchemeMode, resolvedKeyColor, darkTheme) {
+        ThemeController(
+            colorSchemeMode = colorSchemeMode,
+            keyColor = resolvedKeyColor,
+            isDark = darkTheme,
+        )
+    }
 
     val glassReady =
         enableLiquidGlass && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && isRenderEffectSupported()

@@ -1292,8 +1292,8 @@ fn callback_dispatcher_preserves_critical_events_under_non_idr_backpressure() {
         std::thread::sleep(Duration::from_millis(2));
     }
 
-    // Push 100 non-IDR frames + critical VideoConfig + IDR frame + StateChanged
-    for seq in 1..=100u32 {
+    // Push 200 non-IDR frames (> MAX_NON_IDR_VIDEO_QUEUE = 180) + critical VideoConfig + IDR frame + StateChanged
+    for seq in 1..=200u32 {
         dispatcher.push(CallbackItem::VideoFrame(FfiVideoFrame {
             seq_id: seq,
             timestamp_us: seq as u64,
@@ -1340,8 +1340,11 @@ fn callback_dispatcher_preserves_critical_events_under_non_idr_backpressure() {
     }
 
     let non_idr = listener.non_idr_seqs.lock().unwrap();
-    assert_eq!(non_idr.len(), 64, "non-IDR queue should shed oldest > 64");
-    assert_eq!(*non_idr.last().unwrap(), 100);
+    assert_eq!(
+        *non_idr,
+        vec![200],
+        "overflow past MAX_NON_IDR_VIDEO_QUEUE (180) must flush atomically into one latest-seq discontinuity sentinel"
+    );
     assert_eq!(*listener.video_configs.lock().unwrap(), vec![1920]);
     assert_eq!(*listener.idr_seqs.lock().unwrap(), vec![999]);
 }

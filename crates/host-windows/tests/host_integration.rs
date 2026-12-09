@@ -1216,15 +1216,17 @@ async fn flow_red_recovers_to_yellow_and_idr_on_drain_timeout_without_media_acks
     let (client_handle, mut ev, client_task) =
         ClientSession::connect(cred, client_id, connector, client_cfg).unwrap();
 
-    // Withhold ALL MediaAcks until Host enters Red (in_flight >= 8)
+    // Withhold ALL MediaAcks until Host's >2s unacked-probe FPS brake enters Red
     let mut entered_red = false;
     let mut initial_frames = 0u32;
+    let mut latest_seq = 0u32;
     let mut red_idr_count = 0u64;
     tokio::time::timeout(Duration::from_secs(6), async {
         loop {
             while let Ok(e) = ev.try_recv() {
-                if matches!(e, SessionEvent::VideoFrame { .. }) {
+                if let SessionEvent::VideoFrame { seq_id, .. } = e {
                     initial_frames += 1;
+                    latest_seq = latest_seq.max(seq_id);
                 }
             }
             let (_, st) = http_json(ipc, "GET", "/host/state", None).await;
@@ -1240,40 +1242,72 @@ async fn flow_red_recovers_to_yellow_and_idr_on_drain_timeout_without_media_acks
     .expect("Host should enter Red when MediaAcks are withheld");
     assert!(entered_red);
 
-    // Drain any already-buffered frames on client before waiting for drain_timeout recovery
-    while ev.try_recv().is_ok() {}
+    // Drain any already-buffered frames on client while keeping MediaAcks withheld.
+    while let Ok(e) = ev.try_recv() {
+        if let SessionEvent::VideoFrame { seq_id, .. } = e {
+            latest_seq = latest_seq.max(seq_id);
+        }
+    }
 
-    // Without sending any MediaAck, Host must hit drain_timeout_ms (2000ms), transition
-    // out of Red -> Yellow, increment forced_idr_count, and emit a recovery IDR!
-    let mut recovered_idr = false;
-    let mut saw_yellow_or_idr_increment = false;
-    let recovery_deadline = tokio::time::Instant::now() + Duration::from_millis(3200);
-    while tokio::time::Instant::now() < recovery_deadline {
+    // Over reliable streams, withholding MediaAcks must NOT trigger spurious congestion-forced
+    // IDRs (which amplify queue bloat); Host applies progressive FPS braking and stays alive.
+    let mut extra_frames_while_red = 0u32;
+    let hold_deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
+    while tokio::time::Instant::now() < hold_deadline {
         while let Ok(e) = ev.try_recv() {
-            if let SessionEvent::VideoFrame { frame, .. } = e {
-                if frame.is_idr {
-                    recovered_idr = true;
-                }
+            if let SessionEvent::VideoFrame { seq_id, .. } = e {
+                latest_seq = latest_seq.max(seq_id);
+                extra_frames_while_red += 1;
             }
         }
         let (_, st) = http_json(ipc, "GET", "/host/state", None).await;
-        if st["flow_state"] == "Yellow" || st["forced_idr_count"].as_u64().unwrap() > red_idr_count
-        {
-            saw_yellow_or_idr_increment = true;
+        assert_eq!(
+            st["forced_idr_count"].as_u64().unwrap(),
+            red_idr_count,
+            "Host must not force spurious congestion IDRs on reliable stream while MediaAcks are withheld"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        extra_frames_while_red >= 1,
+        "Host must keep pacing frames alive (no permanent pause deadlock) during Red brake"
+    );
+
+    // Once fresh MediaAcks resume for current frames, Host must recover out of Red cleanly
+    // without incrementing forced_idr_count.
+    let mut recovered = false;
+    let recovery_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < recovery_deadline {
+        while let Ok(e) = ev.try_recv() {
+            if let SessionEvent::VideoFrame { seq_id, .. } = e {
+                latest_seq = latest_seq.max(seq_id);
+            }
         }
-        if recovered_idr && saw_yellow_or_idr_increment {
+        if latest_seq > 0 {
+            let _ = client_handle
+                .send_media_ack(MediaAck {
+                    last_decoded_seq: latest_seq,
+                    decode_ms: 2,
+                    recv_queue_depth: 0,
+                })
+                .await;
+        }
+        let (_, st) = http_json(ipc, "GET", "/host/state", None).await;
+        assert_eq!(
+            st["forced_idr_count"].as_u64().unwrap(),
+            red_idr_count,
+            "Recovering from Red via clean MediaAck must not emit an unnecessary forced IDR"
+        );
+        if st["flow_state"] == "Green" || st["flow_state"] == "Yellow" {
+            recovered = true;
             break;
         }
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
     }
 
     assert!(
-        saw_yellow_or_idr_increment,
-        "Host must transition out of Red (Yellow + forced_idr_count increment) on drain_timeout_ms without MediaAcks"
-    );
-    assert!(
-        recovered_idr,
-        "ClientSession must receive recovery IDR after drain_timeout_ms without MediaAcks"
+        recovered,
+        "Host must recover out of Red back to Green/Yellow once fresh MediaAcks resume"
     );
 
     client_handle.disconnect().await.unwrap();
@@ -2090,12 +2124,16 @@ fn adaptive_idr_cooldown_and_60fps_pre_encode_pacing_math() {
     assert_eq!(static_idr_resend_cooldown_ms(160), 350);
     assert_eq!(static_idr_resend_cooldown_ms(500), 600);
 
-    // 3. Simulated 60fps capture-encode loop with 6ms encode duration + ±3ms capture jitter:
-    //    recording `last_encode_start_at` BEFORE encode + 4ms steady-state tolerance must NOT halve 60->30fps!
-    let bridge = HostFlowBridge::new(FlowConfig::default()).unwrap();
-    let pacing = bridge.pre_encode_pacing(60, false);
+    // 3. WAN defaults to gentle 15fps startup (66.67ms - 4ms jitter margin = 62.67ms -> 62ms),
+    //    while LAN direct immediately allows 60fps capture-encode pacing with bounded jitter margin
+    //    min(interval/6, 4ms) (16.67ms - 2.78ms = 13.89ms -> 13ms) so 6ms encode duration + ±3ms
+    //    capture jitter must NOT halve 60->30fps.
+    let mut bridge = HostFlowBridge::new(FlowConfig::default()).unwrap();
+    assert_eq!(bridge.pre_encode_pacing(60, false).effective_min_interval_ms(60), 62);
+    bridge.apply_transport_profile(true);
+    let pacing = bridge.pre_encode_pacing(60, true);
     let min_iv = pacing.effective_min_interval_ms(60);
-    assert_eq!(min_iv, 12);
+    assert_eq!(min_iv, 13);
 
     let mut last_encode_start_ms: Option<u64> = None;
     let mut encoded_count = 0u32;

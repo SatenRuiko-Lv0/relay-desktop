@@ -1542,6 +1542,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "windows",
+ "windows-core",
  "wry",
 ]
 
@@ -3041,8 +3042,13 @@ dependencies = [
  "anyhow",
  "bytes",
  "clap",
+ "core-client",
+ "core-proto",
+ "core-transport",
+ "host-windows",
  "httparse",
  "rand 0.8.8",
+ "relay-server",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

@@ -27,15 +27,14 @@ use crate::traits::{
 use crate::wss::{connect_tcp_verified_addrs, normalize_and_validate_ws_url, resolve_ws_addrs};
 
 const RAW_TCP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
-/// BDP-sized kernel socket buffer cap (1 MB) matching `relay-server/src/tcp_relay.rs`
-/// so 60fps @ 200-500ms high-RTT dual-proxy links are never bottlenecked by small OS TCP buffers.
-const RAW_TCP_SOCKET_BUF_BYTES: usize = 1024 * 1024;
+/// Per-write stall timeout for `Channel::Media` (`12s`, matching RustDesk `SEND_TIMEOUT_VIDEO`).
+const RAW_TCP_MEDIA_WRITE_TIMEOUT: Duration = Duration::from_secs(12);
 
 pub(crate) fn configure_raw_tcp_client_socket(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
+    // Leave OS TCP SO_SNDBUF / SO_RCVBUF autotuning enabled; pinning 1 MiB disables autotuning
+    // and builds multi-second kernel bufferbloat on congested cross-border links.
     let sock = SockRef::from(stream);
-    let _ = sock.set_send_buffer_size(RAW_TCP_SOCKET_BUF_BYTES);
-    let _ = sock.set_recv_buffer_size(RAW_TCP_SOCKET_BUF_BYTES);
     let keepalive = TcpKeepalive::new()
         .with_time(Duration::from_secs(20))
         .with_interval(Duration::from_secs(5));
@@ -372,15 +371,45 @@ impl Transport for RawTcpTransport {
         let write_half = guard.as_mut().ok_or_else(closed_err)?;
 
         let started = Instant::now();
-        tokio::select! {
-            biased;
-            res = closed_rx.changed() => {
-                let _ = res;
-                return Err(closed_err());
+        let write_outcome: Result<(), TransportError> = if channel == Channel::Media {
+            tokio::select! {
+                biased;
+                res = closed_rx.changed() => {
+                    let _ = res;
+                    Err(closed_err())
+                }
+                timed = tokio::time::timeout(RAW_TCP_MEDIA_WRITE_TIMEOUT, write_half.write_all(&framed)) => {
+                    match timed {
+                        Ok(Ok(())) => Ok(()),
+                        Ok(Err(e)) => Err(TransportError::Io(e)),
+                        Err(_) => Err(TransportError::Timeout {
+                            stage: "raw_tcp_media_write",
+                            timeout_ms: RAW_TCP_MEDIA_WRITE_TIMEOUT.as_millis() as u64,
+                        }),
+                    }
+                }
             }
-            write_res = write_half.write_all(&framed) => {
-                write_res.map_err(TransportError::Io)?;
+        } else {
+            tokio::select! {
+                biased;
+                res = closed_rx.changed() => {
+                    let _ = res;
+                    Err(closed_err())
+                }
+                write_res = write_half.write_all(&framed) => {
+                    write_res.map_err(TransportError::Io)
+                }
             }
+        };
+        if let Err(err) = write_outcome {
+            // Drop the write half after any cancellation, I/O error, or write timeout so a
+            // partially written length-prefixed record can never corrupt subsequent framing.
+            *guard = None;
+            if channel == Channel::Media {
+                self.media_open.store(false, Ordering::Release);
+            }
+            let _ = closed_tx.send(true);
+            return Err(err);
         }
         let elapsed_ms = started.elapsed().as_millis() as u64;
         stall.record(elapsed_ms);

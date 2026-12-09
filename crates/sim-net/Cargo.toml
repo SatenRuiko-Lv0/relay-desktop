@@ -18,3 +18,10 @@ tokio = { workspace = true }
 toml = "0.8"
 tracing = { workspace = true }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
+
+[dev-dependencies]
+core-proto = { path = "../core-proto" }
+core-transport = { path = "../core-transport" }
+core-client = { path = "../core-client" }
+relay-server = { path = "../relay-server" }
+host-windows = { path = "../host-windows" }

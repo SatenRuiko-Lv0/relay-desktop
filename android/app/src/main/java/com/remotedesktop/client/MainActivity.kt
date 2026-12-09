@@ -43,6 +43,7 @@ import uniffi.core_client_ffi.FfiCursorState
 import uniffi.core_client_ffi.FfiIdrReason
 import uniffi.core_client_ffi.FfiMouseButton
 import uniffi.core_client_ffi.FfiSessionState
+import uniffi.core_client_ffi.FfiSessionStats
 import uniffi.core_client_ffi.FfiTouchPoint
 import uniffi.core_client_ffi.FfiVideoCodec
 import uniffi.core_client_ffi.FfiVideoConfig
@@ -60,6 +61,8 @@ class MainActivity : ComponentActivity() {
     private val touchFeedbackFlow = MutableSharedFlow<TouchFeedbackEvent>(extraBufferCapacity = 16)
     private val decodedVideoSizeFlow = MutableStateFlow<Pair<Int, Int>?>(null)
     private var isLandscapeUi by mutableStateOf(false)
+    private var immersiveSessionActive = false
+    private var immersiveAutoLandscape = false
 
     private val keyEventSender by lazy {
         object : KeyEventSender {
@@ -192,6 +195,11 @@ class MainActivity : ComponentActivity() {
                     mediaPipeline.resetSession()
                 }
             }
+
+            override fun onStatsUpdated(stats: FfiSessionStats) {
+                mediaPipeline.updateEwmaRttMs(stats.ewmaRttMs)
+                cursorModel.updateEwmaRttMs(stats.ewmaRttMs)
+            }
         })
 
         rustBridge.attachCursorSink(object : CursorEventSink {
@@ -213,13 +221,6 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             rustBridge.inboundClipboard.collect { evt ->
                 clipboardBridge.applyInboundFromHost(evt.seqHash, evt.text)
-            }
-        }
-
-        lifecycleScope.launch {
-            rustBridge.stats.collect { s ->
-                mediaPipeline.updateEwmaRttMs(s.ewmaRttMs)
-                cursorModel.updateEwmaRttMs(s.ewmaRttMs)
             }
         }
 
@@ -290,6 +291,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun applyImmersiveMode(enabled: Boolean, autoLandscape: Boolean) {
+        immersiveSessionActive = enabled
+        immersiveAutoLandscape = autoLandscape
         val controller = WindowCompat.getInsetsController(window, window.decorView)
         if (enabled) {
             controller.systemBarsBehavior =
@@ -312,12 +315,28 @@ class MainActivity : ComponentActivity() {
         handleViewIntent(intent)
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            if (immersiveSessionActive) {
+                applyImmersiveMode(enabled = true, autoLandscape = immersiveAutoLandscape)
+            }
+        } else {
+            touchEngine.cancelAllActiveInputs()
+        }
+    }
+
+    override fun onStop() {
+        touchEngine.cancelAllActiveInputs()
+        super.onStop()
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         isLandscapeUi = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE
-        if (rustBridge.sessionState.value is FfiSessionState.Connected) {
-            rustBridge.requestIdr(FfiIdrReason.SURFACE_RECREATED)
-        }
+        // Do NOT request SURFACE_RECREATED here: MediaPipeline.surfaceCreated() is the sole
+        // authoritative owner when the underlying Surface is actually rebuilt; font-scale, dark
+        // mode, and soft-keyboard changes keep MediaCodec's reference state intact.
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {

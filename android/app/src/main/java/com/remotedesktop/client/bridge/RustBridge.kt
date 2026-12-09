@@ -88,6 +88,8 @@ interface VideoEventSink {
     fun onVideoFrame(frame: FfiVideoFrame)
     /** Synchronous session-state notification invoked directly on the listener callback (immune to StateFlow conflation). */
     fun onSessionStateTransition(state: FfiSessionState) {}
+    /** Synchronous telemetry notification invoked on the listener thread so decoder cooldowns see fresh RTT immediately. */
+    fun onStatsUpdated(stats: FfiSessionStats) {}
 }
 
 interface CursorEventSink {
@@ -201,14 +203,23 @@ class RustBridge internal constructor(
     private val droppableInputQueue = ArrayDeque<SequencedTask>(DROPPABLE_INPUT_QUEUE_CAPACITY)
     private val inputWakeChannel = Channel<Unit>(capacity = Channel.CONFLATED)
 
-    // Dedicated urgent control lane: `requestIdr`, `DisplayConfig`, `QualityConfig`, `Clipboard`,
-    // and monitor switching NEVER stall behind click holds or move bursts and are never dropped.
+    // Dedicated urgent control lane: `requestIdr`, `DisplayConfig`, `QualityConfig`, and monitor
+    // switching NEVER stall behind click holds, move bursts, or large clipboard payloads.
     private val urgentControlChannel = Channel<() -> Unit>(capacity = Channel.UNLIMITED)
 
-    private val ackChannel = Channel<() -> Unit>(
-        capacity = ACK_QUEUE_CAPACITY,
+    private val clipboardChannel = Channel<() -> Unit>(
+        capacity = 8,
         onBufferOverflow = BufferOverflow.DROP_OLDEST,
     )
+
+    private val ackChannel = Channel<() -> Unit>(capacity = Channel.CONFLATED)
+
+    private val videoSinkLock = Any()
+    private val rttWindow = ArrayDeque<Long>(20)
+    private var baselineRttMs: Long = 0L
+
+    private val _excessRttMs = MutableStateFlow(0L)
+    val excessRttMs: StateFlow<Long> = _excessRttMs.asStateFlow()
 
     private val _sessionState = MutableStateFlow<FfiSessionState>(FfiSessionState.Disconnected)
     val sessionState: StateFlow<FfiSessionState> = _sessionState.asStateFlow()
@@ -287,15 +298,21 @@ class RustBridge internal constructor(
                     state is FfiSessionState.Replaced ||
                     state is FfiSessionState.AuthRejected ||
                     state is FfiSessionState.Reconnecting
-                if (shouldClearMediaState) {
-                    _videoConfig.value = null
-                    _monitors.value = emptyList()
-                    _activeMonitorIndex.value = 0
-                    _stats.value = emptySessionStats()
-                    cancelPendingClickUps()
+                val sinkToNotify = synchronized(videoSinkLock) {
+                    if (shouldClearMediaState) {
+                        _videoConfig.value = null
+                        _monitors.value = emptyList()
+                        _activeMonitorIndex.value = 0
+                        _stats.value = emptySessionStats()
+                        rttWindow.clear()
+                        baselineRttMs = 0L
+                        _excessRttMs.value = 0L
+                        cancelPendingClickUps()
+                    }
+                    _sessionState.value = state
+                    videoSink
                 }
-                _sessionState.value = state
-                videoSink?.onSessionStateTransition(state)
+                sinkToNotify?.onSessionStateTransition(state)
                 if (state is FfiSessionState.Failed) {
                     if (!state.reason.contains("connect superseded", ignoreCase = true)) {
                         _lastError.value = state.reason
@@ -323,8 +340,10 @@ class RustBridge internal constructor(
 
         override fun onVideoConfig(config: FfiVideoConfig) {
             safeCallback("onVideoConfig") {
-                _videoConfig.value = config
-                videoSink?.onVideoConfig(config)
+                synchronized(videoSinkLock) {
+                    _videoConfig.value = config
+                    videoSink?.onVideoConfig(config)
+                }
             }
         }
 
@@ -383,7 +402,34 @@ class RustBridge internal constructor(
 
         override fun onStats(stats: FfiSessionStats) {
             safeCallback("onStats") {
+                val sampleMs = stats.lastRttMs.toLong().takeIf { it > 0L }
+                    ?: stats.ewmaRttMs.toLong().takeIf { it > 0L }
+                    ?: 0L
+                val sink = synchronized(videoSinkLock) {
+                    if (sampleMs > 0L) {
+                        if (rttWindow.size >= 20) rttWindow.removeFirst()
+                        rttWindow.addLast(sampleMs)
+                        val minSample = rttWindow.minOrNull() ?: sampleMs
+                        baselineRttMs = when {
+                            baselineRttMs == 0L || minSample < baselineRttMs -> minSample
+                            minSample > baselineRttMs && rttWindow.size >= 10 -> {
+                                val mid = rttWindow.size / 2
+                                val olderMin = rttWindow.take(mid).minOrNull() ?: baselineRttMs
+                                val recentMin = rttWindow.drop(mid).minOrNull() ?: baselineRttMs
+                                if (recentMin <= olderMin + 10L) {
+                                    baselineRttMs + ((minSample - baselineRttMs) / 2L).coerceIn(1L, 50L)
+                                } else {
+                                    baselineRttMs
+                                }
+                            }
+                            else -> baselineRttMs
+                        }
+                        _excessRttMs.value = (sampleMs - baselineRttMs).coerceAtLeast(0L)
+                    }
+                    videoSink
+                }
                 _stats.value = stats
+                sink?.onStatsUpdated(stats)
             }
         }
 
@@ -418,6 +464,18 @@ class RustBridge internal constructor(
                         if (t !is FfiException.NotConnected) {
                             Log.w(TAG, "Input dispatch error: ${t.message}")
                         }
+                    }
+                }
+            }
+        }
+        scope.launch {
+            for (task in clipboardChannel) {
+                if (closed.get()) break
+                try {
+                    task()
+                } catch (t: Throwable) {
+                    if (t !is FfiException.NotConnected) {
+                        Log.w(TAG, "Clipboard dispatch error: ${t.message}")
                     }
                 }
             }
@@ -468,11 +526,13 @@ class RustBridge internal constructor(
     }
 
     fun attachVideoSink(sink: VideoEventSink?) {
-        videoSink = sink
-        val cfg = _videoConfig.value
-        if (sink != null && cfg != null) {
-            safeCallback("attachVideoSink") {
-                sink.onVideoConfig(cfg)
+        synchronized(videoSinkLock) {
+            videoSink = sink
+            val cfg = _videoConfig.value
+            if (sink != null && cfg != null) {
+                safeCallback("attachVideoSink") {
+                    sink.onVideoConfig(cfg)
+                }
             }
         }
     }
@@ -1148,7 +1208,7 @@ class RustBridge internal constructor(
 
     fun sendClipboard(seqHash: ULong, text: String) {
         if (closed.get()) return
-        urgentControlChannel.trySend {
+        clipboardChannel.trySend {
             controller?.sendClipboard(seqHash, text)
         }
     }
@@ -1183,6 +1243,7 @@ class RustBridge internal constructor(
             droppableInputQueue.clear()
         }
         urgentControlChannel.close()
+        clipboardChannel.close()
         inputWakeChannel.close()
         ackChannel.close()
         scope.cancel()

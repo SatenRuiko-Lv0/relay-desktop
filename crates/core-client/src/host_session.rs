@@ -1317,6 +1317,17 @@ async fn run_active_host_loop(
         shared.config.heartbeat_timeout,
         Instant::now(),
     );
+    // Probe RTT immediately at t = 0 under normal heartbeat intervals (respecting deferred intervals).
+    if shared.config.heartbeat_interval <= Duration::from_secs(10) {
+        let _ = host_send_encrypted(
+            transport.as_ref(),
+            aead,
+            Channel::Control,
+            FramePayload::PingPong(tracker.take_initial_ping(Instant::now())),
+            &shared.stats,
+        )
+        .await;
+    }
     let tick_period = (shared.config.heartbeat_interval / 2)
         .max(Duration::from_millis(50))
         .min(Duration::from_millis(500));

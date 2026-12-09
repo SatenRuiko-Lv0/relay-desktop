@@ -3,9 +3,8 @@ package com.remotedesktop.client.media
 import java.io.ByteArrayOutputStream
 
 /**
- * Pure Kotlin Annex-B H.264 NAL parser for extracting SPS (NAL type 7) and PPS (NAL type 8)
- * parameter sets into `csd-0` and `csd-1` ByteArrays and ensuring inline parameter sets before
- * IDR slices for Android [android.media.MediaCodec].
+ * Pure Kotlin Annex-B H.264/HEVC NAL scanner for extracting parameter sets into `csd-0` / `csd-1`
+ * and prepending inline parameter sets before IDR keyframes with zero payload-copy inspection.
  */
 object AnnexBParser {
 
@@ -26,45 +25,61 @@ object AnnexBParser {
         }
     }
 
-    fun splitNalUnits(annexB: ByteArray): List<ByteArray> {
-        if (annexB.isEmpty()) return emptyList()
-        val starts = ArrayList<Pair<Int, Int>>() // (startCodeIndex, nalBodyIndex)
+    /**
+     * Walks Annex-B start codes in [annexB] without allocating slice copies, passing each NAL
+     * unit's first body byte offset and exclusive end offset to [visitor]. Returning `false` stops
+     * the scan immediately.
+     */
+    private inline fun forEachNalRange(
+        annexB: ByteArray,
+        visitor: (bodyStart: Int, bodyEnd: Int) -> Boolean,
+    ) {
+        val len = annexB.size
+        if (len == 0) return
         var i = 0
-        while (i <= annexB.size - 3) {
+        var currentBodyStart = -1
+        while (i <= len - 3) {
             if (annexB[i] == 0.toByte() && annexB[i + 1] == 0.toByte()) {
-                if (i <= annexB.size - 4 && annexB[i + 2] == 0.toByte() && annexB[i + 3] == 1.toByte()) {
-                    starts.add(i to (i + 4))
-                    i += 4
-                    continue
+                val scLen = if (i <= len - 4 && annexB[i + 2] == 0.toByte() && annexB[i + 3] == 1.toByte()) {
+                    4
                 } else if (annexB[i + 2] == 1.toByte()) {
-                    starts.add(i to (i + 3))
-                    i += 3
+                    3
+                } else {
+                    0
+                }
+                if (scLen > 0) {
+                    if (currentBodyStart in 0 until i) {
+                        if (!visitor(currentBodyStart, i)) return
+                    }
+                    currentBodyStart = i + scLen
+                    i += scLen
                     continue
                 }
             }
             i++
         }
-
-        if (starts.isEmpty()) {
-            // Raw single NAL without start code
-            return listOf(byteArrayOf(0, 0, 0, 1) + annexB)
+        if (currentBodyStart in 0 until len) {
+            visitor(currentBodyStart, len)
+        } else if (currentBodyStart < 0) {
+            visitor(0, len)
         }
+    }
 
-        val result = ArrayList<ByteArray>(starts.size)
-        for (idx in starts.indices) {
-            val bodyStart = starts[idx].second
-            val nextStart = if (idx + 1 < starts.size) starts[idx + 1].first else annexB.size
-            if (bodyStart < nextStart) {
-                val nalBody = annexB.copyOfRange(bodyStart, nextStart)
-                // Always normalize to 4-byte Annex-B start code for MediaCodec CSD compatibility
-                val withStartCode = ByteArray(4 + nalBody.size)
+    fun splitNalUnits(annexB: ByteArray): List<ByteArray> {
+        if (annexB.isEmpty()) return emptyList()
+        val result = ArrayList<ByteArray>(4)
+        forEachNalRange(annexB) { bodyStart, bodyEnd ->
+            val bodyLen = bodyEnd - bodyStart
+            if (bodyLen > 0) {
+                val withStartCode = ByteArray(4 + bodyLen)
                 withStartCode[0] = 0
                 withStartCode[1] = 0
                 withStartCode[2] = 0
                 withStartCode[3] = 1
-                System.arraycopy(nalBody, 0, withStartCode, 4, nalBody.size)
+                System.arraycopy(annexB, bodyStart, withStartCode, 4, bodyLen)
                 result.add(withStartCode)
             }
+            true
         }
         return result
     }
@@ -76,20 +91,24 @@ object AnnexBParser {
     fun extractSpsPps(annexB: ByteArray): SpsPps {
         var spsOut: ByteArrayOutputStream? = null
         var ppsOut: ByteArrayOutputStream? = null
-        for (nal in splitNalUnits(annexB)) {
-            if (nal.size <= 4) continue
-            val nalType = nal[4].toInt() and 0x1F
-            when (nalType) {
-                7 -> {
-                    val out = spsOut ?: ByteArrayOutputStream().also { spsOut = it }
-                    out.write(nal)
+        forEachNalRange(annexB) { bodyStart, bodyEnd ->
+            val bodyLen = bodyEnd - bodyStart
+            if (bodyLen > 0) {
+                val nalType = annexB[bodyStart].toInt() and 0x1F
+                val target = when (nalType) {
+                    7 -> spsOut ?: ByteArrayOutputStream().also { spsOut = it }
+                    8 -> ppsOut ?: ByteArrayOutputStream().also { ppsOut = it }
+                    else -> null
                 }
-
-                8 -> {
-                    val out = ppsOut ?: ByteArrayOutputStream().also { ppsOut = it }
-                    out.write(nal)
+                if (target != null) {
+                    target.write(0)
+                    target.write(0)
+                    target.write(0)
+                    target.write(1)
+                    target.write(annexB, bodyStart, bodyLen)
                 }
             }
+            true
         }
         return SpsPps(
             sps = spsOut?.toByteArray(),
@@ -99,36 +118,39 @@ object AnnexBParser {
 
     /**
      * Prepends missing Annex-B SPS/PPS parameter sets from [extradata] directly ahead of an H.264
-     * IDR frame payload so strict OEM hardware decoders never drop/black-screen stripped IDRs.
+     * IDR frame payload using a zero-allocation NAL header scan.
      */
     fun prependSpsPpsIfMissing(frameData: ByteArray, extradata: ByteArray): ByteArray {
-        val normalizedFrame = if (hasStartCode(frameData)) {
-            frameData
-        } else {
-            byteArrayOf(0, 0, 0, 1) + frameData
-        }
-        if (extradata.isEmpty()) return normalizedFrame
+        val configSets = if (extradata.isEmpty()) SpsPps(null, null) else extractSpsPps(extradata)
+        return prependSpsPpsIfMissing(frameData, configSets)
+    }
 
-        val configSets = extractSpsPps(extradata)
-        if (configSets.sps == null && configSets.pps == null) return normalizedFrame
+    /** Overload reusing pre-extracted [configSets] cached once per `VideoConfig`. */
+    fun prependSpsPpsIfMissing(frameData: ByteArray, configSets: SpsPps): ByteArray {
+        val hasSc = hasStartCode(frameData)
+        if (configSets.sps == null && configSets.pps == null) {
+            return if (hasSc) frameData else prependStartCode(frameData)
+        }
 
         var hasSps = false
         var hasPps = false
-        for (nal in splitNalUnits(normalizedFrame)) {
-            if (nal.size <= 4) continue
-            when (nal[4].toInt() and 0x1F) {
-                7 -> hasSps = true
-                8 -> hasPps = true
+        forEachNalRange(frameData) { bodyStart, bodyEnd ->
+            if (bodyEnd > bodyStart) {
+                when (frameData[bodyStart].toInt() and 0x1F) {
+                    7 -> hasSps = true
+                    8 -> hasPps = true
+                }
             }
-            if (hasSps && hasPps) break
+            !(hasSps && hasPps)
         }
-        val needSps = !hasSps && configSets.sps != null
-        val needPps = !hasPps && configSets.pps != null
-        if (!needSps && !needPps) return normalizedFrame
+        val spsBytes = if (!hasSps) configSets.sps else null
+        val ppsBytes = if (!hasPps) configSets.pps else null
+        if (spsBytes == null && ppsBytes == null) {
+            return if (hasSc) frameData else prependStartCode(frameData)
+        }
 
-        val spsBytes = if (needSps) configSets.sps else null
-        val ppsBytes = if (needPps) configSets.pps else null
-        val totalSize = (spsBytes?.size ?: 0) + (ppsBytes?.size ?: 0) + normalizedFrame.size
+        val scExtra = if (hasSc) 0 else 4
+        val totalSize = (spsBytes?.size ?: 0) + (ppsBytes?.size ?: 0) + scExtra + frameData.size
         val combined = ByteArray(totalSize)
         var offset = 0
         if (spsBytes != null) {
@@ -139,27 +161,41 @@ object AnnexBParser {
             System.arraycopy(ppsBytes, 0, combined, offset, ppsBytes.size)
             offset += ppsBytes.size
         }
-        System.arraycopy(normalizedFrame, 0, combined, offset, normalizedFrame.size)
+        if (!hasSc) {
+            combined[offset + 3] = 1
+            offset += 4
+        }
+        System.arraycopy(frameData, 0, combined, offset, frameData.size)
         return combined
     }
 
     /**
-     * Extracts HEVC VPS (NAL type 32), SPS (33), and PPS (34) units from [annexB] and concatenates
-     * them in canonical `VPS + SPS + PPS` order with 4-byte Annex-B start codes as expected by
-     * Android `MediaCodec` (`MIMETYPE_VIDEO_HEVC`) in `csd-0`.
+     * Extracts HEVC VPS (NAL type 32), SPS (33), and PPS (34) units from [annexB] in canonical
+     * `VPS + SPS + PPS` order with 4-byte Annex-B start codes for `MediaCodec` `csd-0`.
      */
     fun extractHevcParameterSets(annexB: ByteArray): ByteArray? {
         var vpsOut: ByteArrayOutputStream? = null
         var spsOut: ByteArrayOutputStream? = null
         var ppsOut: ByteArrayOutputStream? = null
-        for (nal in splitNalUnits(annexB)) {
-            if (nal.size <= 5) continue
-            val nalType = (nal[4].toInt() ushr 1) and 0x3F
-            when (nalType) {
-                32 -> (vpsOut ?: ByteArrayOutputStream().also { vpsOut = it }).write(nal)
-                33 -> (spsOut ?: ByteArrayOutputStream().also { spsOut = it }).write(nal)
-                34 -> (ppsOut ?: ByteArrayOutputStream().also { ppsOut = it }).write(nal)
+        forEachNalRange(annexB) { bodyStart, bodyEnd ->
+            val bodyLen = bodyEnd - bodyStart
+            if (bodyLen > 1) {
+                val nalType = (annexB[bodyStart].toInt() ushr 1) and 0x3F
+                val target = when (nalType) {
+                    32 -> vpsOut ?: ByteArrayOutputStream().also { vpsOut = it }
+                    33 -> spsOut ?: ByteArrayOutputStream().also { spsOut = it }
+                    34 -> ppsOut ?: ByteArrayOutputStream().also { ppsOut = it }
+                    else -> null
+                }
+                if (target != null) {
+                    target.write(0)
+                    target.write(0)
+                    target.write(0)
+                    target.write(1)
+                    target.write(annexB, bodyStart, bodyLen)
+                }
             }
+            true
         }
         val combined = ByteArrayOutputStream()
         vpsOut?.toByteArray()?.let { combined.write(it) }
@@ -171,45 +207,73 @@ object AnnexBParser {
 
     /**
      * Prepends missing Annex-B HEVC VPS (32) / SPS (33) / PPS (34) parameter sets from [extradata]
-     * ahead of an HEVC IRAP (IDR/CRA) frame payload for strict OEM hardware decoders.
+     * using a zero-allocation NAL header scan.
      */
     fun prependHevcParamsIfMissing(frameData: ByteArray, extradata: ByteArray): ByteArray {
-        val normalizedFrame = if (hasStartCode(frameData)) {
-            frameData
-        } else {
-            byteArrayOf(0, 0, 0, 1) + frameData
-        }
-        if (extradata.isEmpty()) return normalizedFrame
+        val configBytes = if (extradata.isEmpty()) null else extractHevcParameterSets(extradata)
+        return prependHevcParamsIfMissingCached(frameData, configBytes)
+    }
 
-        val configBytes = extractHevcParameterSets(extradata) ?: return normalizedFrame
+    /** Overload reusing pre-extracted normalized HEVC `VPS+SPS+PPS` bytes cached per `VideoConfig`. */
+    fun prependHevcParamsIfMissingCached(frameData: ByteArray, configBytes: ByteArray?): ByteArray {
+        val hasSc = hasStartCode(frameData)
+        if (configBytes == null || configBytes.isEmpty()) {
+            return if (hasSc) frameData else prependStartCode(frameData)
+        }
 
         var hasVps = false
         var hasSps = false
         var hasPps = false
-        for (nal in splitNalUnits(normalizedFrame)) {
-            if (nal.size <= 5) continue
-            when ((nal[4].toInt() ushr 1) and 0x3F) {
-                32 -> hasVps = true
-                33 -> hasSps = true
-                34 -> hasPps = true
+        forEachNalRange(frameData) { bodyStart, bodyEnd ->
+            if (bodyEnd - bodyStart > 1) {
+                when ((frameData[bodyStart].toInt() ushr 1) and 0x3F) {
+                    32 -> hasVps = true
+                    33 -> hasSps = true
+                    34 -> hasPps = true
+                }
             }
-            if (hasVps && hasSps && hasPps) return normalizedFrame
+            !(hasVps && hasSps && hasPps)
+        }
+        if (hasVps && hasSps && hasPps) {
+            return if (hasSc) frameData else prependStartCode(frameData)
         }
 
         val prefix = ByteArrayOutputStream()
-        for (nal in splitNalUnits(configBytes)) {
-            if (nal.size <= 5) continue
-            val nalType = (nal[4].toInt() ushr 1) and 0x3F
-            if ((nalType == 32 && !hasVps) || (nalType == 33 && !hasSps) || (nalType == 34 && !hasPps)) {
-                prefix.write(nal)
+        forEachNalRange(configBytes) { bodyStart, bodyEnd ->
+            val bodyLen = bodyEnd - bodyStart
+            if (bodyLen > 1) {
+                val nalType = (configBytes[bodyStart].toInt() ushr 1) and 0x3F
+                if ((nalType == 32 && !hasVps) || (nalType == 33 && !hasSps) || (nalType == 34 && !hasPps)) {
+                    prefix.write(0)
+                    prefix.write(0)
+                    prefix.write(0)
+                    prefix.write(1)
+                    prefix.write(configBytes, bodyStart, bodyLen)
+                }
             }
+            true
         }
         val prefixBytes = prefix.toByteArray()
-        if (prefixBytes.isEmpty()) return normalizedFrame
-        val combined = ByteArray(prefixBytes.size + normalizedFrame.size)
+        if (prefixBytes.isEmpty()) {
+            return if (hasSc) frameData else prependStartCode(frameData)
+        }
+        val scExtra = if (hasSc) 0 else 4
+        val combined = ByteArray(prefixBytes.size + scExtra + frameData.size)
         System.arraycopy(prefixBytes, 0, combined, 0, prefixBytes.size)
-        System.arraycopy(normalizedFrame, 0, combined, prefixBytes.size, normalizedFrame.size)
+        var offset = prefixBytes.size
+        if (!hasSc) {
+            combined[offset + 3] = 1
+            offset += 4
+        }
+        System.arraycopy(frameData, 0, combined, offset, frameData.size)
         return combined
+    }
+
+    private fun prependStartCode(frameData: ByteArray): ByteArray {
+        val out = ByteArray(4 + frameData.size)
+        out[3] = 1
+        System.arraycopy(frameData, 0, out, 4, frameData.size)
+        return out
     }
 
     fun hasStartCode(data: ByteArray): Boolean {

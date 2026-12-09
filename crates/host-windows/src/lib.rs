@@ -42,12 +42,164 @@ use crate::flow::HostFlowBridge;
 use crate::ipc::{run_ipc_server, CaptureTarget, HostIpcState};
 use crate::pipeline::{BoundedDropOldestChannel, StaticFrameFilter, PIPELINE_CHANNEL_CAP};
 
-/// Capacity for encoded H.264 packets awaiting transmission. Backpressure is applied *before* the
-/// encoder (skipping raw BGRA frames when `enc_to_tx.len() >= PRE_ENCODE_BACKPRESSURE_DEPTH`) so
-/// already-encoded P-frames are never silently evicted mid-GOP (matching RustDesk's reliable-stream
-/// video invariant).
-const ENCODED_TX_CHANNEL_CAP: usize = 8;
-const PRE_ENCODE_BACKPRESSURE_DEPTH: usize = 2;
+/// Capacity for encoded H.264/HEVC packets awaiting socket transmission.
+/// Backpressure gates *before* encoding at `PRE_ENCODE_BACKPRESSURE_DEPTH = 1` (RustDesk-style
+/// encode-to-send dequeue gating, NOT end-to-end in-flight = 1); slot #2 gives headroom for epoch
+/// transitions carrying `VideoConfig + IDR` without evicting mid-GOP P-frames.
+const ENCODED_TX_CHANNEL_CAP: usize = 2;
+const PRE_ENCODE_BACKPRESSURE_DEPTH: usize = 1;
+
+fn bump_vcfg_and_idr(
+    vcfg_req_gen: &AtomicU64,
+    sender_need_vcfg: &AtomicBool,
+    idr_flag: &AtomicBool,
+) {
+    sender_need_vcfg.store(true, Ordering::Release);
+    vcfg_req_gen.fetch_add(1, Ordering::AcqRel);
+    idr_flag.store(true, Ordering::Release);
+}
+
+fn drain_ipc_vcfg(
+    ipc_need_vcfg: &AtomicBool,
+    vcfg_req_gen: &AtomicU64,
+    sender_need_vcfg: &AtomicBool,
+) {
+    if ipc_need_vcfg.swap(false, Ordering::AcqRel) {
+        sender_need_vcfg.store(true, Ordering::Release);
+        vcfg_req_gen.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(windows)]
+mod os_timing {
+    use std::time::{Duration, Instant};
+
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+    use windows::Win32::System::Power::{
+        SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED,
+    };
+    use windows::Win32::System::Threading::{
+        CreateWaitableTimerExW, GetCurrentProcess, GetCurrentThread, SetPriorityClass,
+        SetThreadPriority, SetWaitableTimer, WaitForSingleObject,
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, HIGH_PRIORITY_CLASS, INFINITE,
+        NORMAL_PRIORITY_CLASS, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST,
+        TIMER_ALL_ACCESS,
+    };
+
+    pub struct SessionBoostGuard;
+
+    impl SessionBoostGuard {
+        pub fn acquire() -> Self {
+            unsafe {
+                let _ = timeBeginPeriod(1);
+                let _ = SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+                let _ = SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED);
+            }
+            Self
+        }
+    }
+
+    impl Drop for SessionBoostGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = SetThreadExecutionState(ES_CONTINUOUS);
+                let _ = SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
+                let _ = timeEndPeriod(1);
+            }
+        }
+    }
+
+    pub fn elevate_capture_thread() {
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        }
+    }
+
+    pub fn elevate_encode_thread() {
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        }
+    }
+
+    pub struct HighResSleeper {
+        timer: Option<HANDLE>,
+    }
+
+    impl HighResSleeper {
+        pub fn new() -> Self {
+            let timer = unsafe {
+                CreateWaitableTimerExW(
+                    None,
+                    None,
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS.0,
+                )
+                .ok()
+                .filter(|h| !h.is_invalid())
+            };
+            Self { timer }
+        }
+
+        pub fn sleep_until(&self, deadline: Instant) {
+            let now = Instant::now();
+            if now >= deadline {
+                return;
+            }
+            let wait = deadline.saturating_duration_since(now);
+            if wait < Duration::from_micros(250) {
+                return;
+            }
+            if let Some(handle) = self.timer {
+                // Negative relative due time in 100 ns intervals.
+                let ticks_100ns = -((wait.as_nanos() / 100).max(1) as i64);
+                unsafe {
+                    if SetWaitableTimer(handle, &ticks_100ns, 0, None, None, false).is_ok() {
+                        let _ = WaitForSingleObject(handle, INFINITE);
+                        return;
+                    }
+                }
+            }
+            std::thread::sleep(wait);
+        }
+    }
+
+    impl Drop for HighResSleeper {
+        fn drop(&mut self) {
+            if let Some(handle) = self.timer.take() {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod os_timing {
+    use std::time::Instant;
+
+    pub struct SessionBoostGuard;
+    impl SessionBoostGuard {
+        pub fn acquire() -> Self {
+            Self
+        }
+    }
+    pub fn elevate_capture_thread() {}
+    pub fn elevate_encode_thread() {}
+    pub struct HighResSleeper;
+    impl HighResSleeper {
+        pub fn new() -> Self {
+            Self
+        }
+        pub fn sleep_until(&self, deadline: Instant) {
+            let now = Instant::now();
+            if deadline > now {
+                std::thread::sleep(deadline - now);
+            }
+        }
+    }
+}
 
 /// Adaptive cooldown (ms) for coalescing duplicate `Recovery`/`DecodeError`/`PacketLoss` IDR requests
 /// (`max(500ms, clamp(ewma_rtt_ms, 200..=1500)ms)`), preventing SoftBank RTT spikes from causing IDR storms.
@@ -218,11 +370,20 @@ impl HostRuntime {
         let session_connected = Arc::new(AtomicBool::new(false));
         let session_generation = Arc::new(AtomicU64::new(0));
         let media_epoch = Arc::new(AtomicU64::new(0));
-        let need_video_config_flag = Arc::new(AtomicBool::new(true));
+        // `need_video_config_flag` accepts legacy one-shot `.store(true)` requests from `ipc.rs`
+        // and is drained into monotonic `vcfg_req_gen` + `sender_need_vcfg` so the encode and
+        // capture threads never spin on a sticky boolean while a WAN write is in flight.
+        let need_video_config_flag = Arc::new(AtomicBool::new(false));
+        let sender_need_vcfg_flag = Arc::new(AtomicBool::new(true));
+        let vcfg_req_gen = Arc::new(AtomicU64::new(1));
         let force_idr_flag = Arc::new(AtomicBool::new(true));
         let drop_p_until_idr = Arc::new(AtomicBool::new(false));
         let flow_skip_pframe = Arc::new(AtomicBool::new(false));
         let target_bitrate_kbps = Arc::new(AtomicU32::new(flow.lock().unwrap().target_bitrate_kbps()));
+        let pacing_interval_us = Arc::new(AtomicU64::new(
+            (1_000_000u64 / init_disp.fps.max(1) as u64).max(4_000),
+        ));
+        let session_clock_epoch = Instant::now();
         let desired_codec = Arc::new(AtomicU8::new(codec_to_u8(VideoCodec::H264)));
         let client_supports_hevc = Arc::new(AtomicBool::new(false));
         let is_lan_direct_atomic = Arc::new(AtomicBool::new(false));
@@ -348,10 +509,13 @@ impl HostRuntime {
             let connected = Arc::clone(&session_connected);
             let sess_gen = Arc::clone(&session_generation);
             let cap_media_epoch = Arc::clone(&media_epoch);
-            let need_vcfg = Arc::clone(&need_video_config_flag);
+            let ipc_need_vcfg = Arc::clone(&need_video_config_flag);
+            let sender_need_vcfg = Arc::clone(&sender_need_vcfg_flag);
+            let cap_vcfg_gen = Arc::clone(&vcfg_req_gen);
             let idr_flag = Arc::clone(&force_idr_flag);
             let static_cap = Arc::clone(&static_capture);
             let rtt_cap = Arc::clone(&ewma_rtt_ms);
+            let cap_pacing_us = Arc::clone(&pacing_interval_us);
             let mut reconf_rx = capture_reconfigure_rx;
             let shut_rx = shutdown_rx.clone();
             let t = std::thread::Builder::new()
@@ -367,10 +531,13 @@ impl HostRuntime {
                         connected,
                         sess_gen,
                         cap_media_epoch,
-                        need_vcfg,
+                        ipc_need_vcfg,
+                        sender_need_vcfg,
+                        cap_vcfg_gen,
                         idr_flag,
                         static_cap,
                         rtt_cap,
+                        cap_pacing_us,
                         &mut reconf_rx,
                         shut_rx,
                     );
@@ -391,13 +558,16 @@ impl HostRuntime {
             let connected = Arc::clone(&session_connected);
             let sess_gen = Arc::clone(&session_generation);
             let enc_media_epoch = Arc::clone(&media_epoch);
-            let need_vcfg = Arc::clone(&need_video_config_flag);
+            let ipc_need_vcfg = Arc::clone(&need_video_config_flag);
+            let sender_need_vcfg = Arc::clone(&sender_need_vcfg_flag);
+            let enc_vcfg_gen = Arc::clone(&vcfg_req_gen);
             let idr_flag = Arc::clone(&force_idr_flag);
             let drop_p_gate = Arc::clone(&drop_p_until_idr);
             let flow_enc = Arc::clone(&flow);
             let lan_direct_enc = Arc::clone(&is_lan_direct_atomic);
             let manual_disp_enc = Arc::clone(&user_display_override);
             let bitrate_atomic = Arc::clone(&target_bitrate_kbps);
+            let enc_pacing_us = Arc::clone(&pacing_interval_us);
             let codec_atomic = Arc::clone(&desired_codec);
             let enc_count_atomic = Arc::clone(&encoded_frames);
             let skip_count_atomic = Arc::clone(&skipped_frames);
@@ -416,13 +586,16 @@ impl HostRuntime {
                         sess_gen,
                         enc_media_epoch,
                         encode_reconfigure_rx,
-                        need_vcfg,
+                        ipc_need_vcfg,
+                        sender_need_vcfg,
+                        enc_vcfg_gen,
                         idr_flag,
                         drop_p_gate,
                         flow_enc,
                         lan_direct_enc,
                         manual_disp_enc,
                         bitrate_atomic,
+                        enc_pacing_us,
                         codec_atomic,
                         enc_count_atomic,
                         skip_count_atomic,
@@ -439,19 +612,21 @@ impl HostRuntime {
             let connected = Arc::clone(&session_connected);
             let sess_gen = Arc::clone(&session_generation);
             let media_epoch_ref = Arc::clone(&media_epoch);
-            let need_vcfg = Arc::clone(&need_video_config_flag);
+            let ipc_need_vcfg = Arc::clone(&need_video_config_flag);
+            let need_vcfg = Arc::clone(&sender_need_vcfg_flag);
+            let tx_vcfg_gen = Arc::clone(&vcfg_req_gen);
             let flow_ref = Arc::clone(&flow);
             let idr_flag = Arc::clone(&force_idr_flag);
             let drop_p_gate = Arc::clone(&drop_p_until_idr);
             let skip_p = Arc::clone(&flow_skip_pframe);
             let lan_direct_tx = Arc::clone(&is_lan_direct_atomic);
             let bitrate_atomic = Arc::clone(&target_bitrate_kbps);
-            let rtt_atomic = Arc::clone(&ewma_rtt_ms);
-            let start_instant = Instant::now();
+            let tx_pacing_us = Arc::clone(&pacing_interval_us);
+            let start_instant = session_clock_epoch;
             let mut shut_rx = shutdown_rx.clone();
 
             async_tasks.push(tokio::spawn(async move {
-                let mut flow_tick = tokio::time::interval(Duration::from_millis(100));
+                let mut flow_tick = tokio::time::interval(Duration::from_millis(250));
                 flow_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut last_known_vcfg: Option<VideoConfig> = None;
                 let mut last_sent_vcfg: Option<VideoConfig> = None;
@@ -473,27 +648,20 @@ impl HostRuntime {
                             }
                         }
                         _ = flow_tick.tick() => {
-                            if connected.load(Ordering::Acquire) && skip_p.load(Ordering::Acquire) {
+                            if connected.load(Ordering::Acquire) {
                                 let now_ms = start_instant.elapsed().as_millis() as u64;
-                                let raw_rtt = rtt_atomic.load(Ordering::Acquire);
-                                let rtt = if raw_rtt == 0 && !lan_direct_tx.load(Ordering::Acquire) {
-                                    150
-                                } else {
-                                    raw_rtt
-                                };
+                                let is_lan = lan_direct_tx.load(Ordering::Acquire);
                                 let mut f = flow_ref.lock().unwrap();
-                                // Pass `0` stall on idle drain ticks so stale `last_send_stall_ms`
-                                // never locks FlowController in `Red` after in_flight drains.
-                                let decision = f.evaluate_tick(0, rtt, now_ms);
+                                let decision = f.on_periodic_tick(now_ms);
                                 skip_p.store(decision.should_skip_pframe, Ordering::Release);
                                 bitrate_atomic.store(decision.target_bitrate_kbps, Ordering::Release);
-                                if decision.force_idr || f.take_pending_force_idr() {
-                                    idr_flag.store(true, Ordering::Release);
-                                }
+                                let pacing = f.pre_encode_pacing(240, is_lan);
+                                tx_pacing_us.store(pacing.min_interval_us, Ordering::Release);
                             }
                             continue;
                         }
                     };
+                    drain_ipc_vcfg(&ipc_need_vcfg, &tx_vcfg_gen, &need_vcfg);
                     if !connected.load(Ordering::Acquire)
                         || pkt.session_gen != sess_gen.load(Ordering::Acquire)
                         || pkt.media_epoch != media_epoch_ref.load(Ordering::Acquire)
@@ -531,9 +699,10 @@ impl HostRuntime {
                         || mid_epoch_vcfg_changed
                     {
                         if !pkt.video_frame.is_idr {
-                            idr_flag.store(true, Ordering::Release);
                             if mid_epoch_vcfg_changed {
-                                need_vcfg.store(true, Ordering::Release);
+                                bump_vcfg_and_idr(&tx_vcfg_gen, &need_vcfg, &idr_flag);
+                            } else {
+                                idr_flag.store(true, Ordering::Release);
                             }
                             continue;
                         }
@@ -551,8 +720,7 @@ impl HostRuntime {
                                     .filter(|v| v.width == pkt.width && v.height == pkt.height)
                             });
                         let Some(vcfg) = vc else {
-                            need_vcfg.store(true, Ordering::Release);
-                            idr_flag.store(true, Ordering::Release);
+                            bump_vcfg_and_idr(&tx_vcfg_gen, &need_vcfg, &idr_flag);
                             continue;
                         };
                         if !connected.load(Ordering::Acquire)
@@ -571,8 +739,7 @@ impl HostRuntime {
                             }
                             Err(err) => {
                                 debug!(%err, "send_video_config failed");
-                                need_vcfg.store(true, Ordering::Release);
-                                idr_flag.store(true, Ordering::Release);
+                                bump_vcfg_and_idr(&tx_vcfg_gen, &need_vcfg, &idr_flag);
                                 continue;
                             }
                         }
@@ -607,18 +774,9 @@ impl HostRuntime {
                             }
                             let wire_seq = session.stats().last_sent_video_seq;
                             let now_ms = start_instant.elapsed().as_millis() as u64;
-                            let raw_rtt = rtt_atomic.load(Ordering::Acquire);
-                            let rtt = if raw_rtt == 0 && !lan_direct_tx.load(Ordering::Acquire) {
-                                150
-                            } else {
-                                raw_rtt
-                            };
                             let mut f = flow_ref.lock().unwrap();
-                            f.record_sent_video_frame_with_seq(wire_seq, metrics.send_stall_ms);
-                            let decision = f.evaluate_tick(metrics.send_stall_ms, rtt, now_ms);
-                            skip_p.store(decision.should_skip_pframe, Ordering::Release);
-                            bitrate_atomic.store(decision.target_bitrate_kbps, Ordering::Release);
-                            if decision.force_idr || f.take_pending_force_idr() {
+                            f.record_sent_video_frame_at(wire_seq, metrics.send_stall_ms, now_ms, true);
+                            if f.take_pending_force_idr() {
                                 idr_flag.store(true, Ordering::Release);
                             }
                         }
@@ -626,9 +784,10 @@ impl HostRuntime {
                             debug!(%err, "send_video_frame stopped");
                             // Never allow subsequent P-frames referencing an unsent frame to corrupt decoder state.
                             drop_p_gate.store(true, Ordering::Release);
-                            idr_flag.store(true, Ordering::Release);
                             if is_idr && sent_idr_epoch != Some(pkt.media_epoch) {
-                                need_vcfg.store(true, Ordering::Release);
+                                bump_vcfg_and_idr(&tx_vcfg_gen, &need_vcfg, &idr_flag);
+                            } else {
+                                idr_flag.store(true, Ordering::Release);
                             }
                         }
                     }
@@ -652,19 +811,21 @@ impl HostRuntime {
             let connected = Arc::clone(&session_connected);
             let sess_gen = Arc::clone(&session_generation);
             let media_epoch_ref = Arc::clone(&media_epoch);
-            let need_vcfg = Arc::clone(&need_video_config_flag);
+            let need_vcfg = Arc::clone(&sender_need_vcfg_flag);
+            let ev_vcfg_gen = Arc::clone(&vcfg_req_gen);
             let idr_flag = Arc::clone(&force_idr_flag);
             let drop_p_gate = Arc::clone(&drop_p_until_idr);
             let skip_p = Arc::clone(&flow_skip_pframe);
             let lan_direct_ev = Arc::clone(&is_lan_direct_atomic);
             let manual_disp_ev = Arc::clone(&user_display_override);
             let bitrate_atomic = Arc::clone(&target_bitrate_kbps);
+            let ev_pacing_us = Arc::clone(&pacing_interval_us);
             let codec_ev = Arc::clone(&desired_codec);
             let supports_hevc_ev = Arc::clone(&client_supports_hevc);
             let allow_hevc_pref = config.effective_encoder_preference() != crate::config::EncoderPreference::Software;
             let rtt_atomic = Arc::clone(&ewma_rtt_ms);
             let reconf_tx = ipc.capture_reconfigure_tx.clone();
-            let start_instant = Instant::now();
+            let start_instant = session_clock_epoch;
             let mut shut_rx = shutdown_rx.clone();
 
             async_tasks.push(tokio::spawn(async move {
@@ -702,8 +863,8 @@ impl HostRuntime {
                             connected.store(false, Ordering::Release);
                             clear_queues_ev();
                             ipc.active_sessions.store(0, Ordering::Release);
-                            need_vcfg.store(true, Ordering::Release);
-                            idr_flag.store(true, Ordering::Release);
+                            rtt_atomic.store(0, Ordering::Release);
+                            bump_vcfg_and_idr(&ev_vcfg_gen, &need_vcfg, &idr_flag);
                             ipc.announce_status_tx.send_modify(|st| {
                                 st.in_session = false;
                                 st.active_client_name = None;
@@ -716,6 +877,8 @@ impl HostRuntime {
                                 let mut f = flow_ref.lock().unwrap();
                                 f.apply_transport_profile(is_lan);
                                 bitrate_atomic.store(f.target_bitrate_kbps(), Ordering::Release);
+                                let pacing = f.pre_encode_pacing(240, is_lan);
+                                ev_pacing_us.store(pacing.min_interval_us, Ordering::Release);
                             }
                             if connected.load(Ordering::Acquire)
                                 && last_connected_transport.is_some_and(|prev| prev != transport)
@@ -727,9 +890,8 @@ impl HostRuntime {
                                 );
                                 last_recovery_idr_at = None;
                                 media_epoch_ref.fetch_add(1, Ordering::AcqRel);
-                                need_vcfg.store(true, Ordering::Release);
                                 drop_p_gate.store(true, Ordering::Release);
-                                idr_flag.store(true, Ordering::Release);
+                                bump_vcfg_and_idr(&ev_vcfg_gen, &need_vcfg, &idr_flag);
                             }
                             last_connected_transport = Some(transport);
                         }
@@ -770,11 +932,13 @@ impl HostRuntime {
                                 f.reset_for_new_session();
                                 f.apply_transport_profile(initial_lan);
                                 bitrate_atomic.store(f.target_bitrate_kbps(), Ordering::Release);
+                                let pacing = f.pre_encode_pacing(240, initial_lan);
+                                ev_pacing_us.store(pacing.min_interval_us, Ordering::Release);
                                 skip_p.store(false, Ordering::Release);
                             }
-                            need_vcfg.store(true, Ordering::Release);
+                            rtt_atomic.store(0, Ordering::Release);
                             drop_p_gate.store(false, Ordering::Release);
-                            idr_flag.store(true, Ordering::Release);
+                            bump_vcfg_and_idr(&ev_vcfg_gen, &need_vcfg, &idr_flag);
                             connected.store(true, Ordering::Release);
                             ipc.active_sessions.store(1, Ordering::Release);
                             ipc.announce_status_tx.send_modify(|st| {
@@ -796,9 +960,9 @@ impl HostRuntime {
                             media_epoch_ref.fetch_add(1, Ordering::AcqRel);
                             ipc.active_sessions.store(0, Ordering::Release);
                             connected.store(false, Ordering::Release);
+                            rtt_atomic.store(0, Ordering::Release);
                             clear_queues_ev();
-                            need_vcfg.store(true, Ordering::Release);
-                            idr_flag.store(true, Ordering::Release);
+                            bump_vcfg_and_idr(&ev_vcfg_gen, &need_vcfg, &idr_flag);
                             if let Err(err) = disp_mgr.restore() {
                                 warn!(%err, "failed to restore display on disconnect");
                                 ipc.announce_status_tx.send_modify(|st| {
@@ -832,17 +996,14 @@ impl HostRuntime {
                         }
                         SessionEvent::MediaAck(ack) => {
                             let now_ms = start_instant.elapsed().as_millis() as u64;
-                            let raw_rtt = rtt_atomic.load(Ordering::Acquire);
-                            let rtt = if raw_rtt == 0 && !lan_direct_ev.load(Ordering::Acquire) {
-                                150
-                            } else {
-                                raw_rtt
-                            };
+                            let is_lan = lan_direct_ev.load(Ordering::Acquire);
                             let mut f = flow_ref.lock().unwrap();
-                            f.on_media_ack(ack);
-                            let decision = f.evaluate_tick(0, rtt, now_ms);
+                            let decision = f.on_media_ack_at(ack, now_ms);
+                            rtt_atomic.store(f.ewma_rtt_ms(), Ordering::Release);
                             skip_p.store(decision.should_skip_pframe, Ordering::Release);
                             bitrate_atomic.store(decision.target_bitrate_kbps, Ordering::Release);
+                            let pacing = f.pre_encode_pacing(240, is_lan);
+                            ev_pacing_us.store(pacing.min_interval_us, Ordering::Release);
                             if decision.force_idr || f.take_pending_force_idr() {
                                 idr_flag.store(true, Ordering::Release);
                             }
@@ -851,22 +1012,13 @@ impl HostRuntime {
                             match reason {
                                 IdrReason::Initial | IdrReason::SurfaceRecreated => {
                                     media_epoch_ref.fetch_add(1, Ordering::AcqRel);
-                                    need_vcfg.store(true, Ordering::Release);
                                     flow_ref.lock().unwrap().on_idr_requested(reason);
-                                    idr_flag.store(true, Ordering::Release);
+                                    bump_vcfg_and_idr(&ev_vcfg_gen, &need_vcfg, &idr_flag);
                                 }
                                 IdrReason::Recovery
                                 | IdrReason::DecodeError
                                 | IdrReason::PacketLoss => {
-                                    let ewma_rtt = {
-                                        let f = flow_ref.lock().unwrap();
-                                        let flow_rtt = f.ewma_rtt_ms();
-                                        if flow_rtt > 0 {
-                                            flow_rtt
-                                        } else {
-                                            rtt_atomic.load(Ordering::Acquire)
-                                        }
-                                    };
+                                    let ewma_rtt = flow_ref.lock().unwrap().ewma_rtt_ms();
                                     let cooldown =
                                         Duration::from_millis(recovery_idr_cooldown_ms(ewma_rtt));
                                     if last_recovery_idr_at
@@ -880,9 +1032,8 @@ impl HostRuntime {
                                         );
                                     } else {
                                         last_recovery_idr_at = Some(Instant::now());
-                                        need_vcfg.store(true, Ordering::Release);
                                         flow_ref.lock().unwrap().on_idr_requested(reason);
-                                        idr_flag.store(true, Ordering::Release);
+                                        bump_vcfg_and_idr(&ev_vcfg_gen, &need_vcfg, &idr_flag);
                                     }
                                 }
                             }
@@ -923,7 +1074,15 @@ impl HostRuntime {
                                             ipc.active_monitor_index.load(Ordering::Acquire);
                                         last_recovery_idr_at = None;
                                         media_epoch_ref.fetch_add(1, Ordering::AcqRel);
-                                        need_vcfg.store(true, Ordering::Release);
+                                        {
+                                            let mut f = flow_ref.lock().unwrap();
+                                            f.set_ceiling_fps(next.fps, true);
+                                            let pacing = f.pre_encode_pacing(
+                                                next.fps,
+                                                lan_direct_ev.load(Ordering::Acquire),
+                                            );
+                                            ev_pacing_us.store(pacing.min_interval_us, Ordering::Release);
+                                        }
                                         let _ = reconf_tx.send(CaptureTarget {
                                             width: next.target_width,
                                             height: next.target_height,
@@ -935,7 +1094,7 @@ impl HostRuntime {
                                             st.height = next.target_height;
                                             st.fps = next.fps;
                                         });
-                                        idr_flag.store(true, Ordering::Release);
+                                        bump_vcfg_and_idr(&ev_vcfg_gen, &need_vcfg, &idr_flag);
                                     }
                                 }
                                 Err(err) => {
@@ -963,9 +1122,8 @@ impl HostRuntime {
                                 if prev_raw != codec_to_u8(next_codec) {
                                     info!(?next_codec, "switching encoder codec per QualityConfig");
                                     media_epoch_ref.fetch_add(1, Ordering::AcqRel);
-                                    need_vcfg.store(true, Ordering::Release);
                                     drop_p_gate.store(true, Ordering::Release);
-                                    idr_flag.store(true, Ordering::Release);
+                                    bump_vcfg_and_idr(&ev_vcfg_gen, &need_vcfg, &idr_flag);
                                 }
                             }
                         }
@@ -990,7 +1148,14 @@ impl HostRuntime {
                             }
                         }
                         SessionEvent::StatsUpdated(stats) => {
-                            rtt_atomic.store(stats.ewma_rtt_ms.round() as u64, Ordering::Release);
+                            let now_ms = start_instant.elapsed().as_millis() as u64;
+                            let is_lan = lan_direct_ev.load(Ordering::Acquire);
+                            let mut f = flow_ref.lock().unwrap();
+                            let decision = f.on_control_rtt_sample(stats.last_rtt_ms, now_ms);
+                            rtt_atomic.store(f.ewma_rtt_ms(), Ordering::Release);
+                            bitrate_atomic.store(decision.target_bitrate_kbps, Ordering::Release);
+                            let pacing = f.pre_encode_pacing(240, is_lan);
+                            ev_pacing_us.store(pacing.min_interval_us, Ordering::Release);
                         }
                         _ => {}
                     }
@@ -1133,14 +1298,21 @@ fn run_capture_thread(
     connected: Arc<AtomicBool>,
     session_gen: Arc<AtomicU64>,
     media_epoch: Arc<AtomicU64>,
-    need_vcfg: Arc<AtomicBool>,
+    ipc_need_vcfg: Arc<AtomicBool>,
+    sender_need_vcfg: Arc<AtomicBool>,
+    vcfg_req_gen: Arc<AtomicU64>,
     force_idr_flag: Arc<AtomicBool>,
     static_capture: Arc<AtomicBool>,
     ewma_rtt: Arc<AtomicU64>,
+    pacing_interval_us: Arc<AtomicU64>,
     reconf_rx: &mut watch::Receiver<CaptureTarget>,
     shutdown_rx: watch::Receiver<bool>,
 ) {
     const INITIAL_FRAME_REINIT_TIMEOUT: Duration = Duration::from_millis(400);
+    os_timing::elevate_capture_thread();
+    let sleeper = os_timing::HighResSleeper::new();
+    let mut boost_guard: Option<os_timing::SessionBoostGuard> = None;
+    let mut next_deadline: Option<Instant> = None;
 
     let mut capturer: Option<AutoCapturer> = None;
     let mut target = CaptureTarget {
@@ -1156,6 +1328,7 @@ fn run_capture_thread(
     let mut no_frame_since: Option<Instant> = None;
     let mut seen_gen = session_gen.load(Ordering::Acquire);
     let mut seen_epoch = media_epoch.load(Ordering::Acquire);
+    let mut seen_vcfg_gen = 0u64;
     let mut resend_seq: u64 = 0;
 
     while !*shutdown_rx.borrow() {
@@ -1190,10 +1363,15 @@ fn run_capture_thread(
         }
 
         if !connected.load(Ordering::Acquire) {
+            boost_guard = None;
+            next_deadline = None;
             last_resend_at = None;
             no_frame_since = None;
             std::thread::sleep(Duration::from_millis(15));
             continue;
+        }
+        if boost_guard.is_none() && mode != crate::config::CaptureMode::Mock {
+            boost_guard = Some(os_timing::SessionBoostGuard::acquire());
         }
 
         if capturer.is_none() {
@@ -1254,7 +1432,9 @@ fn run_capture_thread(
 
         let tick_start = Instant::now();
         let fps = target.fps.max(1) as u64;
-        let frame_period = Duration::from_micros((1_000_000 / fps).max(1_000));
+        let base_period_us = (1_000_000 / fps).max(1_000);
+        let paced_us = pacing_interval_us.load(Ordering::Acquire);
+        let frame_period = Duration::from_micros(base_period_us.max(paced_us).min(200_000));
 
         if let Some(ref mut c) = capturer {
             let cur_static = static_capture.load(Ordering::Acquire);
@@ -1274,22 +1454,26 @@ fn run_capture_thread(
                     last_frame = Some(frame.clone());
                     last_resend_at = None;
                     no_frame_since = None;
+                    drain_ipc_vcfg(&ipc_need_vcfg, &vcfg_req_gen, &sender_need_vcfg);
                     seen_gen = session_gen.load(Ordering::Acquire);
                     seen_epoch = media_epoch.load(Ordering::Acquire);
+                    seen_vcfg_gen = vcfg_req_gen.load(Ordering::Acquire);
                     if cap_tx.push(frame).is_err() {
                         break;
                     }
                 }
                 Ok(None) => {
                     // Static desktop (DXGI_ERROR_WAIT_TIMEOUT / unchanged WGC pool):
-                    // Immediately re-emit the last captured frame whenever a client connects,
-                    // reconnects, switches transport (WSS <-> LAN QUIC), or requests an IDR!
+                    // Re-emit the last captured frame once per session/epoch/`vcfg_req_gen` change
+                    // (avoiding sticky `need_vcfg` loops while a WAN write is awaiting).
+                    drain_ipc_vcfg(&ipc_need_vcfg, &vcfg_req_gen, &sender_need_vcfg);
                     let cur_gen = session_gen.load(Ordering::Acquire);
                     let cur_epoch = media_epoch.load(Ordering::Acquire);
-                    let boundary_changed = cur_gen != seen_gen || cur_epoch != seen_epoch;
-                    let wants_keyframe = boundary_changed
-                        || force_idr_flag.load(Ordering::Acquire)
-                        || need_vcfg.load(Ordering::Acquire);
+                    let cur_vcfg_gen = vcfg_req_gen.load(Ordering::Acquire);
+                    let boundary_changed =
+                        cur_gen != seen_gen || cur_epoch != seen_epoch || cur_vcfg_gen != seen_vcfg_gen;
+                    let wants_keyframe =
+                        boundary_changed || force_idr_flag.load(Ordering::Acquire);
                     if wants_keyframe {
                         let static_idr_cooldown = Duration::from_millis(
                             static_idr_resend_cooldown_ms(ewma_rtt.load(Ordering::Acquire)),
@@ -1309,6 +1493,7 @@ fn run_capture_thread(
                                     as u64;
                                 seen_gen = cur_gen;
                                 seen_epoch = cur_epoch;
+                                seen_vcfg_gen = cur_vcfg_gen;
                                 last_resend_at = Some(Instant::now());
                                 if cap_tx.push(replay).is_err() {
                                     break;
@@ -1338,11 +1523,16 @@ fn run_capture_thread(
             }
         }
 
-        let elapsed = tick_start.elapsed();
-        if elapsed < frame_period {
-            std::thread::sleep(frame_period - elapsed);
-        }
+        // Cumulative high-resolution deadline pacing prevents 15.625ms tick rounding & drift.
+        let now = Instant::now();
+        let target_deadline = match next_deadline {
+            Some(prev) if prev + frame_period > now => prev + frame_period,
+            _ => tick_start + frame_period,
+        };
+        next_deadline = Some(target_deadline);
+        sleeper.sleep_until(target_deadline);
     }
+    drop(boost_guard);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1358,21 +1548,28 @@ fn run_encode_thread(
     session_gen: Arc<AtomicU64>,
     media_epoch: Arc<AtomicU64>,
     mut reconf_rx: watch::Receiver<CaptureTarget>,
-    need_vcfg: Arc<AtomicBool>,
+    ipc_need_vcfg: Arc<AtomicBool>,
+    sender_need_vcfg: Arc<AtomicBool>,
+    vcfg_req_gen: Arc<AtomicU64>,
     force_idr_flag: Arc<AtomicBool>,
     drop_p_until_idr: Arc<AtomicBool>,
     flow: Arc<Mutex<HostFlowBridge>>,
     is_lan_direct: Arc<AtomicBool>,
     user_display_override: Arc<AtomicBool>,
     target_bitrate_kbps: Arc<AtomicU32>,
+    pacing_interval_us: Arc<AtomicU64>,
     desired_codec: Arc<AtomicU8>,
     encoded_frames: Arc<AtomicU64>,
     skipped_frames: Arc<AtomicU64>,
 ) {
+    os_timing::elevate_encode_thread();
     let mut encoder: Option<MfH264Encoder> = None;
     let mut filter = StaticFrameFilter::new();
     let mut seen_gen = session_gen.load(Ordering::Acquire);
     let mut seen_epoch = media_epoch.load(Ordering::Acquire);
+    let mut encoded_vcfg_gen = 0u64;
+    let mut last_pushed_epoch = 0u64;
+    let mut last_pushed_was_idr = false;
     let mut last_bitrate = init_bitrate_kbps;
     let mut target_fps = init_fps.max(1);
     let mut last_enc_params: Option<(u16, u16, u8, VideoCodec)> = None;
@@ -1389,6 +1586,7 @@ fn run_encode_thread(
             continue;
         }
 
+        drain_ipc_vcfg(&ipc_need_vcfg, &vcfg_req_gen, &sender_need_vcfg);
         let cur_gen = session_gen.load(Ordering::Acquire);
         let mut cur_epoch = media_epoch.load(Ordering::Acquire);
         let target_codec = codec_from_u8(desired_codec.load(Ordering::Acquire));
@@ -1398,41 +1596,47 @@ fn run_encode_thread(
             filter.reset();
             last_encode_start_at = None;
             last_pushed_extradata = None;
-            need_vcfg.store(true, Ordering::Release);
-            force_idr_flag.store(true, Ordering::Release);
+            last_pushed_was_idr = false;
+            bump_vcfg_and_idr(&vcfg_req_gen, &sender_need_vcfg, &force_idr_flag);
             let next = *reconf_rx.borrow_and_update();
             target_fps = next.fps.max(1);
         } else if cur_epoch != seen_epoch {
             seen_epoch = cur_epoch;
             filter.reset();
             last_pushed_extradata = None;
+            last_pushed_was_idr = false;
             let next = *reconf_rx.borrow_and_update();
             target_fps = next.fps.max(1);
         }
 
         let lan_direct = is_lan_direct.load(Ordering::Acquire);
         let manual_disp = user_display_override.load(Ordering::Acquire);
-        // Smart WAN Relay downscaling (RustDesk dynamic quality): on bandwidth-limited non-P2P
-        // relays, encode 2560x1600 at exact 16:10 1600x1000 (2.56x fewer pixels, ~2.5ms encode,
-        // ~3x smaller frames, crisp on 1080p phone screens); auto-upgrades to native resolution
-        // on LAN/P2P direct or whenever the user manually selects a resolution preset.
-        let (enc_w, enc_h) = if !lan_direct && !manual_disp {
-            encode::color::compute_wan_encode_dims(frame.width, frame.height, 1600, 1000)
+        // Smart WAN Relay profile: downscale to 1600x1000 max and cap nominal encoder frame rate
+        // at 30 fps (matching RustDesk `hwcodec`) so frame-slot CBR never suffers 4x starvation
+        // during the gentle 15 fps startup ramp; honors explicit user `DisplayConfig` presets & LAN.
+        let (enc_w, enc_h, nominal_fps) = if !lan_direct && !manual_disp {
+            let (w, h) = encode::color::compute_wan_encode_dims(frame.width, frame.height, 1600, 1000);
+            (w, h, target_fps.min(30))
         } else {
             (
                 (frame.width.max(2) & !1).max(2),
                 (frame.height.max(2) & !1).max(2),
+                target_fps,
             )
         };
 
-        let mut force_idr =
-            force_idr_flag.swap(false, Ordering::AcqRel) || need_vcfg.load(Ordering::Acquire);
+        let cur_vcfg_gen = vcfg_req_gen.load(Ordering::Acquire);
+        let wants_vcfg_gen = cur_vcfg_gen != encoded_vcfg_gen;
+        let explicit_idr = force_idr_flag.swap(false, Ordering::AcqRel);
+        let mut force_idr = explicit_idr || wants_vcfg_gen;
         if encoder.is_none() {
             let br = target_bitrate_kbps.load(Ordering::Acquire);
-            match MfH264Encoder::new_with_codec(
+            match MfH264Encoder::new_with_src_size_and_codec(
+                frame.width,
+                frame.height,
                 enc_w,
                 enc_h,
-                target_fps,
+                nominal_fps,
                 br,
                 preference,
                 target_codec,
@@ -1447,19 +1651,20 @@ fn run_encode_thread(
                         enc_w,
                         enc_h,
                         fps = enc.fps(),
+                        nominal_fps,
                         requested_fps = target_fps,
                         lan_direct,
                         "MfH264Encoder initialized"
                     );
                     encoder = Some(enc);
                     last_bitrate = br;
-                    last_enc_params = Some((enc_w, enc_h, target_fps, target_codec));
+                    last_enc_params = Some((enc_w, enc_h, nominal_fps, target_codec));
                     force_idr = true;
-                    need_vcfg.store(true, Ordering::Release);
+                    sender_need_vcfg.store(true, Ordering::Release);
                 }
                 Err(err) => {
                     warn!(%err, "MfH264Encoder init failed");
-                    if force_idr {
+                    if explicit_idr {
                         force_idr_flag.store(true, Ordering::Release);
                     }
                     std::thread::sleep(Duration::from_millis(100));
@@ -1468,24 +1673,41 @@ fn run_encode_thread(
             }
         }
 
-        let params_changed = last_enc_params != Some((enc_w, enc_h, target_fps, target_codec));
+        let params_changed = last_enc_params != Some((enc_w, enc_h, nominal_fps, target_codec));
         if params_changed {
             force_idr = true;
         }
 
-        // RustDesk-style pre-encode pacing: throttle FPS and pause BEFORE encoding when in_flight
-        // hits the link's BDP cap, keeping relay latency flat without breaking the P-frame chain.
-        if !force_idr {
-            let pacing = flow.lock().unwrap().pre_encode_pacing(target_fps, lan_direct);
+        let (pacing, paced_fps) = {
+            let f = flow.lock().unwrap();
+            (f.pre_encode_pacing(nominal_fps, lan_direct), f.target_fps())
+        };
+        pacing_interval_us.store(pacing.min_interval_us, Ordering::Release);
+
+        // Enforce depth-1 encode-to-send dequeue gating for both P-frames and duplicate same-epoch
+        // IDRs so a stalled WAN write can never spin the encoder into an IDR eviction storm.
+        let queued_len = enc_tx.len();
+        if force_idr {
+            let same_epoch_saturated = cur_epoch == last_pushed_epoch
+                && !params_changed
+                && (queued_len >= ENCODED_TX_CHANNEL_CAP
+                    || (queued_len >= PRE_ENCODE_BACKPRESSURE_DEPTH && last_pushed_was_idr));
+            if same_epoch_saturated {
+                if explicit_idr && !wants_vcfg_gen {
+                    force_idr_flag.store(true, Ordering::Release);
+                }
+                continue;
+            }
+        } else {
             if pacing.should_pause
                 || drop_p_until_idr.load(Ordering::Acquire)
-                || enc_tx.len() >= PRE_ENCODE_BACKPRESSURE_DEPTH
+                || queued_len >= PRE_ENCODE_BACKPRESSURE_DEPTH
             {
                 continue;
             }
             if let Some(last_start) = last_encode_start_at {
-                let min_interval_ms = pacing.effective_min_interval_ms(target_fps);
-                if (last_start.elapsed().as_millis() as u64) < min_interval_ms {
+                let min_interval_us = pacing.effective_min_interval_us(nominal_fps);
+                if (last_start.elapsed().as_micros() as u64) < min_interval_us {
                     continue;
                 }
             }
@@ -1499,25 +1721,26 @@ fn run_encode_thread(
         }
 
         let Some(ref mut enc) = encoder else {
-            if force_idr {
+            if explicit_idr {
                 force_idr_flag.store(true, Ordering::Release);
             }
             continue;
         };
 
         let cur_br = target_bitrate_kbps.load(Ordering::Acquire);
+        enc.set_pacing_fps(paced_fps);
         let requested_codec_changed =
             last_enc_params.is_some_and(|(_, _, _, prev_codec)| prev_codec != target_codec);
         if params_changed
             && (enc.dimensions() != (enc_w, enc_h)
-                || enc.fps() != target_fps
+                || enc.fps() != nominal_fps
                 || requested_codec_changed)
         {
             if let Err(err) =
-                enc.reconfigure_with_codec(enc_w, enc_h, target_fps, cur_br, target_codec)
+                enc.reconfigure_with_codec(enc_w, enc_h, nominal_fps, cur_br, target_codec)
             {
                 warn!(%err, "MfH264Encoder reconfigure failed");
-                if force_idr {
+                if explicit_idr {
                     force_idr_flag.store(true, Ordering::Release);
                 }
                 continue;
@@ -1530,17 +1753,18 @@ fn run_encode_thread(
                 enc_w,
                 enc_h,
                 fps = enc.fps(),
+                nominal_fps,
                 lan_direct,
                 "MfH264Encoder reconfigured"
             );
             last_bitrate = cur_br;
-            last_enc_params = Some((enc_w, enc_h, target_fps, target_codec));
+            last_enc_params = Some((enc_w, enc_h, nominal_fps, target_codec));
             cur_epoch = media_epoch.fetch_add(1, Ordering::AcqRel) + 1;
             seen_epoch = cur_epoch;
-            need_vcfg.store(true, Ordering::Release);
+            sender_need_vcfg.store(true, Ordering::Release);
             force_idr = true;
         } else {
-            last_enc_params = Some((enc_w, enc_h, target_fps, target_codec));
+            last_enc_params = Some((enc_w, enc_h, nominal_fps, target_codec));
             if cur_br != last_bitrate && enc.set_bitrate(cur_br).is_ok() {
                 last_bitrate = cur_br;
             }
@@ -1554,22 +1778,21 @@ fn run_encode_thread(
                     || session_gen.load(Ordering::Acquire) != cur_gen
                     || media_epoch.load(Ordering::Acquire) != cur_epoch
                 {
-                    need_vcfg.store(true, Ordering::Release);
-                    force_idr_flag.store(true, Ordering::Release);
+                    bump_vcfg_and_idr(&vcfg_req_gen, &sender_need_vcfg, &force_idr_flag);
                     continue;
                 }
 
-                // If an async HW encoder emitted a buffered P-frame despite `force_idr`, keep
-                // `force_idr_flag` armed so the very next frame (or static cache resend) retries.
                 if force_idr && !encoded.is_idr {
                     force_idr_flag.store(true, Ordering::Release);
+                } else if encoded.is_idr {
+                    encoded_vcfg_gen = cur_vcfg_gen;
                 }
 
                 let active_codec = enc.codec();
                 let vcfg = if let Some(ext) = encoded.sps_pps_extradata {
                     if last_pushed_extradata.as_ref() != Some(&ext) {
                         last_pushed_extradata = Some(ext.clone());
-                        need_vcfg.store(true, Ordering::Release);
+                        sender_need_vcfg.store(true, Ordering::Release);
                     }
                     Some(VideoConfig {
                         codec: active_codec,
@@ -1578,9 +1801,7 @@ fn run_encode_thread(
                         fps: enc.fps(),
                         extradata: ext,
                     })
-                } else if (need_vcfg.load(Ordering::Acquire) || encoded.is_idr)
-                    && !enc.extradata().is_empty()
-                {
+                } else if (wants_vcfg_gen || encoded.is_idr) && !enc.extradata().is_empty() {
                     Some(VideoConfig {
                         codec: active_codec,
                         width: enc_w,
@@ -1592,6 +1813,7 @@ fn run_encode_thread(
                     None
                 };
 
+                let pushed_is_idr = encoded.is_idr;
                 let pkt = MediaPacket {
                     session_gen: cur_gen,
                     media_epoch: cur_epoch,
@@ -1599,7 +1821,7 @@ fn run_encode_thread(
                     height: enc_h,
                     video_config: vcfg,
                     video_frame: VideoFrame {
-                        is_idr: encoded.is_idr,
+                        is_idr: pushed_is_idr,
                         data: encoded.data,
                     },
                 };
@@ -1607,25 +1829,29 @@ fn run_encode_thread(
                     p.video_frame.is_idr || p.video_config.is_some()
                 }) {
                     Ok(Some(evicted)) => {
+                        last_pushed_epoch = cur_epoch;
+                        last_pushed_was_idr = pushed_is_idr;
                         let same_epoch = evicted.session_gen == session_gen.load(Ordering::Acquire)
                             && evicted.media_epoch == media_epoch.load(Ordering::Acquire);
                         if same_epoch {
-                            if evicted.video_config.is_some() {
-                                need_vcfg.store(true, Ordering::Release);
-                            }
-                            // Any evicted encoded frame (IDR OR P-frame) breaks the H.264 reference
-                            // chain for subsequent P-frames: immediately gate P-frames and force IDR.
                             drop_p_until_idr.store(true, Ordering::Release);
-                            force_idr_flag.store(true, Ordering::Release);
+                            if evicted.video_config.is_some() {
+                                bump_vcfg_and_idr(&vcfg_req_gen, &sender_need_vcfg, &force_idr_flag);
+                            } else {
+                                force_idr_flag.store(true, Ordering::Release);
+                            }
                         }
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        last_pushed_epoch = cur_epoch;
+                        last_pushed_was_idr = pushed_is_idr;
+                    }
                     Err(_) => break,
                 }
             }
             Err(err) => {
                 warn!(%err, "MfH264Encoder frame encode failed");
-                if force_idr {
+                if explicit_idr {
                     force_idr_flag.store(true, Ordering::Release);
                 }
             }

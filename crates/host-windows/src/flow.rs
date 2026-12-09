@@ -1,10 +1,15 @@
+use std::collections::VecDeque;
+
 use core_proto::{
-    FlowConfig, FlowController, FlowDecision, FlowInput, FlowTier, IdrReason, MediaAck,
-    QualityConfig, VideoCodec,
+    ExcessDelayDecision, ExcessDelayQos, ExcessDelayQosConfig, FlowConfig, FlowDecision, FlowTier,
+    IdrReason, MediaAck, QualityConfig, VideoCodec,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::error::HostError;
+
+const MAX_TRACKED_SENT_VIDEO_FRAMES: usize = 512;
+const CONTROL_RTT_FALLBACK_IDLE_MS: u64 = 1_200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FlowStateLabel {
@@ -29,68 +34,87 @@ impl FlowStateLabel {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PreEncodePacing {
-    /// Minimum wall-clock interval between encoded frames (smooth adaptive FPS: 60 -> 30 -> 20 -> 15).
+    /// Minimum wall-clock interval in milliseconds derived from the active adaptive FPS target.
     pub min_interval_ms: u64,
-    /// When `true`, the network pipe is already at its BDP in-flight ceiling; wait BEFORE encoding
-    /// the next raw BGRA frame so the H.264 P-frame reference chain stays 100% intact (zero forced IDRs!).
+    /// High-resolution minimum interval in microseconds (eliminates integer-ms truncation jitter).
+    pub min_interval_us: u64,
+    /// Always `false` for reliable ordered transports (TCP/WSS/QUIC stream); encode-to-socket
+    /// dequeue depth gating handles slow socket writes without breaking the P-frame chain.
     pub should_pause: bool,
 }
 
 impl PreEncodePacing {
-    /// Returns the effective pacing threshold in milliseconds, applying a steady-state `-4ms`
-    /// capture jitter tolerance (`base_interval_ms.saturating_sub(4)`) when uncongested so 60fps
-    /// streams with minor DXGI/WGC arrival jitter never halve to 30fps, while preserving full
-    /// `min_interval_ms` throttling during Yellow/Red congestion.
+    /// Returns the effective pacing threshold in microseconds with a bounded capture jitter
+    /// margin (`min(interval / 6, 4_000 us)`) applied across **all** pacing tiers so 30/20/15 fps
+    /// throttled pacing does not halve due to sub-millisecond wakeup quantization.
+    pub fn effective_min_interval_us(&self, target_fps: u8) -> u64 {
+        let base_us = (1_000_000u64 / target_fps.max(1) as u64).max(4_000);
+        let interval_us = self.min_interval_us.max(base_us);
+        let margin_us = (interval_us / 6).min(4_000);
+        interval_us.saturating_sub(margin_us)
+    }
+
+    /// Millisecond companion helper matching [`Self::effective_min_interval_us`].
     pub fn effective_min_interval_ms(&self, target_fps: u8) -> u64 {
-        let base_interval_ms = (1_000 / target_fps.max(1) as u64).max(4);
-        if self.min_interval_ms <= base_interval_ms {
-            base_interval_ms.saturating_sub(4)
-        } else {
-            self.min_interval_ms
-        }
+        self.effective_min_interval_us(target_fps) / 1_000
     }
 }
 
-/// Bridges `core_proto::FlowController` with host encoder bitrate, pre-encode adaptive FPS pacing,
-/// `MEDIA_ACK`, `QUALITY_CONFIG`, and `REQUEST_IDR`.
+/// Bridges `core_proto::ExcessDelayQos` with host encoder bitrate, adaptive pre-encode FPS
+/// pacing, true video-only in-flight sequence tracking (`VecDeque<(wire_seq, sent_at_ms)>`),
+/// forward-Media / reverse-Control RTT probing via `MEDIA_ACK`, `QUALITY_CONFIG`, and `REQUEST_IDR`.
 pub struct HostFlowBridge {
-    controller: FlowController,
+    qos: ExcessDelayQos,
     state_label: FlowStateLabel,
+    sent_video_frames: VecDeque<(u32, u64)>,
     last_sent_video_seq: u32,
     last_decoded_video_seq: u32,
     last_send_stall_ms: u64,
+    last_now_ms: u64,
+    last_media_ack_at_ms: Option<u64>,
     ewma_rtt_ms: u64,
     ewma_rtt_f64: f64,
     raw_rtt_ms: u64,
-    consecutive_spike_samples: u8,
     forced_idr_count: u64,
     pending_force_idr: bool,
     quality_config: QualityConfig,
     user_quality_override: bool,
+    is_lan_direct: bool,
 }
 
 impl HostFlowBridge {
     pub fn new(initial_cfg: FlowConfig) -> Result<Self, HostError> {
-        let controller = FlowController::new(initial_cfg)?;
+        initial_cfg.validate()?;
+        let qos = ExcessDelayQos::new(ExcessDelayQosConfig {
+            min_bitrate_kbps: initial_cfg.min_bitrate_kbps,
+            max_bitrate_kbps: initial_cfg.max_bitrate_kbps,
+            initial_bitrate_kbps: initial_cfg.initial_bitrate_kbps,
+            ceiling_fps: 30,
+            startup_fps: ExcessDelayQos::WAN_STARTUP_FPS,
+            is_lan_direct: false,
+        });
         let quality_config = QualityConfig {
             max_bitrate_kbps: initial_cfg.max_bitrate_kbps,
             min_bitrate_kbps: initial_cfg.min_bitrate_kbps,
             prefer_codec: VideoCodec::H264,
         };
         Ok(Self {
-            controller,
+            qos,
             state_label: FlowStateLabel::Green,
+            sent_video_frames: VecDeque::with_capacity(64),
             last_sent_video_seq: 0,
             last_decoded_video_seq: 0,
             last_send_stall_ms: 0,
+            last_now_ms: 0,
+            last_media_ack_at_ms: None,
             ewma_rtt_ms: 0,
             ewma_rtt_f64: 0.0,
             raw_rtt_ms: 0,
-            consecutive_spike_samples: 0,
             forced_idr_count: 0,
             pending_force_idr: true,
             quality_config,
             user_quality_override: false,
+            is_lan_direct: false,
         })
     }
 
@@ -102,12 +126,24 @@ impl HostFlowBridge {
         self.raw_rtt_ms
     }
 
+    pub fn baseline_rtt_ms(&self) -> u64 {
+        self.qos.baseline_rtt_ms()
+    }
+
+    pub fn excess_rtt_ms(&self) -> u64 {
+        self.qos.last_excess_ms()
+    }
+
+    pub fn target_fps(&self) -> u8 {
+        self.qos.effective_target_fps()
+    }
+
     pub fn state_label(&self) -> FlowStateLabel {
         self.state_label
     }
 
     pub fn target_bitrate_kbps(&self) -> u32 {
-        self.controller.target_bitrate_kbps()
+        self.qos.target_bitrate_kbps()
     }
 
     pub fn forced_idr_count(&self) -> u64 {
@@ -118,15 +154,125 @@ impl HostFlowBridge {
         self.quality_config
     }
 
+    /// Exact count of sent **video** frames awaiting a `MediaAck`, immune to gaps introduced by
+    /// interleaved `VideoConfig` or `AudioFrame` records sharing `MediaSendCipher::next_seq`.
     pub fn in_flight_frames(&self) -> u32 {
-        self.last_sent_video_seq
-            .saturating_sub(self.last_decoded_video_seq)
+        self.sent_video_frames.len() as u32
+    }
+
+    pub fn set_ceiling_fps(&mut self, ceiling_fps: u8, immediate_lift: bool) {
+        self.qos.set_ceiling_fps(ceiling_fps, immediate_lift);
+    }
+
+    fn record_display_rtt(&mut self, rtt_ms: u64) {
+        if rtt_ms == 0 {
+            return;
+        }
+        self.raw_rtt_ms = rtt_ms;
+        if self.ewma_rtt_f64 <= 0.0 {
+            self.ewma_rtt_f64 = rtt_ms as f64;
+        } else {
+            self.ewma_rtt_f64 = (self.ewma_rtt_f64 * 7.0 + rtt_ms as f64) / 8.0;
+        }
+        self.ewma_rtt_ms = self.ewma_rtt_f64.round() as u64;
+    }
+
+    fn map_decision(&mut self, d: ExcessDelayDecision) -> FlowDecision {
+        self.state_label = match d.tier {
+            FlowTier::Green => FlowStateLabel::Green,
+            FlowTier::Yellow => FlowStateLabel::Yellow,
+            FlowTier::Red => FlowStateLabel::Red,
+        };
+        FlowDecision {
+            tier: d.tier,
+            target_bitrate_kbps: d.target_bitrate_kbps,
+            should_skip_pframe: false,
+            force_idr: false,
+            bitrate_changed: d.bitrate_changed,
+        }
+    }
+
+    /// Consumes a client `MediaAck`, clears acknowledged entries from the video-only send queue,
+    /// extracts forward-`Media` → reverse-`Control` RTT from the newest acknowledged frame (zero
+    /// wire changes, zero clock sync), and updates both excess-delay QoS (downsampled to `<= 1 Hz`)
+    /// and the independent FPS-only decoder queue ceiling.
+    pub fn on_media_ack_at(&mut self, ack: MediaAck, now_ms: u64) -> FlowDecision {
+        self.last_now_ms = self.last_now_ms.max(now_ms);
+        self.last_media_ack_at_ms = Some(now_ms);
+        self.qos.on_decoder_queue_depth(ack.recv_queue_depth, now_ms);
+
+        let mut newest_sent_ms: Option<u64> = None;
+        if ack.last_decoded_seq > self.last_decoded_video_seq {
+            self.last_decoded_video_seq = ack.last_decoded_seq;
+            while let Some(&(seq, sent_ms)) = self.sent_video_frames.front() {
+                if seq <= ack.last_decoded_seq {
+                    self.sent_video_frames.pop_front();
+                    newest_sent_ms = Some(sent_ms);
+                } else {
+                    break;
+                }
+            }
+        }
+
+        let decision = if let Some(sent_ms) = newest_sent_ms {
+            let measured_rtt = now_ms.saturating_sub(sent_ms).max(1);
+            let d = self.qos.on_rtt_sample(measured_rtt, now_ms);
+            if d.evaluated || self.ewma_rtt_ms == 0 {
+                self.record_display_rtt(measured_rtt);
+            } else {
+                self.raw_rtt_ms = measured_rtt;
+            }
+            d
+        } else {
+            self.qos.snapshot()
+        };
+        self.map_decision(decision)
     }
 
     pub fn on_media_ack(&mut self, ack: MediaAck) {
-        if ack.last_decoded_seq > self.last_decoded_video_seq {
-            self.last_decoded_video_seq = ack.last_decoded_seq;
+        let now_ms = self.last_now_ms;
+        let _ = self.on_media_ack_at(ack, now_ms);
+    }
+
+    /// Feeds a fresh unsmoothed `PING`/`PONG` RTT (`stats.last_rtt_ms`, never `stats.ewma_rtt_ms`).
+    /// While active `MediaAck` samples are arriving, QoS stays driven strictly by forward-Media
+    /// probes so downstream video queuing behind local TUN proxies cannot be masked by an empty
+    /// Control stream.
+    pub fn on_control_rtt_sample(&mut self, last_rtt_ms: u64, now_ms: u64) -> FlowDecision {
+        self.last_now_ms = self.last_now_ms.max(now_ms);
+        if last_rtt_ms == 0 {
+            return self.map_decision(self.qos.snapshot());
         }
+        let media_idle = self
+            .last_media_ack_at_ms
+            .is_none_or(|t| now_ms.saturating_sub(t) >= CONTROL_RTT_FALLBACK_IDLE_MS)
+            && self.sent_video_frames.is_empty();
+        if self.ewma_rtt_ms == 0 {
+            self.record_display_rtt(last_rtt_ms);
+        }
+        let decision = if media_idle {
+            let d = self.qos.on_rtt_sample(last_rtt_ms, now_ms);
+            if d.evaluated {
+                self.record_display_rtt(last_rtt_ms);
+            }
+            d
+        } else {
+            self.qos.snapshot()
+        };
+        self.map_decision(decision)
+    }
+
+    /// Periodic timer evaluation applying progressive FPS braking only when the oldest unacked
+    /// video frame has waited strictly past `2 s`. Never drops P-frames or forces IDR.
+    pub fn on_periodic_tick(&mut self, now_ms: u64) -> FlowDecision {
+        self.last_now_ms = self.last_now_ms.max(now_ms);
+        let oldest_unacked_ms = self
+            .sent_video_frames
+            .front()
+            .map(|&(_, sent_ms)| now_ms.saturating_sub(sent_ms))
+            .unwrap_or(0);
+        let decision = self.qos.on_unacked_probe_age(oldest_unacked_ms, now_ms);
+        self.map_decision(decision)
     }
 
     pub fn on_idr_requested(&mut self, _reason: IdrReason) {
@@ -146,208 +292,129 @@ impl HostFlowBridge {
 
     pub fn apply_quality_config(&mut self, qc: QualityConfig) -> Result<(), HostError> {
         qc.validate()?;
-        self.controller
+        self.qos
             .set_bitrate_bounds(qc.min_bitrate_kbps, qc.max_bitrate_kbps)?;
-        // Immediately lift target bitrate toward the requested preset instead of waiting
-        // tens of seconds to slowly ramp up from a prior congestion dip.
         let desired = ((qc.max_bitrate_kbps as u64 * 85) / 100) as u32;
-        if self.controller.target_bitrate_kbps() < desired {
-            self.controller.set_target_bitrate_kbps(desired);
+        if self.qos.target_bitrate_kbps() < desired {
+            self.qos.set_target_bitrate_kbps(desired);
         }
         self.quality_config = qc;
         self.user_quality_override = true;
         Ok(())
     }
 
-    /// Tunes default bitrate floor/ceiling and target for same-LAN direct links vs WAN VPS relays
-    /// unless the client explicitly chose a manual `QualityConfig` preset during this session.
+    /// Configures default bitrate bounds, initial target, and startup FPS cadence for LAN direct
+    /// vs WAN relay links unless the client chose a manual `QualityConfig` preset this session.
     pub fn apply_transport_profile(&mut self, is_lan_direct: bool) {
+        self.is_lan_direct = is_lan_direct;
         if self.user_quality_override {
+            if is_lan_direct {
+                self.qos.set_ceiling_fps(60, true);
+            }
             return;
         }
         if is_lan_direct {
-            let _ = self.controller.set_bitrate_bounds(8_000, 35_000);
-            if self.controller.target_bitrate_kbps() < 16_000 {
-                self.controller.set_target_bitrate_kbps(16_000);
+            let cfg = ExcessDelayQosConfig::lan_default(60);
+            let _ = self
+                .qos
+                .set_bitrate_bounds(cfg.min_bitrate_kbps, cfg.max_bitrate_kbps);
+            if self.qos.target_bitrate_kbps() < cfg.initial_bitrate_kbps {
+                self.qos.set_target_bitrate_kbps(cfg.initial_bitrate_kbps);
             }
-            self.quality_config.min_bitrate_kbps = 8_000;
-            self.quality_config.max_bitrate_kbps = 35_000;
+            self.qos.set_ceiling_fps(cfg.ceiling_fps, true);
+            self.quality_config.min_bitrate_kbps = cfg.min_bitrate_kbps;
+            self.quality_config.max_bitrate_kbps = cfg.max_bitrate_kbps;
         } else {
-            // WAN relay (RustDesk-style conservative start, zero initial bufferbloat):
-            // start at 4.5 Mbps and allow graceful floor down to 800 kbps on congested 4G/cross-border links.
-            let _ = self.controller.set_bitrate_bounds(800, 12_000);
-            if self.controller.target_bitrate_kbps() > 4_500 {
-                self.controller.set_target_bitrate_kbps(4_500);
+            // WAN relay: gentle RustDesk-style startup (1.5 Mbps, 15 fps ramping smoothly to 30 fps)
+            // with 800 kbps floor so cross-border proxy sessions never front-load queue bloat.
+            let cfg = ExcessDelayQosConfig::wan_default(30);
+            let _ = self
+                .qos
+                .set_bitrate_bounds(cfg.min_bitrate_kbps, cfg.max_bitrate_kbps);
+            if self.last_media_ack_at_ms.is_none()
+                || self.qos.target_bitrate_kbps() > cfg.max_bitrate_kbps
+            {
+                self.qos.set_target_bitrate_kbps(cfg.initial_bitrate_kbps);
             }
-            self.quality_config.min_bitrate_kbps = 800;
-            self.quality_config.max_bitrate_kbps = 12_000;
+            self.qos.set_ceiling_fps(cfg.ceiling_fps, false);
+            self.quality_config.min_bitrate_kbps = cfg.min_bitrate_kbps;
+            self.quality_config.max_bitrate_kbps = cfg.max_bitrate_kbps;
         }
     }
 
-    /// RustDesk-style pre-encode pacing: adapts frame cadence (`target_fps -> 30 -> 20 -> 15 -> 10 fps`)
-    /// as `in_flight_frames` rises above link BDP so live WAN streams match link bandwidth smoothly
-    /// without building bufferbloat or tripping `Red`, while only pausing P-frames once `Red`
-    /// backpressure or severe socket stall (`>= 250ms`) is actually entered.
-    pub fn pre_encode_pacing(&self, target_fps: u8, is_lan_direct: bool) -> PreEncodePacing {
-        let fps = target_fps.max(1) as u64;
-        let base_interval_ms = (1_000 / fps).max(4);
-        let in_flight = self.in_flight_frames();
-        let stall = self.last_send_stall_ms;
-        let in_red = matches!(self.state_label, FlowStateLabel::Red | FlowStateLabel::Draining);
-
-        if is_lan_direct {
-            let should_pause = in_red || stall >= 250;
-            let min_interval_ms = if in_flight >= 8 || stall >= 50 {
-                base_interval_ms.max(33)
-            } else {
-                base_interval_ms
-            };
-            return PreEncodePacing {
-                min_interval_ms,
-                should_pause,
-            };
-        }
-
-        let eff_rtt_ms = if self.ewma_rtt_ms > 0 {
-            self.ewma_rtt_ms.clamp(30, 500)
-        } else {
-            120
-        };
-        let raw_bdp = (eff_rtt_ms * fps) / 1_000;
-        let bdp_frames = if stall < 45 {
-            raw_bdp.clamp(2, 24) as u32
-        } else {
-            raw_bdp.clamp(2, 12) as u32
-        };
-        let soft_limit = bdp_frames.saturating_add(2);
-
-        let should_pause = in_red || stall >= 250;
-        let min_interval_ms = if in_flight >= soft_limit + 4 || stall >= 100 {
-            base_interval_ms.max(100) // 10 fps under heavy WAN load
-        } else if in_flight >= soft_limit + 2 || stall >= 70 {
-            base_interval_ms.max(66) // 15 fps
-        } else if in_flight >= soft_limit || stall >= 45 {
-            base_interval_ms.max(50) // 20 fps
-        } else if in_flight >= bdp_frames || stall >= 25 {
-            base_interval_ms.max(33) // 30 fps
-        } else {
-            base_interval_ms
-        };
+    /// Returns the active pre-encode pacing interval derived from [`ExcessDelayQos`].
+    pub fn pre_encode_pacing(&self, target_fps: u8, _is_lan_direct: bool) -> PreEncodePacing {
+        let cap = target_fps.max(1);
+        let paced_fps = self.qos.effective_target_fps().min(cap).max(1) as u64;
+        let min_interval_us = (1_000_000u64 / paced_fps).max(4_000);
         PreEncodePacing {
-            min_interval_ms,
-            should_pause,
+            min_interval_ms: min_interval_us / 1_000,
+            min_interval_us,
+            should_pause: false,
         }
     }
 
     pub fn record_sent_video_frame(&mut self, send_stall_ms: u64) {
-        self.last_sent_video_seq = self.last_sent_video_seq.saturating_add(1);
-        self.last_send_stall_ms = send_stall_ms;
+        let next_seq = self.last_sent_video_seq.saturating_add(1);
+        let now_ms = self.last_now_ms;
+        self.record_sent_video_frame_at(next_seq, send_stall_ms, now_ms, true);
     }
 
-    /// Records a sent video frame using the exact wire `seq_id` assigned by `MediaSendCipher`
-    /// so `in_flight_frames()` matches `MediaAck.last_decoded_seq` even across interleaved
-    /// `VideoConfig` and audio frames (which also advance `MediaSendCipher::next_seq`).
     pub fn record_sent_video_frame_with_seq(&mut self, wire_seq: u32, send_stall_ms: u64) {
-        if wire_seq > self.last_sent_video_seq {
-            self.last_sent_video_seq = wire_seq;
+        let now_ms = self.last_now_ms;
+        self.record_sent_video_frame_at(wire_seq, send_stall_ms, now_ms, true);
+    }
+
+    /// Records a transmitted **video** frame at monotonic `now_ms` using the exact wire `seq_id`
+    /// emitted by `MediaSendCipher`.
+    pub fn record_sent_video_frame_at(
+        &mut self,
+        wire_seq: u32,
+        send_stall_ms: u64,
+        now_ms: u64,
+        is_dynamic: bool,
+    ) {
+        self.last_now_ms = self.last_now_ms.max(now_ms);
+        let seq = if wire_seq > self.last_sent_video_seq {
+            wire_seq
         } else {
-            self.last_sent_video_seq = self.last_sent_video_seq.saturating_add(1);
-        }
+            self.last_sent_video_seq.saturating_add(1)
+        };
+        self.last_sent_video_seq = seq;
         self.last_send_stall_ms = send_stall_ms;
+        if self.sent_video_frames.len() >= MAX_TRACKED_SENT_VIDEO_FRAMES {
+            self.sent_video_frames.pop_front();
+        }
+        self.sent_video_frames.push_back((seq, now_ms));
+        if is_dynamic {
+            self.qos.record_dynamic_frame();
+        }
     }
 
     pub fn last_send_stall_ms(&self) -> u64 {
         self.last_send_stall_ms
     }
 
-    pub fn evaluate_tick(&mut self, send_stall_ms: u64, rtt_ms: u64, now_ms: u64) -> FlowDecision {
-        self.last_send_stall_ms = send_stall_ms;
-        self.raw_rtt_ms = rtt_ms;
-        if rtt_ms > 0 {
-            if self.ewma_rtt_f64 <= 0.0 {
-                self.ewma_rtt_f64 = rtt_ms as f64;
-                self.ewma_rtt_ms = rtt_ms;
-                self.consecutive_spike_samples = 0;
-            } else if rtt_ms > self.ewma_rtt_ms.saturating_mul(2) && rtt_ms > 200 {
-                // SoftBank transient spike outlier resistance: damp isolated 1-2 sample spikes
-                // so a single 500ms jitter burst does not violently distort EWMA RTT or BDP.
-                self.consecutive_spike_samples = self.consecutive_spike_samples.saturating_add(1);
-                if self.consecutive_spike_samples <= 2 {
-                    let capped = (self.ewma_rtt_f64 * 2.0).min(rtt_ms as f64);
-                    self.ewma_rtt_f64 = (self.ewma_rtt_f64 * 15.0 + capped) / 16.0;
-                } else {
-                    self.ewma_rtt_f64 = (self.ewma_rtt_f64 * 7.0 + rtt_ms as f64) / 8.0;
-                }
-                self.ewma_rtt_ms = self.ewma_rtt_f64.round() as u64;
-            } else {
-                self.consecutive_spike_samples = 0;
-                self.ewma_rtt_f64 = (self.ewma_rtt_f64 * 7.0 + rtt_ms as f64) / 8.0;
-                self.ewma_rtt_ms = self.ewma_rtt_f64.round() as u64;
-            }
-        }
-        let smoothed_rtt = if self.ewma_rtt_ms > 0 {
-            self.ewma_rtt_ms
-        } else {
-            rtt_ms
-        };
-        let in_flight = self.in_flight_frames();
-        let decision = self.controller.on_tick(FlowInput {
-            in_flight_frames: in_flight,
-            send_stall_ms,
-            rtt_ms: smoothed_rtt,
-            now_ms,
-        });
-
-        self.state_label = match decision.tier {
-            FlowTier::Red => {
-                if in_flight >= 14 || send_stall_ms >= 120 {
-                    FlowStateLabel::Red
-                } else {
-                    FlowStateLabel::Draining
-                }
-            }
-            FlowTier::Yellow => {
-                if in_flight < 6 && (20..30).contains(&send_stall_ms) {
-                    FlowStateLabel::Hold
-                } else {
-                    FlowStateLabel::Yellow
-                }
-            }
-            FlowTier::Green => {
-                if (20..30).contains(&send_stall_ms) {
-                    FlowStateLabel::Hold
-                } else {
-                    FlowStateLabel::Green
-                }
-            }
-        };
-
-        if decision.force_idr {
-            self.pending_force_idr = true;
-            self.forced_idr_count = self.forced_idr_count.saturating_add(1);
-        }
-
-        decision
-    }
-
+    /// Resets per-session queues, baseline RTT, and QoS state cleanly for a new connection.
     pub fn reset_for_new_session(&mut self) {
-        let default_cfg = FlowConfig::default();
-        if let Ok(fresh) = FlowController::new(default_cfg) {
-            self.controller = fresh;
-        }
+        let wan = ExcessDelayQosConfig::wan_default(30);
+        self.qos = ExcessDelayQos::new(wan);
         self.quality_config = QualityConfig {
-            max_bitrate_kbps: default_cfg.max_bitrate_kbps,
-            min_bitrate_kbps: default_cfg.min_bitrate_kbps,
+            max_bitrate_kbps: wan.max_bitrate_kbps,
+            min_bitrate_kbps: wan.min_bitrate_kbps,
             prefer_codec: self.quality_config.prefer_codec,
         };
         self.user_quality_override = false;
+        self.is_lan_direct = false;
+        self.sent_video_frames.clear();
         self.last_sent_video_seq = 0;
         self.last_decoded_video_seq = 0;
         self.last_send_stall_ms = 0;
+        self.last_now_ms = 0;
+        self.last_media_ack_at_ms = None;
         self.ewma_rtt_ms = 0;
         self.ewma_rtt_f64 = 0.0;
         self.raw_rtt_ms = 0;
-        self.consecutive_spike_samples = 0;
         self.pending_force_idr = true;
         self.state_label = FlowStateLabel::Green;
     }
@@ -358,114 +425,126 @@ mod tests {
     use super::*;
 
     #[test]
-    fn flow_bridge_handles_green_yellow_hold_red_draining_and_idr_recovery() {
-        let cfg = FlowConfig {
-            min_bitrate_kbps: 1500,
-            max_bitrate_kbps: 15000,
-            initial_bitrate_kbps: 8000,
-            yellow_cut_cooldown_ms: 500,
-            green_ramp_cooldown_ms: 1000,
-            drain_timeout_ms: 2000,
-        };
-        let mut bridge = HostFlowBridge::new(cfg).unwrap();
+    fn video_only_in_flight_ignores_non_video_sequence_gaps() {
+        let mut bridge = HostFlowBridge::new(FlowConfig::default()).unwrap();
+        bridge.apply_transport_profile(false);
 
-        // Green initial
-        let d0 = bridge.evaluate_tick(2, 10, 0);
-        assert_eq!(d0.tier, FlowTier::Green);
-        assert_eq!(bridge.state_label(), FlowStateLabel::Green);
+        // Interleaved VideoConfig / AudioFrame records advance wire_seq arbitrarily (10, 15, 22, 100).
+        bridge.record_sent_video_frame_at(10, 0, 100, true);
+        bridge.record_sent_video_frame_at(15, 0, 133, true);
+        bridge.record_sent_video_frame_at(22, 0, 166, true);
+        bridge.record_sent_video_frame_at(100, 0, 200, true);
+        assert_eq!(bridge.in_flight_frames(), 4);
 
-        // Hold deadband [20ms, 30ms)
-        let d_hold = bridge.evaluate_tick(24, 10, 500);
-        assert_eq!(bridge.state_label(), FlowStateLabel::Hold);
-        assert_eq!(d_hold.target_bitrate_kbps, 8000);
-
-        // Yellow (-25% -> 6000)
-        let d_y = bridge.evaluate_tick(35, 10, 1000);
-        assert_eq!(d_y.tier, FlowTier::Yellow);
-        assert_eq!(bridge.state_label(), FlowStateLabel::Yellow);
-        assert_eq!(d_y.target_bitrate_kbps, 6000);
-
-        // Simulate 16 in-flight frames -> Red (proportional -50% -> 3000, not cliff to 1500)
-        for _ in 0..16 {
-            bridge.record_sent_video_frame(130);
-        }
-        let d_r = bridge.evaluate_tick(130, 20, 1200);
-        assert_eq!(d_r.tier, FlowTier::Red);
-        assert_eq!(bridge.state_label(), FlowStateLabel::Red);
-        assert!(d_r.should_skip_pframe);
-        assert_eq!(d_r.target_bitrate_kbps, 3000);
-
-        // Partial ACK leaves 8 in-flight with stall < 120 -> Draining
-        bridge.on_media_ack(MediaAck {
-            last_decoded_seq: 8,
-            decode_ms: 5,
-            recv_queue_depth: 1,
-        });
-        let d_drain = bridge.evaluate_tick(10, 20, 1300);
-        assert_eq!(bridge.state_label(), FlowStateLabel::Draining);
-        assert!(d_drain.should_skip_pframe);
-
-        // Drain completes (in_flight == 3 <= 4) -> Yellow + force_idr
-        bridge.on_media_ack(MediaAck {
-            last_decoded_seq: 13,
-            decode_ms: 5,
-            recv_queue_depth: 0,
-        });
-        let d_rec = bridge.evaluate_tick(5, 20, 1400);
-        assert_eq!(d_rec.tier, FlowTier::Yellow);
-        assert_eq!(bridge.state_label(), FlowStateLabel::Yellow);
-        assert!(d_rec.force_idr);
-        assert!(!d_rec.should_skip_pframe);
-    }
-
-    #[test]
-    fn flow_bridge_exits_red_immediately_with_zero_idle_stall_and_tracks_wire_seq() {
-        let cfg = FlowConfig {
-            min_bitrate_kbps: 1500,
-            max_bitrate_kbps: 12000,
-            initial_bitrate_kbps: 8000,
-            yellow_cut_cooldown_ms: 500,
-            green_ramp_cooldown_ms: 1000,
-            drain_timeout_ms: 2000,
-        };
-        let mut bridge = HostFlowBridge::new(cfg).unwrap();
-
-        // Simulate interleaved VideoConfig/audio advancing wire seq_id (10, 15, 22).
-        bridge.record_sent_video_frame_with_seq(10, 130);
-        bridge.record_sent_video_frame_with_seq(15, 130);
-        bridge.record_sent_video_frame_with_seq(22, 130);
-        assert_eq!(bridge.in_flight_frames(), 22);
-
-        // Single stall >= 120ms enters Red with proportional -50% cut.
-        let d_red = bridge.evaluate_tick(130, 20, 100);
-        assert_eq!(d_red.tier, FlowTier::Red);
-        assert_eq!(bridge.state_label(), FlowStateLabel::Red);
-        assert_eq!(d_red.target_bitrate_kbps, 4000);
-
-        // Client ACKs wire seq 21 (only 1 frame left in flight). Passing idle send_stall_ms = 0
-        // MUST exit Red immediately (50ms elapsed, far below 2000ms drain_timeout_ms)!
-        bridge.on_media_ack(MediaAck {
-            last_decoded_seq: 21,
-            decode_ms: 3,
-            recv_queue_depth: 0,
-        });
+        let d = bridge.on_media_ack_at(
+            MediaAck {
+                last_decoded_seq: 22,
+                decode_ms: 4,
+                recv_queue_depth: 0,
+            },
+            466,
+        );
         assert_eq!(bridge.in_flight_frames(), 1);
-        let d_exit = bridge.evaluate_tick(0, 20, 150);
-        assert_eq!(d_exit.tier, FlowTier::Yellow);
-        assert_eq!(bridge.state_label(), FlowStateLabel::Yellow);
-        assert!(d_exit.force_idr);
-        assert!(!d_exit.should_skip_pframe);
+        assert_eq!(bridge.raw_rtt_ms(), 300);
+        assert!(!d.should_skip_pframe);
+        assert!(!d.force_idr);
     }
 
     #[test]
-    fn transport_profile_boosts_lan_bitrate_and_respects_manual_override() {
+    fn periodic_proxy_spikes_do_not_lock_wan_to_800kbps_and_ramp_fps() {
+        let mut bridge = HostFlowBridge::new(FlowConfig::default()).unwrap();
+        bridge.reset_for_new_session();
+        bridge.apply_transport_profile(false);
+        assert_eq!(bridge.target_bitrate_kbps(), 1_500);
+        assert_eq!(bridge.target_fps(), 15);
+
+        let rtts = [148u64, 152, 144, 486];
+        let mut seq = 1u32;
+        for step in 0..32u64 {
+            let base_t = step * 1_050;
+            for f in 0..10u64 {
+                bridge.record_sent_video_frame_at(seq, 0, base_t + f * 33, true);
+                seq += 3; // simulate interleaved non-video seqs
+            }
+            let last_seq = seq - 3;
+            let sent_t = base_t + 9 * 33;
+            let rtt = rtts[(step as usize) % rtts.len()];
+            let d = bridge.on_media_ack_at(
+                MediaAck {
+                    last_decoded_seq: last_seq,
+                    decode_ms: 3,
+                    recv_queue_depth: 0,
+                },
+                sent_t + rtt,
+            );
+            assert!(!d.should_skip_pframe);
+            assert!(!d.force_idr);
+            assert!(
+                d.target_bitrate_kbps >= 1_500,
+                "step {step} collapsed bitrate to {}",
+                d.target_bitrate_kbps
+            );
+        }
+        assert_eq!(bridge.target_fps(), 30);
+        assert!(bridge.target_bitrate_kbps() > 1_500);
+    }
+
+    #[test]
+    fn sustained_congestion_and_stall_brake_never_skip_pframe_or_force_idr() {
+        let mut bridge = HostFlowBridge::new(FlowConfig {
+            min_bitrate_kbps: 800,
+            max_bitrate_kbps: 12_000,
+            initial_bitrate_kbps: 3_000,
+            ..FlowConfig::default()
+        })
+        .unwrap();
+        bridge.set_ceiling_fps(30, true);
+
+        let mut seq = 1u32;
+        for (idx, rtt) in [150u64, 150, 450, 460, 470].into_iter().enumerate() {
+            let sent = (idx as u64) * 1_100;
+            bridge.record_sent_video_frame_at(seq, 0, sent, true);
+            let d = bridge.on_media_ack_at(
+                MediaAck {
+                    last_decoded_seq: seq,
+                    decode_ms: 4,
+                    recv_queue_depth: 1,
+                },
+                sent + rtt,
+            );
+            assert!(!d.should_skip_pframe);
+            assert!(!d.force_idr);
+            seq += 1;
+        }
+        assert!(bridge.target_bitrate_kbps() < 3_000);
+        assert!(bridge.target_fps() < 30);
+
+        // Unacked frame older than 2s invokes FPS brake without pausing P-frames.
+        bridge.record_sent_video_frame_at(seq, 0, 6_000, true);
+        let d_stall = bridge.on_periodic_tick(8_500);
+        assert!(!d_stall.should_skip_pframe);
+        assert!(!d_stall.force_idr);
+        assert!(bridge.target_fps() <= 15);
+    }
+
+    #[test]
+    fn pacing_applies_jitter_margin_at_throttled_30fps() {
+        let p = PreEncodePacing {
+            min_interval_ms: 33,
+            min_interval_us: 33_333,
+            should_pause: false,
+        };
+        assert_eq!(p.effective_min_interval_us(60), 29_333);
+        assert!(32_900 >= p.effective_min_interval_us(60));
+    }
+
+    #[test]
+    fn transport_profile_and_manual_override() {
         let mut bridge = HostFlowBridge::new(FlowConfig::default()).unwrap();
         bridge.apply_transport_profile(true);
-        assert!(bridge.target_bitrate_kbps() >= 16_000);
-        assert_eq!(bridge.quality_config().min_bitrate_kbps, 8_000);
-        assert_eq!(bridge.quality_config().max_bitrate_kbps, 35_000);
+        assert_eq!(bridge.target_bitrate_kbps(), 16_000);
+        assert_eq!(bridge.target_fps(), 60);
 
-        // Explicit user quality selection locks profile until next session.
         bridge
             .apply_quality_config(QualityConfig {
                 min_bitrate_kbps: 1_000,
@@ -473,75 +552,15 @@ mod tests {
                 prefer_codec: VideoCodec::H264,
             })
             .unwrap();
-        assert_eq!(bridge.target_bitrate_kbps(), 4_000);
+        assert_eq!(bridge.quality_config().max_bitrate_kbps, 4_000);
         bridge.apply_transport_profile(true);
         assert_eq!(bridge.quality_config().max_bitrate_kbps, 4_000);
 
         bridge.reset_for_new_session();
-        bridge.apply_transport_profile(true);
-        assert!(bridge.target_bitrate_kbps() >= 16_000);
-
-        // WAN relay starts conservatively at <= 4.5 Mbps with 800 kbps floor and paces FPS smoothly
-        bridge.reset_for_new_session();
         bridge.apply_transport_profile(false);
         assert_eq!(bridge.quality_config().min_bitrate_kbps, 800);
         assert_eq!(bridge.quality_config().max_bitrate_kbps, 12_000);
-        assert!(bridge.target_bitrate_kbps() <= 4_500);
-
-        let p_idle = bridge.pre_encode_pacing(60, false);
-        assert!(!p_idle.should_pause);
-        assert_eq!(p_idle.min_interval_ms, 16);
-
-        for seq in 1..=14 {
-            bridge.record_sent_video_frame_with_seq(seq, 30);
-        }
-        let p_busy = bridge.pre_encode_pacing(60, false);
-        assert!(!p_busy.should_pause);
-        assert!(p_busy.min_interval_ms >= 66);
-        let _ = bridge.evaluate_tick(130, 40, 1000);
-        assert!(bridge.pre_encode_pacing(60, false).should_pause);
-    }
-
-    #[test]
-    fn ewma_rtt_smoothing_outlier_resistance_bdp_24_and_60fps_jitter_pacing() {
-        let mut bridge = HostFlowBridge::new(FlowConfig::default()).unwrap();
-
-        // Seed 160ms baseline RTT
-        let d1 = bridge.evaluate_tick(2, 160, 100);
-        assert_eq!(d1.tier, FlowTier::Green);
-        assert_eq!(bridge.ewma_rtt_ms(), 160);
-
-        // Single SoftBank transient 520ms spike (> 2*160) must be damped heavily and NOT collapse bitrate
-        let d_spike = bridge.evaluate_tick(2, 520, 200);
-        assert_eq!(d_spike.tier, FlowTier::Green);
-        assert!(
-            bridge.ewma_rtt_ms() < 185,
-            "isolated 520ms SoftBank spike should be damped, got ewma={}ms",
-            bridge.ewma_rtt_ms()
-        );
-
-        // Sustained 400ms RTT (3+ samples) smoothly converges EWMA and scales BDP ceiling up to 24 frames @ 60fps
-        for i in 0..24u64 {
-            let _ = bridge.evaluate_tick(4, 400, 300 + i * 50);
-        }
-        assert!(bridge.ewma_rtt_ms() >= 370);
-        for seq in 1..=20 {
-            bridge.record_sent_video_frame_with_seq(seq, 5);
-        }
-        // With ewma >= 370ms, 60fps, and stall < 45ms: bdp_frames = (370*60/1000).clamp(2, 24) >= 22,
-        // so 20 in-flight frames must NOT self-throttle FPS below 60fps!
-        let p_high_rtt = bridge.pre_encode_pacing(60, false);
-        assert!(!p_high_rtt.should_pause);
-        assert_eq!(p_high_rtt.min_interval_ms, 16);
-        assert_eq!(p_high_rtt.effective_min_interval_ms(60), 12);
-
-        // When congested (Yellow/30fps fallback), effective_min_interval_ms preserves full 33ms throttling!
-        bridge.record_sent_video_frame_with_seq(25, 30);
-        let p_congested = bridge.pre_encode_pacing(60, false);
-        assert!(p_congested.min_interval_ms >= 33);
-        assert_eq!(
-            p_congested.effective_min_interval_ms(60),
-            p_congested.min_interval_ms
-        );
+        assert_eq!(bridge.target_bitrate_kbps(), 1_500);
+        assert_eq!(bridge.target_fps(), 15);
     }
 }

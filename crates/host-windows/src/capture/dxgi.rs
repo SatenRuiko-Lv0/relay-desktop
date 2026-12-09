@@ -15,7 +15,7 @@ mod win_impl {
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
     use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIFactory1, IDXGIOutput1,
+        CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIDevice1, IDXGIFactory1, IDXGIOutput1,
         IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT,
         DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT,
     };
@@ -26,9 +26,13 @@ mod win_impl {
     use crate::pipeline::{dirty_rects_unchanged, hash_frame_bytes};
 
     const MAX_INITIAL_EMPTY_PRESENT_SKIPS: u8 = 5;
+    const BGRA_POOL_LEN: usize = 4;
+    /// Use per-dirty-rect GPU→staging copies when total dirty area stays below 30% of the frame.
+    const PARTIAL_DIRTY_AREA_PCT: u64 = 30;
 
     pub struct DxgiCapturer {
         monitor_index: u32,
+        factory: Option<IDXGIFactory1>,
         device: ID3D11Device,
         context: ID3D11DeviceContext,
         duplication: IDXGIOutputDuplication,
@@ -38,8 +42,10 @@ mod win_impl {
         height: u16,
         fps: u8,
         seq: u64,
+        content_gen: u64,
         last_hash: Option<u64>,
         last_bgra: Option<std::sync::Arc<Vec<u8>>>,
+        bgra_pool: Vec<std::sync::Arc<Vec<u8>>>,
         meta_buf: Vec<u8>,
         has_desktop_image: bool,
         empty_present_skips: u8,
@@ -55,12 +61,13 @@ mod win_impl {
                 return Err(HostError::Capture("DxgiCapturer fps must be > 0".into()));
             }
             unsafe {
-                let (device, context, duplication, bounds, width, height) =
+                let (factory, device, context, duplication, bounds, width, height) =
                     create_device_and_duplication(monitor_index)?;
                 let staging = create_staging_texture(&device, width as u32, height as u32)?;
 
                 Ok(Self {
                     monitor_index,
+                    factory,
                     device,
                     context,
                     duplication,
@@ -70,12 +77,35 @@ mod win_impl {
                     height,
                     fps,
                     seq: 0,
+                    content_gen: 0,
                     last_hash: None,
                     last_bgra: None,
+                    bgra_pool: Vec::with_capacity(BGRA_POOL_LEN),
                     meta_buf: Vec::new(),
                     has_desktop_image: false,
                     empty_present_skips: 0,
                 })
+            }
+        }
+
+        fn acquire_pooled_bgra(&mut self, byte_len: usize) -> Vec<u8> {
+            for i in 0..self.bgra_pool.len() {
+                if std::sync::Arc::strong_count(&self.bgra_pool[i]) == 1 {
+                    let arc = self.bgra_pool.swap_remove(i);
+                    if let Ok(mut buf) = std::sync::Arc::try_unwrap(arc) {
+                        if buf.len() != byte_len {
+                            buf.resize(byte_len, 0);
+                        }
+                        return buf;
+                    }
+                }
+            }
+            vec![0u8; byte_len]
+        }
+
+        fn store_pooled_bgra(&mut self, arc: &std::sync::Arc<Vec<u8>>) {
+            if self.bgra_pool.len() < BGRA_POOL_LEN {
+                self.bgra_pool.push(std::sync::Arc::clone(arc));
             }
         }
 
@@ -94,8 +124,9 @@ mod win_impl {
                         Err(err)
                     }
                 })?;
-                let (device, context, dupl, bounds, w, h) = created;
+                let (factory, device, context, dupl, bounds, w, h) = created;
                 self.staging = create_staging_texture(&device, w as u32, h as u32)?;
+                self.factory = factory;
                 self.device = device;
                 self.context = context;
                 self.width = w;
@@ -104,6 +135,7 @@ mod win_impl {
                 self.duplication = dupl;
                 self.last_hash = None;
                 self.last_bgra = None;
+                self.bgra_pool.clear();
                 self.has_desktop_image = false;
                 self.empty_present_skips = 0;
                 Ok(())
@@ -136,6 +168,9 @@ mod win_impl {
 
         let device =
             device.ok_or_else(|| HostError::Capture("D3D11CreateDevice returned None".into()))?;
+        if let Ok(dxgi1) = device.cast::<IDXGIDevice1>() {
+            let _ = dxgi1.SetMaximumFrameLatency(1);
+        }
         let context =
             context.ok_or_else(|| HostError::Capture("D3D11CreateDevice context None".into()))?;
         Ok((device, context))
@@ -144,10 +179,12 @@ mod win_impl {
     /// Locates the DXGI output matching `monitor_index` across **all** DXGI adapters (supporting
     /// hybrid-GPU iGPU+dGPU laptops where secondary displays attach to a different adapter),
     /// creates the `ID3D11Device` directly on that owning adapter, and calls `DuplicateOutput`.
+    #[allow(clippy::type_complexity)]
     unsafe fn create_device_and_duplication(
         monitor_index: u32,
     ) -> Result<
         (
+            Option<IDXGIFactory1>,
             ID3D11Device,
             ID3D11DeviceContext,
             IDXGIOutputDuplication,
@@ -242,7 +279,7 @@ mod win_impl {
                         HostError::Capture(format!("IDXGIOutput1::DuplicateOutput failed: {e}"))
                     }
                 })?;
-                return Ok((device, context, dupl, bounds, width, height));
+                return Ok((Some(factory), device, context, dupl, bounds, width, height));
             }
             if monitor_index != 0 {
                 return Err(HostError::Capture(format!(
@@ -281,7 +318,7 @@ mod win_impl {
                 HostError::Capture(format!("IDXGIOutput1::DuplicateOutput failed: {e}"))
             }
         })?;
-        Ok((device, context, dupl, bounds, width, height))
+        Ok((CreateDXGIFactory1::<IDXGIFactory1>().ok(), device, context, dupl, bounds, width, height))
     }
 
     unsafe fn create_staging_texture(
@@ -328,8 +365,18 @@ mod win_impl {
             self.bounds
         }
 
+        fn set_target_mode(&mut self, _width: u16, _height: u16, fps: u8) -> Result<(), HostError> {
+            self.fps = fps.max(1);
+            Ok(())
+        }
+
         fn capture_next(&mut self) -> Result<Option<CapturedFrame>, HostError> {
             unsafe {
+                if let Some(ref factory) = self.factory {
+                    if !factory.IsCurrent().as_bool() {
+                        self.recreate()?;
+                    }
+                }
                 let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
                 let mut resource = None;
                 let timeout_ms = (1000 / self.fps as u32).clamp(4, 33);
@@ -435,24 +482,71 @@ mod win_impl {
                         .map_err(|e| HostError::Capture(format!("resource cast to Texture2D: {e}")))?;
                     let mut gpu_desc = D3D11_TEXTURE2D_DESC::default();
                     gpu_tex.GetDesc(&mut gpu_desc);
-                    let src_box = D3D11_BOX {
-                        left: 0,
-                        top: 0,
-                        front: 0,
-                        right: (self.width as u32).min(gpu_desc.Width),
-                        bottom: (self.height as u32).min(gpu_desc.Height),
-                        back: 1,
-                    };
-                    self.context.CopySubresourceRegion(
-                        &self.staging,
-                        0,
-                        0,
-                        0,
-                        0,
-                        &gpu_tex,
-                        0,
-                        Some(&src_box),
-                    );
+                    let max_w = (self.width as u32).min(gpu_desc.Width);
+                    let max_h = (self.height as u32).min(gpu_desc.Height);
+                    let total_pixels = (max_w as u64).saturating_mul(max_h as u64).max(1);
+                    let partial_boxes: Option<Vec<(u32, u32, u32, u32)>> =
+                        dirty_rects_only.as_ref().and_then(|rects| {
+                            let mut boxes = Vec::with_capacity(rects.len());
+                            let mut area: u64 = 0;
+                            for &(l, t, r, b) in rects {
+                                let cl = l.max(0) as u32;
+                                let ct = t.max(0) as u32;
+                                let cr = (r.max(0) as u32).min(max_w);
+                                let cb = (b.max(0) as u32).min(max_h);
+                                if cr > cl && cb > ct {
+                                    area = area.saturating_add((cr - cl) as u64 * (cb - ct) as u64);
+                                    boxes.push((cl, ct, cr, cb));
+                                }
+                            }
+                            if !boxes.is_empty() && area.saturating_mul(100) < total_pixels.saturating_mul(PARTIAL_DIRTY_AREA_PCT) {
+                                Some(boxes)
+                            } else {
+                                None
+                            }
+                        });
+
+                    if let Some(ref boxes) = partial_boxes {
+                        for &(l, t, r, b) in boxes {
+                            let src_box = D3D11_BOX {
+                                left: l,
+                                top: t,
+                                front: 0,
+                                right: r,
+                                bottom: b,
+                                back: 1,
+                            };
+                            self.context.CopySubresourceRegion(
+                                &self.staging,
+                                0,
+                                l,
+                                t,
+                                0,
+                                &gpu_tex,
+                                0,
+                                Some(&src_box),
+                            );
+                        }
+                    } else {
+                        let src_box = D3D11_BOX {
+                            left: 0,
+                            top: 0,
+                            front: 0,
+                            right: max_w,
+                            bottom: max_h,
+                            back: 1,
+                        };
+                        self.context.CopySubresourceRegion(
+                            &self.staging,
+                            0,
+                            0,
+                            0,
+                            0,
+                            &gpu_tex,
+                            0,
+                            Some(&src_box),
+                        );
+                    }
 
                     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                     self.context
@@ -462,22 +556,48 @@ mod win_impl {
                     let w = self.width as usize;
                     let h = self.height as usize;
                     let dst_stride = w * 4;
+                    let byte_len = dst_stride * h;
                     let src_stride = mapped.RowPitch as usize;
                     let src_ptr = mapped.pData as *const u8;
 
-                    if let (Some(ref rects), Some(ref prev)) = (&dirty_rects_only, &self.last_bgra) {
+                    let verified_dirty = if let (Some(ref rects), Some(ref prev)) =
+                        (&dirty_rects_only, &self.last_bgra)
+                    {
                         if dirty_rects_unchanged(prev, dst_stride, w, h, rects, |y| {
                             std::slice::from_raw_parts(src_ptr.add(y * src_stride), dst_stride)
                         }) {
                             self.context.Unmap(&self.staging, 0);
                             return Ok(None);
                         }
-                    }
+                        true
+                    } else {
+                        false
+                    };
 
-                    let mut bgra = vec![0u8; dst_stride * h];
-                    for y in 0..h {
-                        let src_row = std::slice::from_raw_parts(src_ptr.add(y * src_stride), dst_stride);
-                        bgra[y * dst_stride..(y + 1) * dst_stride].copy_from_slice(src_row);
+                    let prev_arc = self.last_bgra.clone();
+                    let mut bgra = self.acquire_pooled_bgra(byte_len);
+                    if let (Some(ref boxes), Some(ref prev)) = (&partial_boxes, &prev_arc) {
+                        bgra.copy_from_slice(prev);
+                        for &(l, t, r, b) in boxes {
+                            let x_off = (l as usize) * 4;
+                            let span = ((r - l) as usize) * 4;
+                            for y in (t as usize)..(b as usize) {
+                                let src_row = std::slice::from_raw_parts(
+                                    src_ptr.add(y * src_stride + x_off),
+                                    span,
+                                );
+                                let dst_off = y * dst_stride + x_off;
+                                bgra[dst_off..dst_off + span].copy_from_slice(src_row);
+                            }
+                        }
+                    } else {
+                        for y in 0..h {
+                            let src_row = std::slice::from_raw_parts(
+                                src_ptr.add(y * src_stride),
+                                dst_stride,
+                            );
+                            bgra[y * dst_stride..(y + 1) * dst_stride].copy_from_slice(src_row);
+                        }
                     }
                     self.context.Unmap(&self.staging, 0);
 
@@ -486,11 +606,25 @@ mod win_impl {
                         .duration_since(UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_micros() as u64;
-                    let frame_hash = hash_frame_bytes(&bgra);
-                    let dirty = self.last_hash != Some(frame_hash);
+                    let (frame_hash, dirty) = if verified_dirty {
+                        // `dirty_rects_unchanged` already confirmed changed pixels; avoid a full
+                        // 15.6 MiB scalar FNV-1a pass over unchanged rows.
+                        self.content_gen = self.content_gen.wrapping_add(1);
+                        let token = self
+                            .content_gen
+                            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                            ^ ((self.width as u64) << 16)
+                            ^ (self.height as u64);
+                        (token, true)
+                    } else {
+                        let hval = hash_frame_bytes(&bgra);
+                        let is_dirty = self.last_hash != Some(hval);
+                        (hval, is_dirty)
+                    };
                     self.last_hash = Some(frame_hash);
                     let bgra_arc = std::sync::Arc::new(bgra);
                     self.last_bgra = Some(std::sync::Arc::clone(&bgra_arc));
+                    self.store_pooled_bgra(&bgra_arc);
 
                     let frame = CapturedFrame {
                         seq: self.seq,

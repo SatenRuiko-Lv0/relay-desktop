@@ -20,19 +20,56 @@ use crate::hub::{RawTcpMediaBind, RelayHub, RelayOutbound};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 const MEDIA_PAIR_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// BDP-sized kernel socket buffer cap (1 MB) supporting high-RTT dual-proxy links (e.g. 60fps @ 200-500ms RTT).
-const RAW_TCP_SOCKET_BUF_BYTES: usize = 1024 * 1024;
+/// Per-write stall timeout for paired raw TCP Media forwarding (`30s`, matching `hbbr`).
+/// Read idle is governed by TCP keepalive (`20s` + `5s`) and `cancel_rx` tied to `Channel::Control`
+/// so a completely static desktop never drops mid-session.
+const MEDIA_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const MEDIA_COPY_BUF_BYTES: usize = 64 * 1024;
 
 pub fn configure_raw_tcp_socket(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
+    // Leave OS TCP SO_SNDBUF / SO_RCVBUF autotuning enabled to avoid kernel-side bufferbloat.
     let sock = SockRef::from(stream);
-    let _ = sock.set_send_buffer_size(RAW_TCP_SOCKET_BUF_BYTES);
-    let _ = sock.set_recv_buffer_size(RAW_TCP_SOCKET_BUF_BYTES);
     let keepalive = TcpKeepalive::new()
         .with_time(Duration::from_secs(20))
         .with_interval(Duration::from_secs(5));
     let _ = sock.set_tcp_keepalive(&keepalive);
+}
+
+async fn copy_half_with_write_timeout<R, W>(reader: &mut R, writer: &mut W) -> std::io::Result<u64>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut buf = vec![0u8; MEDIA_COPY_BUF_BYTES];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            let _ = writer.shutdown().await;
+            return Ok(total);
+        }
+        tokio::time::timeout(MEDIA_WRITE_TIMEOUT, writer.write_all(&buf[..n]))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "raw tcp media relay write timed out",
+                )
+            })??;
+        total = total.saturating_add(n as u64);
+    }
+}
+
+async fn relay_bidirectional_media(a: &mut TcpStream, b: &mut TcpStream) -> u64 {
+    let (mut ar, mut aw) = a.split();
+    let (mut br, mut bw) = b.split();
+    let mut a_to_b = std::pin::pin!(copy_half_with_write_timeout(&mut ar, &mut bw));
+    let mut b_to_a = std::pin::pin!(copy_half_with_write_timeout(&mut br, &mut aw));
+    tokio::select! {
+        res = &mut a_to_b => res.unwrap_or(0),
+        res = &mut b_to_a => res.unwrap_or(0),
+    }
 }
 
 async fn read_raw_register_packet(stream: &mut TcpStream) -> Result<RawTcpRegisterPacket> {
@@ -189,9 +226,9 @@ pub async fn handle_raw_tcp_connection(mut stream: TcpStream, hub: Arc<RelayHub>
                 tokio::select! {
                     biased;
                     _ = cancel_rx.changed() => {}
-                    res = tokio::io::copy_bidirectional(&mut my_stream, &mut peer_stream) => {
-                        if let Ok((a_to_b, b_to_a)) = res {
-                            hub.record_bytes_relayed(a_to_b.saturating_add(b_to_a) as usize);
+                    relayed = relay_bidirectional_media(&mut my_stream, &mut peer_stream) => {
+                        if relayed > 0 {
+                            hub.record_bytes_relayed(relayed as usize);
                         }
                     }
                 }

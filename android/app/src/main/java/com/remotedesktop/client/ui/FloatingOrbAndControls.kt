@@ -256,7 +256,7 @@ fun ConnectingStatusChip(
         is FfiSessionState.Replaced -> "会话已在其他设备接管"
         is FfiSessionState.Failed -> "连接中断"
         is FfiSessionState.Disconnected -> "已断开连接"
-        is FfiSessionState.Connected -> "Connected"
+        is FfiSessionState.Connected -> "等待首帧..."
     }
     Surface(
         modifier = modifier.border(0.75.dp, Color.White.copy(alpha = 0.20f), ContinuousCapsule),
@@ -295,6 +295,9 @@ fun LeftTelemetryOverlay(
     sessionState: FfiSessionState,
     stats: FfiSessionStats,
     videoHeight: Int,
+    renderedFps: Double? = null,
+    excessRttMs: Long = 0L,
+    renderStalled: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val activeTransport = resolveActiveTransport(sessionState, stats)
@@ -314,11 +317,12 @@ fun LeftTelemetryOverlay(
 
     val rttMs = resolveDisplayRttMs(stats)
     val rttColor = when {
-        lanDirect || rttMs in 1L..45L -> Color(0xFF4ADE80)
-        rttMs in 46L..150L -> Color(0xFFFBBF24)
-        rttMs > 150L -> Color(0xFFF87171)
-        else -> Color(0xFFE2E8F0)
+        renderStalled || excessRttMs >= 150L || rttMs >= 500L -> Color(0xFFF87171)
+        rttMs == 0L -> Color(0xFFE2E8F0)
+        lanDirect || rttMs <= 80L || excessRttMs < 60L -> Color(0xFF4ADE80)
+        else -> Color(0xFFFBBF24)
     }
+    val displayFps = renderedFps ?: stats.rxFps
 
     val monoStyle = TextStyle(
         fontFamily = FontFamily.Monospace,
@@ -340,7 +344,7 @@ fun LeftTelemetryOverlay(
                 fontWeight = if (lanDirect) FontWeight.SemiBold else FontWeight.Normal,
             ),
         )
-        Text(text = "${"%.0f".format(stats.rxFps)} fps", style = monoStyle)
+        Text(text = "${"%.0f".format(displayFps)} fps", style = monoStyle)
         Text(text = formatBitrate(stats.rxBitrateKbps), style = monoStyle)
         Text(text = "${rttMs}ms", style = monoStyle.copy(color = rttColor))
         Text(text = "${videoHeight}P", style = monoStyle)
@@ -448,6 +452,8 @@ fun FloatingOrbAndControls(
     sidebarVerticalBias: Float = 0.5f,
     onAdjustVerticalBias: (Float) -> Unit = {},
     onSetZoomScale: (Float) -> Unit = {},
+    excessRttMs: Long = 0L,
+    renderStalled: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val haptic = LocalHapticFeedback.current
@@ -611,6 +617,8 @@ fun FloatingOrbAndControls(
             RightRemoteSidebar(
                 sessionState = sessionState,
                 stats = stats,
+                excessRttMs = excessRttMs,
+                renderStalled = renderStalled,
                 touchSettings = touchSettings,
                 drawerExpanded = drawerExpanded,
                 keyboardBarVisible = keyboardBarVisible,
@@ -736,6 +744,8 @@ fun FloatingOrbAndControls(
 private fun RightRemoteSidebar(
     sessionState: FfiSessionState,
     stats: FfiSessionStats,
+    excessRttMs: Long = 0L,
+    renderStalled: Boolean = false,
     touchSettings: TouchSettings,
     drawerExpanded: Boolean,
     keyboardBarVisible: Boolean,
@@ -774,16 +784,16 @@ private fun RightRemoteSidebar(
     val rttMs = resolveDisplayRttMs(stats)
     val signalColor = when {
         sessionState !is FfiSessionState.Connected -> Color(0xFFFBBF24)
-        lanDirect || rttMs in 1L..45L -> Color(0xFF34D399)
-        rttMs in 46L..150L -> Color(0xFFFBBF24)
-        else -> Color(0xFFEF4444)
+        renderStalled || excessRttMs >= 150L || rttMs >= 500L -> Color(0xFFEF4444)
+        lanDirect || rttMs in 1L..80L || (rttMs > 0L && excessRttMs < 60L) -> Color(0xFF34D399)
+        else -> Color(0xFFFBBF24)
     }
     val signalBars = when {
         sessionState !is FfiSessionState.Connected -> 1
-        lanDirect || rttMs in 1L..45L -> 4
-        rttMs in 46L..120L -> 3
-        rttMs in 121L..250L -> 2
-        else -> 1
+        renderStalled || excessRttMs >= 150L || rttMs >= 500L -> 1
+        lanDirect || rttMs in 1L..80L || (rttMs > 0L && excessRttMs < 40L) -> 4
+        excessRttMs < 80L -> 3
+        else -> 2
     }
 
     Column(
@@ -1585,7 +1595,6 @@ private fun UuRightControlDrawer(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         listOf(
-                            "H.265 省流高清" to FfiVideoCodec.HEVC,
                             "H.264 极速兼容" to FfiVideoCodec.H264,
                         ).forEach { (label, codec) ->
                             FilterChip(

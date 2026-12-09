@@ -7,8 +7,8 @@ use tokio::time::Instant;
 /// Canonical heartbeat interval (`2s`).
 pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Canonical heartbeat inactivity timeout (`5s`).
-pub const DEFAULT_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Canonical heartbeat inactivity timeout (`25s`, tolerating cold cross-border proxy spikes).
+pub const DEFAULT_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// Canonical EWMA smoothing factor (`alpha = 0.125`, matching TCP SRTT).
 pub const EWMA_ALPHA: f64 = 0.125;
@@ -42,6 +42,21 @@ impl HeartbeatTracker {
             ewma_rtt_ms: None,
             last_rtt_ms: None,
             min_rtt_ms: None,
+        }
+    }
+
+    /// Immediately emits an initial `PING` at session entry (`t = 0`) so baseline RTT is measured
+    /// without waiting a full heartbeat interval, arming subsequent interval pacing from `now`.
+    pub fn take_initial_ping(&mut self, now: Instant) -> PingPong {
+        let ts_us = now.saturating_duration_since(self.session_start).as_micros() as u64;
+        self.last_ping_sent_at = Some(now);
+        if self.outstanding_pings.len() >= MAX_OUTSTANDING_PINGS {
+            self.outstanding_pings.pop_front();
+        }
+        self.outstanding_pings.push_back(ts_us);
+        PingPong {
+            is_pong: false,
+            timestamp_us: ts_us,
         }
     }
 

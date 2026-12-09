@@ -737,6 +737,171 @@ async fn run_active_client_loop(
     let lan_notify = Arc::new(Notify::new());
     let mut lan_upgrade_task: Option<JoinHandle<()>> = None;
 
+    const CTRL_URGENT_QUEUE_CAP: usize = 256;
+    const CTRL_BULK_QUEUE_CAP: usize = 32;
+    type CtrlItem = (
+        FramePayload,
+        Option<oneshot::Sender<Result<SendMetrics, ClientError>>>,
+    );
+    let (ctrl_urgent_tx, mut ctrl_urgent_rx) = mpsc::channel::<CtrlItem>(CTRL_URGENT_QUEUE_CAP);
+    let (ctrl_bulk_tx, mut ctrl_bulk_rx) = mpsc::channel::<CtrlItem>(CTRL_BULK_QUEUE_CAP);
+    let latest_ack_slot: Arc<std::sync::Mutex<Option<CtrlItem>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let latest_ack_slot_tx = Arc::clone(&latest_ack_slot);
+    let latest_ack_notify = Arc::new(Notify::new());
+    let latest_ack_notify_tx = Arc::clone(&latest_ack_notify);
+    let (ctrl_fatal_tx, mut ctrl_fatal_rx) = mpsc::channel::<ClientError>(2);
+    let (ctrl_stop_tx, mut ctrl_stop_rx) = watch::channel(false);
+    let mut ctrl_cipher = aead.take_control_sender();
+    let ctrl_transport = Arc::clone(&transport);
+    let ctrl_stats = Arc::clone(stats);
+    let ctrl_writer_task = tokio::spawn(async move {
+        loop {
+            let pending_ack = latest_ack_slot.lock().unwrap().take();
+            let next_item: Option<CtrlItem> = if let Ok(v) = ctrl_urgent_rx.try_recv() {
+                if let Some(ack) = pending_ack {
+                    let mut slot = latest_ack_slot.lock().unwrap();
+                    if slot.is_none() {
+                        *slot = Some(ack);
+                    }
+                }
+                Some(v)
+            } else if let Some(v) = pending_ack {
+                Some(v)
+            } else if let Ok(v) = ctrl_bulk_rx.try_recv() {
+                Some(v)
+            } else {
+                tokio::select! {
+                    biased;
+                    res = ctrl_stop_rx.changed() => {
+                        if res.is_err() || *ctrl_stop_rx.borrow() {
+                            None
+                        } else {
+                            continue;
+                        }
+                    }
+                    item = ctrl_urgent_rx.recv() => item,
+                    _ = latest_ack_notify.notified() => {
+                        match latest_ack_slot.lock().unwrap().take() {
+                            Some(v) => Some(v),
+                            None => continue,
+                        }
+                    }
+                    item = ctrl_bulk_rx.recv() => item,
+                }
+            };
+            let Some((payload, reply)) = next_item else {
+                break;
+            };
+            let is_internal_heartbeat = matches!(payload, FramePayload::PingPong(_));
+            let enc = match ctrl_cipher.build_and_encrypt(payload) {
+                Ok(e) => e,
+                Err(e) => {
+                    if let Some(r) = reply {
+                        let _ = r.send(Err(ClientError::Transport(e.to_string())));
+                    }
+                    let _ = ctrl_fatal_tx.try_send(e);
+                    break;
+                }
+            };
+            let send_res = tokio::select! {
+                biased;
+                res = ctrl_stop_rx.changed() => {
+                    if res.is_err() || *ctrl_stop_rx.borrow() {
+                        if let Some(r) = reply {
+                            let _ = r.send(Err(ClientError::Closed));
+                        }
+                        break;
+                    }
+                    continue;
+                }
+                r = ctrl_transport.send(Channel::Control, &enc) => r,
+            };
+            match send_res {
+                Ok(metrics) => {
+                    {
+                        let mut s = ctrl_stats.write().unwrap();
+                        s.tx_bytes = s.tx_bytes.saturating_add(enc.len() as u64);
+                        s.tx_control_frames = s.tx_control_frames.saturating_add(1);
+                    }
+                    if let Some(r) = reply {
+                        let _ = r.send(Ok(metrics));
+                    }
+                }
+                Err(e) => {
+                    let ce = ClientError::from(e);
+                    if let Some(r) = reply {
+                        let _ = r.send(Err(ClientError::Transport(ce.to_string())));
+                    }
+                    if is_internal_heartbeat
+                        || matches!(
+                            ce,
+                            ClientError::Closed
+                                | ClientError::Transport(_)
+                                | ClientError::PeerDisconnected(_)
+                        )
+                    {
+                        let _ = ctrl_fatal_tx.try_send(ce);
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let queue_ctrl = |payload: FramePayload,
+                      reply: Option<oneshot::Sender<Result<SendMetrics, ClientError>>>| {
+        match payload {
+            FramePayload::MediaAck(_) => {
+                if let Some((_, Some(prev_reply))) =
+                    latest_ack_slot_tx.lock().unwrap().replace((payload, reply))
+                {
+                    let _ = prev_reply.send(Ok(SendMetrics { send_stall_ms: 0 }));
+                }
+                latest_ack_notify_tx.notify_one();
+            }
+            FramePayload::ClipboardSync(_) => {
+                if let Err(err) = ctrl_bulk_tx.try_send((payload, reply)) {
+                    let maybe_r = match err {
+                        mpsc::error::TrySendError::Full((_, r)) => {
+                            r.map(|tx| (tx, ClientError::Transport("clipboard send queue full".into())))
+                        }
+                        mpsc::error::TrySendError::Closed((_, r)) => {
+                            r.map(|tx| (tx, ClientError::Closed))
+                        }
+                    };
+                    if let Some((tx, ce)) = maybe_r {
+                        let _ = tx.send(Err(ce));
+                    }
+                }
+            }
+            other => {
+                if let Err(err) = ctrl_urgent_tx.try_send((other, reply)) {
+                    let maybe_r = match err {
+                        mpsc::error::TrySendError::Full((_, r)) => {
+                            r.map(|tx| (tx, ClientError::Transport("control send queue full".into())))
+                        }
+                        mpsc::error::TrySendError::Closed((_, r)) => {
+                            r.map(|tx| (tx, ClientError::Closed))
+                        }
+                    };
+                    if let Some((tx, ce)) = maybe_r {
+                        let _ = tx.send(Err(ce));
+                    }
+                }
+            }
+        }
+    };
+
+    // Probe RTT immediately at t = 0 under normal heartbeat intervals (respecting tests/callers
+    // that configure long deferred intervals such as 60s to observe quiet post-auth control channels).
+    if config.heartbeat_interval <= Duration::from_secs(10) {
+        queue_ctrl(
+            FramePayload::PingPong(tracker.take_initial_ping(Instant::now())),
+            None,
+        );
+    }
+
     const MEDIA_TX_QUEUE_CAP: usize = 16;
     let (media_tx, mut media_rx) =
         mpsc::channel::<(FramePayload, oneshot::Sender<Result<SendMetrics, ClientError>>)>(
@@ -814,6 +979,8 @@ async fn run_active_client_loop(
     });
 
     let mut fallback_replay_floor: Option<(u64, Instant)> = None;
+    let mut video_discontinuity_pending = false;
+    let mut last_drop_ack_at: Option<Instant> = None;
 
     let res = loop {
         tokio::select! {
@@ -832,16 +999,12 @@ async fn run_active_client_loop(
                 .await;
                 // Request a fresh IDR immediately after switching onto direct LAN QUIC or falling
                 // back to relay so Host emits a fresh VideoConfig + IDR on the active transport.
-                let _ = send_encrypted(
-                    transport.as_ref(),
-                    aead,
-                    Channel::Control,
+                queue_ctrl(
                     FramePayload::RequestIdr(RequestIdr {
                         reason: IdrReason::Recovery,
                     }),
-                    stats,
-                )
-                .await;
+                    None,
+                );
             }
 
             _ = transport.wait_kind_change(last_kind) => {
@@ -856,16 +1019,12 @@ async fn run_active_client_loop(
                 )
                 .await
                 {
-                    let _ = send_encrypted(
-                        transport.as_ref(),
-                        aead,
-                        Channel::Control,
+                    queue_ctrl(
                         FramePayload::RequestIdr(RequestIdr {
                             reason: IdrReason::Recovery,
                         }),
-                        stats,
-                    )
-                    .await;
+                        None,
+                    );
                 }
             }
 
@@ -881,16 +1040,16 @@ async fn run_active_client_loop(
                     if !is_lan_direct_kind(transport.kind())
                         && initial_lan_cands.as_ref() != Some(&cands)
                     {
-                        let _ = send_encrypted(
-                            transport.as_ref(),
-                            aead,
-                            Channel::Control,
-                            FramePayload::LanCandidates(cands),
-                            stats,
-                        )
-                        .await;
+                        queue_ctrl(FramePayload::LanCandidates(cands), None);
                     }
                 }
+            }
+
+            maybe_err = ctrl_fatal_rx.recv() => {
+                if let Some(err) = maybe_err {
+                    break Err(err);
+                }
+                break Err(ClientError::Closed);
             }
 
             maybe_err = media_fatal_rx.recv() => {
@@ -912,8 +1071,7 @@ async fn run_active_client_loop(
                         }
                     }
                     Some(SessionCommand::SendControl { payload, reply }) => {
-                        let res = send_encrypted(transport.as_ref(), aead, Channel::Control, payload, stats).await;
-                        let _ = reply.send(res);
+                        queue_ctrl(payload, Some(reply));
                     }
                     Some(SessionCommand::SendMedia { payload, reply }) => {
                         if let Err(err) = media_tx.try_send((payload, reply)) {
@@ -994,7 +1152,7 @@ async fn run_active_client_loop(
                 match dispatch_client_control_frame(
                     frame,
                     &transport,
-                    aead,
+                    &queue_ctrl,
                     config,
                     *current_mode,
                     &mut tracker,
@@ -1021,16 +1179,12 @@ async fn run_active_client_loop(
                 )
                 .await
                 {
-                    let _ = send_encrypted(
-                        transport.as_ref(),
-                        aead,
-                        Channel::Control,
+                    queue_ctrl(
                         FramePayload::RequestIdr(RequestIdr {
                             reason: IdrReason::Recovery,
                         }),
-                        stats,
-                    )
-                    .await;
+                        None,
+                    );
                 }
             }
 
@@ -1050,16 +1204,12 @@ async fn run_active_client_loop(
                 )
                 .await
                 {
-                    let _ = send_encrypted(
-                        transport.as_ref(),
-                        aead,
-                        Channel::Control,
+                    queue_ctrl(
                         FramePayload::RequestIdr(RequestIdr {
                             reason: IdrReason::Recovery,
                         }),
-                        stats,
-                    )
-                    .await;
+                        None,
+                    );
                 }
                 let bytes = match extract_media_wire_record(msg) {
                     Ok(b) => b,
@@ -1102,7 +1252,27 @@ async fn run_active_client_loop(
                         break Err(e);
                     }
                 };
-                dispatch_client_media_frame(frame, event_tx, stats).await;
+                if let Some(dropped_seq) = dispatch_client_media_frame(
+                    frame,
+                    event_tx,
+                    stats,
+                    &mut video_discontinuity_pending,
+                )
+                .await
+                {
+                    let now = Instant::now();
+                    if last_drop_ack_at.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(80)) {
+                        last_drop_ack_at = Some(now);
+                        queue_ctrl(
+                            FramePayload::MediaAck(core_proto::MediaAck {
+                                last_decoded_seq: dropped_seq,
+                                decode_ms: 0,
+                                recv_queue_depth: 512,
+                            }),
+                            None,
+                        );
+                    }
+                }
             }
 
             _ = hb_ticker.tick() => {
@@ -1117,37 +1287,26 @@ async fn run_active_client_loop(
                 )
                 .await
                 {
-                    let _ = send_encrypted(
-                        transport.as_ref(),
-                        aead,
-                        Channel::Control,
+                    queue_ctrl(
                         FramePayload::RequestIdr(RequestIdr {
                             reason: IdrReason::Recovery,
                         }),
-                        stats,
-                    )
-                    .await;
+                        None,
+                    );
                 }
                 let now = Instant::now();
                 if let Some(elapsed_ms) = tracker.is_timed_out(now) {
                     break Err(ClientError::HeartbeatTimeout { elapsed_ms });
                 }
                 if let Some(ping) = tracker.next_ping_if_due(now) {
-                    let enc = match aead.build_and_encrypt(Channel::Control, FramePayload::PingPong(ping)) {
-                        Ok(e) => e,
-                        Err(e) => break Err(e),
-                    };
-                    if let Err(e) = transport.send(Channel::Control, &enc).await {
-                        break Err(e.into());
-                    }
-                    let mut s = stats.write().unwrap();
-                    s.tx_bytes = s.tx_bytes.saturating_add(enc.len() as u64);
-                    s.tx_control_frames = s.tx_control_frames.saturating_add(1);
+                    queue_ctrl(FramePayload::PingPong(ping), None);
                 }
             }
         }
     };
 
+    let _ = ctrl_stop_tx.send(true);
+    ctrl_writer_task.abort();
     let _ = media_stop_tx.send(true);
     media_writer_task.abort();
     if let Some(t) = lan_upgrade_task.take() {
@@ -1156,35 +1315,11 @@ async fn run_active_client_loop(
     res
 }
 
-async fn send_encrypted(
-    transport: &dyn Transport,
-    aead: &mut AeadSession,
-    channel: Channel,
-    payload: FramePayload,
-    stats: &Arc<RwLock<SessionStats>>,
-) -> Result<core_transport::SendMetrics, ClientError> {
-    let is_video = matches!(payload, FramePayload::VideoFrame(_));
-    let enc = aead.build_and_encrypt(channel, payload)?;
-    let metrics = transport.send(channel, &enc).await?;
-    let mut s = stats.write().unwrap();
-    s.tx_bytes = s.tx_bytes.saturating_add(enc.len() as u64);
-    match channel {
-        Channel::Control => s.tx_control_frames = s.tx_control_frames.saturating_add(1),
-        Channel::Media => {
-            s.last_media_send_stall_ms = metrics.send_stall_ms;
-            if is_video {
-                s.tx_video_frames = s.tx_video_frames.saturating_add(1);
-            }
-        }
-    }
-    Ok(metrics)
-}
-
 #[allow(clippy::too_many_arguments)]
-async fn dispatch_client_control_frame(
+async fn dispatch_client_control_frame<F>(
     frame: Frame,
     transport: &Arc<dyn Transport>,
-    aead: &mut AeadSession,
+    queue_ctrl: &F,
     config: &SessionConfig,
     current_mode: TransportMode,
     tracker: &mut HeartbeatTracker,
@@ -1193,14 +1328,15 @@ async fn dispatch_client_control_frame(
     stats: &Arc<RwLock<SessionStats>>,
     lan_upgrade_task: &mut Option<JoinHandle<()>>,
     lan_notify: &Arc<Notify>,
-) -> Result<Option<ClientError>, ClientError> {
+) -> Result<Option<ClientError>, ClientError>
+where
+    F: Fn(FramePayload, Option<oneshot::Sender<Result<SendMetrics, ClientError>>>),
+{
     match frame.payload {
         FramePayload::PingPong(pp) => {
             if !pp.is_pong {
                 let pong = tracker.on_rx_ping(pp, now);
-                let enc =
-                    aead.build_and_encrypt(Channel::Control, FramePayload::PingPong(pong))?;
-                transport.send(Channel::Control, &enc).await?;
+                queue_ctrl(FramePayload::PingPong(pong), None);
             } else if let Some(rtt_ms) = tracker.on_rx_pong(pp, now) {
                 let snap = {
                     let mut s = stats.write().unwrap();
@@ -1289,31 +1425,50 @@ async fn dispatch_client_media_frame(
     frame: Frame,
     event_tx: &mpsc::Sender<SessionEvent>,
     stats: &Arc<RwLock<SessionStats>>,
-) {
+    video_discontinuity_pending: &mut bool,
+) -> Option<u32> {
     match frame.payload {
         FramePayload::VideoConfig(vc) => {
             send_critical_event(event_tx, SessionEvent::VideoConfig(vc)).await;
+            None
         }
         FramePayload::VideoFrame(vf) => {
             let is_idr = vf.is_idr;
+            let seq_id = frame.header.seq_id;
             {
                 let mut s = stats.write().unwrap();
                 s.rx_video_frames = s.rx_video_frames.saturating_add(1);
-                s.last_decoded_video_seq = frame.header.seq_id;
+                s.last_decoded_video_seq = seq_id;
             }
-            let ev = SessionEvent::VideoFrame {
-                seq_id: frame.header.seq_id,
-                timestamp_us: frame.header.timestamp_us,
-                frame: vf,
-            };
             if is_idr {
+                *video_discontinuity_pending = false;
+                let ev = SessionEvent::VideoFrame {
+                    seq_id,
+                    timestamp_us: frame.header.timestamp_us,
+                    frame: vf,
+                };
                 send_critical_event(event_tx, ev).await;
+                None
+            } else if *video_discontinuity_pending {
+                Some(seq_id)
             } else {
-                let _ = event_tx.try_send(ev);
+                let ev = SessionEvent::VideoFrame {
+                    seq_id,
+                    timestamp_us: frame.header.timestamp_us,
+                    frame: vf,
+                };
+                if event_tx.try_send(ev).is_err() {
+                    *video_discontinuity_pending = true;
+                    send_critical_event(event_tx, SessionEvent::VideoDiscontinuity { last_seq_id: seq_id }).await;
+                    Some(seq_id)
+                } else {
+                    None
+                }
             }
         }
         FramePayload::AudioConfig(ac) => {
             send_critical_event(event_tx, SessionEvent::AudioConfig(ac)).await;
+            None
         }
         FramePayload::AudioFrame(af) => {
             let _ = event_tx.try_send(SessionEvent::AudioFrame {
@@ -1321,7 +1476,8 @@ async fn dispatch_client_media_frame(
                 timestamp_us: frame.header.timestamp_us,
                 frame: af,
             });
+            None
         }
-        _ => {}
+        _ => None,
     }
 }

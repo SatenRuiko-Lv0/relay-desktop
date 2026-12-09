@@ -16,9 +16,12 @@ use crate::types::{
     FfiSessionStats, FfiVideoConfig, FfiVideoFrame,
 };
 
-const MAX_NON_IDR_VIDEO_QUEUE: usize = 64;
+const MAX_NON_IDR_VIDEO_QUEUE: usize = 180;
 const MAX_IDR_VIDEO_QUEUE: usize = 16;
 const MAX_AUDIO_QUEUE: usize = 128;
+/// Out-of-band sentinel timestamp paired with `is_idr = false` and empty payload to signal an
+/// explicit GOP discontinuity across the locked UniFFI `on_video_frame` signature without ABI churn.
+pub const VIDEO_DISCONTINUITY_SENTINEL_TS: u64 = u64::MAX;
 
 static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
 
@@ -97,6 +100,7 @@ struct CallbackQueueInner {
     idr_video_count: usize,
     audio_count: usize,
     min_session_gen: u64,
+    awaiting_idr_after_drop: bool,
     closed: bool,
 }
 
@@ -125,6 +129,7 @@ impl CallbackDispatcher {
                 idr_video_count: 0,
                 audio_count: 0,
                 min_session_gen: 0,
+                awaiting_idr_after_drop: false,
                 closed: false,
             }),
             cvar: Condvar::new(),
@@ -175,6 +180,94 @@ impl CallbackDispatcher {
         inner.non_idr_video_count = non_idr;
         inner.idr_video_count = idr;
         inner.audio_count = audio;
+        inner.awaiting_idr_after_drop = false;
+    }
+
+    /// Signals an explicit upstream video discontinuity (e.g. `event_tx` shed a non-IDR frame)
+    /// without leaving orphaned trailing P-frames ahead of the decoder.
+    pub fn push_video_discontinuity(&self, session_gen: u64, last_seq_id: u32) {
+        let mut inner = self.state.mutex.lock().unwrap();
+        if inner.closed || (session_gen != 0 && session_gen < inner.min_session_gen) {
+            return;
+        }
+        Self::flush_orphaned_non_idr_locked(&mut inner);
+        inner.awaiting_idr_after_drop = true;
+        Self::replace_or_push_discontinuity_locked(&mut inner, session_gen, last_seq_id);
+        self.state.cvar.notify_one();
+    }
+
+    fn is_discontinuity_sentinel(item: &CallbackItem) -> bool {
+        matches!(
+            item,
+            CallbackItem::VideoFrame(f)
+                if !f.is_idr && f.data.is_empty() && f.timestamp_us == VIDEO_DISCONTINUITY_SENTINEL_TS
+        )
+    }
+
+    fn flush_orphaned_non_idr_locked(inner: &mut CallbackQueueInner) {
+        let mut kept = VecDeque::with_capacity(inner.queue.len());
+        let mut non_idr = 0usize;
+        let mut idr = 0usize;
+        while let Some(entry) = inner.queue.pop_front() {
+            match &entry.item {
+                CallbackItem::VideoFrame(f) if !f.is_idr => continue,
+                CallbackItem::VideoFrame(_) => {
+                    idr += 1;
+                    kept.push_back(entry);
+                }
+                _ => kept.push_back(entry),
+            }
+        }
+        inner.queue = kept;
+        inner.non_idr_video_count = non_idr;
+        inner.idr_video_count = idr;
+        let _ = &mut non_idr;
+    }
+
+    fn replace_or_push_discontinuity_locked(
+        inner: &mut CallbackQueueInner,
+        session_gen: u64,
+        last_seq_id: u32,
+    ) {
+        if let Some(pos) = inner
+            .queue
+            .iter()
+            .position(|ev| Self::is_discontinuity_sentinel(&ev.item))
+        {
+            inner.queue.remove(pos);
+            inner.non_idr_video_count = inner.non_idr_video_count.saturating_sub(1);
+        }
+        inner.non_idr_video_count = inner.non_idr_video_count.saturating_add(1);
+        inner.queue.push_back(QueuedCallback {
+            session_gen,
+            item: CallbackItem::VideoFrame(FfiVideoFrame {
+                seq_id: last_seq_id,
+                timestamp_us: VIDEO_DISCONTINUITY_SENTINEL_TS,
+                is_idr: false,
+                data: Vec::new(),
+            }),
+        });
+    }
+
+    fn drop_video_before_index_locked(inner: &mut CallbackQueueInner, cutoff_idx: usize) {
+        let mut kept = VecDeque::with_capacity(inner.queue.len());
+        let mut non_idr = 0usize;
+        let mut idr = 0usize;
+        for (idx, entry) in inner.queue.drain(..).enumerate() {
+            let is_video = matches!(entry.item, CallbackItem::VideoFrame(_));
+            if idx < cutoff_idx && is_video {
+                continue;
+            }
+            match &entry.item {
+                CallbackItem::VideoFrame(f) if f.is_idr => idr += 1,
+                CallbackItem::VideoFrame(_) => non_idr += 1,
+                _ => {}
+            }
+            kept.push_back(entry);
+        }
+        inner.queue = kept;
+        inner.non_idr_video_count = non_idr;
+        inner.idr_video_count = idr;
     }
 
     pub fn push(&self, item: CallbackItem) {
@@ -192,30 +285,52 @@ impl CallbackDispatcher {
 
         match &item {
             CallbackItem::VideoFrame(vf) if !vf.is_idr => {
-                while inner.non_idr_video_count >= MAX_NON_IDR_VIDEO_QUEUE {
-                    if let Some(pos) = inner
+                if inner.awaiting_idr_after_drop {
+                    Self::replace_or_push_discontinuity_locked(&mut inner, session_gen, vf.seq_id);
+                    self.state.cvar.notify_one();
+                    return;
+                }
+                if inner.non_idr_video_count >= MAX_NON_IDR_VIDEO_QUEUE {
+                    // Preserve an unbroken GOP by jumping to the newest queued IDR when available;
+                    // otherwise flush non-IDR frames atomically and emit one discontinuity sentinel.
+                    if let Some(newest_idr_pos) = inner
                         .queue
                         .iter()
-                        .position(|ev| matches!(&ev.item, CallbackItem::VideoFrame(f) if !f.is_idr))
+                        .rposition(|ev| matches!(&ev.item, CallbackItem::VideoFrame(f) if f.is_idr))
                     {
-                        inner.queue.remove(pos);
-                        inner.non_idr_video_count = inner.non_idr_video_count.saturating_sub(1);
-                    } else {
-                        break;
+                        Self::drop_video_before_index_locked(&mut inner, newest_idr_pos);
+                    }
+                    if inner.non_idr_video_count >= MAX_NON_IDR_VIDEO_QUEUE {
+                        Self::flush_orphaned_non_idr_locked(&mut inner);
+                        inner.awaiting_idr_after_drop = true;
+                        Self::replace_or_push_discontinuity_locked(
+                            &mut inner,
+                            session_gen,
+                            vf.seq_id,
+                        );
+                        self.state.cvar.notify_one();
+                        return;
                     }
                 }
                 inner.non_idr_video_count = inner.non_idr_video_count.saturating_add(1);
             }
             CallbackItem::VideoFrame(_) => {
+                inner.awaiting_idr_after_drop = false;
                 while inner.idr_video_count >= MAX_IDR_VIDEO_QUEUE {
-                    if let Some(pos) = inner
+                    // Drop the oldest IDR together with any orphaned P-frames trailing behind it
+                    // up to the second-oldest IDR so MediaCodec never receives headless P-frames.
+                    let mut idr_positions = inner
                         .queue
                         .iter()
-                        .position(|ev| matches!(&ev.item, CallbackItem::VideoFrame(f) if f.is_idr))
-                    {
-                        inner.queue.remove(pos);
-                        inner.idr_video_count = inner.idr_video_count.saturating_sub(1);
+                        .enumerate()
+                        .filter_map(|(i, ev)| {
+                            matches!(&ev.item, CallbackItem::VideoFrame(f) if f.is_idr).then_some(i)
+                        });
+                    let _oldest = idr_positions.next();
+                    if let Some(second_idr) = idr_positions.next() {
+                        Self::drop_video_before_index_locked(&mut inner, second_idr);
                     } else {
+                        Self::flush_orphaned_non_idr_locked(&mut inner);
                         break;
                     }
                 }
@@ -455,6 +570,9 @@ pub async fn forward_session_events(
                         data: frame.data,
                     }),
                 );
+            }
+            SessionEvent::VideoDiscontinuity { last_seq_id } => {
+                dispatcher.push_video_discontinuity(session_gen, last_seq_id);
             }
             SessionEvent::AudioConfig(ac) => {
                 dispatcher.push_for_gen(session_gen, CallbackItem::AudioConfig(ac.into()));

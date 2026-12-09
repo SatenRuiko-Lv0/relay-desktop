@@ -181,35 +181,34 @@ class MediaPipelineTest {
             pipeline.onVideoConfig(cfg1080)
             waitUntil { adapters.size == 1 }
 
-            // 1. Fresh codec must drop P-frame (seq 1) and wait for IDR (seq 2)
+            // 1. Fresh codec must drop P-frame (seq 1) from MediaCodec submission and wait for IDR (seq 2)
             pipeline.onVideoFrame(FfiVideoFrame(1u, 100uL, false, pPayload))
             pipeline.onVideoFrame(FfiVideoFrame(2u, 200uL, true, idrPayload))
-            waitUntil { feedback.acks.any { it.first == 2u } }
-            assertFalse("P-frame before first IDR must not be acked", feedback.acks.any { it.first == 1u })
-            assertEquals(1, adapters[0].queuedFrames.size)
+            waitUntil { adapters[0].queuedFrames.size == 1 }
             assertEquals(MediaCodec.BUFFER_FLAG_KEY_FRAME, adapters[0].queuedFrames[0].first)
+            assertTrue("Transport-receipt ACK must cover latest IDR seq", feedback.acks.any { it.first == 2u })
 
-            // 2. Mid-stream resolution change must reset awaitingIdrAfterReset and drop stale P-frames
+            // 2. Mid-stream resolution change must reset awaitingIdrAfterReset and skip stale P-frames
             val cfg720 = FfiVideoConfig(FfiVideoCodec.H264, 1280u, 720u, 60u, ByteArray(0))
             pipeline.onVideoConfig(cfg720)
             waitUntil { adapters.size == 2 }
             pipeline.onVideoFrame(FfiVideoFrame(3u, 300uL, false, pPayload))
             pipeline.onVideoFrame(FfiVideoFrame(4u, 400uL, true, idrPayload))
-            waitUntil { feedback.acks.any { it.first == 4u } }
-            assertFalse("Stale P-frame after config change must not be acked", feedback.acks.any { it.first == 3u })
+            waitUntil { adapters[1].queuedFrames.size == 1 }
+            assertEquals(MediaCodec.BUFFER_FLAG_KEY_FRAME, adapters[1].queuedFrames[0].first)
 
-            // 3. Surface recreation must drop P-frames until new IDR arrives
+            // 3. Surface recreation must skip P-frames from MediaCodec until new IDR arrives
             pipeline.surfaceDestroyed(holder1)
             pipeline.surfaceCreated(holder2)
             waitUntil { adapters.size == 3 }
             pipeline.onVideoFrame(FfiVideoFrame(5u, 500uL, false, pPayload))
             pipeline.onVideoFrame(FfiVideoFrame(6u, 600uL, true, idrPayload))
-            waitUntil { feedback.acks.any { it.first == 6u } }
-            assertFalse("P-frame after surface recreation must not be acked", feedback.acks.any { it.first == 5u })
+            waitUntil { adapters[2].queuedFrames.size == 1 }
+            assertEquals(MediaCodec.BUFFER_FLAG_KEY_FRAME, adapters[2].queuedFrames[0].first)
 
             // 4. Decode error followed by surfaceChanged must still await IDR
             throwOnNextQueue = true
-            nowMs += 1_000L
+            nowMs += 6_000L
             pipeline.onVideoFrame(FfiVideoFrame(7u, 700uL, false, pPayload))
             waitUntil { adapters[2].released }
             throwOnNextQueue = false
@@ -218,8 +217,8 @@ class MediaPipelineTest {
             waitUntil { adapters.size == 4 }
             pipeline.onVideoFrame(FfiVideoFrame(8u, 800uL, false, pPayload))
             pipeline.onVideoFrame(FfiVideoFrame(9u, 900uL, true, idrPayload))
-            waitUntil { feedback.acks.any { it.first == 9u } }
-            assertFalse("P-frame after decode error + surfaceChanged must not be acked", feedback.acks.any { it.first == 8u })
+            waitUntil { adapters[3].queuedFrames.size == 1 }
+            assertEquals(MediaCodec.BUFFER_FLAG_KEY_FRAME, adapters[3].queuedFrames[0].first)
         } finally {
             pipeline.stop()
         }
@@ -254,20 +253,21 @@ class MediaPipelineTest {
             pipeline.onVideoConfig(cfg)
             waitUntil { adapters.size == 1 }
 
-            // IDR arrives while MediaCodec input buffers are exhausted (-1)
-            nowMs += 1_000L
+            // IDR arrives while MediaCodec input buffers stay exhausted (-1): decoder emits
+            // DECODE_ERROR IDR request while transport-receipt ACK stays alive to avoid starving host CC.
+            nowMs += 6_000L
             pipeline.onVideoFrame(FfiVideoFrame(99u, 990uL, true, idrPayload))
             waitUntil { feedback.idrRequests.contains(FfiIdrReason.DECODE_ERROR) }
-            assertTrue("Dropped IDR must NEVER emit sendMediaAck", feedback.acks.isEmpty())
             assertEquals(0, adapters[0].queuedFrames.size)
+            assertTrue("Transport-receipt ACK must still report received IDR wire seq", feedback.acks.any { it.first == 99u })
 
-            // Even if dequeue recovers, P-frame (seq 100) must be dropped because IDR 99 was missed
+            // Even if dequeue recovers, P-frame (seq 100) must NOT be queued because IDR 99 was missed
             failDequeue = false
             pipeline.onVideoFrame(FfiVideoFrame(100u, 1000uL, false, pPayload))
             pipeline.onVideoFrame(FfiVideoFrame(101u, 1010uL, true, idrPayload))
-            waitUntil { feedback.acks.any { it.first == 101u } }
-            assertFalse("P-frame after missed IDR must not be acked", feedback.acks.any { it.first == 100u })
-            assertEquals(listOf(101u), feedback.acks.map { it.first })
+            waitUntil { adapters[0].queuedFrames.size == 1 }
+            assertEquals(MediaCodec.BUFFER_FLAG_KEY_FRAME, adapters[0].queuedFrames[0].first)
+            assertTrue(feedback.acks.any { it.first == 101u })
         } finally {
             pipeline.stop()
         }
@@ -433,8 +433,9 @@ class MediaPipelineTest {
 
             pipeline.surfaceCreated(holder)
             pipeline.onVideoConfig(cfg)
+            waitUntil { adapters.size == 1 }
             pipeline.onVideoFrame(FfiVideoFrame(1u, 10uL, true, idr))
-            waitUntil { feedback.acks.any { it.first == 1u } }
+            waitUntil { adapters[0].queuedFrames.size == 1 }
 
             // Simulate Reconnecting / Disconnect -> reconnect with IDENTICAL VideoConfig
             pipeline.resetSession()
@@ -442,11 +443,11 @@ class MediaPipelineTest {
 
             pipeline.onVideoConfig(cfg)
             waitUntil { adapters.size == 2 }
-            // First frame of new session is a stale P-frame -> MUST be dropped until fresh IDR!
+            // First frame of new session is a stale P-frame -> MUST be skipped from MediaCodec until fresh IDR!
             pipeline.onVideoFrame(FfiVideoFrame(2u, 20uL, false, pFrame))
             pipeline.onVideoFrame(FfiVideoFrame(3u, 30uL, true, idr))
-            waitUntil { feedback.acks.any { it.first == 3u } }
-            assertFalse("Stale P-frame after resetSession must not be acked", feedback.acks.any { it.first == 2u })
+            waitUntil { adapters[1].queuedFrames.size == 1 }
+            assertEquals(MediaCodec.BUFFER_FLAG_KEY_FRAME, adapters[1].queuedFrames[0].first)
         } finally {
             pipeline.stop()
         }
@@ -489,24 +490,30 @@ class MediaPipelineTest {
             pipeline.onVideoFrame(FfiVideoFrame(1u, 10uL, true, idr))
             assertTrue(enteredFirstDecode.await(2, TimeUnit.SECONDS))
 
-            // Flood 80 P-frames while decoder thread is stalled on frame 1
+            // Flood 80 P-frames first: must be absorbed cleanly without dropping under MAX_QUEUED_FRAMES = 180
             for (seq in 2..81) {
                 pipeline.onVideoFrame(FfiVideoFrame(seq.toUInt(), (seq * 10).toULong(), false, pFrame))
             }
-            // Also queue an IDR (seq 90), a new VideoConfig (720p), a SurfaceChanged, and final IDR (seq 95)
-            pipeline.onVideoFrame(FfiVideoFrame(90u, 900uL, true, idr))
+            assertTrue("80-frame TCP burst must NOT trigger RECOVERY IDR", feedback.idrRequests.isEmpty())
+
+            // Exceed MAX_QUEUED_FRAMES (180) with 120 more P-frames -> atomic flush + RECOVERY IDR
+            for (seq in 82..201) {
+                pipeline.onVideoFrame(FfiVideoFrame(seq.toUInt(), (seq * 10).toULong(), false, pFrame))
+            }
+            // Also queue an IDR (seq 210), a new VideoConfig (720p), a SurfaceChanged, and final IDR (seq 215)
+            pipeline.onVideoFrame(FfiVideoFrame(210u, 2100uL, true, idr))
             pipeline.onVideoConfig(cfg2)
             pipeline.surfaceChanged(holder2, 0, 1280, 720)
-            pipeline.onVideoFrame(FfiVideoFrame(91u, 910uL, false, pFrame))
-            pipeline.onVideoFrame(FfiVideoFrame(95u, 950uL, true, idr))
+            pipeline.onVideoFrame(FfiVideoFrame(211u, 2110uL, false, pFrame))
+            pipeline.onVideoFrame(FfiVideoFrame(215u, 2150uL, true, idr))
 
             blockFirstDecode.countDown()
 
-            waitUntil { feedback.acks.any { it.first == 95u } }
-            assertTrue("Mid-GOP prune must request RECOVERY IDR", feedback.idrRequests.contains(FfiIdrReason.RECOVERY))
-            assertTrue("Queued IDR 90 must survive P-frame flood", feedback.acks.any { it.first == 90u })
+            waitUntil { adapters.size >= 2 && adapters.last().queuedFrames.size == 1 }
+            assertTrue("Overflow past MAX_QUEUED_FRAMES must request RECOVERY IDR", feedback.idrRequests.contains(FfiIdrReason.RECOVERY))
+            assertTrue("Queued IDR 210 must survive P-frame flood", adapters[0].queuedFrames.count { it.first == MediaCodec.BUFFER_FLAG_KEY_FRAME } >= 2)
             assertEquals("Queued 720p VideoConfig must survive P-frame flood", 1280u.toUShort(), adapters.last().config.width)
-            assertFalse("P-frame 91 after new config must be dropped until IDR 95", feedback.acks.any { it.first == 91u })
+            assertEquals("P-frame 211 after new config must be skipped so only IDR 215 enters codec", MediaCodec.BUFFER_FLAG_KEY_FRAME, adapters.last().queuedFrames[0].first)
         } finally {
             blockFirstDecode.countDown()
             pipeline.stop()
@@ -571,19 +578,19 @@ class MediaPipelineTest {
         )
 
         try {
-            assertEquals(350L, pipeline.currentIdrCooldownMs())
+            assertEquals(5_000L, pipeline.currentIdrCooldownMs())
             pipeline.updateEwmaRttMs(-10.0)
-            assertEquals(350L, pipeline.currentIdrCooldownMs())
+            assertEquals(5_000L, pipeline.currentIdrCooldownMs())
             pipeline.updateEwmaRttMs(Double.NaN)
-            assertEquals(350L, pipeline.currentIdrCooldownMs())
-            pipeline.updateEwmaRttMs(150.0)
-            assertEquals(350L, pipeline.currentIdrCooldownMs())
+            assertEquals(5_000L, pipeline.currentIdrCooldownMs())
             pipeline.updateEwmaRttMs(500.0)
-            assertEquals(750L, pipeline.currentIdrCooldownMs())
-            pipeline.updateEwmaRttMs(1_200.0)
-            assertEquals(1_500L, pipeline.currentIdrCooldownMs())
+            assertEquals(5_000L, pipeline.currentIdrCooldownMs())
+            pipeline.updateEwmaRttMs(2_000.0)
+            assertEquals(6_000L, pipeline.currentIdrCooldownMs())
+            pipeline.updateEwmaRttMs(6_000.0)
+            assertEquals(12_000L, pipeline.currentIdrCooldownMs())
 
-            pipeline.updateEwmaRttMs(500.0)
+            pipeline.updateEwmaRttMs(2_000.0)
             val (holder1, _) = mockHolderWithSurface()
             val (holder2, _) = mockHolderWithSurface()
             val cfg = FfiVideoConfig(FfiVideoCodec.H264, 1920u, 1080u, 60u, ByteArray(0))
@@ -597,22 +604,99 @@ class MediaPipelineTest {
             pipeline.onVideoFrame(FfiVideoFrame(1u, 10uL, false, pFrame))
             waitUntil { feedback.idrRequests.count { it == FfiIdrReason.RECOVERY } == 1 }
 
-            // At t=1400 (400ms elapsed: > 350ms default, < 750ms RTT-aware cooldown), must stay throttled
-            nowMs.addAndGet(400L)
+            // At t=5000 (4000ms elapsed < 6000ms RTT-aware cooldown), must stay throttled
+            nowMs.addAndGet(4_000L)
             pipeline.onVideoFrame(FfiVideoFrame(2u, 20uL, false, pFrame))
             Thread.sleep(50)
             assertEquals(1, feedback.idrRequests.count { it == FfiIdrReason.RECOVERY })
 
-            // At t=1750 (750ms elapsed == cooldown), next RECOVERY IDR is permitted
-            nowMs.addAndGet(350L)
+            // At t=7000 (6000ms elapsed == cooldown), next RECOVERY IDR is permitted
+            nowMs.addAndGet(2_000L)
             pipeline.onVideoFrame(FfiVideoFrame(3u, 30uL, false, pFrame))
             waitUntil { feedback.idrRequests.count { it == FfiIdrReason.RECOVERY } == 2 }
 
-            // Only 10ms later, surface recreation must STILL bypass the 750ms cooldown immediately
+            // Only 10ms later, surface recreation must STILL bypass the 6000ms cooldown immediately
             pipeline.surfaceDestroyed(holder1)
             nowMs.addAndGet(10L)
             pipeline.surfaceCreated(holder2)
             waitUntil { feedback.idrRequests.contains(FfiIdrReason.SURFACE_RECREATED) }
+        } finally {
+            pipeline.stop()
+        }
+    }
+
+    @Test
+    fun `drainOutputBuffers skips superseded ready frames and renders only latest`() {
+        val feedback = RecordingFeedback()
+        val adapters = CopyOnWriteArrayList<FakeCodecAdapter>()
+        val pipeline = MediaPipeline(
+            feedback = feedback,
+            codecFactory = VideoCodecFactory { cfg, _ ->
+                FakeCodecAdapter(
+                    config = cfg,
+                    dequeueOutputBehavior = { callIdx ->
+                        when (callIdx) {
+                            0 -> OutputPollResult.FrameReady(index = 10, size = 64)
+                            1 -> OutputPollResult.FrameReady(index = 11, size = 64)
+                            2 -> OutputPollResult.FrameReady(index = 12, size = 64)
+                            else -> OutputPollResult.TryAgain
+                        }
+                    },
+                ).also { adapters.add(it) }
+            },
+            surfaceValidator = { true },
+        )
+        try {
+            val (holder, _) = mockHolderWithSurface()
+            pipeline.surfaceCreated(holder)
+            pipeline.onVideoConfig(FfiVideoConfig(FfiVideoCodec.H264, 1280u, 720u, 30u, ByteArray(0)))
+            waitUntil { adapters.size == 1 }
+            pipeline.onVideoFrame(FfiVideoFrame(1u, 100uL, true, byteArrayOf(0, 0, 0, 1, 0x65, 1)))
+            waitUntil { adapters[0].renderedOutputs.size == 3 && pipeline.firstFrameRenderedFlow.value }
+            assertEquals(
+                listOf(10 to false, 11 to false, 12 to true),
+                adapters[0].renderedOutputs.toList(),
+            )
+            assertTrue(pipeline.firstFrameRenderedFlow.value)
+        } finally {
+            pipeline.stop()
+        }
+    }
+
+    @Test
+    fun `P-frame retries dequeueInputBuffer after draining output instead of firing DECODE_ERROR`() {
+        val feedback = RecordingFeedback()
+        val adapters = CopyOnWriteArrayList<FakeCodecAdapter>()
+        val pDequeueCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val idrQueued = java.util.concurrent.atomic.AtomicBoolean(false)
+        val pipeline = MediaPipeline(
+            feedback = feedback,
+            codecFactory = VideoCodecFactory { cfg, _ ->
+                FakeCodecAdapter(
+                    config = cfg,
+                    dequeueInputBehavior = {
+                        if (!idrQueued.get()) {
+                            idrQueued.set(true)
+                            0
+                        } else if (pDequeueCalls.getAndIncrement() < 2) {
+                            -1
+                        } else {
+                            1
+                        }
+                    },
+                ).also { adapters.add(it) }
+            },
+            surfaceValidator = { true },
+        )
+        try {
+            val (holder, _) = mockHolderWithSurface()
+            pipeline.surfaceCreated(holder)
+            pipeline.onVideoConfig(FfiVideoConfig(FfiVideoCodec.H264, 1280u, 720u, 30u, ByteArray(0)))
+            waitUntil { adapters.size == 1 }
+            pipeline.onVideoFrame(FfiVideoFrame(1u, 100uL, true, byteArrayOf(0, 0, 0, 1, 0x65, 1)))
+            pipeline.onVideoFrame(FfiVideoFrame(2u, 200uL, false, byteArrayOf(0, 0, 0, 1, 0x41, 2)))
+            waitUntil { adapters[0].queuedFrames.size == 2 }
+            assertTrue("Retried P-frame must NOT emit DECODE_ERROR", feedback.idrRequests.isEmpty())
         } finally {
             pipeline.stop()
         }

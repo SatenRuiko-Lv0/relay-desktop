@@ -13,6 +13,8 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -35,8 +37,10 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
 import kotlin.math.roundToInt
@@ -258,8 +262,12 @@ private fun RemoteSessionScreen(
     var inputMode by remember { mutableStateOf(touchEngine.mode) }
     var touchSettings by remember { mutableStateOf(touchEngine.settings) }
     var viewportTransform by remember { mutableStateOf(touchEngine.viewportTransform) }
-    var viewSizeW by remember { mutableStateOf(1080f) }
-    var viewSizeH by remember { mutableStateOf(1920f) }
+    var viewSizeW by remember { mutableStateOf(0f) }
+    var viewSizeH by remember { mutableStateOf(0f) }
+    val firstFrameRendered by mediaPipeline.firstFrameRenderedFlow.collectAsState()
+    val renderedFps by mediaPipeline.renderedFpsFlow.collectAsState()
+    val renderStalled by mediaPipeline.renderStalledFlow.collectAsState()
+    val excessRttMs by rustBridge.excessRttMs.collectAsState()
     var panelUiState by remember { mutableStateOf(ControlPanelUiState()) }
     var keyboardBarVisible by remember { mutableStateOf(false) }
     var sidebarVisible by remember { mutableStateOf(true) }
@@ -587,17 +595,39 @@ private fun RemoteSessionScreen(
         // - ZERO persistent bar at TopCenter when Connected!
         // - Left black-bar vertical monospace stats when toggled on via Signal Bars / Drawer.
         val isConnected = sessionState is FfiSessionState.Connected
-        if (!isConnected) {
+        if (!isConnected || !firstFrameRendered) {
             ConnectingStatusChip(
                 sessionState = sessionState,
                 modifier = Modifier.align(Alignment.Center),
             )
-        } else {
+        }
+        if (isConnected) {
+            if (firstFrameRendered && renderStalled) {
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .statusBarsPadding()
+                        .padding(top = 10.dp),
+                    shape = androidx.compose.foundation.shape.RoundedCornerShape(999.dp),
+                    color = Color(0xCC0C1018),
+                ) {
+                    Text(
+                        text = "画面同步中...",
+                        color = Color(0xFFFBBF24),
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                    )
+                }
+            }
             if (showConnectionHud) {
                 LeftTelemetryOverlay(
                     sessionState = sessionState,
                     stats = stats,
                     videoHeight = videoHeight,
+                    renderedFps = renderedFps,
+                    excessRttMs = excessRttMs,
+                    renderStalled = renderStalled,
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .statusBarsPadding()
@@ -818,7 +848,7 @@ private fun RemoteSessionScreen(
                 showBanner("已同步本机剪贴板到电脑")
             },
             onRequestIdr = {
-                rustBridge.requestIdr(FfiIdrReason.RECOVERY)
+                mediaPipeline.requestManualRefreshIdr()
                 showBanner("已请求刷新关键帧")
             },
             onDisconnect = {
@@ -844,6 +874,8 @@ private fun RemoteSessionScreen(
                     activeLeftDrawer = null
                 }
             },
+            excessRttMs = excessRttMs,
+            renderStalled = renderStalled,
             modifier = Modifier
                 .fillMaxSize()
                 .zIndex(3.5f),
