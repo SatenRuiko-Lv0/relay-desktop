@@ -415,16 +415,25 @@ mod platform {
         Ok(store_cache(AutostartStatus::default()))
     }
 
-    /// If running elevated and an elevated startup task already exists pointing to an older path,
-    /// transparently update it to the current executable path (also clears duplicate `HKCU\Run`).
-    pub fn sync_if_elevated_and_moved() {
+    /// If an auto-start entry already exists pointing to an older executable path, transparently
+    /// update it to the current path when permitted (zero UAC for `HKCU\Run`).
+    pub fn sync_autostart_if_moved() {
         let st = query_status_uncached();
-        if is_process_elevated() && st.mode == AutostartMode::ElevatedTask && !st.matches_current_exe
+        if st.mode == AutostartMode::UserRun && !st.matches_current_exe {
+            let _ = enable_user_run();
+        } else if is_process_elevated()
+            && st.mode == AutostartMode::ElevatedTask
+            && !st.matches_current_exe
         {
             let _ = enable_elevated_task();
         } else {
             store_cache(st);
         }
+    }
+
+    /// Backwards-compatible alias for [`sync_autostart_if_moved`].
+    pub fn sync_if_elevated_and_moved() {
+        sync_autostart_if_moved();
     }
 
     /// Launches the current executable via standard Windows UAC (`runas` verb) with extra CLI args,
@@ -519,6 +528,7 @@ mod platform {
     pub fn disable_all() -> Result<AutostartStatus, String> {
         Err("auto-start is only supported on Windows".to_string())
     }
+    pub fn sync_autostart_if_moved() {}
     pub fn sync_if_elevated_and_moved() {}
     pub fn relaunch_elevated_with_args(
         _extra_args: &[&str],
@@ -530,7 +540,7 @@ mod platform {
 
 pub use platform::{
     disable_all, enable_elevated_task, enable_user_run, query_status_uncached,
-    relaunch_elevated_with_args, sync_if_elevated_and_moved,
+    relaunch_elevated_with_args, sync_autostart_if_moved, sync_if_elevated_and_moved,
 };
 
 #[cfg(test)]

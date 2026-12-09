@@ -19,19 +19,19 @@ struct Args {
     #[arg(long)]
     data_dir: Option<PathBuf>,
 
+    /// Optional localhost IPC listen address (defaults to 127.0.0.1:19850)
+    #[arg(long)]
+    ipc_listen: Option<std::net::SocketAddr>,
+
     /// Start hidden in the Windows system tray
     #[arg(long, default_value_t = false)]
     minimized: bool,
 
-    /// Internal one-time UAC helper: register elevated logon task and continue running as host
-    #[arg(long, default_value_t = false, hide = true)]
-    install_elevated_autostart: bool,
-
-    /// Internal one-time UAC helper: remove elevated logon task + user Run entry and exit
+    /// Internal cleanup helper: remove startup entry and exit
     #[arg(long, default_value_t = false, hide = true)]
     remove_autostart_only: bool,
 
-    /// Internal one-time UAC helper: replace elevated logon task with user Run entry and exit
+    /// Internal cleanup helper: switch startup entry to HKCU\\Run and exit
     #[arg(long, default_value_t = false, hide = true)]
     switch_user_autostart_only: bool,
 }
@@ -105,7 +105,6 @@ mod win_app {
     const CMD_SHOW_WINDOW: usize = 2001;
     const CMD_TOGGLE_PRIVACY: usize = 2002;
     const CMD_TOGGLE_AUTOSTART: usize = 2005;
-    const CMD_ELEVATE: usize = 2003;
     const CMD_QUIT: usize = 2004;
 
     struct TrayGlobals {
@@ -115,8 +114,14 @@ mod win_app {
 
     static TRAY_GLOBALS: OnceLock<TrayGlobals> = OnceLock::new();
 
-    fn http_sync(addr: SocketAddr, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
-        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+    fn http_sync_timeout(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        connect_timeout: Duration,
+    ) -> Result<Value> {
+        let mut stream = TcpStream::connect_timeout(&addr, connect_timeout)?;
         stream.set_read_timeout(Some(Duration::from_secs(3)))?;
         stream.set_write_timeout(Some(Duration::from_secs(3)))?;
         let body_bytes = match body {
@@ -148,6 +153,10 @@ mod win_app {
         Ok(v)
     }
 
+    fn http_sync(addr: SocketAddr, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+        http_sync_timeout(addr, method, path, body, Duration::from_secs(2))
+    }
+
     unsafe extern "system" fn tray_wnd_proc(
         hwnd: HWND,
         msg: u32,
@@ -173,17 +182,8 @@ mod win_app {
                         } else {
                             MF_STRING
                         };
-                        let auto_label = if auto_st.elevated {
-                            w!("开机自启动（管理员免弹窗）")
-                        } else if auto_st.enabled {
-                            w!("开机自启动（普通模式）")
-                        } else {
-                            w!("开机自启动（管理员免弹窗）")
-                        };
+                        let auto_label = w!("开机自启动");
                         let _ = AppendMenuW(hmenu, auto_flags, CMD_TOGGLE_AUTOSTART, auto_label);
-                        if !is_process_elevated() {
-                            let _ = AppendMenuW(hmenu, MF_STRING, CMD_ELEVATE, w!("以管理员权限重启"));
-                        }
                         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
                         let _ = AppendMenuW(hmenu, MF_STRING, CMD_QUIT, w!("退出程序"));
                         let _ = SetForegroundWindow(hwnd);
@@ -230,24 +230,12 @@ mod win_app {
                             if let Some(addr) = maybe_addr {
                                 std::thread::spawn(move || {
                                     let cur = autostart::refresh_status();
-                                    let payload = if cur.enabled {
-                                        json!({ "enabled": false, "elevated": false, "minimized": true })
-                                    } else {
-                                        json!({ "enabled": true, "elevated": true, "minimized": true })
-                                    };
+                                    let payload = json!({
+                                        "enabled": !cur.enabled,
+                                        "elevated": false,
+                                        "minimized": true
+                                    });
                                     let _ = http_sync(addr, "POST", "/host/autostart", Some(&payload));
-                                });
-                            }
-                        }
-                        CMD_ELEVATE => {
-                            if let Some(addr) = maybe_addr {
-                                std::thread::spawn(move || {
-                                    let _ = http_sync(
-                                        addr,
-                                        "POST",
-                                        "/host/relaunch-elevated",
-                                        Some(&json!({})),
-                                    );
                                 });
                             }
                         }
@@ -464,19 +452,38 @@ mod win_app {
             return Ok(());
         }
 
-        let install_elevated_autostart = args.install_elevated_autostart;
+        let target_ipc: SocketAddr = args
+            .ipc_listen
+            .unwrap_or_else(|| DEFAULT_IPC_ADDR.parse().unwrap());
+
+        // Single-instance handoff: if this host IPC endpoint is already active, apply any passed
+        // `--relay-cfg`, surface the existing window (unless `--minimized`), and exit cleanly.
+        if http_sync_timeout(target_ipc, "GET", "/health", None, Duration::from_millis(350))
+            .is_ok_and(|v| v["ok"].as_bool() == Some(true))
+        {
+            if let Some(ref cli_relay) = args.relay_cfg {
+                if let Ok(ep) = load_relay_endpoint(cli_relay) {
+                    if let Ok(uri) = ep.to_uri() {
+                        let _ = http_sync(
+                            target_ipc,
+                            "POST",
+                            "/host/config",
+                            Some(&json!({ "relay_cfg_uri": uri })),
+                        );
+                    }
+                }
+            }
+            if !args.minimized {
+                let _ = http_sync(target_ipc, "POST", "/host/show", Some(&json!({})));
+            }
+            return Ok(());
+        }
+
         std::thread::Builder::new()
             .name("relay-fw-init".into())
             .spawn(move || {
                 ensure_lan_firewall_rule();
-                if install_elevated_autostart {
-                    match autostart::enable_elevated_task() {
-                        Ok(_) => info!("installed elevated logon auto-start task"),
-                        Err(err) => warn!(%err, "failed to install elevated logon auto-start task"),
-                    }
-                } else {
-                    autostart::sync_if_elevated_and_moved();
-                }
+                autostart::sync_autostart_if_moved();
             })
             .ok();
 
@@ -513,7 +520,7 @@ mod win_app {
                     .build()
                     .expect("tokio runtime");
                 rt.block_on(async move {
-                    let mut preferred_ipc: SocketAddr = DEFAULT_IPC_ADDR.parse().unwrap();
+                    let mut preferred_ipc: SocketAddr = target_ipc;
                     loop {
                         if *quit_rx.borrow() {
                             break;
@@ -534,12 +541,18 @@ mod win_app {
 
                         let restart_notify = host_rt.restart_notifier();
                         let exit_notify = host_rt.exit_notifier();
+                        let show_notify = host_rt.show_notifier();
 
-                        let action = tokio::select! {
-                            biased;
-                            _ = quit_rx.changed() => 0u8,
-                            _ = exit_notify.notified() => 1u8,
-                            _ = restart_notify.notified() => 2u8,
+                        let action = loop {
+                            tokio::select! {
+                                biased;
+                                _ = quit_rx.changed() => break 0u8,
+                                _ = exit_notify.notified() => break 1u8,
+                                _ = restart_notify.notified() => break 2u8,
+                                _ = show_notify.notified() => {
+                                    let _ = bg_proxy.send_event(AppEvent::ShowWindow);
+                                }
+                            }
                         };
 
                         host_rt.shutdown().await;

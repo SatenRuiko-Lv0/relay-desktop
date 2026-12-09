@@ -223,7 +223,7 @@
         <span id="sideStatus">等待配置 VPS</span>
       </div>
       <div id="sideMeta">房间号: -</div>
-      <div id="sidePriv">权限: 检测中</div>
+      <div id="sidePriv">模式: 免提权标准运行</div>
     </div>
   </aside>
 
@@ -236,18 +236,6 @@
           <p class="page-sub" id="heroSubtitle">在手机端输入同一个 VPS 接入码，即可自动发现并一键连接本机</p>
         </div>
         <span class="pill accent" id="heroFlowPill">待机</span>
-      </div>
-
-      <div id="uipiBanner" class="banner warn" style="display:none;">
-        <div>
-          <strong>⚠️ 当前为普通用户权限（未提权）</strong><br/>
-          Windows 安全机制 (UIPI) 会拦截对任务管理器、终端及管理员软件的远程触控。像 UU 远程 / 无界趣连一样，只需点一次授权即可在以后每次开机<strong>免弹窗自动以管理员启动</strong>。
-          <span id="blockedHint" style="font-weight:700;"></span>
-        </div>
-        <div class="row" style="flex-shrink:0;">
-          <button class="btn warn" id="btnElevateAndAutostart" onclick="setAutostart(true, true)">一键提权并设开机自启</button>
-          <button class="btn ghost" onclick="relaunchElevated()">仅本次提权</button>
-        </div>
       </div>
 
       <div id="activeSessionBanner" class="banner ok" style="display:none;">
@@ -342,14 +330,13 @@
               <span class="pill" id="autostartBadge">检测中</span>
             </div>
             <div style="font-size:12px;color:var(--sub);margin-top:2px;" id="autostartDesc">
-              推荐「管理员免弹窗」：仅首次需点一次 UAC，之后每次开机登录后台静默全权运行
+              随 Windows 登录在系统托盘静默运行（免管理员弹窗）
             </div>
           </div>
-          <div class="row" style="flex-shrink:0;">
-            <button class="btn ghost" id="autoOffBtn" onclick="setAutostart(false, false)">关闭</button>
-            <button class="btn ghost" id="autoUserBtn" onclick="setAutostart(true, false)">普通自启</button>
-            <button class="btn soft" id="autoElevBtn" onclick="setAutostart(true, true)">管理员免弹窗</button>
-          </div>
+          <label class="switch">
+            <input type="checkbox" id="chkAutostart" onchange="setAutostart(this.checked)" />
+            <span class="slider"></span>
+          </label>
         </div>
 
         <div class="switch-row">
@@ -415,6 +402,9 @@
         </div>
         <div id="legacyPairBox" style="margin-top:12px;"></div>
       </div>
+      <p class="page-sub" style="padding:0 4px;">
+        默认以标准用户模式安装即用，无需 UAC 提权弹窗。受 Windows 系统安全限制，任务管理器或 UAC 授权窗口需在本机操作确认。
+      </p>
     </section>
   </main>
 </div>
@@ -478,36 +468,26 @@ async function refresh() {
     }
 
     document.getElementById('sideMeta').textContent = `Room: ${st.room_id}`;
-    document.getElementById('sidePriv').textContent = st.is_elevated ? '权限: 管理员 (可全控)' : '权限: 普通用户';
-
-    const uipiBanner = document.getElementById('uipiBanner');
-    uipiBanner.style.display = st.is_elevated ? 'none' : 'flex';
-    document.getElementById('blockedHint').textContent =
-      st.blocked_input_count > 0 ? `（已检测到 ${st.blocked_input_count} 次输入被系统拦截）` : '';
+    document.getElementById('sidePriv').textContent = st.is_elevated ? '模式: 管理员运行' : '模式: 免提权标准运行';
 
     const autoSt = st.autostart || { enabled: false, mode: 'none', elevated: false };
     const autoBadge = document.getElementById('autostartBadge');
     const autoDesc = document.getElementById('autostartDesc');
-    const btnElAuto = document.getElementById('btnElevateAndAutostart');
+    const chkAuto = document.getElementById('chkAutostart');
+    if (chkAuto) chkAuto.checked = !!autoSt.enabled;
     if (autoSt.mode === 'elevated_task') {
       autoBadge.className = 'pill ok';
-      autoBadge.textContent = '管理员免弹窗';
-      autoDesc.textContent = '已注册 Windows 登录计划任务，以后每次开机自动以管理员静默启动（零 UAC 弹窗）';
-      if (btnElAuto) btnElAuto.textContent = '以管理员权限重启';
-    } else if (autoSt.mode === 'user_run') {
-      autoBadge.className = 'pill accent';
-      autoBadge.textContent = '普通模式';
-      autoDesc.textContent = '已加入开机启动项（普通权限）；切换为「管理员免弹窗」后可免弹窗控制管理员窗口';
-      if (btnElAuto) btnElAuto.textContent = '一键提权并设开机自启';
+      autoBadge.textContent = '已开启（旧任务）';
+      autoDesc.textContent = '当前沿用旧版计划任务自启；如需改回普通自启，请在管理员终端执行一次：schtasks /Delete /TN RelayDesktopHost /F';
+    } else if (autoSt.enabled) {
+      autoBadge.className = 'pill ok';
+      autoBadge.textContent = '已开启';
+      autoDesc.textContent = '已写入当前用户开机启动项，登录 Windows 后自动在托盘运行（无 UAC 弹窗）';
     } else {
-      autoBadge.className = 'pill warn';
+      autoBadge.className = 'pill accent';
       autoBadge.textContent = '未开启';
-      autoDesc.textContent = '推荐「管理员免弹窗」：仅首次需点一次 UAC，之后每次开机登录后台静默全权运行';
-      if (btnElAuto) btnElAuto.textContent = '一键提权并设开机自启';
+      autoDesc.textContent = '开启后将随当前用户登录自动在系统托盘静默运行（无 UAC 弹窗）';
     }
-    document.getElementById('autoOffBtn').className = 'btn ' + (!autoSt.enabled ? 'primary' : 'ghost');
-    document.getElementById('autoUserBtn').className = 'btn ' + (autoSt.mode === 'user_run' ? 'primary' : 'ghost');
-    document.getElementById('autoElevBtn').className = 'btn ' + (autoSt.mode === 'elevated_task' ? 'primary' : 'soft');
 
     const activeBanner = document.getElementById('activeSessionBanner');
     if (st.active_client) {
@@ -699,35 +679,19 @@ async function deviceAction(url, deviceId, msg) {
   refresh();
 }
 
-async function setAutostart(enabled, elevated) {
+async function setAutostart(enabled) {
   const r = await fetch('/host/autostart', {
     method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({ enabled, elevated, minimized: false })
+    body: JSON.stringify({ enabled, elevated: false, minimized: true })
   });
   const j = await r.json();
-  if (!j.ok) { showToast(j.error || '设置开机自启动失败'); return; }
-  if (j.elevating) {
-    showToast('请在系统弹窗点「是」完成一次授权，以后开机免弹窗...');
+  if (!j.ok) {
+    showToast(j.error || '设置开机自启动失败');
+    refresh();
     return;
   }
-  if (j.pending_uac_helper) {
-    showToast('请在系统弹窗确认更改计划任务...');
-    setTimeout(refresh, 1600);
-    return;
-  }
-  if (!enabled) showToast('已关闭开机自启动');
-  else if (elevated) showToast('已开启开机自启动（管理员免弹窗模式）');
-  else showToast('已开启开机自启动（普通用户模式）');
+  showToast(enabled ? '已开启开机自启动（免弹窗）' : '已关闭开机自启动');
   refresh();
-}
-
-async function relaunchElevated() {
-  const r = await fetch('/host/relaunch-elevated', {
-    method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'
-  });
-  const j = await r.json();
-  if (!j.ok) { showToast(j.error || '提权失败'); return; }
-  showToast('正在以管理员权限重启...');
 }
 
 async function createLegacyPair() {

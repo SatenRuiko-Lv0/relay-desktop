@@ -444,6 +444,7 @@ impl HostRuntime {
         let device_audit = Arc::new(SharedDeviceAuditStore::load(&config.data_dir));
         let restart_notify = Arc::new(Notify::new());
         let exit_notify = Arc::new(Notify::new());
+        let show_notify = Arc::new(Notify::new());
         let monitor_list_notify = Arc::new(Notify::new());
         let client_supports_monitors = Arc::new(AtomicBool::new(false));
         let cap_clear_ref = Arc::clone(&cap_to_enc);
@@ -464,6 +465,7 @@ impl HostRuntime {
             announce_status_tx: announce_status_tx.clone(),
             restart_notify: Arc::clone(&restart_notify),
             exit_notify: Arc::clone(&exit_notify),
+            show_notify: Arc::clone(&show_notify),
             monitor_list_notify: Arc::clone(&monitor_list_notify),
             ui_shell_alive: AtomicBool::new(config.ui_shell_alive_init),
             active_sessions: AtomicUsize::new(0),
@@ -1267,6 +1269,10 @@ impl HostRuntime {
 
     pub fn exit_notifier(&self) -> Arc<Notify> {
         Arc::clone(&self.ipc_state.exit_notify)
+    }
+
+    pub fn show_notifier(&self) -> Arc<Notify> {
+        Arc::clone(&self.ipc_state.show_notify)
     }
 
     pub async fn shutdown(mut self) {

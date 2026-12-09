@@ -27,6 +27,7 @@ pub struct HeartbeatTracker {
     ewma_rtt_ms: Option<f64>,
     last_rtt_ms: Option<u64>,
     min_rtt_ms: Option<u64>,
+    pong_count: u64,
 }
 
 impl HeartbeatTracker {
@@ -42,6 +43,7 @@ impl HeartbeatTracker {
             ewma_rtt_ms: None,
             last_rtt_ms: None,
             min_rtt_ms: None,
+            pong_count: 0,
         }
     }
 
@@ -112,9 +114,13 @@ impl HeartbeatTracker {
         let sample_ms_u64 = rtt_us / 1000;
 
         let ewma = match self.ewma_rtt_ms {
+            // Re-seed if the first 1-2 replies after session entry were inflated by cold TCP/TLS
+            // handshake queueing and the subsequent reply drops by more than half.
+            Some(prev) if self.pong_count <= 2 && sample_ms_f64 < prev * 0.5 => sample_ms_f64,
             Some(prev) => (1.0 - EWMA_ALPHA) * prev + EWMA_ALPHA * sample_ms_f64,
             None => sample_ms_f64,
         };
+        self.pong_count = self.pong_count.saturating_add(1);
         self.ewma_rtt_ms = Some(ewma);
         self.last_rtt_ms = Some(sample_ms_u64);
         self.min_rtt_ms = Some(match self.min_rtt_ms {
@@ -149,5 +155,55 @@ impl HeartbeatTracker {
 
     pub fn min_rtt_ms(&self) -> u64 {
         self.min_rtt_ms.unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cold_handshake_rtt_spike_reseeds_on_early_drop_only() {
+        let start = Instant::now();
+        let mut hb = HeartbeatTracker::new(Duration::from_secs(2), Duration::from_secs(25), start);
+
+        // Reply #1 queued behind a cold 2400 ms handshake.
+        let p0 = hb.take_initial_ping(start);
+        assert_eq!(
+            hb.on_rx_pong(
+                PingPong { is_pong: true, timestamp_us: p0.timestamp_us },
+                start + Duration::from_millis(2400),
+            ),
+            Some(2400)
+        );
+        assert!((hb.ewma_rtt_ms() - 2400.0).abs() < 0.01);
+
+        // Reply #2 drops sharply (< prev * 0.5) -> immediately re-seeds instead of lingering >2 s.
+        let p1 = hb.next_ping_if_due(start + Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            hb.on_rx_pong(
+                PingPong { is_pong: true, timestamp_us: p1.timestamp_us },
+                start + Duration::from_millis(2320),
+            ),
+            Some(320)
+        );
+        assert!((hb.ewma_rtt_ms() - 320.0).abs() < 0.01);
+
+        // Reply #3 mildly lower -> regular EWMA smoothing (0.875 * 320 + 0.125 * 300 = 317.5).
+        let p2 = hb.next_ping_if_due(start + Duration::from_secs(4)).unwrap();
+        hb.on_rx_pong(
+            PingPong { is_pong: true, timestamp_us: p2.timestamp_us },
+            start + Duration::from_millis(4300),
+        );
+        assert!((hb.ewma_rtt_ms() - 317.5).abs() < 0.01);
+
+        // Reply #4 (steady state, pong_count == 3) sharp drop -> smooth EWMA decay preserved.
+        let p3 = hb.next_ping_if_due(start + Duration::from_secs(6)).unwrap();
+        hb.on_rx_pong(
+            PingPong { is_pong: true, timestamp_us: p3.timestamp_us },
+            start + Duration::from_millis(6100),
+        );
+        let expected = 0.875 * 317.5 + 0.125 * 100.0;
+        assert!((hb.ewma_rtt_ms() - expected).abs() < 0.01);
     }
 }

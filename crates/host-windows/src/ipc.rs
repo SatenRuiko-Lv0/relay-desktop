@@ -45,6 +45,7 @@ pub struct HostIpcState {
     pub announce_status_tx: watch::Sender<HostAnnounceStatus>,
     pub restart_notify: Arc<Notify>,
     pub exit_notify: Arc<Notify>,
+    pub show_notify: Arc<Notify>,
     pub monitor_list_notify: Arc<Notify>,
     pub ui_shell_alive: AtomicBool,
     pub active_sessions: AtomicUsize,
@@ -465,9 +466,7 @@ fn render_ascii_qr(data: &str) -> String {
     }
 }
 
-fn relaunch_self_elevated() -> Result<(), String> {
-    autostart::relaunch_elevated_with_args(&[], None)
-}
+const LEGACY_ELEVATED_TASK_MSG: &str = "检测到旧版管理员开机任务，当前免提权模式无法直接移除；如不再需要，请在管理员终端执行一次：schtasks /Delete /TN RelayDesktopHost /F";
 
 async fn handle_http_conn(mut stream: TcpStream, state: Arc<HostIpcState>) -> Result<(), HostError> {
     let req = match tokio::time::timeout(HTTP_READ_TIMEOUT, read_http_request(&mut stream)).await {
@@ -906,6 +905,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<HostIpcState>) -> Re
                     .await;
                 }
             };
+            let _ = parsed.minimized;
             if parsed.enabled && parsed.elevated {
                 if is_process_elevated() {
                     let res = tokio::task::spawn_blocking(autostart::enable_elevated_task)
@@ -932,31 +932,13 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<HostIpcState>) -> Re
                         }
                     }
                 } else {
-                    match autostart::relaunch_elevated_with_args(
-                        &["--install-elevated-autostart"],
-                        parsed.minimized,
-                    ) {
-                        Ok(()) => {
-                            write_json(
-                                &mut stream,
-                                200,
-                                "OK",
-                                &json!({"ok": true, "elevating": true}),
-                            )
-                            .await?;
-                            state.exit_notify.notify_one();
-                            Ok(())
-                        }
-                        Err(err) => {
-                            write_json(
-                                &mut stream,
-                                400,
-                                "Bad Request",
-                                &json!({"ok": false, "error": err}),
-                            )
-                            .await
-                        }
-                    }
+                    write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &json!({"ok": false, "error": "当前版本采用免提权标准运行，请使用普通开机自启动"}),
+                    )
+                    .await
                 }
             } else if parsed.enabled {
                 let res = tokio::task::spawn_blocking(autostart::enable_user_run)
@@ -973,35 +955,17 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<HostIpcState>) -> Re
                         .await
                     }
                     Err(err) if err == "needs_elevation_to_remove_task" => {
-                        match autostart::relaunch_elevated_with_args(
-                            &["--switch-user-autostart-only"],
-                            Some(true),
-                        ) {
-                            Ok(()) => {
-                                tokio::spawn(async {
-                                    for secs in [2u64, 3, 5] {
-                                        tokio::time::sleep(Duration::from_secs(secs)).await;
-                                        let _ = tokio::task::spawn_blocking(autostart::refresh_status).await;
-                                    }
-                                });
-                                write_json(
-                                    &mut stream,
-                                    200,
-                                    "OK",
-                                    &json!({"ok": true, "pending_uac_helper": true}),
-                                )
-                                .await
-                            }
-                            Err(uac_err) => {
-                                write_json(
-                                    &mut stream,
-                                    400,
-                                    "Bad Request",
-                                    &json!({"ok": false, "error": uac_err}),
-                                )
-                                .await
-                            }
-                        }
+                        write_json(
+                            &mut stream,
+                            409,
+                            "Conflict",
+                            &json!({
+                                "ok": false,
+                                "code": "legacy_elevated_task",
+                                "error": LEGACY_ELEVATED_TASK_MSG,
+                            }),
+                        )
+                        .await
                     }
                     Err(err) => {
                         write_json(
@@ -1028,35 +992,17 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<HostIpcState>) -> Re
                         .await
                     }
                     Err(err) if err == "needs_elevation_to_remove_task" => {
-                        match autostart::relaunch_elevated_with_args(
-                            &["--remove-autostart-only"],
-                            Some(true),
-                        ) {
-                            Ok(()) => {
-                                tokio::spawn(async {
-                                    for secs in [2u64, 3, 5] {
-                                        tokio::time::sleep(Duration::from_secs(secs)).await;
-                                        let _ = tokio::task::spawn_blocking(autostart::refresh_status).await;
-                                    }
-                                });
-                                write_json(
-                                    &mut stream,
-                                    200,
-                                    "OK",
-                                    &json!({"ok": true, "pending_uac_helper": true}),
-                                )
-                                .await
-                            }
-                            Err(uac_err) => {
-                                write_json(
-                                    &mut stream,
-                                    400,
-                                    "Bad Request",
-                                    &json!({"ok": false, "error": uac_err}),
-                                )
-                                .await
-                            }
-                        }
+                        write_json(
+                            &mut stream,
+                            409,
+                            "Conflict",
+                            &json!({
+                                "ok": false,
+                                "code": "legacy_elevated_task",
+                                "error": LEGACY_ELEVATED_TASK_MSG,
+                            }),
+                        )
+                        .await
                     }
                     Err(err) => {
                         write_json(
@@ -1072,31 +1018,31 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<HostIpcState>) -> Re
         }
         ("POST", "/host/relaunch-elevated") => {
             if is_process_elevated() {
-                return write_json(
+                write_json(
                     &mut stream,
                     200,
                     "OK",
                     &json!({"ok": true, "already_elevated": true}),
                 )
-                .await;
+                .await
+            } else {
+                write_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &json!({"ok": false, "error": "当前版本默认免提权运行，不再主动发起 UAC 提权"}),
+                )
+                .await
             }
-            match relaunch_self_elevated() {
-                Ok(()) => {
-                    write_json(&mut stream, 200, "OK", &json!({"ok": true, "elevating": true}))
-                        .await?;
-                    state.exit_notify.notify_one();
-                    Ok(())
-                }
-                Err(err) => {
-                    write_json(
-                        &mut stream,
-                        400,
-                        "Bad Request",
-                        &json!({"ok": false, "error": err}),
-                    )
-                    .await
-                }
-            }
+        }
+        ("POST", "/host/show") => {
+            state.show_notify.notify_one();
+            write_json(&mut stream, 200, "OK", &json!({"ok": true})).await
+        }
+        ("POST", "/host/shutdown") => {
+            write_json(&mut stream, 200, "OK", &json!({"ok": true, "exiting": true})).await?;
+            state.exit_notify.notify_one();
+            Ok(())
         }
         ("POST", "/host/ui/register") => {
             let pid = if req.body.is_empty() {
