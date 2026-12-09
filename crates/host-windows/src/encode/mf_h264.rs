@@ -541,8 +541,8 @@ mod win_impl {
         fn Invoke(&self, pasyncresult: Ref<'_, IMFAsyncResult>) -> windows::core::Result<()> {
             let eg = {
                 let mut g = self.state.mutex.lock().unwrap_or_else(|e| e.into_inner());
-                g.armed = false;
                 if g.closed {
+                    g.armed = false;
                     self.state.cvar.notify_all();
                     return Ok(());
                 }
@@ -555,6 +555,9 @@ mod win_impl {
                 }
             };
             let mut g = self.state.mutex.lock().unwrap_or_else(|e| e.into_inner());
+            // Clear `armed` strictly AFTER `EndGetEvent` returns so the encode thread can never
+            // re-arm `BeginGetEvent` mid-callback and hit `MF_E_MULTIPLE_SUBSCRIBERS` (0xC00D36DA).
+            g.armed = false;
             if !g.closed {
                 g.events.push_back(outcome);
             }
@@ -610,6 +613,11 @@ mod win_impl {
                     g.armed = true;
                     drop(g);
                     if let Err(e) = self.event_gen.BeginGetEvent(&self.callback, None) {
+                        const MF_E_MULTIPLE_SUBSCRIBERS: i32 = 0xC00D36DAu32 as i32;
+                        if e.code().0 == MF_E_MULTIPLE_SUBSCRIBERS {
+                            g = self.state.mutex.lock().unwrap_or_else(|e| e.into_inner());
+                            continue;
+                        }
                         let mut g2 = self.state.mutex.lock().unwrap_or_else(|e| e.into_inner());
                         g2.armed = false;
                         return Err(HostError::Encode(format!("async MFT BeginGetEvent failed: {e}")));

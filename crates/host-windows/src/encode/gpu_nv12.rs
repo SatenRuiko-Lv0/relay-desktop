@@ -150,31 +150,10 @@ mod win_impl {
             video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dst_rect));
             video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&dst_rect));
 
-            // Default-usage BGRA8 input texture updated via `UpdateSubresource` (universally
-            // accepted by BOTH Intel & NVIDIA `CreateVideoProcessorInputView`, unlike `USAGE_DYNAMIC`
-            // which Intel iGPU drivers reject with `E_INVALIDARG`).
-            let bgra_desc = D3D11_TEXTURE2D_DESC {
-                Width: sw,
-                Height: sh,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: 0,
-            };
-            let mut bgra_upload = None;
-            device
-                .CreateTexture2D(&bgra_desc, None, Some(&mut bgra_upload))
-                .map_err(|e| HostError::Encode(format!("CreateTexture2D(BGRA upload) failed: {e}")))?;
-            let bgra_upload = bgra_upload
-                .ok_or_else(|| HostError::Encode("CreateTexture2D(BGRA upload) returned None".into()))?;
-
+            // Default-usage BGRA8 input texture updated via `UpdateSubresource`. Intel QSV D3D11
+            // video drivers reject `BIND_SHADER_RESOURCE`-only textures with `E_INVALIDARG` on
+            // `CreateVideoProcessorInputView`, so probe MSDN-sanctioned `BindFlags` candidates
+            // (`0`, `RENDER_TARGET`, `RENDER_TARGET | SHADER_RESOURCE`, `SHADER_RESOURCE`).
             let vpiv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
                 FourCC: 0,
                 ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
@@ -185,20 +164,64 @@ mod win_impl {
                     },
                 },
             };
-            let mut bgra_input_view = None;
-            video_device
-                .CreateVideoProcessorInputView(
-                    &bgra_upload,
+            let bind_candidates = [
+                0u32,
+                D3D11_BIND_RENDER_TARGET.0 as u32,
+                (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            ];
+            let mut created_input: Option<(ID3D11Texture2D, ID3D11VideoProcessorInputView)> = None;
+            let mut last_err = String::new();
+            for bind_flags in bind_candidates {
+                let bgra_desc = D3D11_TEXTURE2D_DESC {
+                    Width: sw,
+                    Height: sh,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: bind_flags,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                let mut tex_opt = None;
+                if let Err(e) = device.CreateTexture2D(&bgra_desc, None, Some(&mut tex_opt)) {
+                    last_err = format!("CreateTexture2D(BGRA bind={bind_flags:#x}) failed: {e}");
+                    continue;
+                }
+                let Some(tex) = tex_opt else {
+                    last_err = format!("CreateTexture2D(BGRA bind={bind_flags:#x}) returned None");
+                    continue;
+                };
+                let mut view_opt = None;
+                match video_device.CreateVideoProcessorInputView(
+                    &tex,
                     &enumerator,
                     &vpiv_desc,
-                    Some(&mut bgra_input_view),
-                )
-                .map_err(|e| {
-                    HostError::Encode(format!("CreateVideoProcessorInputView failed: {e}"))
-                })?;
-            let bgra_input_view = bgra_input_view.ok_or_else(|| {
-                HostError::Encode("CreateVideoProcessorInputView returned None".into())
-            })?;
+                    Some(&mut view_opt),
+                ) {
+                    Ok(()) => {
+                        if let Some(view) = view_opt {
+                            created_input = Some((tex, view));
+                            break;
+                        }
+                        last_err = format!(
+                            "CreateVideoProcessorInputView(bind={bind_flags:#x}) returned None"
+                        );
+                    }
+                    Err(e) => {
+                        last_err = format!(
+                            "CreateVideoProcessorInputView(bind={bind_flags:#x}) failed: {e}"
+                        );
+                    }
+                }
+            }
+            let (bgra_upload, bgra_input_view) =
+                created_input.ok_or(HostError::Encode(last_err))?;
 
             // Ring of 3 GPU-local NV12 textures so async hardware MFT never races with our next Blt.
             let nv12_desc = D3D11_TEXTURE2D_DESC {

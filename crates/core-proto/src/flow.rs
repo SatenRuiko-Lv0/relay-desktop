@@ -416,6 +416,7 @@ pub struct ExcessDelayQos {
     high_depth_since_ms: Option<u64>,
     last_depth_adjust_ms: Option<u64>,
     baseline: RttBaselineTracker,
+    eval_window_min_rtt_ms: Option<u64>,
     last_rtt_ms: u64,
     last_excess_ms: u64,
     last_eval_ms: Option<u64>,
@@ -469,6 +470,7 @@ impl ExcessDelayQos {
             high_depth_since_ms: None,
             last_depth_adjust_ms: None,
             baseline: RttBaselineTracker::new(),
+            eval_window_min_rtt_ms: None,
             last_rtt_ms: 0,
             last_excess_ms: 0,
             last_eval_ms: None,
@@ -633,6 +635,7 @@ impl ExcessDelayQos {
             return self.snapshot();
         }
         self.last_stall_check_ms = Some(now_ms);
+        self.eval_window_min_rtt_ms = None;
         let prev_br = self.target_bitrate_kbps;
         self.startup_ramping = false;
         self.startup_clean_streak = 0;
@@ -681,6 +684,13 @@ impl ExcessDelayQos {
             return self.snapshot();
         }
         self.last_rtt_ms = rtt_ms;
+        // Track the standing-queue floor (minimum RTT) observed across the entire evaluation
+        // window so periodic transient proxy jitter spikes (e.g. 120 ms spikes landing right on
+        // the 1 s boundary while other samples drained cleanly) cannot mimic sustained bloat.
+        let window_min = self
+            .eval_window_min_rtt_ms
+            .map_or(rtt_ms, |prev| prev.min(rtt_ms));
+        self.eval_window_min_rtt_ms = Some(window_min);
         let min_gap = self.baseline_rtt_ms().max(Self::MIN_EVAL_INTERVAL_MS);
         if self
             .last_eval_ms
@@ -690,13 +700,14 @@ impl ExcessDelayQos {
             return self.snapshot();
         }
         self.last_eval_ms = Some(now_ms);
+        let sample_rtt_ms = self.eval_window_min_rtt_ms.take().unwrap_or(rtt_ms);
         let was_stalled = self.stall_ticks > 0;
         self.stall_ticks = 0;
         self.stall_reference_fps = None;
         self.last_stall_check_ms = None;
 
-        let baseline_ms = self.baseline.record(rtt_ms, was_stalled);
-        let excess_ms = rtt_ms.saturating_sub(baseline_ms);
+        let baseline_ms = self.baseline.record(sample_rtt_ms, was_stalled);
+        let excess_ms = sample_rtt_ms.saturating_sub(baseline_ms);
         self.last_excess_ms = excess_ms;
         let prev_br = self.target_bitrate_kbps;
 
@@ -945,5 +956,33 @@ mod excess_delay_tests {
         qos.on_decoder_queue_depth(8, 1_050);
         assert!(qos.effective_target_fps() < 30);
         assert_eq!(qos.target_bitrate_kbps(), br0);
+    }
+
+    #[test]
+    fn eval_window_min_filters_transient_proxy_spikes_but_catches_standing_queue() {
+        let mut qos = ExcessDelayQos::new(ExcessDelayQosConfig::wan_default(30));
+        qos.set_target_bitrate_kbps(3_000);
+        qos.set_ceiling_fps(30, true);
+        qos.on_rtt_sample(320, 0);
+
+        // Even when a 520 ms jitter spike lands right at each 1 s boundary, an intra-window
+        // drained sample (340 ms) proves there is no standing queue, so bitrate stays intact.
+        for sec in 1..=6u64 {
+            let base_t = sec * 1_100;
+            qos.on_rtt_sample(340, base_t - 300);
+            let d = qos.on_rtt_sample(520, base_t);
+            assert_eq!(d.target_bitrate_kbps, 3_000);
+            assert_eq!(d.target_fps, 30);
+        }
+
+        // When every sample inside consecutive 1 s windows stays elevated (standing bloat),
+        // backoff fires as expected.
+        for sec in 7..=10u64 {
+            let base_t = sec * 1_100;
+            qos.on_rtt_sample(540, base_t - 500);
+            qos.on_rtt_sample(560, base_t - 200);
+            qos.on_rtt_sample(550, base_t);
+        }
+        assert!(qos.target_bitrate_kbps() < 3_000);
     }
 }
