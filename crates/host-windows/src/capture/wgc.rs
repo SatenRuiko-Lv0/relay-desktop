@@ -31,7 +31,7 @@ mod win_impl {
 
     use super::*;
     use crate::capture::enumerate_win32_monitors;
-    use crate::pipeline::hash_frame_bytes;
+    use crate::pipeline::{check_strided_then_full_rows, hash_frame_bytes};
 
     pub struct WgcCapturer {
         device: ID3D11Device,
@@ -45,6 +45,7 @@ mod win_impl {
         fps: u8,
         seq: u64,
         last_hash: Option<u64>,
+        last_bgra: Option<std::sync::Arc<Vec<u8>>>,
     }
 
     impl WgcCapturer {
@@ -160,6 +161,7 @@ mod win_impl {
                     fps,
                     seq: 0,
                     last_hash: None,
+                    last_bgra: None,
                 })
             }
         }
@@ -251,6 +253,8 @@ mod win_impl {
                 self.bounds.height = desc.Height.max(2) as i32;
                 self.staging =
                     unsafe { create_staging(&self.device, self.width as u32, self.height as u32)? };
+                self.last_hash = None;
+                self.last_bgra = None;
             }
 
             unsafe {
@@ -281,8 +285,18 @@ mod win_impl {
                 let h = self.height as usize;
                 let dst_stride = w * 4;
                 let src_stride = mapped.RowPitch as usize;
-                let mut bgra = vec![0u8; dst_stride * h];
                 let src_ptr = mapped.pData as *const u8;
+
+                if let Some(ref prev) = self.last_bgra {
+                    if check_strided_then_full_rows(prev, dst_stride, h, |y| {
+                        std::slice::from_raw_parts(src_ptr.add(y * src_stride), dst_stride)
+                    }) {
+                        self.context.Unmap(&self.staging, 0);
+                        return Ok(None);
+                    }
+                }
+
+                let mut bgra = vec![0u8; dst_stride * h];
                 for y in 0..h {
                     let src_row = std::slice::from_raw_parts(src_ptr.add(y * src_stride), dst_stride);
                     bgra[y * dst_stride..(y + 1) * dst_stride].copy_from_slice(src_row);
@@ -297,6 +311,8 @@ mod win_impl {
                 let frame_hash = hash_frame_bytes(&bgra);
                 let dirty = self.last_hash != Some(frame_hash);
                 self.last_hash = Some(frame_hash);
+                let bgra_arc = std::sync::Arc::new(bgra);
+                self.last_bgra = Some(std::sync::Arc::clone(&bgra_arc));
 
                 let cap = CapturedFrame {
                     seq: self.seq,
@@ -304,7 +320,7 @@ mod win_impl {
                     width: self.width,
                     height: self.height,
                     stride: dst_stride,
-                    bgra: std::sync::Arc::new(bgra),
+                    bgra: bgra_arc,
                     dirty,
                     frame_hash,
                 };

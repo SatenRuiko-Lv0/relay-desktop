@@ -11,8 +11,8 @@ android {
         applicationId = "com.remotedesktop.client"
         minSdk = 26
         targetSdk = 36
-        versionCode = 15
-        versionName = "0.4.0"
+        versionCode = 16
+        versionName = "0.5.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -94,8 +94,11 @@ dependencies {
     testImplementation("io.mockk:mockk:1.14.13")
     testImplementation("org.robolectric:robolectric:4.18.1")
     testImplementation("androidx.test:core:1.7.0")
+    testImplementation(composeBom)
+    testImplementation("androidx.compose.ui:ui-test-junit4")
 
     androidTestImplementation("androidx.test.ext:junit:1.3.0")
+    androidTestImplementation("androidx.test:runner:1.7.0")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.7.0")
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
 }

@@ -2496,3 +2496,71 @@ async fn raw_tcp_host_cross_stack_wss_client_interop() {
     let _ = running.shutdown_tx.send(true);
     let _ = running.join_handle.await;
 }
+
+#[tokio::test]
+async fn raw_tcp_control_swallows_zero_len_keepalive_and_advertises_rpt_ka() {
+    use core_proto::RAW_TCP_KEEPALIVE_CAP_TAG;
+    use tokio::io::AsyncWriteExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, running, _) = spawn_test_relay(dir.path()).await;
+
+    let (mut h_ctrl, _, h_rep) = raw_tcp_register(
+        running.wss_addr,
+        Role::Host,
+        Channel::Control,
+        "room-ka-swallow",
+        &cfg.relay_token,
+        0,
+    )
+    .await;
+    assert_eq!(h_rep.status, RelayStatus::RegisteredWaiting);
+    assert!(
+        h_rep.supports_raw_tcp_keepalive(),
+        "upgraded relay-server must advertise {RAW_TCP_KEEPALIVE_CAP_TAG} in RelayReply.reason, got {:?}",
+        h_rep.reason
+    );
+
+    // Send 0-length keepalive while Host is in standby waiting BEFORE pairing!
+    h_ctrl.write_all(&[0, 0, 0, 0]).await.unwrap();
+
+    let (mut c_ctrl, _, c_rep) = raw_tcp_register(
+        running.wss_addr,
+        Role::Client,
+        Channel::Control,
+        "room-ka-swallow",
+        &cfg.relay_token,
+        303,
+    )
+    .await;
+    assert_eq!(c_rep.status, RelayStatus::PeerPaired);
+    assert!(c_rep.supports_raw_tcp_keepalive());
+    let h_notice = RelayReply::decode(&read_raw_tcp_framed(&mut h_ctrl).await).unwrap();
+    assert_eq!(h_notice.status, RelayStatus::PeerPaired);
+
+    // Send multiple 0-length keepalives from both Host and Client followed by a real payload.
+    // Relay MUST swallow all 0-length keepalives before hub.take_forward_target!
+    h_ctrl.write_all(&[0, 0, 0, 0, 0, 0, 0, 0]).await.unwrap();
+    c_ctrl.write_all(&[0, 0, 0, 0]).await.unwrap();
+
+    let real_h2c = b"real-h2c-after-ka".to_vec();
+    let real_c2h = b"real-c2h-after-ka".to_vec();
+    h_ctrl
+        .write_all(&encode_quic_record(&real_h2c).unwrap())
+        .await
+        .unwrap();
+    c_ctrl
+        .write_all(&encode_quic_record(&real_c2h).unwrap())
+        .await
+        .unwrap();
+
+    assert_eq!(read_raw_tcp_framed(&mut c_ctrl).await, real_h2c);
+    assert_eq!(read_raw_tcp_framed(&mut h_ctrl).await, real_c2h);
+    assert_eq!(
+        running.hub.stats().bytes_relayed,
+        (real_h2c.len() + real_c2h.len()) as u64
+    );
+
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+}

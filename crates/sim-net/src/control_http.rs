@@ -28,6 +28,12 @@ struct LinkConfigRequest {
     loss_pct: Option<f64>,
     udp_block: Option<bool>,
     link_cut: Option<bool>,
+    spike_prob_pct: Option<f32>,
+    spike_rtt_ms: Option<u64>,
+    spike_duration_ms: Option<u64>,
+    reorder_pct: Option<f32>,
+    tcp_fakeip_syn_ack_ms: Option<u64>,
+    tcp_cold_handshake_stall_ms: Option<u64>,
 }
 
 fn default_leg_name() -> String {
@@ -299,6 +305,12 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<SimNetState>) -> Res
                 loss_pct: parsed.loss_pct,
                 udp_block: parsed.udp_block,
                 link_cut: parsed.link_cut,
+                spike_prob_pct: parsed.spike_prob_pct,
+                spike_rtt_ms: parsed.spike_rtt_ms,
+                spike_duration_ms: parsed.spike_duration_ms,
+                reorder_pct: parsed.reorder_pct,
+                tcp_fakeip_syn_ack_ms: parsed.tcp_fakeip_syn_ack_ms,
+                tcp_cold_handshake_stall_ms: parsed.tcp_cold_handshake_stall_ms,
             };
             match leg_rt.apply_update(&upd) {
                 Ok(summary) => {

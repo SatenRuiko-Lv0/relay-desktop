@@ -3665,3 +3665,290 @@ async fn tcp_relay_mode_zero_copy_pipe_and_legacy_wss_fallback() {
     legacy_tr.close().await.unwrap();
     let _ = legacy_shutdown.send(true);
 }
+
+#[test]
+fn network_route_cache_isolates_tcp_relay_fallback_from_auto_quic() {
+    let cache = NetworkRouteCache::with_ttls(Duration::from_secs(600), Duration::from_secs(60));
+    let key = RouteCacheKey {
+        wss_url: "wss://relay.example:8443/v1/connect".into(),
+        quic_addr: Some("203.0.113.10:8444".into()),
+    };
+    let t0 = Instant::now();
+
+    // 1. TcpRelay fallback sets prefer_wss_for_tcp_until (60s) and surfaces reason,
+    //    NEVER poisoning Auto mode's should_skip_quic!
+    cache.record_raw_tcp_fallback(&key, "timeout:raw_tcp_control_handshake(8000ms)", t0);
+    assert!(cache.should_skip_raw_tcp(&key, t0 + Duration::from_secs(30)));
+    assert_eq!(
+        cache.last_raw_tcp_fallback_reason(&key).as_deref(),
+        Some("timeout:raw_tcp_control_handshake(8000ms)")
+    );
+    assert!(
+        !cache.should_skip_quic(&key, t0 + Duration::from_secs(1)),
+        "TcpRelay fallback must NEVER poison Auto mode QUIC route cache"
+    );
+
+    // 2. After 60s TTL expires, TcpRelay probes RawTcp again; Auto QUIC remains unaffected.
+    assert!(!cache.should_skip_raw_tcp(&key, t0 + Duration::from_secs(61)));
+    assert!(cache.is_empty());
+
+    // 3. Conversely, record_quic_blocked does NOT set should_skip_raw_tcp, and record_raw_tcp_ok
+    //    only clears TcpRelay fallback without erasing prefer_wss_until.
+    cache.record_quic_blocked(&key, t0);
+    cache.record_raw_tcp_fallback(&key, "io_error:ConnectionReset", t0);
+    assert!(cache.should_skip_quic(&key, t0 + Duration::from_secs(10)));
+    assert!(cache.should_skip_raw_tcp(&key, t0 + Duration::from_secs(10)));
+    cache.record_raw_tcp_ok(&key);
+    assert!(!cache.should_skip_raw_tcp(&key, t0 + Duration::from_secs(10)));
+    assert!(cache.should_skip_quic(&key, t0 + Duration::from_secs(10)));
+}
+
+#[tokio::test]
+async fn raw_tcp_slow_cold_handshake_over_4s_succeeds_and_legacy_vs_upgraded_keepalive() {
+    use core_proto::{RawTcpChallenge, RawTcpRegisterPacket, RAW_TCP_MAGIC, RAW_TCP_REGISTER_HEADER_LEN};
+    use core_transport::RawTcpTransport;
+    use tokio::io::AsyncReadExt;
+
+    // 1. Legacy v0.4.0 RPT1 server with 4.3s cold handshake stall (> old 4s limit, < new 8s limit)
+    //    and NO `rpt-ka=1` tag in RelayReply.reason.
+    let legacy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let legacy_addr = legacy_listener.local_addr().unwrap();
+    let (legacy_ka_seen_tx, legacy_ka_seen_rx) = oneshot::channel::<bool>();
+    let legacy_srv = tokio::spawn(async move {
+        let (mut tcp, peer) = legacy_listener.accept().await.unwrap();
+        let mut magic = [0u8; 4];
+        tcp.read_exact(&mut magic).await.unwrap();
+        assert_eq!(magic, RAW_TCP_MAGIC);
+        // Simulate 4.3s cold dual-proxy handshake stall before replying RPN1.
+        tokio::time::sleep(Duration::from_millis(4_300)).await;
+        let nonce = [0x11u8; 16];
+        let chal = RawTcpChallenge {
+            nonce,
+            reflected_addr: Some(peer),
+        };
+        tcp.write_all(&chal.encode()).await.unwrap();
+
+        let mut hdr = [0u8; RAW_TCP_REGISTER_HEADER_LEN];
+        tcp.read_exact(&mut hdr).await.unwrap();
+        let room_len = u16::from_be_bytes([hdr[47], hdr[48]]) as usize;
+        let mut full = hdr.to_vec();
+        let mut rbuf = vec![0u8; room_len];
+        tcp.read_exact(&mut rbuf).await.unwrap();
+        full.extend_from_slice(&rbuf);
+        let pkt = RawTcpRegisterPacket::decode(&full).unwrap();
+        assert!(pkt.verify_mac("tok-slow", &nonce));
+
+        // Legacy v0.4.0 reply WITHOUT `rpt-ka=1`
+        let rr = RelayReply {
+            status: RelayStatus::RegisteredWaiting,
+            reason: "host standby registered".to_string(),
+        };
+        tcp.write_all(&rr.encode().unwrap()).await.unwrap();
+
+        // Wait briefly for a normal record; MUST NOT receive [0,0,0,0] keepalive!
+        let mut len_buf = [0u8; 4];
+        tcp.read_exact(&mut len_buf).await.unwrap();
+        let saw_zero_ka = len_buf == [0, 0, 0, 0];
+        let _ = legacy_ka_seen_tx.send(saw_zero_ka);
+        let rlen = u32::from_be_bytes(len_buf) as usize;
+        if rlen > 0 {
+            let mut body = vec![0u8; rlen];
+            tcp.read_exact(&mut body).await.unwrap();
+            assert_eq!(body, b"after-no-op-ka");
+        }
+    });
+
+    let legacy_ep = RelayEndpointConfig {
+        wss_url: format!("wss://127.0.0.1:{}/v1/connect", legacy_addr.port()),
+        quic_addr: None,
+        relay_token: "tok-slow".into(),
+        tls_sha256: None,
+        allow_insecure_local: true,
+    };
+    let raw_legacy = RawTcpTransport::connect_control(TransportConnectConfig::new(
+        Role::Host,
+        "room-slow-legacy",
+        0,
+        legacy_ep,
+    ))
+    .await
+    .expect("RawTcpTransport must survive >4s cold handshake with 8s timeout");
+    assert!(!raw_legacy.supports_keepalive());
+    raw_legacy.send_keepalive().await.unwrap();
+    raw_legacy
+        .send(Channel::Control, b"after-no-op-ka")
+        .await
+        .unwrap();
+    assert!(!legacy_ka_seen_rx.await.unwrap());
+    raw_legacy.close().await.unwrap();
+    legacy_srv.await.unwrap();
+
+    // 2. Upgraded relay-server advertises `rpt-ka=1` -> RawTcpTransport sends [0,0,0,0] keepalive,
+    //    and relay-server swallows it on Channel::Control before forwarding to peer!
+    let cert = generate_test_cert();
+    let tls_cfg = build_server_tls(&cert, vec![]);
+    let hub = relay_server::hub::RelayHub::new("tok-ka-up".to_string());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let srv_task = tokio::spawn(relay_server::wss::run_wss_listener(
+        listener,
+        tls_cfg,
+        Arc::clone(&hub),
+        "/v1/connect".to_string(),
+        shutdown_rx,
+    ));
+
+    let ep = RelayEndpointConfig {
+        wss_url: format!("wss://127.0.0.1:{}/v1/connect", relay_addr.port()),
+        quic_addr: None,
+        relay_token: "tok-ka-up".into(),
+        tls_sha256: Some(cert.sha256),
+        allow_insecure_local: false,
+    };
+    let host_raw = RawTcpTransport::connect_control(TransportConnectConfig::new(
+        Role::Host,
+        "room-ka-up",
+        0,
+        ep.clone(),
+    ))
+    .await
+    .unwrap();
+    assert!(host_raw.supports_keepalive());
+    // Send keepalive while waiting in standby AND after pairing
+    host_raw.send_keepalive().await.unwrap();
+
+    let client_raw = RawTcpTransport::connect_control(TransportConnectConfig::new(
+        Role::Client,
+        "room-ka-up",
+        101,
+        ep,
+    ))
+    .await
+    .unwrap();
+    assert!(client_raw.supports_keepalive());
+
+    // Host receives PeerPaired, sends keepalive + real control record; client must receive ONLY real record.
+    assert!(matches!(
+        host_raw.recv(Channel::Control).await.unwrap(),
+        TransportMessage::RelayNotice(r) if r.status == RelayStatus::PeerPaired
+    ));
+    host_raw.send_keepalive().await.unwrap();
+    host_raw.send(Channel::Control, b"real-ctrl-after-ka").await.unwrap();
+    assert_eq!(
+        client_raw.recv(Channel::Control).await.unwrap(),
+        TransportMessage::WireRecord(Bytes::from_static(b"real-ctrl-after-ka"))
+    );
+    assert_eq!(
+        hub.stats().bytes_relayed,
+        b"real-ctrl-after-ka".len() as u64,
+        "0-byte keepalive must not pollute bytes_relayed or forward to peer"
+    );
+
+    host_raw.close().await.unwrap();
+    client_raw.close().await.unwrap();
+    let _ = shutdown_tx.send(true);
+    let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn lan_fakeip_filtering_multi_probe_rtt_and_stun_socket_recovery_on_failed_dial() {
+    use core_transport::lan::is_fakeip_or_tun_ip;
+    use core_transport::traits::{DEFAULT_P2P_PROBE_TIMEOUT_MS, DEFAULT_P2P_RTT_THRESHOLD_MS};
+
+    // 1. FakeIP 198.18.0.0/15 & IPv4-mapped FakeIP filtered from local candidates.
+    assert!(is_fakeip_or_tun_ip("198.18.0.1".parse().unwrap()));
+    assert!(is_fakeip_or_tun_ip("198.19.255.254".parse().unwrap()));
+    assert!(is_fakeip_or_tun_ip("::ffff:198.18.12.34".parse().unwrap()));
+    assert!(!is_fakeip_or_tun_ip("192.168.1.50".parse().unwrap()));
+
+    let cands = enumerate_lan_candidates(
+        50000,
+        &[
+            "198.18.0.2".parse().unwrap(),
+            "198.19.1.5".parse().unwrap(),
+            "192.168.88.10".parse().unwrap(),
+        ],
+        false,
+    );
+    assert!(cands.iter().all(|c| !c.starts_with("198.18.") && !c.starts_with("198.19.")));
+    assert!(cands.iter().any(|c| c == "192.168.88.10:50000"));
+
+    // 2. TransportConnectConfig::new uses aligned P2P probe defaults.
+    let ep = RelayEndpointConfig {
+        wss_url: "wss://127.0.0.1:8443/v1/connect".into(),
+        quic_addr: None,
+        relay_token: "tok".into(),
+        tls_sha256: None,
+        allow_insecure_local: true,
+    };
+    let tcfg = TransportConnectConfig::new(Role::Client, "r-align", 1, ep.clone());
+    assert_eq!(tcfg.lan_probe_timeout_ms, DEFAULT_P2P_PROBE_TIMEOUT_MS);
+    assert_eq!(tcfg.lan_rtt_threshold_ms, DEFAULT_P2P_RTT_THRESHOLD_MS);
+
+    // 3. Failed QuicDirectMedia::connect_with_socket must re-bind/preserve client_punch v4 socket
+    //    and apply consecutive-failure hysteresis after 2 failures.
+    let cert = generate_test_cert();
+    let tls_cfg = build_server_tls(&cert, vec![]);
+    let (wss_addr, wss_shutdown, _) = spawn_mock_wss_server(
+        Some(tls_cfg),
+        MockWssConfig {
+            expected_token: "tok".into(),
+            expected_path: "/v1/connect".into(),
+            emit_notice_on_ctrl: None,
+            ctrl_echo: false,
+            media_echo: false,
+        },
+    )
+    .await;
+    let wss_ep = RelayEndpointConfig {
+        wss_url: format!("wss://127.0.0.1:{}/v1/connect", wss_addr.port()),
+        quic_addr: None,
+        relay_token: "tok".into(),
+        tls_sha256: Some(cert.sha256),
+        allow_insecure_local: false,
+    };
+    let mut cfg = TransportConnectConfig::new(Role::Client, "r-recover", 5, wss_ep);
+    cfg.lan_probe_timeout_ms = 500;
+    cfg.lan_rtt_threshold_ms = 100;
+    let wss = Arc::new(WssTransport::connect_control(cfg.clone()).await.unwrap());
+    let lan = LanTransport::from_connect_config(wss, &cfg);
+    assert!(lan.has_client_punch_v4_socket().await);
+
+    // Bind a UDP responder that answers LanProbeAck on a non-private loopback? Wait: loopback is
+    // private, so test socket recovery across failed QUIC dial (responder ignores QUIC Initial).
+    let token = [0x77u8; 16];
+    let (probe_addr, probe_handle) =
+        LanProber::spawn_responder("127.0.0.1:0".parse().unwrap(), token)
+            .await
+            .unwrap();
+    // Force taking & restoring punch socket by also including a non-private RFC 5737 candidate
+    // alongside the responder.
+    let bad_cands = core_proto::LanCandidates {
+        addrs: vec!["203.0.113.1:4433".into(), probe_addr.to_string()],
+        probe_token: token,
+    };
+    assert_eq!(lan.try_lan_upgrade(bad_cands.clone()).await.unwrap(), None);
+    assert!(
+        lan.has_client_punch_v4_socket().await,
+        "client_punch v4 socket MUST be rebound/preserved after failed QuicDirectMedia::connect_with_socket"
+    );
+
+    // Second failure trips consecutive-failure hysteresis cooldown for probe_addr (same pin) ->
+    // 3rd call skips probe_addr immediately in < 100ms!
+    assert_eq!(lan.try_lan_upgrade(bad_cands.clone()).await.unwrap(), None);
+    let t_cooled = Instant::now();
+    let cooled_cands = core_proto::LanCandidates {
+        addrs: vec![probe_addr.to_string()],
+        probe_token: token,
+    };
+    assert_eq!(lan.try_lan_upgrade(cooled_cands).await.unwrap(), None);
+    assert!(
+        t_cooled.elapsed() < Duration::from_millis(100),
+        "cooled-down candidate must be skipped immediately without probing/dialing"
+    );
+
+    probe_handle.shutdown();
+    lan.close().await.unwrap();
+    let _ = wss_shutdown.send(true);
+}

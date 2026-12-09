@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use core_proto::{ClientCapabilities, IdentityKeypair, RelayEndpointConfig, TrustStore, VideoCodec};
+use core_transport::traits::{DEFAULT_P2P_PROBE_TIMEOUT_MS, DEFAULT_P2P_RTT_THRESHOLD_MS};
 use core_transport::{normalize_and_validate_ws_url, TransportMode};
 
 use crate::error::ClientError;
@@ -417,8 +418,8 @@ impl Default for SessionConfig {
             lan_include_loopback: false,
             lan_direct_tls_sha256: None,
             lan_direct_server_name: None,
-            lan_probe_timeout_ms: 2500,
-            lan_rtt_threshold_ms: 150,
+            lan_probe_timeout_ms: DEFAULT_P2P_PROBE_TIMEOUT_MS,
+            lan_rtt_threshold_ms: DEFAULT_P2P_RTT_THRESHOLD_MS,
             lan_allow_private_self_signed: true,
             lan_upgrade_control: true,
             allow_empty_token_for_test: false,

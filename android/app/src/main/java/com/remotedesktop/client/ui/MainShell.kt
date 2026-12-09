@@ -148,26 +148,37 @@ fun MainShell(
     val enableBlur = LocalEnableBlur.current
     val enableFloatingBar = LocalEnableFloatingBottomBar.current
     val enableLiquidGlass = LocalEnableLiquidGlass.current
+    val captureBackdrop = enableLiquidGlass || enableBlur
 
     var showVpsDialog by remember { mutableStateOf(false) }
 
-    val hostsBackdrop = rememberLayerBackdrop {
-        drawRect(surfaceColor)
-        drawContent()
-    }
-    val recordsBackdrop = rememberLayerBackdrop {
-        drawRect(surfaceColor)
-        drawContent()
-    }
-    val settingsBackdrop = rememberLayerBackdrop {
-        drawRect(surfaceColor)
-        drawContent()
-    }
+    val hostsBackdrop = if (captureBackdrop) {
+        rememberLayerBackdrop {
+            drawRect(surfaceColor)
+            drawContent()
+        }
+    } else null
+    val recordsBackdrop = if (captureBackdrop) {
+        rememberLayerBackdrop {
+            drawRect(surfaceColor)
+            drawContent()
+        }
+    } else null
+    val settingsBackdrop = if (captureBackdrop) {
+        rememberLayerBackdrop {
+            drawRect(surfaceColor)
+            drawContent()
+        }
+    } else null
 
-    val activeBackdrop = when (pagerState.currentPage) {
-        0 -> hostsBackdrop
-        1 -> recordsBackdrop
-        else -> settingsBackdrop
+    val activeBackdrop = if (captureBackdrop) {
+        when (pagerState.settledPage) {
+            0 -> hostsBackdrop
+            1 -> recordsBackdrop
+            else -> settingsBackdrop
+        }
+    } else {
+        null
     }
 
     // Periodically refresh online PCs while on the Hosts tab and VPS is configured
@@ -222,7 +233,7 @@ fun MainShell(
                         modifier = Modifier
                             .fillMaxSize()
                             .then(
-                                if (enableLiquidGlass || enableBlur) Modifier.layerBackdrop(recordsBackdrop)
+                                if (captureBackdrop && recordsBackdrop != null) Modifier.layerBackdrop(recordsBackdrop)
                                 else Modifier
                             ),
                     ) {
@@ -243,7 +254,7 @@ fun MainShell(
                         modifier = Modifier
                             .fillMaxSize()
                             .then(
-                                if (enableLiquidGlass || enableBlur) Modifier.layerBackdrop(settingsBackdrop)
+                                if (captureBackdrop && settingsBackdrop != null) Modifier.layerBackdrop(settingsBackdrop)
                                 else Modifier
                             ),
                     ) {
@@ -335,7 +346,7 @@ fun MainShell(
 
 @Composable
 private fun HostsTabScreen(
-    contentBackdrop: LayerBackdrop,
+    contentBackdrop: LayerBackdrop?,
     captureBackdrop: Boolean,
     bottomBarClearance: Dp,
     importedRelayConfig: FfiRelayConfig?,
@@ -378,7 +389,7 @@ private fun HostsTabScreen(
             verticalArrangement = Arrangement.spacedBy(14.dp),
             modifier = Modifier
                 .fillMaxSize()
-                .then(if (captureBackdrop) Modifier.layerBackdrop(contentBackdrop) else Modifier)
+                .then(if (captureBackdrop && contentBackdrop != null) Modifier.layerBackdrop(contentBackdrop) else Modifier)
                 .statusBarsPadding(),
         ) {
             // Error Banner
@@ -1413,6 +1424,7 @@ private fun SettingsTabScreen(
                             },
                             backdrop = controlBackdrop,
                             stepLabel = { String.format(Locale.US, "%.1fx", it / 100f) },
+                            trackTestTag = "SensitivitySliderTrack",
                         )
                     }
 
@@ -1449,6 +1461,7 @@ private fun SettingsTabScreen(
                             },
                             backdrop = controlBackdrop,
                             stepLabel = { String.format(Locale.US, "%.1fx", it / 100f) },
+                            trackTestTag = "ScrollSpeedSliderTrack",
                         )
                     }
 

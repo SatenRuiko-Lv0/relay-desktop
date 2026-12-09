@@ -29,6 +29,18 @@ pub struct HopConfig {
     pub link_cut: bool,
     #[serde(default = "default_max_queue_bytes")]
     pub max_queue_bytes: usize,
+    #[serde(default)]
+    pub spike_prob_pct: f32,
+    #[serde(default)]
+    pub spike_rtt_ms: u64,
+    #[serde(default)]
+    pub spike_duration_ms: u64,
+    #[serde(default)]
+    pub reorder_pct: f32,
+    #[serde(default)]
+    pub tcp_fakeip_syn_ack_ms: u64,
+    #[serde(default)]
+    pub tcp_cold_handshake_stall_ms: u64,
 }
 
 fn default_hop_name() -> String {
@@ -50,6 +62,12 @@ impl Default for HopConfig {
             udp_block: false,
             link_cut: false,
             max_queue_bytes: DEFAULT_MAX_QUEUE_BYTES,
+            spike_prob_pct: 0.0,
+            spike_rtt_ms: 0,
+            spike_duration_ms: 0,
+            reorder_pct: 0.0,
+            tcp_fakeip_syn_ack_ms: 0,
+            tcp_cold_handshake_stall_ms: 0,
         }
     }
 }
@@ -76,6 +94,43 @@ impl HopConfig {
         }
         if self.max_queue_bytes == 0 {
             anyhow::bail!("max_queue_bytes must be > 0");
+        }
+        if !self.spike_prob_pct.is_finite() || !(0.0..=100.0).contains(&self.spike_prob_pct) {
+            anyhow::bail!(
+                "spike_prob_pct must be finite and in 0.0..=100.0 (got {})",
+                self.spike_prob_pct
+            );
+        }
+        let max_rtt_u64 = MAX_RTT_MS as u64;
+        if self.spike_rtt_ms > max_rtt_u64 {
+            anyhow::bail!(
+                "spike_rtt_ms must be <= {max_rtt_u64} (got {})",
+                self.spike_rtt_ms
+            );
+        }
+        if self.spike_duration_ms > max_rtt_u64 {
+            anyhow::bail!(
+                "spike_duration_ms must be <= {max_rtt_u64} (got {})",
+                self.spike_duration_ms
+            );
+        }
+        if !self.reorder_pct.is_finite() || !(0.0..=100.0).contains(&self.reorder_pct) {
+            anyhow::bail!(
+                "reorder_pct must be finite and in 0.0..=100.0 (got {})",
+                self.reorder_pct
+            );
+        }
+        if self.tcp_fakeip_syn_ack_ms > max_rtt_u64 {
+            anyhow::bail!(
+                "tcp_fakeip_syn_ack_ms must be <= {max_rtt_u64} (got {})",
+                self.tcp_fakeip_syn_ack_ms
+            );
+        }
+        if self.tcp_cold_handshake_stall_ms > max_rtt_u64 {
+            anyhow::bail!(
+                "tcp_cold_handshake_stall_ms must be <= {max_rtt_u64} (got {})",
+                self.tcp_cold_handshake_stall_ms
+            );
         }
         Ok(())
     }
@@ -107,6 +162,12 @@ pub struct LegSummary {
     pub loss_pct: f64,
     pub udp_block: bool,
     pub link_cut: bool,
+    pub spike_prob_pct: f32,
+    pub spike_rtt_ms: u64,
+    pub spike_duration_ms: u64,
+    pub reorder_pct: f32,
+    pub tcp_fakeip_syn_ack_ms: u64,
+    pub tcp_cold_handshake_stall_ms: u64,
     pub hops: Vec<HopConfig>,
 }
 
@@ -139,6 +200,31 @@ impl LegConfig {
         let loss_pct = ((1.0 - pass_prob) * 100.0).clamp(0.0, 100.0);
         let udp_block = self.hops.iter().any(|h| h.udp_block);
         let link_cut = self.hops.iter().any(|h| h.link_cut);
+        let spike_pass: f64 = self
+            .hops
+            .iter()
+            .map(|h| 1.0 - (h.spike_prob_pct as f64 / 100.0))
+            .product();
+        let spike_prob_pct = ((1.0 - spike_pass) * 100.0).clamp(0.0, 100.0) as f32;
+        let spike_rtt_ms = self.hops.iter().map(|h| h.spike_rtt_ms).max().unwrap_or(0);
+        let spike_duration_ms = self
+            .hops
+            .iter()
+            .map(|h| h.spike_duration_ms)
+            .max()
+            .unwrap_or(0);
+        let reorder_pass: f64 = self
+            .hops
+            .iter()
+            .map(|h| 1.0 - (h.reorder_pct as f64 / 100.0))
+            .product();
+        let reorder_pct = ((1.0 - reorder_pass) * 100.0).clamp(0.0, 100.0) as f32;
+        let tcp_fakeip_syn_ack_ms = self.hops.iter().map(|h| h.tcp_fakeip_syn_ack_ms).sum();
+        let tcp_cold_handshake_stall_ms = self
+            .hops
+            .iter()
+            .map(|h| h.tcp_cold_handshake_stall_ms)
+            .sum();
         LegSummary {
             tcp_listen: self.tcp_listen,
             tcp_upstream: self.tcp_upstream,
@@ -150,6 +236,12 @@ impl LegConfig {
             loss_pct,
             udp_block,
             link_cut,
+            spike_prob_pct,
+            spike_rtt_ms,
+            spike_duration_ms,
+            reorder_pct,
+            tcp_fakeip_syn_ack_ms,
+            tcp_cold_handshake_stall_ms,
             hops: self.hops.clone(),
         }
     }
@@ -260,6 +352,7 @@ impl SimNetConfig {
                         udp_block: false,
                         link_cut: false,
                         max_queue_bytes: DEFAULT_MAX_QUEUE_BYTES,
+                        ..HopConfig::default()
                     }];
                 }
             }
@@ -274,6 +367,7 @@ impl SimNetConfig {
                         udp_block: false,
                         link_cut: false,
                         max_queue_bytes: DEFAULT_MAX_QUEUE_BYTES,
+                        ..HopConfig::default()
                     }];
                 }
                 if let Some(leg_b) = self.legs.get_mut("leg_b") {
@@ -288,6 +382,7 @@ impl SimNetConfig {
                             udp_block: false,
                             link_cut: false,
                             max_queue_bytes: DEFAULT_MAX_QUEUE_BYTES,
+                            ..HopConfig::default()
                         },
                         HopConfig {
                             name: "jp-bridge".to_string(),
@@ -298,6 +393,7 @@ impl SimNetConfig {
                             udp_block: false,
                             link_cut: false,
                             max_queue_bytes: DEFAULT_MAX_QUEUE_BYTES,
+                            ..HopConfig::default()
                         },
                     ];
                 }
@@ -318,6 +414,83 @@ impl SimNetConfig {
                         udp_block: false,
                         link_cut: false,
                         max_queue_bytes: DEFAULT_MAX_QUEUE_BYTES,
+                        ..HopConfig::default()
+                    }];
+                }
+            }
+            "dual_jp_proxy" => {
+                if let Some(leg_a) = self.legs.get_mut("leg_a") {
+                    leg_a.hops = vec![HopConfig {
+                        name: "softbank-dual-jp-proxy".to_string(),
+                        rtt_ms: 160.0,
+                        jitter_ms: 24.0,
+                        bandwidth_kbps: 18_000,
+                        loss_pct: 0.4,
+                        udp_block: false,
+                        link_cut: false,
+                        max_queue_bytes: DEFAULT_MAX_QUEUE_BYTES,
+                        spike_prob_pct: 8.0,
+                        spike_rtt_ms: 515,
+                        spike_duration_ms: 450,
+                        reorder_pct: 1.5,
+                        tcp_fakeip_syn_ack_ms: 11,
+                        tcp_cold_handshake_stall_ms: 2_400,
+                    }];
+                }
+                if let Some(leg_b) = self.legs.get_mut("leg_b") {
+                    leg_b.hops = vec![HopConfig {
+                        name: "jp-vps-to-host".to_string(),
+                        rtt_ms: 35.0,
+                        jitter_ms: 8.0,
+                        bandwidth_kbps: 50_000,
+                        loss_pct: 0.1,
+                        udp_block: false,
+                        link_cut: false,
+                        max_queue_bytes: DEFAULT_MAX_QUEUE_BYTES,
+                        spike_prob_pct: 2.0,
+                        spike_rtt_ms: 140,
+                        spike_duration_ms: 200,
+                        reorder_pct: 0.0,
+                        tcp_fakeip_syn_ack_ms: 0,
+                        tcp_cold_handshake_stall_ms: 0,
+                    }];
+                }
+            }
+            "softbank_spike_heavy" => {
+                if let Some(leg_a) = self.legs.get_mut("leg_a") {
+                    leg_a.hops = vec![HopConfig {
+                        name: "softbank-spike-heavy".to_string(),
+                        rtt_ms: 165.0,
+                        jitter_ms: 32.0,
+                        bandwidth_kbps: 12_000,
+                        loss_pct: 1.5,
+                        udp_block: false,
+                        link_cut: false,
+                        max_queue_bytes: DEFAULT_MAX_QUEUE_BYTES,
+                        spike_prob_pct: 15.0,
+                        spike_rtt_ms: 530,
+                        spike_duration_ms: 500,
+                        reorder_pct: 4.0,
+                        tcp_fakeip_syn_ack_ms: 14,
+                        tcp_cold_handshake_stall_ms: 2_800,
+                    }];
+                }
+                if let Some(leg_b) = self.legs.get_mut("leg_b") {
+                    leg_b.hops = vec![HopConfig {
+                        name: "jp-vps-to-host-heavy".to_string(),
+                        rtt_ms: 40.0,
+                        jitter_ms: 10.0,
+                        bandwidth_kbps: 40_000,
+                        loss_pct: 0.2,
+                        udp_block: false,
+                        link_cut: false,
+                        max_queue_bytes: DEFAULT_MAX_QUEUE_BYTES,
+                        spike_prob_pct: 3.0,
+                        spike_rtt_ms: 160,
+                        spike_duration_ms: 250,
+                        reorder_pct: 0.0,
+                        tcp_fakeip_syn_ack_ms: 0,
+                        tcp_cold_handshake_stall_ms: 0,
                     }];
                 }
             }
@@ -326,5 +499,105 @@ impl SimNetConfig {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hop_config_backward_compat_deserialization() {
+        let minimal_json = r#"{"name":"legacy","rtt_ms":42.0,"jitter_ms":5.0,"bandwidth_kbps":8000,"loss_pct":0.5}"#;
+        let hop: HopConfig = serde_json::from_str(minimal_json).unwrap();
+        assert_eq!(hop.name, "legacy");
+        assert_eq!(hop.spike_prob_pct, 0.0);
+        assert_eq!(hop.spike_rtt_ms, 0);
+        assert_eq!(hop.spike_duration_ms, 0);
+        assert_eq!(hop.reorder_pct, 0.0);
+        assert_eq!(hop.tcp_fakeip_syn_ack_ms, 0);
+        assert_eq!(hop.tcp_cold_handshake_stall_ms, 0);
+        hop.validate().unwrap();
+    }
+
+    #[test]
+    fn hop_config_validate_rejects_invalid_new_fields() {
+        let invalid_cases = [
+            HopConfig {
+                spike_prob_pct: -0.1,
+                ..HopConfig::default()
+            },
+            HopConfig {
+                spike_prob_pct: 100.1,
+                ..HopConfig::default()
+            },
+            HopConfig {
+                spike_prob_pct: f32::NAN,
+                ..HopConfig::default()
+            },
+            HopConfig {
+                spike_rtt_ms: MAX_RTT_MS as u64 + 1,
+                ..HopConfig::default()
+            },
+            HopConfig {
+                spike_duration_ms: MAX_RTT_MS as u64 + 1,
+                ..HopConfig::default()
+            },
+            HopConfig {
+                reorder_pct: -1.0,
+                ..HopConfig::default()
+            },
+            HopConfig {
+                reorder_pct: 101.0,
+                ..HopConfig::default()
+            },
+            HopConfig {
+                reorder_pct: f32::INFINITY,
+                ..HopConfig::default()
+            },
+            HopConfig {
+                tcp_fakeip_syn_ack_ms: MAX_RTT_MS as u64 + 1,
+                ..HopConfig::default()
+            },
+            HopConfig {
+                tcp_cold_handshake_stall_ms: MAX_RTT_MS as u64 + 1,
+                ..HopConfig::default()
+            },
+        ];
+        for cfg in invalid_cases {
+            assert!(cfg.validate().is_err(), "expected validation error for {cfg:?}");
+        }
+    }
+
+    #[test]
+    fn dual_jp_proxy_and_softbank_presets_validate() {
+        let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let a = SocketAddr::new(lo, 19443);
+        let b = SocketAddr::new(lo, 19445);
+        let uw = SocketAddr::new(lo, 9443);
+        let uq = SocketAddr::new(lo, 9444);
+        let ctrl = SocketAddr::new(lo, 19450);
+
+        let dual = SimNetConfig::from_preset("dual_jp_proxy", a, b, uw, uq, ctrl).unwrap();
+        dual.validate().unwrap();
+        let sum_a = dual.legs["leg_a"].summary();
+        assert_eq!(sum_a.rtt_ms, 160.0);
+        assert_eq!(sum_a.spike_prob_pct, 8.0);
+        assert_eq!(sum_a.spike_rtt_ms, 515);
+        assert_eq!(sum_a.spike_duration_ms, 450);
+        assert_eq!(sum_a.reorder_pct, 1.5);
+        assert_eq!(sum_a.tcp_fakeip_syn_ack_ms, 11);
+        assert_eq!(sum_a.tcp_cold_handshake_stall_ms, 2400);
+        let sum_b = dual.legs["leg_b"].summary();
+        assert_eq!(sum_b.rtt_ms, 35.0);
+        assert_eq!(sum_b.spike_rtt_ms, 140);
+
+        let heavy = SimNetConfig::from_preset("softbank_spike_heavy", a, b, uw, uq, ctrl).unwrap();
+        heavy.validate().unwrap();
+        let h_a = heavy.legs["leg_a"].summary();
+        assert_eq!(h_a.spike_prob_pct, 15.0);
+        assert_eq!(h_a.spike_rtt_ms, 530);
+        assert_eq!(h_a.reorder_pct, 4.0);
+        assert!((h_a.loss_pct - 1.5).abs() < 1e-6);
     }
 }

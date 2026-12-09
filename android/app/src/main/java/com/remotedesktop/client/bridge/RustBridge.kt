@@ -8,7 +8,9 @@ import com.remotedesktop.client.ui.RemoteDisplayInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.BufferOverflow
@@ -53,6 +55,7 @@ import uniffi.core_client_ffi.SessionListener
 import uniffi.core_client_ffi.parsePairingBundle as ffiParsePairingBundle
 import uniffi.core_client_ffi.parseRelayConfig as ffiParseRelayConfig
 import uniffi.core_client_ffi.parseTransportMode as ffiParseTransportMode
+import java.util.EnumMap
 import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -135,6 +138,19 @@ class RustBridge internal constructor(
         internal fun isSupersededConnectError(t: Throwable): Boolean =
             t.message?.contains("connect superseded", ignoreCase = true) == true
 
+        private fun emptySessionStats(): FfiSessionStats = FfiSessionStats(
+            ewmaRttMs = 0.0,
+            lastRttMs = 0u,
+            minRttMs = 0u,
+            activeTransport = null,
+            rxBitrateKbps = 0u,
+            rxFps = 0.0,
+            rxVideoFrames = 0u,
+            rxBytes = 0u,
+            txBytes = 0u,
+            reconnectCount = 0u,
+        )
+
         private val sharedCleanupExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
             Thread(r, "RustBridge-Cleanup").apply { isDaemon = true }
         }
@@ -169,11 +185,18 @@ class RustBridge internal constructor(
         val action: () -> Unit,
     )
 
+    private data class PendingClickUp(
+        val id: Long,
+        val job: Job,
+    )
+
     // Dual-lane input scheduler: high-rate moves can drop oldest from `droppableInputQueue`,
     // while button DOWN/UP, key events, unicode, and touch DOWN/UP/CANCEL sit in unbounded
     // `reliableInputQueue` and are NEVER evicted. Sequence tags preserve relative order.
     private val inputQueueLock = Any()
     private var nextInputSeq = 0L
+    private var nextClickId = 0L
+    private val pendingClickUps = EnumMap<FfiMouseButton, PendingClickUp>(FfiMouseButton::class.java)
     private val reliableInputQueue = ArrayDeque<SequencedTask>()
     private val droppableInputQueue = ArrayDeque<SequencedTask>(DROPPABLE_INPUT_QUEUE_CAPACITY)
     private val inputWakeChannel = Channel<Unit>(capacity = Channel.CONFLATED)
@@ -190,20 +213,7 @@ class RustBridge internal constructor(
     private val _sessionState = MutableStateFlow<FfiSessionState>(FfiSessionState.Disconnected)
     val sessionState: StateFlow<FfiSessionState> = _sessionState.asStateFlow()
 
-    private val _stats = MutableStateFlow(
-        FfiSessionStats(
-            ewmaRttMs = 0.0,
-            lastRttMs = 0u,
-            minRttMs = 0u,
-            activeTransport = null,
-            rxBitrateKbps = 0u,
-            rxFps = 0.0,
-            rxVideoFrames = 0u,
-            rxBytes = 0u,
-            txBytes = 0u,
-            reconnectCount = 0u,
-        )
-    )
+    private val _stats = MutableStateFlow(emptySessionStats())
     val stats: StateFlow<FfiSessionStats> = _stats.asStateFlow()
 
     private val _pairedHosts = MutableStateFlow<List<FfiPairedHost>>(emptyList())
@@ -281,6 +291,8 @@ class RustBridge internal constructor(
                     _videoConfig.value = null
                     _monitors.value = emptyList()
                     _activeMonitorIndex.value = 0
+                    _stats.value = emptySessionStats()
+                    cancelPendingClickUps()
                 }
                 _sessionState.value = state
                 videoSink?.onSessionStateTransition(state)
@@ -1002,27 +1014,101 @@ class RustBridge internal constructor(
         }
     }
 
-    fun sendMouseButton(button: FfiMouseButton, pressed: Boolean) {
-        enqueueReliableInput {
-            controller?.sendMouseButton(button, pressed)
+    private fun cancelPendingClickUps() {
+        synchronized(inputQueueLock) {
+            for (pending in pendingClickUps.values) {
+                pending.job.cancel()
+            }
+            pendingClickUps.clear()
         }
     }
 
+    fun sendMouseButton(button: FfiMouseButton, pressed: Boolean) {
+        if (closed.get()) return
+        synchronized(inputQueueLock) {
+            if (closed.get()) return
+            val pending = pendingClickUps.remove(button)
+            if (pending != null) {
+                pending.job.cancel()
+                if (pressed) {
+                    reliableInputQueue.addLast(
+                        SequencedTask(nextInputSeq++) {
+                            controller?.sendMouseButton(button, false)
+                        }
+                    )
+                }
+            }
+            reliableInputQueue.addLast(
+                SequencedTask(nextInputSeq++) {
+                    controller?.sendMouseButton(button, pressed)
+                }
+            )
+        }
+        inputWakeChannel.trySend(Unit)
+    }
+
     /**
-     * Emits a crisp non-blocking sequential button click (`DOWN` -> ~45ms hold -> `UP`) using the
+     * Emits a crisp non-blocking sequential button click (`DOWN` -> hold -> `UP`) using the
      * reliable input lane without stalling `requestIdr`, moves, or touches during the hold window.
+     *
+     * Any pending delayed `UP` for [button] is cancelled and flushed synchronously before issuing the
+     * new `DOWN` so rapid double-clicks or presses never scramble `DOWN -> UP` ordering. Passing
+     * [holdMs] <= 0 enqueues `DOWN -> UP` synchronously without spawning a delayed coroutine.
      */
     fun sendMouseClick(button: FfiMouseButton, holdMs: Long = 45L) {
         if (closed.get()) return
-        enqueueReliableInput {
-            controller?.sendMouseButton(button, true)
-        }
-        scope.launch {
-            if (holdMs > 0L) delay(holdMs)
-            enqueueReliableInput {
-                controller?.sendMouseButton(button, false)
+        var jobToStart: Job? = null
+        synchronized(inputQueueLock) {
+            if (closed.get()) return
+            val pending = pendingClickUps.remove(button)
+            if (pending != null) {
+                pending.job.cancel()
+                reliableInputQueue.addLast(
+                    SequencedTask(nextInputSeq++) {
+                        controller?.sendMouseButton(button, false)
+                    }
+                )
+            }
+            reliableInputQueue.addLast(
+                SequencedTask(nextInputSeq++) {
+                    controller?.sendMouseButton(button, true)
+                }
+            )
+            if (holdMs <= 0L) {
+                reliableInputQueue.addLast(
+                    SequencedTask(nextInputSeq++) {
+                        controller?.sendMouseButton(button, false)
+                    }
+                )
+            } else {
+                val clickId = nextClickId++
+                val job = scope.launch(start = CoroutineStart.LAZY) {
+                    delay(holdMs)
+                    var shouldWake = false
+                    synchronized(inputQueueLock) {
+                        val current = pendingClickUps[button]
+                        if (current != null && current.id == clickId) {
+                            pendingClickUps.remove(button)
+                            if (!closed.get()) {
+                                reliableInputQueue.addLast(
+                                    SequencedTask(nextInputSeq++) {
+                                        controller?.sendMouseButton(button, false)
+                                    }
+                                )
+                                shouldWake = true
+                            }
+                        }
+                    }
+                    if (shouldWake) {
+                        inputWakeChannel.trySend(Unit)
+                    }
+                }
+                pendingClickUps[button] = PendingClickUp(clickId, job)
+                jobToStart = job
             }
         }
+        inputWakeChannel.trySend(Unit)
+        jobToStart?.start()
     }
 
     fun sendMouseWheel(dx: Short, dy: Short) {
@@ -1089,6 +1175,10 @@ class RustBridge internal constructor(
         if (!closed.compareAndSet(false, true)) return
         val ctrl = controllerRef.getAndSet(null)
         synchronized(inputQueueLock) {
+            for (pending in pendingClickUps.values) {
+                pending.job.cancel()
+            }
+            pendingClickUps.clear()
             reliableInputQueue.clear()
             droppableInputQueue.clear()
         }

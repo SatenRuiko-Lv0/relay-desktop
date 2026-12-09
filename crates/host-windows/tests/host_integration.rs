@@ -2071,3 +2071,154 @@ async fn multi_monitor_enumeration_hot_switch_and_ipc_roundtrip() {
     host.shutdown().await;
     relay.shutdown().await;
 }
+
+#[test]
+fn adaptive_idr_cooldown_and_60fps_pre_encode_pacing_math() {
+    use host_windows::flow::HostFlowBridge;
+    use host_windows::{recovery_idr_cooldown_ms, static_idr_resend_cooldown_ms};
+    use core_proto::FlowConfig;
+
+    // 1. Adaptive IDR cooldown bounds: max(500ms, clamp(ewma_rtt_ms, 200..=1500)ms)
+    assert_eq!(recovery_idr_cooldown_ms(0), 500);
+    assert_eq!(recovery_idr_cooldown_ms(160), 500);
+    assert_eq!(recovery_idr_cooldown_ms(520), 520);
+    assert_eq!(recovery_idr_cooldown_ms(1500), 1500);
+    assert_eq!(recovery_idr_cooldown_ms(3000), 1500);
+
+    // 2. Adaptive static-frame IDR resend cooldown: >= max(350ms, ewma_rtt_ms + 100ms)
+    assert_eq!(static_idr_resend_cooldown_ms(0), 350);
+    assert_eq!(static_idr_resend_cooldown_ms(160), 350);
+    assert_eq!(static_idr_resend_cooldown_ms(500), 600);
+
+    // 3. Simulated 60fps capture-encode loop with 6ms encode duration + ±3ms capture jitter:
+    //    recording `last_encode_start_at` BEFORE encode + 4ms steady-state tolerance must NOT halve 60->30fps!
+    let bridge = HostFlowBridge::new(FlowConfig::default()).unwrap();
+    let pacing = bridge.pre_encode_pacing(60, false);
+    let min_iv = pacing.effective_min_interval_ms(60);
+    assert_eq!(min_iv, 12);
+
+    let mut last_encode_start_ms: Option<u64> = None;
+    let mut encoded_count = 0u32;
+    let mut sim_now_ms = 0u64;
+    let jitter_pattern = [17u64, 14, 19, 15, 18, 16]; // ~16.5ms mean with ±3ms jitter
+    for idx in 0..60 {
+        let should_drop = last_encode_start_ms
+            .is_some_and(|start| sim_now_ms.saturating_sub(start) < min_iv);
+        if !should_drop {
+            last_encode_start_ms = Some(sim_now_ms);
+            encoded_count += 1;
+        }
+        sim_now_ms += jitter_pattern[idx % jitter_pattern.len()];
+    }
+    assert_eq!(
+        encoded_count, 60,
+        "60fps capture with 6ms encode + ±3ms jitter must not drop/halve frames"
+    );
+}
+
+#[tokio::test]
+async fn live_idr_storm_coalescing_for_recovery_vs_immediate_surface_recreated() {
+    let relay = RunningTestRelay::start().await;
+    let ep = relay.endpoint_config();
+    let tmp = TempDir::new().unwrap();
+
+    let host_cfg = HostConfig {
+        ipc_listen: "127.0.0.1:0".parse().unwrap(),
+        relay_cfg: Some(ep.to_uri().unwrap()),
+        data_dir: tmp.path().to_path_buf(),
+        mock_capture: true,
+        capture_mode: CaptureMode::Mock,
+        encoder_preference: EncoderPreference::Software,
+        input_mode: InputMode::DryRun,
+        transport_mode: TransportMode::ForceWss,
+        lan_probe: false,
+        width: 320,
+        height: 180,
+        fps: 30,
+        ..HostConfig::default()
+    };
+    let host = HostRuntime::start(host_cfg).await.unwrap();
+    let ipc = host.ipc_addr();
+
+    let (_, pair_resp) = http_json(ipc, "POST", "/host/pairing/create", Some(&json!({}))).await;
+    let pair_uri = pair_resp["pair_uri"].as_str().unwrap().to_string();
+
+    let cred_store = Arc::new(InMemoryCredentialStore::new());
+    let client_id = cred_store.load_or_create_identity().unwrap();
+    let connector = Arc::new(DefaultTransportConnector::new(Arc::new(
+        NetworkRouteCache::default(),
+    )));
+    let client_cfg = SessionConfig {
+        transport_mode: TransportMode::ForceWss,
+        enable_lan_probe: false,
+        ..SessionConfig::default()
+    };
+    let cred = pair_from_bundle_uri(
+        &pair_uri,
+        &client_id,
+        "IdrStormTestClient",
+        Arc::clone(&connector) as Arc<dyn core_transport::TransportConnector>,
+        cred_store.as_ref(),
+        &client_cfg,
+    )
+    .await
+    .unwrap();
+
+    let (client_handle, mut ev, client_task) =
+        ClientSession::connect(cred, client_id, connector, client_cfg).unwrap();
+
+    // Wait for initial IDR + at least 1 P-frame so initial session state settles.
+    let mut got_initial_idr = false;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while let Some(e) = ev.recv().await {
+            if let SessionEvent::VideoFrame { frame, .. } = e {
+                if frame.is_idr {
+                    got_initial_idr = true;
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("expected initial IDR");
+    assert!(got_initial_idr);
+
+    let (_, st_before) = http_json(ipc, "GET", "/host/state", None).await;
+    let base_forced = st_before["forced_idr_count"].as_u64().unwrap();
+
+    // Burst 5 rapid Recovery / DecodeError IDR requests inside 50ms -> must coalesce to 1!
+    for _ in 0..3 {
+        client_handle.request_idr(IdrReason::Recovery).await.unwrap();
+    }
+    for _ in 0..2 {
+        client_handle
+            .request_idr(IdrReason::DecodeError)
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let (_, st_after_burst) = http_json(ipc, "GET", "/host/state", None).await;
+    let delta_burst = st_after_burst["forced_idr_count"].as_u64().unwrap() - base_forced;
+    assert_eq!(
+        delta_burst, 1,
+        "5 rapid Recovery/DecodeError requests inside cooldown must coalesce to 1, got {delta_burst}"
+    );
+
+    // SurfaceRecreated MUST bypass cooldown immediately!
+    client_handle
+        .request_idr(IdrReason::SurfaceRecreated)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (_, st_after_surface) = http_json(ipc, "GET", "/host/state", None).await;
+    let delta_surface = st_after_surface["forced_idr_count"].as_u64().unwrap() - base_forced;
+    assert!(
+        delta_surface >= 2,
+        "SurfaceRecreated must bypass cooldown immediately, delta_surface={delta_surface}"
+    );
+
+    client_handle.disconnect().await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), client_task).await;
+    host.shutdown().await;
+    relay.shutdown().await;
+}

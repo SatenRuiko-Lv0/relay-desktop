@@ -211,6 +211,7 @@ async fn tcp_multi_hop_rtt_and_fifo_integrity() {
             udp_block: false,
             link_cut: false,
             max_queue_bytes: DEFAULT_MAX_QUEUE_BYTES,
+            ..HopConfig::default()
         },
         HopConfig {
             name: "hop-2".into(),
@@ -221,6 +222,7 @@ async fn tcp_multi_hop_rtt_and_fifo_integrity() {
             udp_block: false,
             link_cut: false,
             max_queue_bytes: DEFAULT_MAX_QUEUE_BYTES,
+            ..HopConfig::default()
         },
     ];
     let cfg = ephemeral_sim_config(tcp_up, udp_up, hops);
@@ -262,6 +264,7 @@ async fn tcp_bandwidth_cap_and_loss_stall_preserve_stream_bytes() {
         udp_block: false,
         link_cut: false,
         max_queue_bytes: 32 * 1024,
+        ..HopConfig::default()
     }];
     let cfg = ephemeral_sim_config(tcp_up, udp_up, hops);
     let running = start_sim_net(cfg).await.unwrap();
@@ -306,6 +309,7 @@ async fn udp_loss_and_udp_block_do_not_affect_tcp() {
         udp_block: false,
         link_cut: false,
         max_queue_bytes: DEFAULT_MAX_QUEUE_BYTES,
+        ..HopConfig::default()
     }];
     let cfg = ephemeral_sim_config(tcp_up, udp_up, hops);
     let running = start_sim_net(cfg).await.unwrap();
@@ -482,6 +486,7 @@ async fn tcp_sustained_throughput_pipelined_under_rtt_and_accurate_bandwidth_cap
         udp_block: false,
         link_cut: false,
         max_queue_bytes: DEFAULT_MAX_QUEUE_BYTES,
+        ..HopConfig::default()
     }];
     let cfg = ephemeral_sim_config(tcp_up, udp_up, hops_rtt);
     let running = start_sim_net(cfg).await.unwrap();
@@ -671,6 +676,7 @@ async fn bulk_tcp_flow_does_not_hol_block_concurrent_sparse_flow_on_same_leg() {
         udp_block: false,
         link_cut: false,
         max_queue_bytes: DEFAULT_MAX_QUEUE_BYTES,
+        ..HopConfig::default()
     }];
     let cfg = ephemeral_sim_config(tcp_up, udp_up, hops);
     let running = start_sim_net(cfg).await.unwrap();
@@ -723,6 +729,257 @@ async fn bulk_tcp_flow_does_not_hol_block_concurrent_sparse_flow_on_same_leg() {
         bulk_elapsed >= Duration::from_millis(1100),
         "bulk flow must remain capped at 2000 kbps (elapsed {bulk_elapsed:?})"
     );
+
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+}
+
+#[tokio::test]
+async fn dual_jp_proxy_and_softbank_presets_http_status_and_validation() {
+    let tcp_up = spawn_tcp_echo().await;
+    let udp_up = spawn_udp_echo().await;
+    let cfg = ephemeral_sim_config(tcp_up, udp_up, vec![HopConfig::default()]);
+    let running = start_sim_net(cfg).await.unwrap();
+
+    // Verify dual_jp_proxy preset via HTTP
+    let (code, resp) = http_call(
+        running.ctrl_addr,
+        "POST",
+        "/sim-net/preset",
+        Some(&json!({"preset": "dual_jp_proxy"})),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(resp["legs"]["leg_a"]["rtt_ms"], 160.0);
+    assert_eq!(resp["legs"]["leg_a"]["spike_rtt_ms"], 515);
+    assert_eq!(resp["legs"]["leg_a"]["spike_duration_ms"], 450);
+    assert_eq!(resp["legs"]["leg_a"]["tcp_fakeip_syn_ack_ms"], 11);
+    assert_eq!(resp["legs"]["leg_a"]["tcp_cold_handshake_stall_ms"], 2400);
+    assert_eq!(resp["legs"]["leg_b"]["rtt_ms"], 35.0);
+
+    // Verify softbank_spike_heavy preset via HTTP
+    let (code2, _) = http_call(
+        running.ctrl_addr,
+        "POST",
+        "/sim-net/preset",
+        Some(&json!({"preset": "softbank_spike_heavy"})),
+    )
+    .await;
+    assert_eq!(code2, 200);
+    let (st_code, st) = http_call(running.ctrl_addr, "GET", "/sim-net/status", None).await;
+    assert_eq!(st_code, 200);
+    assert_eq!(st["legs"]["leg_a"]["spike_rtt_ms"], 530);
+    assert_eq!(st["legs"]["leg_a"]["reorder_pct"], 4.0);
+    assert!(st["stats"]["udp_reordered_packets"].is_u64());
+    assert!(st["stats"]["spike_events"].is_u64());
+    assert!(st["stats"]["cold_handshake_stalls_injected"].is_u64());
+
+    // Update new fields via /sim-net/config
+    let (u_code, u_resp) = http_call(
+        running.ctrl_addr,
+        "POST",
+        "/sim-net/config",
+        Some(&json!({
+            "leg": "leg_a",
+            "spike_prob_pct": 12.5,
+            "spike_rtt_ms": 500,
+            "spike_duration_ms": 300,
+            "reorder_pct": 2.5,
+            "tcp_fakeip_syn_ack_ms": 9,
+            "tcp_cold_handshake_stall_ms": 1900
+        })),
+    )
+    .await;
+    assert_eq!(u_code, 200);
+    assert_eq!(u_resp["config"]["spike_prob_pct"], 12.5);
+    assert_eq!(u_resp["config"]["tcp_cold_handshake_stall_ms"], 1900);
+
+    // Reject out-of-range fields with 400
+    for bad in [
+        json!({"leg": "leg_a", "spike_prob_pct": 105.0}),
+        json!({"leg": "leg_a", "reorder_pct": -0.5}),
+        json!({"leg": "leg_a", "spike_rtt_ms": 70000}),
+        json!({"leg": "leg_a", "tcp_cold_handshake_stall_ms": 70000}),
+    ] {
+        let (bad_code, _) =
+            http_call(running.ctrl_addr, "POST", "/sim-net/config", Some(&bad)).await;
+        assert_eq!(bad_code, 400, "expected 400 for {bad}");
+    }
+
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+}
+
+#[tokio::test]
+async fn tcp_fakeip_syn_ack_and_cold_stall_applied_once_per_connection() {
+    let tcp_up = spawn_tcp_echo().await;
+    let udp_up = spawn_udp_echo().await;
+    let hops = vec![HopConfig {
+        name: "fakeip-cold".into(),
+        rtt_ms: 10.0,
+        jitter_ms: 0.0,
+        tcp_fakeip_syn_ack_ms: 12,
+        tcp_cold_handshake_stall_ms: 260,
+        ..HopConfig::default()
+    }];
+    let cfg = ephemeral_sim_config(tcp_up, udp_up, hops);
+    let running = start_sim_net(cfg).await.unwrap();
+    let leg_a_tcp = running.leg_addrs["leg_a"].tcp_listen;
+
+    // 1. Local TCP connect() succeeds fast (FakeIP SYN-ACK illusion),
+    //    while first handshake echo incurs fakeip + cold_stall + rtt (~282ms).
+    let t_conn = Instant::now();
+    let mut stream = TcpStream::connect(leg_a_tcp).await.unwrap();
+    let connect_ms = t_conn.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        connect_ms < 80.0,
+        "local FakeIP TCP connect must succeed fast, took {connect_ms:.1}ms"
+    );
+
+    let t_first = Instant::now();
+    stream.write_all(b"RPR1-hello").await.unwrap();
+    let mut rbuf = [0u8; 10];
+    stream.read_exact(&mut rbuf).await.unwrap();
+    assert_eq!(&rbuf, b"RPR1-hello");
+    let first_ms = t_first.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        first_ms >= 240.0,
+        "first TCP handshake exchange must incur cold stall, got {first_ms:.1}ms"
+    );
+
+    // 2. Subsequent chunks on the SAME established TCP connection must NOT incur cold_stall_ms!
+    for i in 0..3u8 {
+        let t_next = Instant::now();
+        let msg = [b'A' + i; 16];
+        stream.write_all(&msg).await.unwrap();
+        let mut back = [0u8; 16];
+        stream.read_exact(&mut back).await.unwrap();
+        assert_eq!(back, msg);
+        let next_ms = t_next.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            next_ms < 80.0,
+            "subsequent frame on established TCP must not incur cold stall, got {next_ms:.1}ms"
+        );
+    }
+
+    let (_, st) = http_call(running.ctrl_addr, "GET", "/sim-net/status", None).await;
+    assert_eq!(st["stats"]["cold_handshake_stalls_injected"], 1);
+
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+}
+
+#[tokio::test]
+async fn udp_reordering_and_spike_burst_telemetry() {
+    let tcp_up = spawn_tcp_echo().await;
+    let udp_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp_up = udp_sock.local_addr().unwrap();
+    let (seq_tx, mut seq_rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 64];
+        loop {
+            match udp_sock.recv_from(&mut buf).await {
+                Ok((4, _)) => {
+                    let seq = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                    let _ = seq_tx.send(seq);
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                Err(_) => break,
+            }
+        }
+    });
+
+    let hops = vec![HopConfig {
+        name: "softbank-reorder-spike".into(),
+        rtt_ms: 20.0,
+        jitter_ms: 0.0,
+        bandwidth_kbps: 0,
+        loss_pct: 0.0,
+        spike_prob_pct: 100.0,
+        spike_rtt_ms: 180,
+        spike_duration_ms: 250,
+        reorder_pct: 100.0,
+        ..HopConfig::default()
+    }];
+    let cfg = ephemeral_sim_config(tcp_up, udp_up, hops);
+    let running = start_sim_net(cfg).await.unwrap();
+    running.state.reseed(2026);
+    let leg_a_udp = running.leg_addrs["leg_a"].udp_listen;
+
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    sock.connect(leg_a_udp).await.unwrap();
+
+    // Send 8 sequentially numbered datagrams closely spaced
+    let t0 = Instant::now();
+    for seq in 0u32..8 {
+        sock.send(&seq.to_be_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    let mut received = Vec::new();
+    for _ in 0..8 {
+        let seq = tokio::time::timeout(Duration::from_millis(800), seq_rx.recv())
+            .await
+            .expect("udp collector timeout")
+            .unwrap();
+        received.push(seq);
+    }
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    // Must observe one-way spike delay (>= 70ms for 180ms RTT) and genuine out-of-order arrivals
+    assert!(
+        elapsed_ms >= 70.0,
+        "expected one-way spike delay >= 70ms, got {elapsed_ms:.1}ms"
+    );
+    let mut sorted = received.clone();
+    sorted.sort();
+    assert_eq!(sorted, (0u32..8).collect::<Vec<_>>());
+    assert_ne!(
+        received, sorted,
+        "expected out-of-order UDP delivery under reorder_pct=100, got {received:?}"
+    );
+
+    let (_, st) = http_call(running.ctrl_addr, "GET", "/sim-net/status", None).await;
+    assert!(st["stats"]["udp_reordered_packets"].as_u64().unwrap() >= 3);
+    assert!(st["stats"]["spike_events"].as_u64().unwrap() >= 1);
+
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+}
+
+#[tokio::test]
+async fn link_cut_aborts_tcp_during_cold_handshake_stall() {
+    let tcp_up = spawn_tcp_echo().await;
+    let udp_up = spawn_udp_echo().await;
+    let hops = vec![HopConfig {
+        name: "long-cold-stall".into(),
+        tcp_fakeip_syn_ack_ms: 10,
+        tcp_cold_handshake_stall_ms: 3000,
+        ..HopConfig::default()
+    }];
+    let cfg = ephemeral_sim_config(tcp_up, udp_up, hops);
+    let running = start_sim_net(cfg).await.unwrap();
+    let leg_a_tcp = running.leg_addrs["leg_a"].tcp_listen;
+
+    let mut stream = TcpStream::connect(leg_a_tcp).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let t_cut = Instant::now();
+    let (code, _) = http_call(
+        running.ctrl_addr,
+        "POST",
+        "/sim-net/cut",
+        Some(&json!({"leg": "leg_a"})),
+    )
+    .await;
+    assert_eq!(code, 200);
+
+    let mut buf = [0u8; 8];
+    let res = tokio::time::timeout(Duration::from_millis(300), stream.read(&mut buf))
+        .await
+        .expect("cut must abort cold-stalled TCP immediately");
+    assert!(matches!(res, Ok(0) | Err(_)));
+    assert!(t_cut.elapsed() < Duration::from_millis(300));
 
     let _ = running.shutdown_tx.send(true);
     let _ = running.join_handle.await;

@@ -5,8 +5,8 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use core_proto::{
     encode_quic_record, Channel, RawTcpChallenge, RawTcpRegisterPacket, RelayReply, RelayStatus,
-    MAX_ROOM_ID_LEN, MAX_WIRE_RECORD_LEN, RAW_TCP_MAGIC, RAW_TCP_REGISTER_HEADER_LEN,
-    RELAY_REPLY_MAGIC,
+    MAX_ROOM_ID_LEN, MAX_WIRE_RECORD_LEN, RAW_TCP_KEEPALIVE_CAP_TAG, RAW_TCP_MAGIC,
+    RAW_TCP_REGISTER_HEADER_LEN, RELAY_REPLY_MAGIC,
 };
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -18,13 +18,11 @@ use tracing::warn;
 
 use crate::hub::{RawTcpMediaBind, RelayHub, RelayOutbound};
 
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 const MEDIA_PAIR_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Anti-bufferbloat kernel socket buffer cap (256 KB).
-/// Keeps in-flight relay queue bounded (~100ms @ 20 Mbps) so interactive video stays ultra-snappy
-/// without TCP kernel send-queue bloat, mirroring RustDesk's `hbbr` raw TCP relay tuning.
-const RAW_TCP_SOCKET_BUF_BYTES: usize = 256 * 1024;
+/// BDP-sized kernel socket buffer cap (1 MB) supporting high-RTT dual-proxy links (e.g. 60fps @ 200-500ms RTT).
+const RAW_TCP_SOCKET_BUF_BYTES: usize = 1024 * 1024;
 
 pub fn configure_raw_tcp_socket(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
@@ -227,8 +225,14 @@ async fn handle_framed_raw_tcp(
 ) -> Result<()> {
     let channel = pkt.channel;
     let reg = hub.register_raw_tcp(pkt.role, channel, &pkt.room_id, pkt.conn_id);
-    let init_bytes = reg
-        .initial_reply
+    let mut initial_reply = reg.initial_reply;
+    if reg.accepted && channel == Channel::Control && !initial_reply.supports_raw_tcp_keepalive() {
+        if !initial_reply.reason.is_empty() {
+            initial_reply.reason.push(';');
+        }
+        initial_reply.reason.push_str(RAW_TCP_KEEPALIVE_CAP_TAG);
+    }
+    let init_bytes = initial_reply
         .encode()
         .context("failed to encode initial raw tcp RelayReply")?;
     stream
@@ -309,6 +313,10 @@ async fn handle_framed_raw_tcp(
             break;
         }
         let record_len = u32::from_be_bytes(len_buf) as usize;
+        if record_len == 0 && channel == Channel::Control {
+            // Swallow 0-length Raw TCP Control keepalive probes before forwarding to peer / hub.
+            continue;
+        }
         if record_len > MAX_WIRE_RECORD_LEN {
             break;
         }

@@ -13,7 +13,7 @@ struct Cli {
     /// Optional TOML config file (overrides --preset / listen flags if provided)
     #[arg(long)]
     config: Option<PathBuf>,
-    /// Built-in preset: clean, jp_hairpin, tw_jp_us, cellular_weak
+    /// Built-in preset: clean, jp_hairpin, tw_jp_us, cellular_weak, dual_jp_proxy, softbank_spike_heavy
     #[arg(long, default_value = "clean")]
     preset: String,
     #[arg(long, default_value = "127.0.0.1:19443")]

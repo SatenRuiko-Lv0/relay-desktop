@@ -130,4 +130,32 @@ class CursorCacheAndStateTest {
         assertEquals(1.0f, snap.normX, 1e-4f)
         assertEquals(1.0f, snap.normY, 1e-4f)
     }
+
+    @Test
+    fun `cursor state model scales local override window with ewmaRttMs to avoid high-RTT snap-back`() {
+        var nowMs = 5000L
+        val model = CursorStateModel(clockMs = { nowMs })
+        assertEquals(120L, model.currentOverrideWindowMs())
+
+        model.updateEwmaRttMs(250.0)
+        assertEquals(330L, model.currentOverrideWindowMs())
+
+        model.applyLocalAbsolute(0.75f, 0.25f)
+        // Stale host echo arrives 250ms later (< 330ms override window) -> must NOT snap cursor back!
+        nowMs += 250L
+        model.onCursorState(FfiCursorState(visible = true, x = 1000u, y = 1000u, cursorHash = 0uL))
+        var snap = model.snapshot()
+        assertEquals(0.75f, snap.normX, 1e-4f)
+        assertEquals(0.25f, snap.normY, 1e-4f)
+
+        // Once 330ms window expires, host echo syncs cleanly
+        nowMs += 100L
+        model.onCursorState(FfiCursorState(visible = true, x = 32768u, y = 32768u, cursorHash = 0uL))
+        snap = model.snapshot()
+        assertEquals(32768f / 65535f, snap.normX, 1e-4f)
+
+        // Ceiling clamps at 600ms even on extreme 900ms spikes
+        model.updateEwmaRttMs(900.0)
+        assertEquals(600L, model.currentOverrideWindowMs())
+    }
 }

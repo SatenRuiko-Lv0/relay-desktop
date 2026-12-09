@@ -7,6 +7,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
@@ -28,18 +29,23 @@ fun TouchFeedbackOverlay(
     modifier: Modifier = Modifier,
 ) {
     var frameNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    val hasEvents = feedbackEvents.isNotEmpty()
+    val latestEvents by rememberUpdatedState(feedbackEvents)
+    val latestOnPrune by rememberUpdatedState(onPruneExpired)
 
-    LaunchedEffect(feedbackEvents.isNotEmpty()) {
-        while (feedbackEvents.isNotEmpty()) {
+    LaunchedEffect(hasEvents) {
+        while (hasEvents && latestEvents.isNotEmpty()) {
             withFrameNanos {
                 val now = System.currentTimeMillis()
                 frameNowMs = now
-                onPruneExpired(now)
+                if (latestEvents.any { (now - it.timestampMs) >= 460L }) {
+                    latestOnPrune(now)
+                }
             }
         }
     }
 
-    if (feedbackEvents.isEmpty()) return
+    if (!hasEvents) return
 
     Canvas(modifier = modifier.fillMaxSize()) {
         val now = frameNowMs

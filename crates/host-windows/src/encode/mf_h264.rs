@@ -385,24 +385,29 @@ mod win_impl {
 
             let duration_100ns = (10_000_000i64 / self.fps as i64).max(1);
             let pts = self.pts_100ns;
-            let same_dims = frame.width == self.width && frame.height == self.height;
-            let in_sample = if same_dims {
-                if let Some(ref mut gpu) = self.mft.gpu_nv12 {
-                    unsafe {
-                        gpu.convert_to_dxgi_sample(&frame.bgra, frame.stride, pts, duration_100ns)?
-                    }
-                } else {
-                    bgra_to_nv12_scaled(
-                        &frame.bgra,
-                        frame.width as usize,
-                        frame.height as usize,
-                        frame.stride,
-                        self.width as usize,
-                        self.height as usize,
-                        &mut self.nv12_buf,
-                    )?;
-                    unsafe { create_nv12_sample(&self.nv12_buf, pts, duration_100ns)? }
+            let want_dims = (frame.width, frame.height, self.width, self.height);
+            if let Some(ref gpu) = self.mft.gpu_nv12 {
+                if gpu.dims() != want_dims {
+                    let recreated = if let Some(ref d3d_dev) = self.mft._d3d_device {
+                        unsafe {
+                            GpuBgraToNv12::new(
+                                d3d_dev,
+                                frame.width,
+                                frame.height,
+                                self.width,
+                                self.height,
+                                self.fps,
+                            )
+                        }
+                        .ok()
+                    } else {
+                        None
+                    };
+                    self.mft.gpu_nv12 = recreated;
                 }
+            }
+            let in_sample = if let Some(ref mut gpu) = self.mft.gpu_nv12 {
+                unsafe { gpu.convert_to_dxgi_sample(&frame.bgra, frame.stride, pts, duration_100ns)? }
             } else {
                 bgra_to_nv12_scaled(
                     &frame.bgra,
@@ -459,7 +464,8 @@ mod win_impl {
             Ok(parsed)
         }
         /// Encodes `frame` at an explicit even target dimension `(target_w, target_h)`,
-        /// downscaling BGRA -> NV12 inline across 4 threads when `target != frame` dimensions.
+        /// downscaling BGRA -> NV12 on GPU via `ID3D11VideoProcessor` (with 4-thread CPU fallback
+        /// when GPU processor initialization fails) whenever `target != frame` dimensions.
         pub fn encode_to_size(
             &mut self,
             frame: &CapturedFrame,
@@ -480,6 +486,12 @@ mod win_impl {
                 )?;
             }
             self.encode_inner(frame, force_idr)
+        }
+
+        /// Returns `Some((src_w, src_h, dst_w, dst_h))` if GPU `ID3D11VideoProcessor` scaling/NV12
+        /// conversion is currently active.
+        pub fn gpu_nv12_dims(&self) -> Option<(u16, u16, u16, u16)> {
+            self.mft.gpu_nv12.as_ref().map(|g| g.dims())
         }
 
         fn encode_inner(
@@ -1005,7 +1017,7 @@ mod win_impl {
         let _ = transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr_raw);
 
         let gpu_nv12 = if prefer_dxgi_gpu_nv12 {
-            match GpuBgraToNv12::new(&d3d_dev, width, height, fps) {
+            match GpuBgraToNv12::new(&d3d_dev, width, height, width, height, fps) {
                 Ok(g) => Some(g),
                 Err(e) => {
                     tracing::debug!(
@@ -1791,5 +1803,30 @@ mod tests {
         let e3 = enc.encode(&f3, true).unwrap();
         assert!(e3.is_idr);
         assert!(e3.sps_pps_extradata.is_some());
+    }
+
+    #[test]
+    fn mf_h264_dual_dim_gpu_nv12_scaling_and_runtime_source_resize() {
+        // Simulates WAN relay downscale: 1280x720 -> 800x450, then runtime source change
+        // 1920x1080 -> 800x450 while WAN encode target stays constant (800x450).
+        let mut cap_720 = MockCapturer::new(1280, 720, 60).unwrap();
+        let mut cap_1080 = MockCapturer::new(1920, 1080, 60).unwrap();
+        let mut enc =
+            MfH264Encoder::new(800, 450, 60, 4500, EncoderPreference::Auto).unwrap();
+
+        let f1 = cap_720.capture_at_timestamp(1_000_000).unwrap();
+        let e1 = enc.encode_to_size(&f1, 800, 450, true).unwrap();
+        assert!(e1.is_idr);
+        if let Some(dims) = enc.gpu_nv12_dims() {
+            assert_eq!(dims, (1280, 720, 800, 450));
+        }
+
+        // Runtime capture resolution change with constant WAN target (800x450)
+        let f2 = cap_1080.capture_at_timestamp(1_016_666).unwrap();
+        let e2 = enc.encode_to_size(&f2, 800, 450, false).unwrap();
+        assert!(!e2.data.is_empty());
+        if let Some(dims) = enc.gpu_nv12_dims() {
+            assert_eq!(dims, (1920, 1080, 800, 450));
+        }
     }
 }

@@ -30,6 +30,7 @@ import uniffi.core_client_ffi.FfiPairedHost
 import uniffi.core_client_ffi.FfiPairingBundle
 import uniffi.core_client_ffi.FfiRelayConfig
 import uniffi.core_client_ffi.FfiSessionState
+import uniffi.core_client_ffi.FfiSessionStats
 import uniffi.core_client_ffi.FfiTransportKind
 import uniffi.core_client_ffi.FfiTransportMode
 import uniffi.core_client_ffi.FfiVideoCodec
@@ -690,6 +691,187 @@ class RustBridgeTest {
         advanceUntilIdle()
         verify(exactly = 2) { controller.clearRouteCache() }
         verify(exactly = 1) { controller.reconnect() }
+
+        bridge.close()
+    }
+
+    @Test
+    fun `stats StateFlow surfaces ewmaRttMs from onStats and resets on disconnect`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val controller = mockk<CloseableController>(relaxed = true)
+        every { controller.deviceId() } returns "dev-stats"
+        every { controller.listPairedHosts() } returns emptyList()
+        every { controller.transportMode() } returns FfiTransportMode.AUTO
+        every { controller.state() } returns FfiSessionState.Connected(FfiTransportKind.TCP_RELAY)
+
+        val bridge = RustBridge(
+            controllerFactory = SessionControllerFactory { _, _ -> controller },
+            uriParser = DefaultUriParser,
+            ioDispatcher = dispatcher,
+        )
+        bridge.initialize("/tmp/test-stats")
+        advanceUntilIdle()
+
+        assertEquals(0.0, bridge.stats.value.ewmaRttMs, 0.0)
+
+        bridge.listener.onStats(
+            FfiSessionStats(
+                ewmaRttMs = 487.5,
+                lastRttMs = 515u,
+                minRttMs = 156u,
+                activeTransport = FfiTransportKind.TCP_RELAY,
+                rxBitrateKbps = 6400u,
+                rxFps = 59.8,
+                rxVideoFrames = 1200u,
+                rxBytes = 500_000uL,
+                txBytes = 25_000uL,
+                reconnectCount = 0u,
+            )
+        )
+        assertEquals(487.5, bridge.stats.value.ewmaRttMs, 0.001)
+        assertEquals(515uL, bridge.stats.value.lastRttMs)
+        assertEquals(156uL, bridge.stats.value.minRttMs)
+
+        bridge.listener.onStateChanged(FfiSessionState.Disconnected)
+        assertEquals(0.0, bridge.stats.value.ewmaRttMs, 0.0)
+
+        bridge.close()
+    }
+
+    @Test
+    fun `sendMouseClick with holdMs zero enqueues synchronous DOWN then UP for rapid double-click`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val controller = mockk<CloseableController>(relaxed = true)
+        val events = CopyOnWriteArrayList<Pair<FfiMouseButton, Boolean>>()
+        every { controller.deviceId() } returns "dev-dblclick"
+        every { controller.listPairedHosts() } returns emptyList()
+        every { controller.transportMode() } returns FfiTransportMode.AUTO
+        every { controller.state() } returns FfiSessionState.Connected(FfiTransportKind.WSS)
+        every { controller.sendMouseButton(any(), any()) } answers {
+            events.add(firstArg<FfiMouseButton>() to secondArg<Boolean>())
+        }
+
+        val bridge = RustBridge(
+            controllerFactory = SessionControllerFactory { _, _ -> controller },
+            uriParser = DefaultUriParser,
+            ioDispatcher = dispatcher,
+        )
+        bridge.initialize("/tmp/test-dblclick")
+        advanceUntilIdle()
+
+        bridge.sendMouseClick(FfiMouseButton.LEFT, holdMs = 0L)
+        bridge.sendMouseClick(FfiMouseButton.LEFT, holdMs = 0L)
+        runCurrent()
+
+        assertEquals(
+            listOf(
+                FfiMouseButton.LEFT to true,
+                FfiMouseButton.LEFT to false,
+                FfiMouseButton.LEFT to true,
+                FfiMouseButton.LEFT to false,
+            ),
+            events.toList(),
+        )
+
+        bridge.close()
+    }
+
+    @Test
+    fun `rapid second click or press flushes pending delayed UP synchronously without scrambling order`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val controller = mockk<CloseableController>(relaxed = true)
+        val events = CopyOnWriteArrayList<Pair<FfiMouseButton, Boolean>>()
+        every { controller.deviceId() } returns "dev-flush"
+        every { controller.listPairedHosts() } returns emptyList()
+        every { controller.transportMode() } returns FfiTransportMode.AUTO
+        every { controller.state() } returns FfiSessionState.Connected(FfiTransportKind.WSS)
+        every { controller.sendMouseButton(any(), any()) } answers {
+            events.add(firstArg<FfiMouseButton>() to secondArg<Boolean>())
+        }
+
+        val bridge = RustBridge(
+            controllerFactory = SessionControllerFactory { _, _ -> controller },
+            uriParser = DefaultUriParser,
+            ioDispatcher = dispatcher,
+        )
+        bridge.initialize("/tmp/test-flush")
+        advanceUntilIdle()
+
+        // 1. Rapid second click during 45ms hold flushes first UP before second DOWN
+        bridge.sendMouseClick(FfiMouseButton.LEFT, holdMs = 45L)
+        runCurrent()
+        assertEquals(listOf(FfiMouseButton.LEFT to true), events.toList())
+
+        advanceTimeBy(15L)
+        bridge.sendMouseClick(FfiMouseButton.LEFT, holdMs = 45L)
+        runCurrent()
+        assertEquals(
+            listOf(
+                FfiMouseButton.LEFT to true,
+                FfiMouseButton.LEFT to false,
+                FfiMouseButton.LEFT to true,
+            ),
+            events.toList(),
+        )
+
+        // Advance past both 45ms windows: only one UP fires for click #2 (cancelled click #1 must not fire twice)
+        advanceTimeBy(60L)
+        runCurrent()
+        assertEquals(
+            listOf(
+                FfiMouseButton.LEFT to true,
+                FfiMouseButton.LEFT to false,
+                FfiMouseButton.LEFT to true,
+                FfiMouseButton.LEFT to false,
+            ),
+            events.toList(),
+        )
+
+        // 2. Press (drag DOWN) during 45ms hold flushes pending UP first and suppresses delayed UP
+        events.clear()
+        bridge.sendMouseClick(FfiMouseButton.LEFT, holdMs = 45L)
+        runCurrent()
+        advanceTimeBy(10L)
+        bridge.sendMouseButton(FfiMouseButton.LEFT, true)
+        runCurrent()
+        advanceTimeBy(60L)
+        runCurrent()
+        assertEquals(
+            listOf(
+                FfiMouseButton.LEFT to true,
+                FfiMouseButton.LEFT to false,
+                FfiMouseButton.LEFT to true,
+            ),
+            events.toList(),
+        )
+        bridge.sendMouseButton(FfiMouseButton.LEFT, false)
+        runCurrent()
+        assertEquals(
+            listOf(
+                FfiMouseButton.LEFT to true,
+                FfiMouseButton.LEFT to false,
+                FfiMouseButton.LEFT to true,
+                FfiMouseButton.LEFT to false,
+            ),
+            events.toList(),
+        )
+
+        // 3. Explicit release during 45ms hold cancels delayed UP without duplicate release
+        events.clear()
+        bridge.sendMouseClick(FfiMouseButton.LEFT, holdMs = 45L)
+        runCurrent()
+        advanceTimeBy(10L)
+        bridge.sendMouseButton(FfiMouseButton.LEFT, false)
+        runCurrent()
+        advanceTimeBy(60L)
+        runCurrent()
+        assertEquals(
+            listOf(
+                FfiMouseButton.LEFT to true,
+                FfiMouseButton.LEFT to false,
+            ),
+            events.toList(),
+        )
 
         bridge.close()
     }

@@ -224,12 +224,19 @@ async fn forward_udp_through_hops<F, Fut>(
 {
     let hops = leg.hops_snapshot();
     let len = payload.len();
+    let mut should_reorder = false;
+    let mut max_jitter_ms = 0.0f64;
     for hop in hops {
         match hop.schedule_udp(dir, len, telemetry) {
             UdpSchedule::Drop(_) => return,
-            UdpSchedule::Deliver { deliver_at } => {
+            UdpSchedule::Deliver {
+                deliver_at,
+                reorder,
+            } => {
+                should_reorder |= reorder;
                 tokio::time::sleep_until(deliver_at).await;
                 let cfg = hop.config();
+                max_jitter_ms = max_jitter_ms.max(cfg.jitter_ms);
                 if cfg.link_cut || cfg.udp_block {
                     if cfg.link_cut {
                         telemetry.link_cut_drops.fetch_add(1, Ordering::Relaxed);
@@ -243,9 +250,37 @@ async fn forward_udp_through_hops<F, Fut>(
             }
         }
     }
+
+    let coord = leg.udp_reorder_coord(dir);
+    if should_reorder {
+        if let Some(target_seq) = coord.try_claim_defer() {
+            let max_wait = Duration::from_secs_f64(
+                ((max_jitter_ms / 2.0 + 45.0) / 1000.0).clamp(0.04, 0.25),
+            );
+            let reordered = coord.wait_until_passed(target_seq, max_wait).await;
+            if leg.is_cut() {
+                telemetry.link_cut_drops.fetch_add(1, Ordering::Relaxed);
+                telemetry.packets_dropped.fetch_add(1, Ordering::Relaxed);
+                telemetry.bytes_dropped.fetch_add(len as u64, Ordering::Relaxed);
+                return;
+            }
+            if reordered {
+                telemetry
+                    .udp_reordered_packets
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            telemetry.packets_forwarded.fetch_add(1, Ordering::Relaxed);
+            telemetry.bytes_forwarded.fetch_add(len as u64, Ordering::Relaxed);
+            send_fn(payload).await;
+            coord.mark_sent();
+            return;
+        }
+    }
+
     telemetry.packets_forwarded.fetch_add(1, Ordering::Relaxed);
     telemetry.bytes_forwarded.fetch_add(len as u64, Ordering::Relaxed);
     send_fn(payload).await;
+    coord.mark_sent();
 }
 
 /// Windows UDP sockets return `WSAECONNRESET` (10054 -> `ErrorKind::ConnectionReset`)

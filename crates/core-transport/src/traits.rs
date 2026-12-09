@@ -28,11 +28,18 @@ pub const DEFAULT_QUIC_HARD_CUTOFF_MS: u64 = 1200;
 /// abandoned at [`DEFAULT_QUIC_FALLBACK_BUDGET_MS`].
 pub const DEFAULT_WSS_CONNECT_TIMEOUT_MS: u64 = 10_000;
 
-/// Default LAN UDP probe timeout (ms).
+/// Default LAN UDP probe timeout (ms) used by `LanProber::probe_candidates_default`.
 pub const DEFAULT_LAN_PROBE_TIMEOUT_MS: u64 = 150;
 
-/// Default RTT threshold (ms) below which direct LAN Media is preferred.
+/// Default RTT threshold (ms) below which direct LAN Media is preferred by `LanProber::probe_candidates_default`.
 pub const DEFAULT_LAN_RTT_THRESHOLD_MS: u64 = 5;
+
+/// Aligned P2P/LAN probe timeout (ms) used by `TransportConnectConfig::new` and `SessionConfig::default`.
+pub const DEFAULT_P2P_PROBE_TIMEOUT_MS: u64 = 800;
+
+/// Aligned P2P/LAN RTT threshold (ms) below which direct P2P/LAN Media is eligible, keeping clear
+/// margin below 156-171ms+ proxied relay RTTs.
+pub const DEFAULT_P2P_RTT_THRESHOLD_MS: u64 = 100;
 
 /// Default TTL (seconds) for cached `PreferWss` route decisions (10 minutes).
 pub const DEFAULT_ROUTE_CACHE_TTL_SECS: u64 = 600;
@@ -173,8 +180,8 @@ impl TransportConnectConfig {
             quic_hedge_delay_ms: DEFAULT_QUIC_HEDGE_DELAY_MS,
             quic_hard_cutoff_ms: DEFAULT_QUIC_HARD_CUTOFF_MS,
             wss_connect_timeout_ms: DEFAULT_WSS_CONNECT_TIMEOUT_MS,
-            lan_probe_timeout_ms: DEFAULT_LAN_PROBE_TIMEOUT_MS,
-            lan_rtt_threshold_ms: DEFAULT_LAN_RTT_THRESHOLD_MS,
+            lan_probe_timeout_ms: DEFAULT_P2P_PROBE_TIMEOUT_MS,
+            lan_rtt_threshold_ms: DEFAULT_P2P_RTT_THRESHOLD_MS,
             lan_listen_addr: None,
             lan_include_loopback: false,
             lan_direct_tls_sha256: None,

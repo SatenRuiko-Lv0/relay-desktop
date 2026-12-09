@@ -36,6 +36,21 @@ pub struct PreEncodePacing {
     pub should_pause: bool,
 }
 
+impl PreEncodePacing {
+    /// Returns the effective pacing threshold in milliseconds, applying a steady-state `-4ms`
+    /// capture jitter tolerance (`base_interval_ms.saturating_sub(4)`) when uncongested so 60fps
+    /// streams with minor DXGI/WGC arrival jitter never halve to 30fps, while preserving full
+    /// `min_interval_ms` throttling during Yellow/Red congestion.
+    pub fn effective_min_interval_ms(&self, target_fps: u8) -> u64 {
+        let base_interval_ms = (1_000 / target_fps.max(1) as u64).max(4);
+        if self.min_interval_ms <= base_interval_ms {
+            base_interval_ms.saturating_sub(4)
+        } else {
+            self.min_interval_ms
+        }
+    }
+}
+
 /// Bridges `core_proto::FlowController` with host encoder bitrate, pre-encode adaptive FPS pacing,
 /// `MEDIA_ACK`, `QUALITY_CONFIG`, and `REQUEST_IDR`.
 pub struct HostFlowBridge {
@@ -45,6 +60,9 @@ pub struct HostFlowBridge {
     last_decoded_video_seq: u32,
     last_send_stall_ms: u64,
     ewma_rtt_ms: u64,
+    ewma_rtt_f64: f64,
+    raw_rtt_ms: u64,
+    consecutive_spike_samples: u8,
     forced_idr_count: u64,
     pending_force_idr: bool,
     quality_config: QualityConfig,
@@ -66,11 +84,22 @@ impl HostFlowBridge {
             last_decoded_video_seq: 0,
             last_send_stall_ms: 0,
             ewma_rtt_ms: 0,
+            ewma_rtt_f64: 0.0,
+            raw_rtt_ms: 0,
+            consecutive_spike_samples: 0,
             forced_idr_count: 0,
             pending_force_idr: true,
             quality_config,
             user_quality_override: false,
         })
+    }
+
+    pub fn ewma_rtt_ms(&self) -> u64 {
+        self.ewma_rtt_ms
+    }
+
+    pub fn raw_rtt_ms(&self) -> u64 {
+        self.raw_rtt_ms
     }
 
     pub fn state_label(&self) -> FlowStateLabel {
@@ -184,7 +213,12 @@ impl HostFlowBridge {
         } else {
             120
         };
-        let bdp_frames = ((eff_rtt_ms * fps) / 1_000).clamp(2, 12) as u32;
+        let raw_bdp = (eff_rtt_ms * fps) / 1_000;
+        let bdp_frames = if stall < 45 {
+            raw_bdp.clamp(2, 24) as u32
+        } else {
+            raw_bdp.clamp(2, 12) as u32
+        };
         let soft_limit = bdp_frames.saturating_add(2);
 
         let should_pause = in_red || stall >= 250;
@@ -228,12 +262,39 @@ impl HostFlowBridge {
 
     pub fn evaluate_tick(&mut self, send_stall_ms: u64, rtt_ms: u64, now_ms: u64) -> FlowDecision {
         self.last_send_stall_ms = send_stall_ms;
-        self.ewma_rtt_ms = rtt_ms;
+        self.raw_rtt_ms = rtt_ms;
+        if rtt_ms > 0 {
+            if self.ewma_rtt_f64 <= 0.0 {
+                self.ewma_rtt_f64 = rtt_ms as f64;
+                self.ewma_rtt_ms = rtt_ms;
+                self.consecutive_spike_samples = 0;
+            } else if rtt_ms > self.ewma_rtt_ms.saturating_mul(2) && rtt_ms > 200 {
+                // SoftBank transient spike outlier resistance: damp isolated 1-2 sample spikes
+                // so a single 500ms jitter burst does not violently distort EWMA RTT or BDP.
+                self.consecutive_spike_samples = self.consecutive_spike_samples.saturating_add(1);
+                if self.consecutive_spike_samples <= 2 {
+                    let capped = (self.ewma_rtt_f64 * 2.0).min(rtt_ms as f64);
+                    self.ewma_rtt_f64 = (self.ewma_rtt_f64 * 15.0 + capped) / 16.0;
+                } else {
+                    self.ewma_rtt_f64 = (self.ewma_rtt_f64 * 7.0 + rtt_ms as f64) / 8.0;
+                }
+                self.ewma_rtt_ms = self.ewma_rtt_f64.round() as u64;
+            } else {
+                self.consecutive_spike_samples = 0;
+                self.ewma_rtt_f64 = (self.ewma_rtt_f64 * 7.0 + rtt_ms as f64) / 8.0;
+                self.ewma_rtt_ms = self.ewma_rtt_f64.round() as u64;
+            }
+        }
+        let smoothed_rtt = if self.ewma_rtt_ms > 0 {
+            self.ewma_rtt_ms
+        } else {
+            rtt_ms
+        };
         let in_flight = self.in_flight_frames();
         let decision = self.controller.on_tick(FlowInput {
             in_flight_frames: in_flight,
             send_stall_ms,
-            rtt_ms,
+            rtt_ms: smoothed_rtt,
             now_ms,
         });
 
@@ -283,6 +344,10 @@ impl HostFlowBridge {
         self.last_sent_video_seq = 0;
         self.last_decoded_video_seq = 0;
         self.last_send_stall_ms = 0;
+        self.ewma_rtt_ms = 0;
+        self.ewma_rtt_f64 = 0.0;
+        self.raw_rtt_ms = 0;
+        self.consecutive_spike_samples = 0;
         self.pending_force_idr = true;
         self.state_label = FlowStateLabel::Green;
     }
@@ -435,5 +500,48 @@ mod tests {
         assert!(p_busy.min_interval_ms >= 66);
         let _ = bridge.evaluate_tick(130, 40, 1000);
         assert!(bridge.pre_encode_pacing(60, false).should_pause);
+    }
+
+    #[test]
+    fn ewma_rtt_smoothing_outlier_resistance_bdp_24_and_60fps_jitter_pacing() {
+        let mut bridge = HostFlowBridge::new(FlowConfig::default()).unwrap();
+
+        // Seed 160ms baseline RTT
+        let d1 = bridge.evaluate_tick(2, 160, 100);
+        assert_eq!(d1.tier, FlowTier::Green);
+        assert_eq!(bridge.ewma_rtt_ms(), 160);
+
+        // Single SoftBank transient 520ms spike (> 2*160) must be damped heavily and NOT collapse bitrate
+        let d_spike = bridge.evaluate_tick(2, 520, 200);
+        assert_eq!(d_spike.tier, FlowTier::Green);
+        assert!(
+            bridge.ewma_rtt_ms() < 185,
+            "isolated 520ms SoftBank spike should be damped, got ewma={}ms",
+            bridge.ewma_rtt_ms()
+        );
+
+        // Sustained 400ms RTT (3+ samples) smoothly converges EWMA and scales BDP ceiling up to 24 frames @ 60fps
+        for i in 0..24u64 {
+            let _ = bridge.evaluate_tick(4, 400, 300 + i * 50);
+        }
+        assert!(bridge.ewma_rtt_ms() >= 370);
+        for seq in 1..=20 {
+            bridge.record_sent_video_frame_with_seq(seq, 5);
+        }
+        // With ewma >= 370ms, 60fps, and stall < 45ms: bdp_frames = (370*60/1000).clamp(2, 24) >= 22,
+        // so 20 in-flight frames must NOT self-throttle FPS below 60fps!
+        let p_high_rtt = bridge.pre_encode_pacing(60, false);
+        assert!(!p_high_rtt.should_pause);
+        assert_eq!(p_high_rtt.min_interval_ms, 16);
+        assert_eq!(p_high_rtt.effective_min_interval_ms(60), 12);
+
+        // When congested (Yellow/30fps fallback), effective_min_interval_ms preserves full 33ms throttling!
+        bridge.record_sent_video_frame_with_seq(25, 30);
+        let p_congested = bridge.pre_encode_pacing(60, false);
+        assert!(p_congested.min_interval_ms >= 33);
+        assert_eq!(
+            p_congested.effective_min_interval_ms(60),
+            p_congested.min_interval_ms
+        );
     }
 }

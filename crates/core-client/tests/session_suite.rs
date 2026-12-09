@@ -5714,3 +5714,26 @@ async fn critical_session_events_survive_512_event_burst_when_consumer_drains() 
     host_handle.shutdown().await;
     sb.close_acceptor();
 }
+
+#[test]
+fn session_config_and_transport_config_align_p2p_defaults_and_ewma_alpha() {
+    use core_client::EWMA_ALPHA;
+    use core_transport::traits::{DEFAULT_P2P_PROBE_TIMEOUT_MS, DEFAULT_P2P_RTT_THRESHOLD_MS};
+    use core_transport::TransportConnectConfig;
+
+    assert!((EWMA_ALPHA - 0.125).abs() < f64::EPSILON);
+
+    let sc = SessionConfig::default();
+    let ep = RelayEndpointConfig {
+        wss_url: "wss://127.0.0.1:8443/v1/connect".into(),
+        quic_addr: None,
+        relay_token: "tok".into(),
+        tls_sha256: None,
+        allow_insecure_local: true,
+    };
+    let tc = TransportConnectConfig::new(core_proto::Role::Client, "r-align", 1, ep);
+    assert_eq!(sc.lan_probe_timeout_ms, DEFAULT_P2P_PROBE_TIMEOUT_MS);
+    assert_eq!(sc.lan_rtt_threshold_ms, DEFAULT_P2P_RTT_THRESHOLD_MS);
+    assert_eq!(sc.lan_probe_timeout_ms, tc.lan_probe_timeout_ms);
+    assert_eq!(sc.lan_rtt_threshold_ms, tc.lan_rtt_threshold_ms);
+}

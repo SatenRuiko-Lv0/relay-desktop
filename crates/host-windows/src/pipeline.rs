@@ -205,22 +205,119 @@ impl<T> BoundedDropOldestChannel<T> {
     }
 }
 
-/// Computes a fast, full-buffer 64-bit FNV-1a hash over a frame buffer so even a 1-pixel change
-/// immediately invalidates static-frame skipping.
+/// Computes a fast 4-lane unrolled 64-bit FNV-1a hash over a frame buffer so even a 1-pixel
+/// change immediately invalidates static-frame skipping while maximizing CPU memory bandwidth.
 pub fn hash_frame_bytes(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let chunks = bytes.chunks_exact(8);
-    let rem = chunks.remainder();
-    for chunk in chunks {
-        let v = u64::from_le_bytes(chunk.try_into().unwrap());
-        hash ^= v;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    let mut h0: u64 = OFFSET;
+    let mut h1: u64 = OFFSET ^ 0x9e37_79b9_7f4a_7c15;
+    let mut h2: u64 = OFFSET ^ 0xc2b2_ae3d_27d4_eb4f;
+    let mut h3: u64 = OFFSET ^ 0x1656_67b1_9e37_79f9;
+
+    let chunks32 = bytes.chunks_exact(32);
+    let rem = chunks32.remainder();
+    for chunk in chunks32 {
+        let v0 = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+        let v1 = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+        let v2 = u64::from_le_bytes(chunk[16..24].try_into().unwrap());
+        let v3 = u64::from_le_bytes(chunk[24..32].try_into().unwrap());
+        h0 = (h0 ^ v0).wrapping_mul(PRIME);
+        h1 = (h1 ^ v1).wrapping_mul(PRIME);
+        h2 = (h2 ^ v2).wrapping_mul(PRIME);
+        h3 = (h3 ^ v3).wrapping_mul(PRIME);
     }
-    for &b in rem {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+
+    let mut hash = h0
+        ^ h1.rotate_left(13)
+        ^ h2.rotate_left(29)
+        ^ h3.rotate_left(47);
+    hash = hash.wrapping_mul(PRIME);
+
+    let chunks8 = rem.chunks_exact(8);
+    let tail = chunks8.remainder();
+    for chunk in chunks8 {
+        let v = u64::from_le_bytes(chunk.try_into().unwrap());
+        hash = (hash ^ v).wrapping_mul(PRIME);
+    }
+    for &b in tail {
+        hash = (hash ^ b as u64).wrapping_mul(PRIME);
     }
     hash
+}
+
+/// Fast strided-probe + SIMD row equality verification against a cached `prev` BGRA buffer.
+/// Samples 16 evenly-spaced rows first to reject active motion immediately, then verifies the
+/// remaining rows via slice equality so static frames avoid heap allocation and FNV-1a hashing.
+pub fn check_strided_then_full_rows<'a, F>(
+    prev: &[u8],
+    dst_stride: usize,
+    height: usize,
+    mut row_at: F,
+) -> bool
+where
+    F: FnMut(usize) -> &'a [u8],
+{
+    if height == 0 || dst_stride == 0 || prev.len() < dst_stride.saturating_mul(height) {
+        return false;
+    }
+    let step = (height / 16).max(1);
+    let mut y = 0usize;
+    while y < height {
+        let prev_row = &prev[y * dst_stride..(y + 1) * dst_stride];
+        if row_at(y) != prev_row {
+            return false;
+        }
+        y += step;
+    }
+    for row_idx in 0..height {
+        if row_idx % step == 0 {
+            continue;
+        }
+        let prev_row = &prev[row_idx * dst_stride..(row_idx + 1) * dst_stride];
+        if row_at(row_idx) != prev_row {
+            return false;
+        }
+    }
+    true
+}
+
+/// Verifies whether all pixels inside `rects` (`(left, top, right, bottom)`) match `prev`,
+/// enabling near-zero-CPU static verification when DXGI reports dirty rects for unchanged/cursor updates.
+pub fn dirty_rects_unchanged<'a, F>(
+    prev: &[u8],
+    dst_stride: usize,
+    width: usize,
+    height: usize,
+    rects: &[(i32, i32, i32, i32)],
+    mut row_at: F,
+) -> bool
+where
+    F: FnMut(usize) -> &'a [u8],
+{
+    if prev.len() < dst_stride.saturating_mul(height) || dst_stride < width.saturating_mul(4) {
+        return false;
+    }
+    for &(l, t, r, b) in rects {
+        let x0 = l.max(0) as usize;
+        let y0 = t.max(0) as usize;
+        let x1 = (r.max(0) as usize).min(width);
+        let y1 = (b.max(0) as usize).min(height);
+        if x0 >= x1 || y0 >= y1 {
+            continue;
+        }
+        let byte_start = x0 * 4;
+        let byte_end = x1 * 4;
+        for y in y0..y1 {
+            let prev_slice = &prev[y * dst_stride + byte_start..y * dst_stride + byte_end];
+            let curr_row = row_at(y);
+            if curr_row.len() < byte_end || &curr_row[byte_start..byte_end] != prev_slice {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Decides whether a captured frame should be encoded or skipped due to being identical to the
@@ -430,5 +527,50 @@ mod tests {
         ch.push_preserving_priority(Pkt { id: 21, priority: false }, |p| p.priority)
             .unwrap();
         assert_eq!(ch.try_pop(), Some(Pkt { id: 21, priority: false }));
+    }
+
+    #[test]
+    fn fast_strided_and_dirty_rect_verification_detects_static_vs_single_pixel_change() {
+        let w = 128usize;
+        let h = 64usize;
+        let stride = w * 4;
+        let prev = vec![0x33u8; stride * h];
+        let mut curr = prev.clone();
+
+        // Identical frame passes strided+full check and dirty-rect check
+        assert!(check_strided_then_full_rows(&prev, stride, h, |y| {
+            &curr[y * stride..(y + 1) * stride]
+        }));
+        assert!(dirty_rects_unchanged(
+            &prev,
+            stride,
+            w,
+            h,
+            &[(10, 10, 40, 30)],
+            |y| &curr[y * stride..(y + 1) * stride]
+        ));
+
+        // 1-pixel mutation on an off-stride row (row 3) is caught by full verification & dirty-rect check
+        curr[3 * stride + 20 * 4] ^= 0x01;
+        assert!(!check_strided_then_full_rows(&prev, stride, h, |y| {
+            &curr[y * stride..(y + 1) * stride]
+        }));
+        assert!(!dirty_rects_unchanged(
+            &prev,
+            stride,
+            w,
+            h,
+            &[(18, 2, 24, 5)],
+            |y| &curr[y * stride..(y + 1) * stride]
+        ));
+        // Unrelated dirty rect does not false-positive
+        assert!(dirty_rects_unchanged(
+            &prev,
+            stride,
+            w,
+            h,
+            &[(50, 20, 80, 40)],
+            |y| &curr[y * stride..(y + 1) * stride]
+        ));
     }
 }

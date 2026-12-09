@@ -1,6 +1,9 @@
 package com.remotedesktop.client.ui
 
 import androidx.compose.ui.geometry.Offset
+import com.remotedesktop.client.ui.liquid.AxisLockDecision
+import com.remotedesktop.client.ui.liquid.DragAxis
+import com.remotedesktop.client.ui.liquid.DragAxisHelper
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -10,6 +13,7 @@ import org.junit.Test
 import uniffi.core_client_ffi.FfiAuthRejectCode
 import uniffi.core_client_ffi.FfiMouseButton
 import uniffi.core_client_ffi.FfiSessionState
+import uniffi.core_client_ffi.FfiSessionStats
 import uniffi.core_client_ffi.FfiTransportKind
 
 class UiHelpersTest {
@@ -553,5 +557,75 @@ class UiHelpersTest {
             leftBarWidthPx = 180f,
         )
         assertTrue(narrowCollapsed.x.isFinite() && narrowCollapsed.x >= 16f)
+    }
+
+    @Test
+    fun `radial scroll top midpoint, default right-edge orb placement, RTT EWMA display, and drag axis lock work accurately`() {
+        // 1. Balanced SCROLL_TOP midpoint
+        val midY = RadialMouseHitTest.scrollTopMidLocalY(centerRadiusPx = 26f, outerRadiusPx = 76f)
+        assertEquals(25f, midY, 1e-3f)
+        assertEquals(120.toShort(), RadialMouseHitTest.scrollTopTapDelta(10f, 26f, 76f))
+        assertEquals((-120).toShort(), RadialMouseHitTest.scrollTopTapDelta(40f, 26f, 76f))
+
+        // 2. Default collapsed orb initializes on RIGHT edge clear of sidebar & preserves normalized pos on rotation
+        val rightEdgePos = RadialMouseLayoutHelper.defaultCollapsedPos(
+            collapsedSizePx = 138f,
+            containerWidthPx = 2400f,
+            containerHeightPx = 1080f,
+            rightSidebarWidthPx = 174f,
+            marginPx = 36f,
+            leftBarWidthPx = 180f,
+            verticalBias = 0.5f,
+        )
+        assertTrue("Collapsed orb must initialize on RIGHT side (${rightEdgePos.x})", rightEdgePos.x > 1800f)
+        assertTrue("Collapsed orb must clear right sidebar", rightEdgePos.x + 138f <= 2400f - 174f)
+
+        val (nx, ny) = RadialMouseLayoutHelper.toNormalizedPos(
+            pos = rightEdgePos,
+            collapsedSizePx = 138f,
+            containerWidthPx = 2400f,
+            containerHeightPx = 1080f,
+            rightSidebarWidthPx = 174f,
+            marginPx = 36f,
+            leftBarWidthPx = 180f,
+        )
+        assertEquals(1.0f, nx, 1e-3f)
+        assertEquals(0.5f, ny, 1e-3f)
+        val rotated = RadialMouseLayoutHelper.fromNormalizedPos(
+            normX = nx,
+            normY = ny,
+            collapsedSizePx = 138f,
+            containerWidthPx = 1080f,
+            containerHeightPx = 2400f,
+            rightSidebarWidthPx = 174f,
+            marginPx = 36f,
+            leftBarWidthPx = 0f,
+        )
+        assertTrue("Normalized right-edge pos stays on right after rotation", rotated.x > 700f)
+
+        // 3. Smoothed EWMA RTT formatting (fallback to lastRttMs only when ewmaRttMs <= 0)
+        val spikyStats = FfiSessionStats(
+            ewmaRttMs = 164.6,
+            lastRttMs = 537uL,
+            minRttMs = 152uL,
+            activeTransport = FfiTransportKind.TCP_RELAY,
+            rxBitrateKbps = 8000u,
+            rxFps = 60.0,
+            rxVideoFrames = 1200uL,
+            rxBytes = 1024uL,
+            txBytes = 512uL,
+            reconnectCount = 0u,
+        )
+        assertEquals(165L, resolveDisplayRttMs(spikyStats))
+        val coldStats = spikyStats.copy(ewmaRttMs = 0.0, lastRttMs = 180uL)
+        assertEquals(180L, resolveDisplayRttMs(coldStats))
+
+        // 4. DragAxisHelper directional axis lock
+        val slop = 24f
+        assertEquals(AxisLockDecision.UNDECIDED, DragAxisHelper.decide(12f, 5f, slop, DragAxis.HORIZONTAL_ONLY))
+        assertEquals(AxisLockDecision.ABORT_VERTICAL, DragAxisHelper.decide(15f, 30f, slop, DragAxis.HORIZONTAL_ONLY))
+        assertEquals(AxisLockDecision.ABORT_VERTICAL, DragAxisHelper.decide(0f, -26f, slop, DragAxis.HORIZONTAL_ONLY))
+        assertEquals(AxisLockDecision.LOCK_HORIZONTAL, DragAxisHelper.decide(35f, 10f, slop, DragAxis.HORIZONTAL_ONLY))
+        assertEquals(AxisLockDecision.UNDECIDED, DragAxisHelper.decide(30f, 28f, slop, DragAxis.HORIZONTAL_ONLY))
     }
 }

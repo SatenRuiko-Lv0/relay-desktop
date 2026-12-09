@@ -42,24 +42,31 @@ mod win_impl {
         bgra_input_view: ID3D11VideoProcessorInputView,
         nv12_ring: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
         ring_idx: usize,
-        width: u32,
-        height: u32,
+        src_width: u32,
+        src_height: u32,
+        dst_width: u32,
+        dst_height: u32,
     }
 
     impl GpuBgraToNv12 {
-        /// Creates a D3D11 GPU `BGRA8 → NV12` video processor bound to `device`.
+        /// Creates a D3D11 GPU `BGRA8 → NV12` video processor bound to `device`, supporting
+        /// arbitrary GPU-accelerated scaling from `(src_width, src_height)` to `(dst_width, dst_height)`.
         ///
         /// # Safety
         /// `device` must be a valid, multithread-protected D3D11 device created with
         /// `D3D11_CREATE_DEVICE_VIDEO_SUPPORT` and `D3D11_CREATE_DEVICE_BGRA_SUPPORT`.
         pub(crate) unsafe fn new(
             device: &ID3D11Device,
-            width: u16,
-            height: u16,
+            src_width: u16,
+            src_height: u16,
+            dst_width: u16,
+            dst_height: u16,
             fps: u8,
         ) -> Result<Self, HostError> {
-            let w = width as u32;
-            let h = height as u32;
+            let sw = src_width as u32;
+            let sh = src_height as u32;
+            let dw = dst_width as u32;
+            let dh = dst_height as u32;
             let context = device
                 .GetImmediateContext()
                 .map_err(|e| HostError::Encode(format!("D3D11 GetImmediateContext failed: {e}")))?;
@@ -76,14 +83,14 @@ mod win_impl {
                     Numerator: fps.max(1) as u32,
                     Denominator: 1,
                 },
-                InputWidth: w,
-                InputHeight: h,
+                InputWidth: sw,
+                InputHeight: sh,
                 OutputFrameRate: DXGI_RATIONAL {
                     Numerator: fps.max(1) as u32,
                     Denominator: 1,
                 },
-                OutputWidth: w,
-                OutputHeight: h,
+                OutputWidth: dw,
+                OutputHeight: dh,
                 Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
             };
 
@@ -108,22 +115,28 @@ mod win_impl {
             video_context.VideoProcessorSetOutputColorSpace(&processor, &out_cs);
             video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
 
-            let rect = RECT {
+            let src_rect = RECT {
                 left: 0,
                 top: 0,
-                right: w as i32,
-                bottom: h as i32,
+                right: sw as i32,
+                bottom: sh as i32,
             };
-            video_context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&rect));
-            video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&rect));
-            video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&rect));
+            let dst_rect = RECT {
+                left: 0,
+                top: 0,
+                right: dw as i32,
+                bottom: dh as i32,
+            };
+            video_context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&src_rect));
+            video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dst_rect));
+            video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&dst_rect));
 
             // Default-usage BGRA8 input texture updated via `UpdateSubresource` (universally
             // accepted by BOTH Intel & NVIDIA `CreateVideoProcessorInputView`, unlike `USAGE_DYNAMIC`
             // which Intel iGPU drivers reject with `E_INVALIDARG`).
             let bgra_desc = D3D11_TEXTURE2D_DESC {
-                Width: w,
-                Height: h,
+                Width: sw,
+                Height: sh,
                 MipLevels: 1,
                 ArraySize: 1,
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -170,8 +183,8 @@ mod win_impl {
 
             // Ring of 3 GPU-local NV12 textures so async hardware MFT never races with our next Blt.
             let nv12_desc = D3D11_TEXTURE2D_DESC {
-                Width: w,
-                Height: h,
+                Width: dw,
+                Height: dh,
                 MipLevels: 1,
                 ArraySize: 1,
                 Format: DXGI_FORMAT_NV12,
@@ -226,17 +239,29 @@ mod win_impl {
                 bgra_input_view,
                 nv12_ring,
                 ring_idx: 0,
-                width: w,
-                height: h,
+                src_width: sw,
+                src_height: sh,
+                dst_width: dw,
+                dst_height: dh,
             })
         }
 
-        /// Uploads BGRA bytes into the dynamic texture, runs GPU `VideoProcessorBlt` into the
-        /// next NV12 VRAM texture, and wraps it into an `IMFSample` via `MFCreateDXGISurfaceBuffer`.
+        pub(crate) fn dims(&self) -> (u16, u16, u16, u16) {
+            (
+                self.src_width as u16,
+                self.src_height as u16,
+                self.dst_width as u16,
+                self.dst_height as u16,
+            )
+        }
+
+        /// Uploads BGRA bytes into the input texture, runs GPU `VideoProcessorBlt` (converting
+        /// `BGRA8 -> NV12` and scaling `(src_width, src_height) -> (dst_width, dst_height)`) into
+        /// the next NV12 VRAM texture, and wraps it into an `IMFSample` via `MFCreateDXGISurfaceBuffer`.
         ///
         /// # Safety
-        /// `bgra` must contain at least `src_stride * self.height` bytes with `src_stride >= self.width * 4`,
-        /// and Media Foundation must already be initialized (`MFStartup`) on the current process.
+        /// `bgra` must contain at least `src_stride * self.src_height` bytes with
+        /// `src_stride >= self.src_width * 4`, and Media Foundation must already be initialized (`MFStartup`).
         pub(crate) unsafe fn convert_to_dxgi_sample(
             &mut self,
             bgra: &[u8],
@@ -244,8 +269,8 @@ mod win_impl {
             pts_100ns: i64,
             duration_100ns: i64,
         ) -> Result<IMFSample, HostError> {
-            let row_bytes = (self.width as usize) * 4;
-            let h = self.height as usize;
+            let row_bytes = (self.src_width as usize) * 4;
+            let h = self.src_height as usize;
             if src_stride < row_bytes || bgra.len() < src_stride.saturating_mul(h) {
                 return Err(HostError::Encode("GPU BGRA buffer too small".into()));
             }

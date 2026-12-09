@@ -40,6 +40,10 @@ pub const MAX_RELAY_REGISTER_LEN: usize = 4096;
 /// Maximum permitted `RelayReply` reason string length.
 pub const MAX_RELAY_REPLY_MSG_LEN: usize = 4096;
 
+/// Backward-compatible capability tag appended inside UTF-8 `RelayReply.reason` on `RPT1`
+/// registrations by relays that swallow 0-length (`[0, 0, 0, 0]`) Control keepalive probes.
+pub const RAW_TCP_KEEPALIVE_CAP_TAG: &str = "rpt-ka=1";
+
 /// Maximum permitted `room_id` byte length.
 pub const MAX_ROOM_ID_LEN: usize = 128;
 
@@ -245,6 +249,11 @@ pub struct RelayReply {
 }
 
 impl RelayReply {
+    /// Returns `true` if the relay advertised `rpt-ka=1` standby keepalive support in `reason`.
+    pub fn supports_raw_tcp_keepalive(&self) -> bool {
+        self.reason.contains(RAW_TCP_KEEPALIVE_CAP_TAG)
+    }
+
     /// Encodes the 6-byte header followed by UTF-8 `reason`.
     pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
         if self.reason.len() > MAX_RELAY_REPLY_MSG_LEN {

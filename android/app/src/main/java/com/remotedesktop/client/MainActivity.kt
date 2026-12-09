@@ -128,6 +128,10 @@ class MainActivity : ComponentActivity() {
                     rustBridge.sendMouseClick(button)
                 }
 
+                override fun sendMouseClickImmediate(button: FfiMouseButton) {
+                    rustBridge.sendMouseClick(button, holdMs = 0L)
+                }
+
                 override fun sendMouseWheel(dx: Short, dy: Short) {
                     rustBridge.sendMouseWheel(dx, dy)
                 }
@@ -209,6 +213,13 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             rustBridge.inboundClipboard.collect { evt ->
                 clipboardBridge.applyInboundFromHost(evt.seqHash, evt.text)
+            }
+        }
+
+        lifecycleScope.launch {
+            rustBridge.stats.collect { s ->
+                mediaPipeline.updateEwmaRttMs(s.ewmaRttMs)
+                cursorModel.updateEwmaRttMs(s.ewmaRttMs)
             }
         }
 

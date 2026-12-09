@@ -14,6 +14,7 @@ use core_proto::{
     FramePayload, HostAuthHandshake, IdentityKeypair, LanCandidates, PairingBundle,
     RelayEndpointConfig, RelayStatus, Role, TrustStore, TrustedDevice,
 };
+use core_transport::traits::{DEFAULT_P2P_PROBE_TIMEOUT_MS, DEFAULT_P2P_RTT_THRESHOLD_MS};
 use core_transport::{
     SendMetrics, StallMetrics, Transport, TransportConnectConfig, TransportConnector,
     TransportError, TransportKind, TransportMessage, TransportMode,
@@ -159,8 +160,8 @@ impl RelayHostAcceptor {
             lan_include_loopback: std::sync::atomic::AtomicBool::new(false),
             lan_direct_tls_sha256: RwLock::new(None),
             lan_direct_server_name: RwLock::new(None),
-            lan_probe_timeout_ms: AtomicU64::new(2500),
-            lan_rtt_threshold_ms: AtomicU64::new(150),
+            lan_probe_timeout_ms: AtomicU64::new(DEFAULT_P2P_PROBE_TIMEOUT_MS),
+            lan_rtt_threshold_ms: AtomicU64::new(DEFAULT_P2P_RTT_THRESHOLD_MS),
             lan_allow_private_self_signed: std::sync::atomic::AtomicBool::new(true),
             lan_upgrade_control: std::sync::atomic::AtomicBool::new(true),
         }

@@ -1572,3 +1572,91 @@ fn multi_monitor_frames_roundtrip_validation_cleartext_rejection_and_display_con
     assert_eq!(&wire[FRAME_HEADER_LEN..], &[0x80, 0x0F, 0xB8, 0x08, 0x3C, 0x01, 0x00]);
     assert_eq!(Frame::decode_plaintext(&wire).unwrap(), dc_frame);
 }
+
+#[test]
+fn relay_reply_keepalive_capability_tag_preserves_wire_compatibility() {
+    let legacy = RelayReply {
+        status: RelayStatus::RegisteredWaiting,
+        reason: "host standby registered".to_string(),
+    };
+    assert!(!legacy.supports_raw_tcp_keepalive());
+
+    let upgraded = RelayReply {
+        status: RelayStatus::RegisteredWaiting,
+        reason: format!("host standby registered;{RAW_TCP_KEEPALIVE_CAP_TAG}"),
+    };
+    assert!(upgraded.supports_raw_tcp_keepalive());
+
+    let wire = upgraded.encode().unwrap();
+    // Exact 6-byte RR binary header unchanged: ["RR", version=1, status=0x00, len_be(2)]
+    assert_eq!(&wire[0..2], b"RR");
+    assert_eq!(wire[2], RELAY_VERSION);
+    assert_eq!(wire[3], RelayStatus::RegisteredWaiting as u8);
+    let declared_len = u16::from_be_bytes([wire[4], wire[5]]) as usize;
+    assert_eq!(wire.len(), RELAY_REPLY_HEADER_LEN + declared_len);
+
+    let decoded = RelayReply::decode(&wire).unwrap();
+    assert_eq!(decoded, upgraded);
+    assert!(decoded.supports_raw_tcp_keepalive());
+}
+
+#[test]
+fn flow_controller_high_rtt_bdp_preserves_t4_03_transitions() {
+    let mut fc = FlowController::new(FlowConfig {
+        min_bitrate_kbps: 1_500,
+        max_bitrate_kbps: 20_000,
+        initial_bitrate_kbps: 10_000,
+        yellow_cut_cooldown_ms: 500,
+        green_ramp_cooldown_ms: 1_000,
+        drain_timeout_ms: 2_000,
+    })
+    .unwrap();
+
+    // At 400ms RTT, bdp_extra = ((400 - 80) / 25).min(24) = 12,
+    // so 16 in-flight frames with low stall must stay Green (no false Red collapse).
+    let d_bdp = fc.on_tick(FlowInput {
+        in_flight_frames: 16,
+        send_stall_ms: 5,
+        rtt_ms: 400,
+        now_ms: 0,
+    });
+    assert_eq!(d_bdp.tier, FlowTier::Green);
+    assert!(!d_bdp.should_skip_pframe);
+
+    // T4-03 transitions still work deterministically: Green -> Yellow -> Red -> Draining -> Yellow (force_idr)
+    let d_y = fc.on_tick(FlowInput {
+        in_flight_frames: 20, // >= 6 + 12 = 18
+        send_stall_ms: 10,
+        rtt_ms: 400,
+        now_ms: 1_000,
+    });
+    assert_eq!(d_y.tier, FlowTier::Yellow);
+
+    let d_r = fc.on_tick(FlowInput {
+        in_flight_frames: 38, // >= 14 + 24 = 38
+        send_stall_ms: 10,
+        rtt_ms: 400,
+        now_ms: 2_000,
+    });
+    assert_eq!(d_r.tier, FlowTier::Red);
+    assert!(d_r.should_skip_pframe);
+
+    let d_drain = fc.on_tick(FlowInput {
+        in_flight_frames: 20, // > 4 + 12 = 16 -> still Draining
+        send_stall_ms: 10,
+        rtt_ms: 400,
+        now_ms: 2_200,
+    });
+    assert_eq!(d_drain.tier, FlowTier::Red);
+    assert!(d_drain.should_skip_pframe);
+
+    let d_exit = fc.on_tick(FlowInput {
+        in_flight_frames: 16, // <= 4 + 12 = 16 -> Yellow (force_idr)
+        send_stall_ms: 10,
+        rtt_ms: 400,
+        now_ms: 2_400,
+    });
+    assert_eq!(d_exit.tier, FlowTier::Yellow);
+    assert!(d_exit.force_idr);
+    assert!(!d_exit.should_skip_pframe);
+}

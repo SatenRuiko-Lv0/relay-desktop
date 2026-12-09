@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use rand::Rng;
-use tokio::sync::{watch, Semaphore};
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+use tokio::sync::{watch, Notify, Semaphore};
 use tokio::time::Instant;
 
 use crate::config::{HopConfig, LegConfig, LegSummary, SimNetConfig};
@@ -55,11 +56,75 @@ pub enum UdpDropReason {
 
 pub enum UdpSchedule {
     Drop(UdpDropReason),
-    Deliver { deliver_at: Instant },
+    Deliver { deliver_at: Instant, reorder: bool },
+}
+
+pub struct UdpReorderCoord {
+    sent_seq: AtomicU64,
+    deferred_active: AtomicBool,
+    notify: Notify,
+}
+
+impl Default for UdpReorderCoord {
+    fn default() -> Self {
+        Self {
+            sent_seq: AtomicU64::new(0),
+            deferred_active: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
+}
+
+impl UdpReorderCoord {
+    pub fn try_claim_defer(&self) -> Option<u64> {
+        if self
+            .deferred_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            Some(self.sent_seq.load(Ordering::Acquire).saturating_add(1))
+        } else {
+            None
+        }
+    }
+
+    pub async fn wait_until_passed(&self, target_seq: u64, max_wait: Duration) -> bool {
+        let deadline = Instant::now() + max_wait;
+        let mut reordered = false;
+        loop {
+            if self.sent_seq.load(Ordering::Acquire) >= target_seq {
+                reordered = true;
+                break;
+            }
+            let notified = self.notify.notified();
+            if self.sent_seq.load(Ordering::Acquire) >= target_seq {
+                reordered = true;
+                break;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let rem = deadline.saturating_duration_since(now);
+            if tokio::time::timeout(rem, notified).await.is_err() {
+                reordered = self.sent_seq.load(Ordering::Acquire) >= target_seq;
+                break;
+            }
+        }
+        self.deferred_active.store(false, Ordering::Release);
+        reordered
+    }
+
+    pub fn mark_sent(&self) {
+        self.sent_seq.fetch_add(1, Ordering::AcqRel);
+        self.notify.notify_waiters();
+    }
 }
 
 pub struct HopRuntime {
     config: RwLock<HopConfig>,
+    rng: Mutex<StdRng>,
+    spike_until: Mutex<Option<Instant>>,
     uplink: Mutex<PacerState>,
     downlink: Mutex<PacerState>,
     tcp_uplink_flows: Mutex<HashMap<u64, PacerState>>,
@@ -68,9 +133,20 @@ pub struct HopRuntime {
 
 impl HopRuntime {
     pub fn new(cfg: HopConfig) -> Self {
+        let rng = StdRng::from_rng(rand::thread_rng()).unwrap_or_else(|_| StdRng::seed_from_u64(0x51A7_EED0_0000_0001));
+        Self::with_rng(cfg, rng)
+    }
+
+    pub fn new_seeded(cfg: HopConfig, seed: u64) -> Self {
+        Self::with_rng(cfg, StdRng::seed_from_u64(seed))
+    }
+
+    fn with_rng(cfg: HopConfig, rng: StdRng) -> Self {
         let now = Instant::now();
         Self {
             config: RwLock::new(cfg),
+            rng: Mutex::new(rng),
+            spike_until: Mutex::new(None),
             uplink: Mutex::new(PacerState::new(now)),
             downlink: Mutex::new(PacerState::new(now)),
             tcp_uplink_flows: Mutex::new(HashMap::new()),
@@ -78,24 +154,33 @@ impl HopRuntime {
         }
     }
 
+    pub fn reseed(&self, seed: u64) {
+        *self.rng.lock().unwrap() = StdRng::seed_from_u64(seed);
+        *self.spike_until.lock().unwrap() = None;
+    }
+
     pub fn config(&self) -> HopConfig {
         self.config.read().unwrap().clone()
     }
 
     pub fn set_config(&self, cfg: HopConfig) {
-        let reset_needed = {
+        let (reset_needed, clear_spike) = {
             let mut guard = self.config.write().unwrap();
             let needed = guard.bandwidth_kbps != cfg.bandwidth_kbps || cfg.rtt_ms < guard.rtt_ms;
+            let clear = cfg.spike_rtt_ms == 0;
             *guard = cfg;
-            needed
+            (needed, clear)
         };
         if reset_needed {
             self.reset_pacers();
+        } else if clear_spike {
+            *self.spike_until.lock().unwrap() = None;
         }
     }
 
     pub fn reset_pacers(&self) {
         let now = Instant::now();
+        *self.spike_until.lock().unwrap() = None;
         self.uplink.lock().unwrap().reset(now);
         self.downlink.lock().unwrap().reset(now);
         self.tcp_uplink_flows.lock().unwrap().clear();
@@ -125,6 +210,58 @@ impl HopRuntime {
         self.schedule_tcp_flow(dir, 0, len, telemetry)
     }
 
+    fn sample_one_way_prop_dur(
+        &self,
+        now: Instant,
+        cfg: &HopConfig,
+        rng: &mut StdRng,
+        telemetry: &Telemetry,
+    ) -> Duration {
+        let in_spike = {
+            let mut spike_guard = self.spike_until.lock().unwrap();
+            if let Some(until) = *spike_guard {
+                if now < until {
+                    true
+                } else {
+                    *spike_guard = None;
+                    false
+                }
+            } else {
+                false
+            }
+        };
+
+        let active_spike = if in_spike {
+            true
+        } else if cfg.spike_prob_pct > 0.0 && cfg.spike_rtt_ms > 0 {
+            if rng.gen_range(0.0f32..100.0f32) < cfg.spike_prob_pct {
+                telemetry.spike_events.fetch_add(1, Ordering::Relaxed);
+                if cfg.spike_duration_ms > 0 {
+                    *self.spike_until.lock().unwrap() =
+                        Some(now + Duration::from_millis(cfg.spike_duration_ms));
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let base_ms = if active_spike {
+            (cfg.spike_rtt_ms as f64).max(cfg.rtt_ms) / 2.0
+        } else {
+            cfg.rtt_ms / 2.0
+        };
+        let jitter_ms = if cfg.jitter_ms > 0.0 {
+            let half = cfg.jitter_ms / 4.0;
+            rng.gen_range(-half..=half)
+        } else {
+            0.0
+        };
+        Duration::from_secs_f64(((base_ms + jitter_ms) / 1000.0).max(0.0))
+    }
+
     pub fn schedule_tcp_flow(
         &self,
         dir: Direction,
@@ -132,13 +269,23 @@ impl HopRuntime {
         len: usize,
         telemetry: &Telemetry,
     ) -> TcpSchedule {
+        self.schedule_tcp_flow_at(dir, flow_id, len, telemetry, Instant::now())
+    }
+
+    pub(crate) fn schedule_tcp_flow_at(
+        &self,
+        dir: Direction,
+        flow_id: u64,
+        len: usize,
+        telemetry: &Telemetry,
+        now: Instant,
+    ) -> TcpSchedule {
         let cfg = self.config();
         if cfg.link_cut {
             telemetry.link_cut_drops.fetch_add(1, Ordering::Relaxed);
             return TcpSchedule::Cut;
         }
 
-        let now = Instant::now();
         let mut flows = self.tcp_flows(dir).lock().unwrap();
         let pacer = flows.entry(flow_id).or_insert_with(|| PacerState::new(now));
 
@@ -159,27 +306,23 @@ impl HopRuntime {
             (now, Duration::ZERO)
         };
 
-        let mut rng = rand::thread_rng();
-        let base_ms = cfg.rtt_ms / 2.0;
-        let jitter_ms = if cfg.jitter_ms > 0.0 {
-            let half = cfg.jitter_ms / 4.0;
-            rng.gen_range(-half..=half)
-        } else {
-            0.0
-        };
-        let prop_dur = Duration::from_secs_f64(((base_ms + jitter_ms) / 1000.0).max(0.0));
-
-        let stall_dur = if cfg.loss_pct > 0.0 {
-            let segments = (len as f64 / 1460.0).max(1.0);
-            let p_stall = (1.0 - (1.0 - cfg.loss_pct / 100.0).powf(segments)).clamp(0.0, 1.0);
-            if rng.gen_bool(p_stall) {
-                telemetry.tcp_loss_stalls.fetch_add(1, Ordering::Relaxed);
-                Duration::from_secs_f64(cfg.rtt_ms.max(20.0) / 1000.0)
+        let (prop_dur, stall_dur) = {
+            let mut rng = self.rng.lock().unwrap();
+            let prop_dur = self.sample_one_way_prop_dur(now, &cfg, &mut rng, telemetry);
+            let stall_dur = if cfg.loss_pct > 0.0 {
+                let segments = (len as f64 / 1460.0).max(1.0);
+                let p_stall =
+                    (1.0 - (1.0 - cfg.loss_pct / 100.0).powf(segments)).clamp(0.0, 1.0);
+                if rng.gen_bool(p_stall) {
+                    telemetry.tcp_loss_stalls.fetch_add(1, Ordering::Relaxed);
+                    Duration::from_secs_f64(cfg.rtt_ms.max(20.0) / 1000.0)
+                } else {
+                    Duration::ZERO
+                }
             } else {
                 Duration::ZERO
-            }
-        } else {
-            Duration::ZERO
+            };
+            (prop_dur, stall_dur)
         };
 
         let candidate = tx_done + prop_dur + stall_dur;
@@ -193,6 +336,16 @@ impl HopRuntime {
     }
 
     pub fn schedule_udp(&self, dir: Direction, len: usize, telemetry: &Telemetry) -> UdpSchedule {
+        self.schedule_udp_at(dir, len, telemetry, Instant::now())
+    }
+
+    pub(crate) fn schedule_udp_at(
+        &self,
+        dir: Direction,
+        len: usize,
+        telemetry: &Telemetry,
+        now: Instant,
+    ) -> UdpSchedule {
         let cfg = self.config();
         if cfg.link_cut {
             telemetry.link_cut_drops.fetch_add(1, Ordering::Relaxed);
@@ -210,8 +363,19 @@ impl HopRuntime {
                 .fetch_add(len as u64, Ordering::Relaxed);
             return UdpSchedule::Drop(UdpDropReason::UdpBlock);
         }
-        let mut rng = rand::thread_rng();
-        if cfg.loss_pct > 0.0 && rng.gen_range(0.0..100.0) < cfg.loss_pct {
+
+        let (drop_loss, reorder, prop_dur) = {
+            let mut rng = self.rng.lock().unwrap();
+            if cfg.loss_pct > 0.0 && rng.gen_range(0.0..100.0) < cfg.loss_pct {
+                (true, false, Duration::ZERO)
+            } else {
+                let prop_dur = self.sample_one_way_prop_dur(now, &cfg, &mut rng, telemetry);
+                let reorder = cfg.reorder_pct > 0.0
+                    && rng.gen_range(0.0f32..100.0f32) < cfg.reorder_pct;
+                (false, reorder, prop_dur)
+            }
+        };
+        if drop_loss {
             telemetry.packets_dropped.fetch_add(1, Ordering::Relaxed);
             telemetry
                 .bytes_dropped
@@ -219,7 +383,6 @@ impl HopRuntime {
             return UdpSchedule::Drop(UdpDropReason::Loss);
         }
 
-        let now = Instant::now();
         let mut pacer = self.pacer(dir).lock().unwrap();
         let tx_done = if cfg.bandwidth_kbps > 0 {
             let bps = (cfg.bandwidth_kbps as f64) * 1000.0;
@@ -243,16 +406,9 @@ impl HopRuntime {
             now
         };
 
-        let base_ms = cfg.rtt_ms / 2.0;
-        let jitter_ms = if cfg.jitter_ms > 0.0 {
-            let half = cfg.jitter_ms / 4.0;
-            rng.gen_range(-half..=half)
-        } else {
-            0.0
-        };
-        let prop_dur = Duration::from_secs_f64(((base_ms + jitter_ms) / 1000.0).max(0.0));
         UdpSchedule::Deliver {
             deliver_at: tx_done + prop_dur,
+            reorder,
         }
     }
 }
@@ -266,6 +422,12 @@ pub struct LegUpdate {
     pub loss_pct: Option<f64>,
     pub udp_block: Option<bool>,
     pub link_cut: Option<bool>,
+    pub spike_prob_pct: Option<f32>,
+    pub spike_rtt_ms: Option<u64>,
+    pub spike_duration_ms: Option<u64>,
+    pub reorder_pct: Option<f32>,
+    pub tcp_fakeip_syn_ack_ms: Option<u64>,
+    pub tcp_cold_handshake_stall_ms: Option<u64>,
 }
 
 pub struct LegRuntime {
@@ -276,6 +438,8 @@ pub struct LegRuntime {
     cut_tx: watch::Sender<bool>,
     cut_generation: AtomicU64,
     pub udp_inflight: Arc<Semaphore>,
+    udp_reorder_uplink: Arc<UdpReorderCoord>,
+    udp_reorder_downlink: Arc<UdpReorderCoord>,
 }
 
 impl LegRuntime {
@@ -297,7 +461,24 @@ impl LegRuntime {
             cut_tx,
             cut_generation: AtomicU64::new(0),
             udp_inflight: Arc::new(Semaphore::new(2048)),
+            udp_reorder_uplink: Arc::new(UdpReorderCoord::default()),
+            udp_reorder_downlink: Arc::new(UdpReorderCoord::default()),
         })
+    }
+
+    pub fn udp_reorder_coord(&self, dir: Direction) -> &Arc<UdpReorderCoord> {
+        match dir {
+            Direction::Uplink => &self.udp_reorder_uplink,
+            Direction::Downlink => &self.udp_reorder_downlink,
+        }
+    }
+
+    pub fn reseed(&self, base_seed: u64) {
+        let hops = self.hops.read().unwrap();
+        for (idx, hop) in hops.iter().enumerate() {
+            let hop_seed = base_seed ^ ((idx as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            hop.reseed(hop_seed);
+        }
     }
 
     pub fn subscribe_cut(&self) -> watch::Receiver<bool> {
@@ -393,6 +574,24 @@ impl LegRuntime {
             if let Some(v) = upd.link_cut {
                 target.link_cut = v;
             }
+            if let Some(v) = upd.spike_prob_pct {
+                target.spike_prob_pct = v;
+            }
+            if let Some(v) = upd.spike_rtt_ms {
+                target.spike_rtt_ms = v;
+            }
+            if let Some(v) = upd.spike_duration_ms {
+                target.spike_duration_ms = v;
+            }
+            if let Some(v) = upd.reorder_pct {
+                target.reorder_pct = v;
+            }
+            if let Some(v) = upd.tcp_fakeip_syn_ack_ms {
+                target.tcp_fakeip_syn_ack_ms = v;
+            }
+            if let Some(v) = upd.tcp_cold_handshake_stall_ms {
+                target.tcp_cold_handshake_stall_ms = v;
+            }
         } else {
             for (idx, h) in updated_configs.iter_mut().enumerate() {
                 if let Some(v) = upd.rtt_ms {
@@ -412,6 +611,24 @@ impl LegRuntime {
                 }
                 if let Some(v) = upd.link_cut {
                     h.link_cut = if v { idx == 0 } else { false };
+                }
+                if let Some(v) = upd.spike_prob_pct {
+                    h.spike_prob_pct = if idx == 0 { v } else { 0.0 };
+                }
+                if let Some(v) = upd.spike_rtt_ms {
+                    h.spike_rtt_ms = if idx == 0 { v } else { 0 };
+                }
+                if let Some(v) = upd.spike_duration_ms {
+                    h.spike_duration_ms = if idx == 0 { v } else { 0 };
+                }
+                if let Some(v) = upd.reorder_pct {
+                    h.reorder_pct = if idx == 0 { v } else { 0.0 };
+                }
+                if let Some(v) = upd.tcp_fakeip_syn_ack_ms {
+                    h.tcp_fakeip_syn_ack_ms = if idx == 0 { v } else { 0 };
+                }
+                if let Some(v) = upd.tcp_cold_handshake_stall_ms {
+                    h.tcp_cold_handshake_stall_ms = if idx == 0 { v } else { 0 };
                 }
             }
         }
@@ -490,6 +707,13 @@ impl SimNetState {
         self.telemetry.reset();
         Ok(())
     }
+
+    pub fn reseed(&self, seed: u64) {
+        for (idx, leg) in self.legs.values().enumerate() {
+            let leg_seed = seed ^ ((idx as u64).wrapping_add(1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+            leg.reseed(leg_seed);
+        }
+    }
 }
 
 
@@ -509,6 +733,7 @@ mod tests {
             udp_block: false,
             link_cut: false,
             max_queue_bytes: 64 * 1024,
+            ..HopConfig::default()
         });
         let tel = Telemetry::default();
         let mut prev = Instant::now();
@@ -534,6 +759,7 @@ mod tests {
             udp_block: false,
             link_cut: false,
             max_queue_bytes: 3000, // ~240ms max queue
+            ..HopConfig::default()
         });
         let tel = Telemetry::default();
         let mut dropped = 0usize;
@@ -609,6 +835,7 @@ mod tests {
             udp_block: false,
             link_cut: false,
             max_queue_bytes: 256 * 1024,
+            ..HopConfig::default()
         });
         let tel = Telemetry::default();
         let t0 = Instant::now();
@@ -640,5 +867,96 @@ mod tests {
             sparse_deliver.saturating_duration_since(t0) < Duration::from_millis(50),
             "sparse flow must not be HOL-blocked by concurrent bulk flow"
         );
+    }
+
+    #[tokio::test]
+    async fn spike_burst_holds_for_duration_and_tcp_stays_monotonic_on_exit() {
+        let hop = HopRuntime::new_seeded(
+            HopConfig {
+                name: "spike-burst".into(),
+                rtt_ms: 160.0,
+                jitter_ms: 0.0,
+                bandwidth_kbps: 0,
+                loss_pct: 0.0,
+                spike_prob_pct: 100.0, // trigger spike immediately on first packet
+                spike_rtt_ms: 520,     // 260ms one-way
+                spike_duration_ms: 400,
+                ..HopConfig::default()
+            },
+            42,
+        );
+        let tel = Telemetry::default();
+
+        // Packet 1 triggers spike burst (260ms one-way)
+        let t0 = Instant::now();
+        let d1 = match hop.schedule_tcp_flow_at(Direction::Uplink, 1, 1000, &tel, t0) {
+            TcpSchedule::Deliver { deliver_at, .. } => deliver_at,
+            TcpSchedule::Cut => panic!("unexpected cut"),
+        };
+        assert_eq!(d1.saturating_duration_since(t0), Duration::from_millis(260));
+        assert_eq!(tel.spike_events.load(Ordering::Relaxed), 1);
+
+        // Disable further spike triggers; existing burst must remain active for 400ms
+        hop.set_config(HopConfig {
+            spike_prob_pct: 0.0,
+            ..hop.config()
+        });
+        let t1 = t0 + Duration::from_millis(100);
+        let d2 = match hop.schedule_tcp_flow_at(Direction::Uplink, 1, 1000, &tel, t1) {
+            TcpSchedule::Deliver { deliver_at, .. } => deliver_at,
+            TcpSchedule::Cut => panic!("unexpected cut"),
+        };
+        assert_eq!(d2.saturating_duration_since(t1), Duration::from_millis(260));
+        assert_eq!(tel.spike_events.load(Ordering::Relaxed), 1);
+
+        // Advance past 400ms spike window -> exits spike back to 80ms one-way,
+        // and deliver_at must remain >= d2 (FIFO monotonic!).
+        let t2 = t0 + Duration::from_millis(410);
+        let d3 = match hop.schedule_tcp_flow_at(Direction::Uplink, 1, 1000, &tel, t2) {
+            TcpSchedule::Deliver { deliver_at, .. } => deliver_at,
+            TcpSchedule::Cut => panic!("unexpected cut"),
+        };
+        assert!(d3 >= d2, "TCP deliver_at must remain monotonic on spike exit");
+        assert_eq!(d3.saturating_duration_since(t2), Duration::from_millis(80));
+    }
+
+    #[tokio::test]
+    async fn seeded_hop_runtime_produces_identical_udp_schedules() {
+        let cfg = HopConfig {
+            name: "seeded".into(),
+            rtt_ms: 160.0,
+            jitter_ms: 24.0,
+            bandwidth_kbps: 18_000,
+            loss_pct: 5.0,
+            spike_prob_pct: 20.0,
+            spike_rtt_ms: 515,
+            spike_duration_ms: 300,
+            reorder_pct: 15.0,
+            ..HopConfig::default()
+        };
+        let run = |seed: u64| {
+            let hop = HopRuntime::new_seeded(cfg.clone(), seed);
+            let base = Instant::now();
+            let tel = Telemetry::default();
+            let mut out = Vec::new();
+            for i in 0..30 {
+                let now = base + Duration::from_millis(i * 16);
+                match hop.schedule_udp_at(Direction::Uplink, 1200, &tel, now) {
+                    UdpSchedule::Drop(r) => out.push((true, r as u8, 0u128, false)),
+                    UdpSchedule::Deliver {
+                        deliver_at,
+                        reorder,
+                    } => out.push((
+                        false,
+                        0,
+                        deliver_at.saturating_duration_since(base).as_micros(),
+                        reorder,
+                    )),
+                }
+            }
+            (out, tel.snapshot().spike_events)
+        };
+
+        assert_eq!(run(1337), run(1337));
     }
 }

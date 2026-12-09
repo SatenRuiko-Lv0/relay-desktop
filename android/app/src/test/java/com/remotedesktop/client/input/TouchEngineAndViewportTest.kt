@@ -14,6 +14,7 @@ class TouchEngineAndViewportTest {
         val relMoves = mutableListOf<Pair<Int, Int>>()
         val absMoves = mutableListOf<Pair<UShort, UShort>>()
         val buttons = mutableListOf<Pair<FfiMouseButton, Boolean>>()
+        val immediateClicks = mutableListOf<FfiMouseButton>()
         val wheels = mutableListOf<Pair<Short, Short>>()
         val touchBatches = mutableListOf<List<FfiTouchPoint>>()
         val localCursorDeltas = mutableListOf<Pair<Float, Float>>()
@@ -32,6 +33,11 @@ class TouchEngineAndViewportTest {
 
         override fun sendMouseButton(button: FfiMouseButton, pressed: Boolean) {
             buttons.add(button to pressed)
+        }
+
+        override fun sendMouseClickImmediate(button: FfiMouseButton) {
+            immediateClicks.add(button)
+            super.sendMouseClickImmediate(button)
         }
 
         override fun sendMouseWheel(dx: Short, dy: Short) {
@@ -167,13 +173,14 @@ class TouchEngineAndViewportTest {
             disp.buttons,
         )
 
-        // 3) Double-tap-hold-move -> LMB drag synced 1:1 via abs moves
+        // 3) Double-tap-hold-move beyond drag slop -> LMB drag synced 1:1 via abs moves
         disp.buttons.clear()
         disp.absMoves.clear()
         disp.localCursorAbs.clear()
         engine.onTouchFrame(TouchFrame(TouchActionType.DOWN, 0, 1450L, listOf(PointerSample(0, 305f, 303f))))
-        assertEquals(listOf(FfiMouseButton.LEFT to true), disp.buttons)
+        assertTrue("Double-tap DOWN must defer LEFT DOWN until slop/hold", disp.buttons.isEmpty())
         engine.onTouchFrame(TouchFrame(TouchActionType.MOVE, 0, 1466L, listOf(PointerSample(0, 385f, 343f))))
+        assertEquals(listOf(FfiMouseButton.LEFT to true), disp.buttons)
         assertTrue(disp.absMoves.size >= 2)
         assertTrue(disp.localCursorAbs.isNotEmpty())
         engine.onTouchFrame(TouchFrame(TouchActionType.UP, 0, 1520L, listOf(PointerSample(0, 385f, 343f))))
@@ -322,11 +329,12 @@ class TouchEngineAndViewportTest {
 
         engine.onTouchFrame(TouchFrame(TouchActionType.UP, 0, 60L, listOf(PointerSample(0, 340f, 960f))))
 
-        // Double-tap drag + cancelAllActiveInputs must release held LMB
+        // Double-tap drag past slop + cancelAllActiveInputs must release held LMB
         disp.buttons.clear()
         engine.onTouchFrame(TouchFrame(TouchActionType.DOWN, 0, 100L, listOf(PointerSample(0, 500f, 500f))))
         engine.onTouchFrame(TouchFrame(TouchActionType.UP, 0, 140L, listOf(PointerSample(0, 500f, 500f))))
         engine.onTouchFrame(TouchFrame(TouchActionType.DOWN, 0, 200L, listOf(PointerSample(0, 500f, 500f))))
+        engine.onTouchFrame(TouchFrame(TouchActionType.MOVE, 0, 220L, listOf(PointerSample(0, 540f, 500f))))
         assertEquals(listOf(FfiMouseButton.LEFT to true, FfiMouseButton.LEFT to false, FfiMouseButton.LEFT to true), disp.buttons)
         engine.cancelAllActiveInputs()
         assertEquals(FfiMouseButton.LEFT to false, disp.buttons.last())
@@ -580,5 +588,86 @@ class TouchEngineAndViewportTest {
         assertTrue(engine.isPointerDragActive())
         engine.onTouchFrame(TouchFrame(TouchActionType.UP, 0, 650L, listOf(PointerSample(0, 480f, 400f))))
         assertFalse(engine.isPointerDragActive())
+    }
+
+    @Test
+    fun `rapid double-tap with minor jitter emits two crisp LEFT clicks without drag`() {
+        val disp = RecordingDispatcher()
+        val engine = TouchEngine(disp, touchSlopPx = 40f)
+        assertEquals(1.0f, engine.settings.scrollSpeed, 1e-4f)
+
+        // Tap 1
+        engine.onTouchFrame(TouchFrame(TouchActionType.DOWN, 0, 100L, listOf(PointerSample(0, 400f, 400f))))
+        engine.onTouchFrame(TouchFrame(TouchActionType.UP, 0, 140L, listOf(PointerSample(0, 402f, 401f))))
+        // Tap 2 within 260ms, with 6px jitter (<= 40 * 0.35 = 14px) and < 90ms hold
+        engine.onTouchFrame(TouchFrame(TouchActionType.DOWN, 0, 210L, listOf(PointerSample(0, 404f, 403f))))
+        engine.onTouchFrame(TouchFrame(TouchActionType.MOVE, 0, 230L, listOf(PointerSample(0, 408f, 406f))))
+        assertFalse("Minor jitter must not enter pointer drag", engine.isPointerDragActive())
+        engine.onTouchFrame(TouchFrame(TouchActionType.UP, 0, 250L, listOf(PointerSample(0, 408f, 406f))))
+
+        assertEquals(
+            listOf(
+                FfiMouseButton.LEFT to true,
+                FfiMouseButton.LEFT to false,
+                FfiMouseButton.LEFT to true,
+                FfiMouseButton.LEFT to false,
+            ),
+            disp.buttons,
+        )
+        assertEquals(listOf(FfiMouseButton.LEFT), disp.immediateClicks)
+    }
+
+    @Test
+    fun `2-to-1 finger lift causes no cursor jump or stray click and quick zoom works in direct touch`() {
+        val disp = RecordingDispatcher()
+        val vp = ViewportTransform(viewWidth = 2400f, viewHeight = 1080f, videoWidth = 1920f, videoHeight = 1080f)
+        val engine = TouchEngine(disp, vp, touchSlopPx = 30f)
+
+        // 2-finger scroll then lift 1 finger -> remaining finger moves MUST NOT jump cursor or click
+        engine.onTouchFrame(TouchFrame(TouchActionType.DOWN, 0, 100L, listOf(PointerSample(0, 500f, 500f))))
+        engine.onTouchFrame(
+            TouchFrame(
+                TouchActionType.POINTER_DOWN,
+                1,
+                110L,
+                listOf(PointerSample(0, 500f, 500f), PointerSample(1, 700f, 500f)),
+            )
+        )
+        engine.onTouchFrame(
+            TouchFrame(
+                TouchActionType.MOVE,
+                0,
+                130L,
+                listOf(PointerSample(0, 500f, 620f), PointerSample(1, 700f, 620f)),
+            )
+        )
+        disp.absMoves.clear()
+        disp.buttons.clear()
+        engine.onTouchFrame(
+            TouchFrame(
+                TouchActionType.POINTER_UP,
+                0,
+                150L,
+                listOf(PointerSample(0, 500f, 620f), PointerSample(1, 700f, 620f)),
+            )
+        )
+        engine.onTouchFrame(TouchFrame(TouchActionType.MOVE, 0, 170L, listOf(PointerSample(1, 900f, 650f))))
+        engine.onTouchFrame(TouchFrame(TouchActionType.UP, 0, 190L, listOf(PointerSample(1, 900f, 650f))))
+        assertTrue("2-to-1 lift must not jump cursor", disp.absMoves.isEmpty())
+        assertTrue("2-to-1 lift must not emit stray click", disp.buttons.isEmpty())
+
+        // Direct touch quick zoom toggle + cursor sync when opening virtual mouse
+        engine.setInputMode(InputMode.DIRECT_TOUCH)
+        engine.setZoomScale(1.5f)
+        assertEquals(1.5f, engine.viewportTransform.scale, 1e-3f)
+        engine.onTouchFrame(TouchFrame(TouchActionType.DOWN, 0, 300L, listOf(PointerSample(0, 1200f, 540f))))
+        engine.onTouchFrame(TouchFrame(TouchActionType.UP, 0, 320L, listOf(PointerSample(0, 1200f, 540f))))
+        disp.localCursorAbs.clear()
+        engine.syncCursorForVirtualMouseOpen()
+        assertTrue(disp.localCursorAbs.isNotEmpty())
+        val (cx, cy) = disp.localCursorAbs.last()
+        assertTrue(cx in 0f..1f && cy in 0f..1f)
+        engine.setZoomScale(1.0f)
+        assertEquals(1.0f, engine.viewportTransform.scale, 1e-3f)
     }
 }

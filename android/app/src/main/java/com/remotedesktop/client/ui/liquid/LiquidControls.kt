@@ -58,6 +58,7 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
@@ -154,15 +155,20 @@ fun LiquidGlassSurface(
         animationSpec = if (dragPressed) {
             spring(dampingRatio = 0.54f, stiffness = 540f)
         } else {
-            spring(dampingRatio = 0.34f, stiffness = 300f)
+            spring(dampingRatio = 0.48f, stiffness = 360f)
         },
         label = "elasticSurfacePull",
     )
     val pullTension by remember(maxPullXPx, maxPullYPx) {
         derivedStateOf {
-            val nx = if (maxPullXPx > 0f) abs(rubberOffset.x) / maxPullXPx else 0f
-            val ny = if (maxPullYPx > 0f) abs(rubberOffset.y) / maxPullYPx else 0f
-            hypot(nx, ny).coerceAtMost(1.35f)
+            if (!dragPressed && abs(rubberOffset.x) < 0.5f && abs(rubberOffset.y) < 0.5f) {
+                0f
+            } else {
+                val nx = if (maxPullXPx > 0f) abs(rubberOffset.x) / maxPullXPx else 0f
+                val ny = if (maxPullYPx > 0f) abs(rubberOffset.y) / maxPullYPx else 0f
+                val raw = hypot(nx, ny).coerceAtMost(1.35f)
+                if (!dragPressed && raw < 0.01f) 0f else raw
+            }
         }
     }
     val elasticPressScale by animateFloatAsState(
@@ -213,8 +219,10 @@ fun LiquidGlassSurface(
                         if (delta != Offset.Zero) {
                             totalDrag += delta
                             if (!stolen && hypot(totalDrag.x, totalDrag.y) > slopPx) {
-                                if (elasticYieldDownward && totalDrag.y > 0f && totalDrag.y >= abs(totalDrag.x) * 0.35f) {
-                                    // Yield downward / down-left pull cleanly to child pull-down menu buttons (Sort / More)
+                                val yieldVertical = abs(totalDrag.y) > abs(totalDrag.x) ||
+                                    (elasticYieldDownward && totalDrag.y > 0f && totalDrag.y >= abs(totalDrag.x) * 0.35f)
+                                if (yieldVertical) {
+                                    // Yield both upward and downward vertical scroll gestures cleanly
                                     break
                                 }
                                 stolen = true
@@ -351,14 +359,20 @@ fun LiquidGlassIconButton(
         animationSpec = if (pressed) {
             spring(dampingRatio = 0.54f, stiffness = 560f)
         } else {
-            spring(dampingRatio = 0.34f, stiffness = 310f)
+            spring(dampingRatio = 0.48f, stiffness = 360f)
         },
         label = "glassButtonPull",
     )
     val pullTension by remember(maxPullPx) {
         derivedStateOf {
-            if (maxPullPx <= 0f) 0f
-            else hypot(rubberOffset.x / maxPullPx, rubberOffset.y / maxPullPx).coerceAtMost(1.35f)
+            if (!pressed && abs(rubberOffset.x) < 0.5f && abs(rubberOffset.y) < 0.5f) {
+                0f
+            } else if (maxPullPx <= 0f) {
+                0f
+            } else {
+                val raw = hypot(rubberOffset.x / maxPullPx, rubberOffset.y / maxPullPx).coerceAtMost(1.35f)
+                if (!pressed && raw < 0.01f) 0f else raw
+            }
         }
     }
 
@@ -534,6 +548,7 @@ fun LiquidSlider(
 
         val animationScope = rememberCoroutineScope()
         var isDragging by remember { mutableStateOf(false) }
+        var preDragValue by remember { mutableFloatStateOf(value) }
         var dragValue by remember { mutableFloatStateOf(value) }
         var wasAtBound by remember { mutableStateOf(false) }
 
@@ -553,15 +568,20 @@ fun LiquidSlider(
             animationSpec = if (isDragging) {
                 spring(dampingRatio = 0.56f, stiffness = 560f)
             } else {
-                spring(dampingRatio = 0.34f, stiffness = 310f)
+                spring(dampingRatio = 0.48f, stiffness = 360f)
             },
             label = "sliderElasticPull",
         )
         val pullTension by remember(maxPullXPx, maxPullYPx) {
             derivedStateOf {
-                val nx = if (maxPullXPx > 0f) abs(rubberOffset.x) / maxPullXPx else 0f
-                val ny = if (maxPullYPx > 0f) abs(rubberOffset.y) / maxPullYPx else 0f
-                hypot(nx, ny).coerceAtMost(1.35f)
+                if (!isDragging && abs(rubberOffset.x) < 0.5f && abs(rubberOffset.y) < 0.5f) {
+                    0f
+                } else {
+                    val nx = if (maxPullXPx > 0f) abs(rubberOffset.x) / maxPullXPx else 0f
+                    val ny = if (maxPullYPx > 0f) abs(rubberOffset.y) / maxPullYPx else 0f
+                    val raw = hypot(nx, ny).coerceAtMost(1.35f)
+                    if (!isDragging && raw < 0.01f) 0f else raw
+                }
             }
         }
 
@@ -590,10 +610,12 @@ fun LiquidSlider(
                 initialScale = 1f,
                 pressedScale = 1.54f,
                 consumeDrag = true,
+                dragAxis = DragAxis.HORIZONTAL_ONLY,
                 onDragStarted = { position ->
                     if (!latestEnabled) return@DampedDragAnimation
                     isDragging = true
                     wasAtBound = false
+                    preDragValue = latestValue.coerceIn(latestValueRange)
                     val startVal = valueAtX(position.x)
                     dragValue = startVal
                     updateValue(startVal)
@@ -609,7 +631,14 @@ fun LiquidSlider(
                     targetRawPull = Offset.Zero
                 },
                 onDragCancelled = {
+                    val wasDragging = isDragging
                     isDragging = false
+                    if (wasDragging) {
+                        val rollback = preDragValue.coerceIn(latestValueRange)
+                        dragValue = rollback
+                        updateValue(rollback)
+                        latestOnChange(rollback)
+                    }
                     latestOnCancel?.invoke()
                     targetRawPull = Offset.Zero
                 },
@@ -919,15 +948,20 @@ fun LiquidToggle(
         animationSpec = if (isHolding) {
             spring(dampingRatio = 0.54f, stiffness = 560f)
         } else {
-            spring(dampingRatio = 0.34f, stiffness = 310f)
+            spring(dampingRatio = 0.48f, stiffness = 360f)
         },
         label = "toggleElasticPull",
     )
     val pullTension by remember(maxPullXPx, maxPullYPx) {
         derivedStateOf {
-            val nx = if (maxPullXPx > 0f) abs(rubberOffset.x) / maxPullXPx else 0f
-            val ny = if (maxPullYPx > 0f) abs(rubberOffset.y) / maxPullYPx else 0f
-            hypot(nx, ny).coerceAtMost(1.35f)
+            if (!isHolding && abs(rubberOffset.x) < 0.5f && abs(rubberOffset.y) < 0.5f) {
+                0f
+            } else {
+                val nx = if (maxPullXPx > 0f) abs(rubberOffset.x) / maxPullXPx else 0f
+                val ny = if (maxPullYPx > 0f) abs(rubberOffset.y) / maxPullYPx else 0f
+                val raw = hypot(nx, ny).coerceAtMost(1.35f)
+                if (!isHolding && raw < 0.01f) 0f else raw
+            }
         }
     }
 
@@ -940,6 +974,7 @@ fun LiquidToggle(
             initialScale = 1f,
             pressedScale = 1.46f,
             consumeDrag = true,
+            dragAxis = DragAxis.HORIZONTAL_ONLY,
             onDragStarted = {
                 isHolding = true
                 didDrag = false
@@ -1156,6 +1191,7 @@ fun LiquidSteppedSlider(
     darkSurface: Boolean = isInDarkTheme(),
     accentColor: Color = appleAccentColor(),
     compact: Boolean = false,
+    trackTestTag: String = "LiquidSteppedSliderTrack",
 ) {
     if (steps.size < 2) return
     val liquidEnabled = LocalEnableLiquidGlass.current && backdrop != null
@@ -1199,6 +1235,7 @@ fun LiquidSteppedSlider(
 
             val animationScope = rememberCoroutineScope()
             var isDragging by remember { mutableStateOf(false) }
+            var preDragStepIndex by remember { mutableIntStateOf(selectedIndex) }
             var currentStepIndex by remember { mutableIntStateOf(selectedIndex) }
             var wasAtBound by remember { mutableStateOf(false) }
 
@@ -1217,15 +1254,20 @@ fun LiquidSteppedSlider(
                 animationSpec = if (isDragging) {
                     spring(dampingRatio = 0.56f, stiffness = 560f)
                 } else {
-                    spring(dampingRatio = 0.36f, stiffness = 320f)
+                    spring(dampingRatio = 0.48f, stiffness = 360f)
                 },
                 label = "steppedElasticPull",
             )
             val pullTension by remember(maxPullXPx, maxPullYPx) {
                 derivedStateOf {
-                    val nx = if (maxPullXPx > 0f) abs(rubberOffset.x) / maxPullXPx else 0f
-                    val ny = if (maxPullYPx > 0f) abs(rubberOffset.y) / maxPullYPx else 0f
-                    hypot(nx, ny).coerceAtMost(1.25f)
+                    if (!isDragging && abs(rubberOffset.x) < 0.5f && abs(rubberOffset.y) < 0.5f) {
+                        0f
+                    } else {
+                        val nx = if (maxPullXPx > 0f) abs(rubberOffset.x) / maxPullXPx else 0f
+                        val ny = if (maxPullYPx > 0f) abs(rubberOffset.y) / maxPullYPx else 0f
+                        val raw = hypot(nx, ny).coerceAtMost(1.25f)
+                        if (!isDragging && raw < 0.01f) 0f else raw
+                    }
                 }
             }
 
@@ -1264,10 +1306,12 @@ fun LiquidSteppedSlider(
                     initialScale = 1f,
                     pressedScale = 1.44f,
                     consumeDrag = true,
+                    dragAxis = DragAxis.HORIZONTAL_ONLY,
                     onDragStarted = { position ->
                         if (!latestEnabled) return@DampedDragAnimation
                         isDragging = true
                         wasAtBound = false
+                        preDragStepIndex = latestSelectedIndex.coerceIn(0, latestSteps.lastIndex)
                         val raw = rawStepAtX(position.x)
                         val nearest = raw.roundToInt().coerceIn(0, latestSteps.lastIndex)
                         if (nearest != currentStepIndex) {
@@ -1286,8 +1330,13 @@ fun LiquidSteppedSlider(
                         targetRawPull = Offset.Zero
                     },
                     onDragCancelled = {
+                        val wasDragging = isDragging
                         isDragging = false
-                        val restored = latestSelectedIndex.coerceIn(0, latestSteps.lastIndex)
+                        val restored = (if (wasDragging) preDragStepIndex else latestSelectedIndex)
+                            .coerceIn(0, latestSteps.lastIndex)
+                        if (wasDragging && currentStepIndex != restored) {
+                            latestOnSelected(latestSteps[restored])
+                        }
                         currentStepIndex = restored
                         animateToValue(restored.toFloat())
                         targetRawPull = Offset.Zero
@@ -1341,6 +1390,7 @@ fun LiquidSteppedSlider(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(sliderBoxHeightDp)
+                    .testTag(trackTestTag)
                     .then(if (enabled) dampedDragAnimation.modifier else Modifier),
                 contentAlignment = Alignment.CenterStart,
             ) {

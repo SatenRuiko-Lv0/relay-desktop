@@ -34,16 +34,26 @@ impl RouteCacheKey {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+/// Default TTL (seconds) for cached `TcpRelay -> WSS` fallback decisions (`60s`),
+/// kept strictly separate from `Auto` mode's `prefer_wss_until` QUIC cache.
+pub const DEFAULT_TCP_FALLBACK_CACHE_TTL_SECS: u64 = 60;
+
+#[derive(Debug, Clone, Default)]
 struct CachedRoute {
-    prefer_wss_until: Instant,
+    prefer_wss_until: Option<Instant>,
+    prefer_wss_for_tcp_until: Option<Instant>,
+    raw_tcp_fallback_reason: Option<String>,
 }
 
-/// Thread-safe 10-minute network route cache remembering UDP-blocked endpoints so
-/// subsequent connections skip QUIC probing in `0ms` until TTL expiry.
+/// Thread-safe network route cache remembering:
+/// - UDP-blocked endpoints (`prefer_wss_until`, 10-minute default TTL) for `TransportMode::Auto`
+/// - `RPT1` Raw-TCP fallback endpoints (`prefer_wss_for_tcp_until`, 60-second TTL) for `TransportMode::TcpRelay`
+///
+/// The two entries are strictly isolated so a transient `TcpRelay` fallback NEVER poisons `Auto` mode's QUIC path.
 #[derive(Debug)]
 pub struct NetworkRouteCache {
     ttl: Duration,
+    tcp_fallback_ttl: Duration,
     entries: Mutex<HashMap<RouteCacheKey, CachedRoute>>,
 }
 
@@ -54,41 +64,108 @@ impl Default for NetworkRouteCache {
 }
 
 impl NetworkRouteCache {
-    /// Creates a `NetworkRouteCache` with an explicit TTL (canonical default is `600s` = 10 min).
+    /// Creates a `NetworkRouteCache` with an explicit QUIC-skip TTL (canonical default is `600s` = 10 min)
+    /// and a 60-second `TcpRelay -> WSS` fallback TTL.
     pub fn new(ttl: Duration) -> Self {
+        Self::with_ttls(ttl, Duration::from_secs(DEFAULT_TCP_FALLBACK_CACHE_TTL_SECS))
+    }
+
+    /// Creates a `NetworkRouteCache` with explicit QUIC-skip and `TcpRelay`-fallback TTLs.
+    pub fn with_ttls(ttl: Duration, tcp_fallback_ttl: Duration) -> Self {
         Self {
             ttl,
+            tcp_fallback_ttl,
             entries: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Records that QUIC failed/blocked for `key`, preferring WSS for `ttl` from `now`.
+    /// Records that QUIC failed/blocked for `key`, preferring WSS in `Auto` mode for `ttl` from `now`.
     pub fn record_quic_blocked(&self, key: &RouteCacheKey, now: Instant) {
         let expires_at = now + self.ttl;
-        self.entries.lock().unwrap().insert(
-            key.clone(),
-            CachedRoute {
-                prefer_wss_until: expires_at,
-            },
-        );
+        let mut guard = self.entries.lock().unwrap();
+        let entry = guard.entry(key.clone()).or_default();
+        entry.prefer_wss_until = Some(expires_at);
     }
 
     /// Clears any cached `PreferWss` entry for `key` after a healthy QUIC connect.
     pub fn record_quic_ok(&self, key: &RouteCacheKey) {
-        self.entries.lock().unwrap().remove(key);
+        let mut guard = self.entries.lock().unwrap();
+        if let Some(entry) = guard.get_mut(key) {
+            entry.prefer_wss_until = None;
+            if entry.prefer_wss_for_tcp_until.is_none() {
+                guard.remove(key);
+            }
+        }
     }
 
-    /// Returns `true` iff `key` has an unexpired `PreferWss` entry at `now`.
+    /// Returns `true` iff `key` has an unexpired `PreferWss` entry for `Auto` mode at `now`.
     pub fn should_skip_quic(&self, key: &RouteCacheKey, now: Instant) -> bool {
         let mut guard = self.entries.lock().unwrap();
-        match guard.get(key) {
-            Some(entry) if now < entry.prefer_wss_until => true,
-            Some(_) => {
-                guard.remove(key);
-                false
-            }
+        match guard.get_mut(key) {
+            Some(entry) => match entry.prefer_wss_until {
+                Some(exp) if now < exp => true,
+                Some(_) => {
+                    entry.prefer_wss_until = None;
+                    if entry.prefer_wss_for_tcp_until.is_none() {
+                        guard.remove(key);
+                    }
+                    false
+                }
+                None => false,
+            },
             None => false,
         }
+    }
+
+    /// Records that `RawTcpTransport` (`RPT1`) fell back to WSS for `key`, caching `prefer_wss_for_tcp_until`
+    /// for `tcp_fallback_ttl` (60s default) without touching `Auto` mode's `prefer_wss_until`.
+    pub fn record_raw_tcp_fallback(&self, key: &RouteCacheKey, reason: &str, now: Instant) {
+        let expires_at = now + self.tcp_fallback_ttl;
+        let mut guard = self.entries.lock().unwrap();
+        let entry = guard.entry(key.clone()).or_default();
+        entry.prefer_wss_for_tcp_until = Some(expires_at);
+        entry.raw_tcp_fallback_reason = Some(reason.to_owned());
+    }
+
+    /// Clears any cached `TcpRelay -> WSS` fallback entry for `key` after a healthy `RPT1` connect.
+    pub fn record_raw_tcp_ok(&self, key: &RouteCacheKey) {
+        let mut guard = self.entries.lock().unwrap();
+        if let Some(entry) = guard.get_mut(key) {
+            entry.prefer_wss_for_tcp_until = None;
+            entry.raw_tcp_fallback_reason = None;
+            if entry.prefer_wss_until.is_none() {
+                guard.remove(key);
+            }
+        }
+    }
+
+    /// Returns `true` iff `key` has an unexpired `prefer_wss_for_tcp_until` entry at `now`.
+    pub fn should_skip_raw_tcp(&self, key: &RouteCacheKey, now: Instant) -> bool {
+        let mut guard = self.entries.lock().unwrap();
+        match guard.get_mut(key) {
+            Some(entry) => match entry.prefer_wss_for_tcp_until {
+                Some(exp) if now < exp => true,
+                Some(_) => {
+                    entry.prefer_wss_for_tcp_until = None;
+                    entry.raw_tcp_fallback_reason = None;
+                    if entry.prefer_wss_until.is_none() {
+                        guard.remove(key);
+                    }
+                    false
+                }
+                None => false,
+            },
+            None => false,
+        }
+    }
+
+    /// Returns the surfaced `raw_tcp_fallback_reason` for `key`, if any.
+    pub fn last_raw_tcp_fallback_reason(&self, key: &RouteCacheKey) -> Option<String> {
+        self.entries
+            .lock()
+            .unwrap()
+            .get(key)
+            .and_then(|e| e.raw_tcp_fallback_reason.clone())
     }
 
     /// Returns the number of cached route entries.
@@ -104,6 +181,18 @@ impl NetworkRouteCache {
     /// Clears all cached entries.
     pub fn clear(&self) {
         self.entries.lock().unwrap().clear();
+    }
+}
+
+fn classify_raw_tcp_fallback_reason(err: &TransportError) -> String {
+    match err {
+        TransportError::Timeout { stage, timeout_ms } => {
+            format!("timeout:{stage}({timeout_ms}ms)")
+        }
+        TransportError::Closed => "closed_by_peer_or_legacy_relay".to_string(),
+        TransportError::Proto(pe) => format!("protocol_mismatch:{pe}"),
+        TransportError::Io(ioe) => format!("io_error:{:?}:{ioe}", ioe.kind()),
+        other => format!("connect_error:{other}"),
     }
 }
 
@@ -144,15 +233,39 @@ impl AutoTransport {
             }
             TransportMode::TcpRelay => {
                 let lan_cfg = config.clone();
+                let now = Instant::now();
+                if cache.should_skip_raw_tcp(&key, now) {
+                    let raw_tcp_fallback_reason = cache
+                        .last_raw_tcp_fallback_reason(&key)
+                        .unwrap_or_else(|| "cached_60s_wss_fallback".to_string());
+                    tracing::warn!(
+                        raw_tcp_fallback_reason = %raw_tcp_fallback_reason,
+                        wss_url = %key.wss_url,
+                        "RawTcpTransport (RPT1) skipped via 60s TcpRelay fallback cache; dialing WSS"
+                    );
+                    let wss = WssTransport::connect_control(config).await?;
+                    return Ok(wrap_lan(wss, &lan_cfg));
+                }
                 let raw_cfg = config.clone();
                 match RawTcpTransport::connect_control(raw_cfg).await {
-                    Ok(raw) => Ok(wrap_lan(raw, &lan_cfg)),
+                    Ok(raw) => {
+                        cache.record_raw_tcp_ok(&key);
+                        Ok(wrap_lan(raw, &lan_cfg))
+                    }
                     Err(e @ TransportError::RelayAuthRejected { .. })
                     | Err(e @ TransportError::InsecureNonLocalRejected(_)) => Err(e),
                     Err(raw_err) => {
-                        tracing::info!(
+                        let raw_tcp_fallback_reason = classify_raw_tcp_fallback_reason(&raw_err);
+                        tracing::warn!(
+                            raw_tcp_fallback_reason = %raw_tcp_fallback_reason,
                             error = %raw_err,
-                            "RawTcpTransport (RPT1) unavailable on relay endpoint; transparently falling back to WSS"
+                            wss_url = %key.wss_url,
+                            "RawTcpTransport (RPT1) unavailable on relay endpoint; falling back to WSS (60s TTL)"
+                        );
+                        cache.record_raw_tcp_fallback(
+                            &key,
+                            &raw_tcp_fallback_reason,
+                            Instant::now(),
                         );
                         let wss = WssTransport::connect_control(config).await?;
                         Ok(wrap_lan(wss, &lan_cfg))

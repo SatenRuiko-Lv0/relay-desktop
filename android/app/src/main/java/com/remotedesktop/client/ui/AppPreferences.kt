@@ -32,6 +32,10 @@ data class AppUiSettings(
     val showConnectionHud: Boolean = false,
     val showVirtualMouseWheel: Boolean = true,
     val showLeftMouseButtons: Boolean = true,
+    val keyboardDockedTop: Boolean = false,
+    val sidebarVerticalBias: Float = 0.5f,
+    val radialMouseNormX: Float = -1f,
+    val radialMouseNormY: Float = -1f,
 ) {
     fun toTouchSettings(): TouchSettings = TouchSettings(
         pointerSensitivity = cursorSensitivity,
@@ -52,7 +56,12 @@ class AppPreferences(context: Context) {
     val history: StateFlow<List<ConnectionHistoryEntry>> = _history.asStateFlow()
 
     fun updateSettings(transform: (AppUiSettings) -> AppUiSettings) {
-        val next = transform(_settings.value)
+        val raw = transform(_settings.value)
+        val next = raw.copy(
+            sidebarVerticalBias = if (raw.sidebarVerticalBias.isFinite()) raw.sidebarVerticalBias.coerceIn(0f, 1f) else 0.5f,
+            radialMouseNormX = if (raw.radialMouseNormX.isFinite() && raw.radialMouseNormX in 0f..1f) raw.radialMouseNormX else -1f,
+            radialMouseNormY = if (raw.radialMouseNormY.isFinite() && raw.radialMouseNormY in 0f..1f) raw.radialMouseNormY else -1f,
+        )
         _settings.value = next
         prefs.edit()
             .putInt("theme_mode", next.themeMode.id)
@@ -69,6 +78,10 @@ class AppPreferences(context: Context) {
             .putBoolean("show_connection_hud", next.showConnectionHud)
             .putBoolean("show_virtual_mouse_wheel", next.showVirtualMouseWheel)
             .putBoolean("show_left_mouse_buttons", next.showLeftMouseButtons)
+            .putBoolean("keyboard_docked_top", next.keyboardDockedTop)
+            .putFloat("sidebar_vertical_bias", next.sidebarVerticalBias)
+            .putFloat("radial_mouse_norm_x", next.radialMouseNormX)
+            .putFloat("radial_mouse_norm_y", next.radialMouseNormY)
             .apply()
     }
 
@@ -108,6 +121,16 @@ class AppPreferences(context: Context) {
             showConnectionHud = prefs.getBoolean("show_connection_hud", false),
             showVirtualMouseWheel = prefs.getBoolean("show_virtual_mouse_wheel", true),
             showLeftMouseButtons = prefs.getBoolean("show_left_mouse_buttons", true),
+            keyboardDockedTop = prefs.getBoolean("keyboard_docked_top", false),
+            sidebarVerticalBias = prefs.getFloat("sidebar_vertical_bias", 0.5f).let {
+                if (it.isFinite()) it.coerceIn(0f, 1f) else 0.5f
+            },
+            radialMouseNormX = prefs.getFloat("radial_mouse_norm_x", -1f).let {
+                if (it.isFinite() && it in 0f..1f) it else -1f
+            },
+            radialMouseNormY = prefs.getFloat("radial_mouse_norm_y", -1f).let {
+                if (it.isFinite() && it in 0f..1f) it else -1f
+            },
         )
     }
 

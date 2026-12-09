@@ -121,6 +121,8 @@ class CursorStateModel(
 ) {
     companion object {
         private const val LOCAL_OVERRIDE_WINDOW_MS = 120L
+        private const val MAX_OVERRIDE_WINDOW_MS = 600L
+        private const val RTT_OVERRIDE_MARGIN_MS = 80.0
     }
 
     private var visible: Boolean = true
@@ -130,10 +132,24 @@ class CursorStateModel(
     private var lastLocalMoveMs: Long = 0L
 
     @Volatile
+    private var ewmaRttMs: Double = 0.0
+
+    @Volatile
     private var onInvalidate: (() -> Unit)? = null
 
     fun setInvalidateListener(listener: (() -> Unit)?) {
         onInvalidate = listener
+    }
+
+    fun updateEwmaRttMs(rttMs: Double) {
+        ewmaRttMs = if (rttMs.isFinite() && rttMs > 0.0) rttMs else 0.0
+    }
+
+    internal fun currentOverrideWindowMs(): Long {
+        val rtt = ewmaRttMs
+        if (!rtt.isFinite() || rtt <= 0.0) return LOCAL_OVERRIDE_WINDOW_MS
+        return maxOf(LOCAL_OVERRIDE_WINDOW_MS, (rtt + RTT_OVERRIDE_MARGIN_MS).toLong())
+            .coerceAtMost(MAX_OVERRIDE_WINDOW_MS)
     }
 
     @Synchronized
@@ -150,7 +166,7 @@ class CursorStateModel(
         val now = clockMs()
         visible = state.visible
         cursorHash = state.cursorHash
-        if (lastLocalMoveMs == 0L || (now - lastLocalMoveMs) >= LOCAL_OVERRIDE_WINDOW_MS) {
+        if (lastLocalMoveMs == 0L || (now - lastLocalMoveMs) >= currentOverrideWindowMs()) {
             normX = (state.x.toFloat() / 65535f).coerceIn(0f, 1f)
             normY = (state.y.toFloat() / 65535f).coerceIn(0f, 1f)
         }

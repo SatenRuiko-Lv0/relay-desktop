@@ -3,10 +3,15 @@ package com.remotedesktop.client.ui
 import android.os.Build
 import android.view.MotionEvent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -14,11 +19,15 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -32,6 +41,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -58,6 +68,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
@@ -113,6 +124,23 @@ internal object RadialMouseHitTest {
         RadialMouseZone.RIGHT_BUTTON -> FfiMouseButton.RIGHT
         RadialMouseZone.MIDDLE_BUTTON -> FfiMouseButton.MIDDLE
         else -> null
+    }
+
+    /** True visual mid-radius Y inside the top `SCROLL_TOP` petal (`0 .. outerRadiusPx - centerRadiusPx`). */
+    fun scrollTopMidLocalY(centerRadiusPx: Float, outerRadiusPx: Float): Float {
+        if (!centerRadiusPx.isFinite() || !outerRadiusPx.isFinite()) return 0f
+        return ((outerRadiusPx - centerRadiusPx).coerceAtLeast(0f)) * 0.5f
+    }
+
+    /** Returns `+notchDelta` (scroll up) for upper half tap and `-notchDelta` (scroll down) for lower half tap. */
+    fun scrollTopTapDelta(
+        localY: Float,
+        centerRadiusPx: Float,
+        outerRadiusPx: Float,
+        notchDelta: Short = 120,
+    ): Short {
+        val midY = scrollTopMidLocalY(centerRadiusPx, outerRadiusPx)
+        return if (localY < midY) notchDelta else (-notchDelta).toShort()
     }
 }
 
@@ -326,6 +354,81 @@ internal object RadialMouseLayoutHelper {
             ),
         )
     }
+
+    fun defaultCollapsedPos(
+        collapsedSizePx: Float,
+        containerWidthPx: Float,
+        containerHeightPx: Float,
+        rightSidebarWidthPx: Float,
+        marginPx: Float,
+        leftBarWidthPx: Float = 0f,
+        verticalBias: Float = 0.5f,
+    ): Offset {
+        val safeMargin = if (marginPx.isFinite()) marginPx.coerceAtLeast(0f) else 0f
+        val safeLeft = if (leftBarWidthPx.isFinite()) leftBarWidthPx.coerceAtLeast(0f) else 0f
+        val safeRight = (containerWidthPx - rightSidebarWidthPx.coerceAtLeast(0f))
+            .coerceAtLeast(collapsedSizePx + safeMargin)
+        val safeBottom = containerHeightPx.coerceAtLeast(collapsedSizePx + safeMargin)
+        val maxX = (safeRight - collapsedSizePx - 4f).coerceAtLeast(safeMargin)
+        val minX = (safeLeft + safeMargin).coerceAtMost(maxX)
+        val minY = safeMargin
+        val maxY = (safeBottom - collapsedSizePx - safeMargin).coerceAtLeast(minY)
+        val safeBias = if (verticalBias.isFinite()) verticalBias.coerceIn(0f, 1f) else 0.5f
+        return Offset(
+            x = maxX.coerceAtLeast(minX),
+            y = minY + (maxY - minY) * safeBias,
+        )
+    }
+
+    fun toNormalizedPos(
+        pos: Offset,
+        collapsedSizePx: Float,
+        containerWidthPx: Float,
+        containerHeightPx: Float,
+        rightSidebarWidthPx: Float,
+        marginPx: Float,
+        leftBarWidthPx: Float = 0f,
+    ): Pair<Float, Float> {
+        val safeMargin = if (marginPx.isFinite()) marginPx.coerceAtLeast(0f) else 0f
+        val safeLeft = if (leftBarWidthPx.isFinite()) leftBarWidthPx.coerceAtLeast(0f) else 0f
+        val safeRight = (containerWidthPx - rightSidebarWidthPx.coerceAtLeast(0f))
+            .coerceAtLeast(collapsedSizePx + safeMargin)
+        val safeBottom = containerHeightPx.coerceAtLeast(collapsedSizePx + safeMargin)
+        val maxX = (safeRight - collapsedSizePx - 4f).coerceAtLeast(safeMargin)
+        val minX = (safeLeft + safeMargin).coerceAtMost(maxX)
+        val minY = safeMargin
+        val maxY = (safeBottom - collapsedSizePx - safeMargin).coerceAtLeast(minY)
+        val nx = if (maxX > minX) ((pos.x - minX) / (maxX - minX)).coerceIn(0f, 1f) else 1f
+        val ny = if (maxY > minY) ((pos.y - minY) / (maxY - minY)).coerceIn(0f, 1f) else 0.5f
+        return nx to ny
+    }
+
+    fun fromNormalizedPos(
+        normX: Float,
+        normY: Float,
+        collapsedSizePx: Float,
+        containerWidthPx: Float,
+        containerHeightPx: Float,
+        rightSidebarWidthPx: Float,
+        marginPx: Float,
+        leftBarWidthPx: Float = 0f,
+    ): Offset {
+        val safeMargin = if (marginPx.isFinite()) marginPx.coerceAtLeast(0f) else 0f
+        val safeLeft = if (leftBarWidthPx.isFinite()) leftBarWidthPx.coerceAtLeast(0f) else 0f
+        val safeRight = (containerWidthPx - rightSidebarWidthPx.coerceAtLeast(0f))
+            .coerceAtLeast(collapsedSizePx + safeMargin)
+        val safeBottom = containerHeightPx.coerceAtLeast(collapsedSizePx + safeMargin)
+        val maxX = (safeRight - collapsedSizePx - 4f).coerceAtLeast(safeMargin)
+        val minX = (safeLeft + safeMargin).coerceAtMost(maxX)
+        val minY = safeMargin
+        val maxY = (safeBottom - collapsedSizePx - safeMargin).coerceAtLeast(minY)
+        val nx = if (normX.isFinite()) normX.coerceIn(0f, 1f) else 1f
+        val ny = if (normY.isFinite()) normY.coerceIn(0f, 1f) else 0.5f
+        return Offset(
+            x = minX + (maxX - minX) * nx,
+            y = minY + (maxY - minY) * ny,
+        )
+    }
 }
 
 /** Extracts Android kernel raw display coordinates for [pointerIndex] without Compose `localToRoot()`. */
@@ -377,6 +480,11 @@ fun RadialVirtualMouseOverlay(
     onMoveCursorByScreenDeltaApplied: (dxPx: Float, dyPx: Float) -> Pair<Float, Float>,
     onSendMouseButton: (FfiMouseButton, Boolean) -> Unit,
     onSendMouseWheel: (Short, Short) -> Unit,
+    hasActiveLeftDrawer: Boolean = false,
+    initialCollapsedNormX: Float = -1f,
+    initialCollapsedNormY: Float = -1f,
+    verticalBias: Float = 0.5f,
+    onCollapsedPosNormChanged: (Float, Float) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
@@ -387,11 +495,15 @@ fun RadialVirtualMouseOverlay(
     val collapsedSizePx = with(density) { collapsedSizeDp.toPx() }
     val wheelSizeDp = 152.dp
     val wheelSizePx = with(density) { wheelSizeDp.toPx() }
+    val wheelPadDp = 12.dp
+    val wheelPadPx = with(density) { wheelPadDp.toPx() }
+    val wheelContainerSizeDp = wheelSizeDp + wheelPadDp * 2
     val wheelRadiusPx = wheelSizePx * 0.5f
     val wheelCenterRadiusPx = with(density) { 26.dp.toPx() }
 
-    val closeBtnSizeDp = 24.dp
-    val marginPx = with(density) { 8.dp.toPx() }
+    val closeBtnVisibleSizeDp = 28.dp
+    val closeBtnTouchSizeDp = 48.dp
+    val marginPx = with(density) { 12.dp.toPx() }
     val tapSlopPx = with(density) { 8.dp.toPx() }
     val buttonDragSlopPx = with(density) { 8.dp.toPx() }
     val scrollStepPx = with(density) { 14.dp.toPx() }
@@ -413,6 +525,7 @@ fun RadialVirtualMouseOverlay(
     val latestOnExpandedChange by rememberUpdatedState(onExpandedChange)
     val latestOnAnyButtonPressed by rememberUpdatedState(onAnyButtonPressedChange)
     val latestOnEdgeShiftChange by rememberUpdatedState(onCanvasEdgeShiftChange)
+    val latestOnCollapsedNormChanged by rememberUpdatedState(onCollapsedPosNormChanged)
 
     var lastInteractMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var dimmed by remember { mutableStateOf(false) }
@@ -470,18 +583,57 @@ fun RadialVirtualMouseOverlay(
         latestOnAnyButtonPressed(false)
     }
 
-    val safeRightEdge = (containerWidthPx - rightSidebarWidthPx).coerceAtLeast(collapsedSizePx + marginPx)
+    var hasInitializedPos by remember { mutableStateOf(containerWidthPx > 0f && containerHeightPx > 0f) }
+    var savedNormX by remember { mutableFloatStateOf(initialCollapsedNormX) }
+    var savedNormY by remember { mutableFloatStateOf(initialCollapsedNormY) }
 
     var collapsedPos by remember {
         mutableStateOf(
-            Offset(
-                x = (safeRightEdge - collapsedSizePx - with(density) { 12.dp.toPx() }).coerceAtLeast(marginPx),
-                y = (containerHeightPx * 0.50f - collapsedSizePx * 0.5f).coerceAtLeast(marginPx),
-            )
+            if (containerWidthPx > 0f && containerHeightPx > 0f) {
+                val initPos = if (initialCollapsedNormX in 0f..1f && initialCollapsedNormY in 0f..1f) {
+                    RadialMouseLayoutHelper.fromNormalizedPos(
+                        normX = initialCollapsedNormX,
+                        normY = initialCollapsedNormY,
+                        collapsedSizePx = collapsedSizePx,
+                        containerWidthPx = containerWidthPx,
+                        containerHeightPx = containerHeightPx,
+                        rightSidebarWidthPx = rightSidebarWidthPx,
+                        marginPx = marginPx,
+                        leftBarWidthPx = leftBarWidthPx,
+                    )
+                } else {
+                    RadialMouseLayoutHelper.defaultCollapsedPos(
+                        collapsedSizePx = collapsedSizePx,
+                        containerWidthPx = containerWidthPx,
+                        containerHeightPx = containerHeightPx,
+                        rightSidebarWidthPx = rightSidebarWidthPx,
+                        marginPx = marginPx,
+                        leftBarWidthPx = leftBarWidthPx,
+                        verticalBias = verticalBias,
+                    )
+                }
+                val (nx, ny) = RadialMouseLayoutHelper.toNormalizedPos(
+                    pos = initPos,
+                    collapsedSizePx = collapsedSizePx,
+                    containerWidthPx = containerWidthPx,
+                    containerHeightPx = containerHeightPx,
+                    rightSidebarWidthPx = rightSidebarWidthPx,
+                    marginPx = marginPx,
+                    leftBarWidthPx = leftBarWidthPx,
+                )
+                savedNormX = nx
+                savedNormY = ny
+                initPos
+            } else {
+                Offset.Zero
+            }
         )
     }
 
-    fun syncEdgeShiftForCursor(ux: Float, uy: Float, isExpanded: Boolean) {
+    val edgeShiftAnim = remember { Animatable(Offset.Zero, Offset.VectorConverter) }
+    var activeEdgeShift by remember { mutableStateOf(Offset.Zero) }
+
+    fun syncEdgeShiftImmediate(ux: Float, uy: Float, isExpanded: Boolean) {
         val shift = RadialMouseLayoutHelper.computeEdgeShift(
             cursorUnshiftedX = ux,
             cursorUnshiftedY = uy,
@@ -494,6 +646,7 @@ fun RadialVirtualMouseOverlay(
             marginPx = marginPx,
             expanded = isExpanded,
         )
+        activeEdgeShift = shift
         latestOnEdgeShiftChange(shift)
     }
 
@@ -509,10 +662,6 @@ fun RadialVirtualMouseOverlay(
     LaunchedEffect(expanded) {
         if (!expanded) {
             releaseAllButtons()
-            latestOnEdgeShiftChange(Offset.Zero)
-        } else {
-            val (cx, cy) = latestGetCursorUnlifted()
-            syncEdgeShiftForCursor(cx, cy, isExpanded = true)
         }
     }
 
@@ -521,32 +670,98 @@ fun RadialVirtualMouseOverlay(
         containerHeightPx,
         leftBarWidthPx,
         rightSidebarWidthPx,
-        expanded,
-        cursorUnshiftedScreenPos,
+        verticalBias,
+        initialCollapsedNormX,
+        initialCollapsedNormY,
     ) {
-        collapsedPos = RadialMouseLayoutHelper.clampCollapsedPos(
-            pos = collapsedPos,
-            collapsedSizePx = collapsedSizePx,
-            containerWidthPx = containerWidthPx,
-            containerHeightPx = containerHeightPx,
-            rightSidebarWidthPx = rightSidebarWidthPx,
-            marginPx = marginPx,
-            leftBarWidthPx = leftBarWidthPx,
-        )
-        if (expanded) {
-            syncEdgeShiftForCursor(
-                ux = cursorUnshiftedScreenPos.first,
-                uy = cursorUnshiftedScreenPos.second,
-                isExpanded = true,
-            )
+        if (containerWidthPx > 0f && containerHeightPx > 0f) {
+            if (!hasInitializedPos) {
+                val initPos = if (initialCollapsedNormX in 0f..1f && initialCollapsedNormY in 0f..1f) {
+                    RadialMouseLayoutHelper.fromNormalizedPos(
+                        normX = initialCollapsedNormX,
+                        normY = initialCollapsedNormY,
+                        collapsedSizePx = collapsedSizePx,
+                        containerWidthPx = containerWidthPx,
+                        containerHeightPx = containerHeightPx,
+                        rightSidebarWidthPx = rightSidebarWidthPx,
+                        marginPx = marginPx,
+                        leftBarWidthPx = leftBarWidthPx,
+                    )
+                } else {
+                    RadialMouseLayoutHelper.defaultCollapsedPos(
+                        collapsedSizePx = collapsedSizePx,
+                        containerWidthPx = containerWidthPx,
+                        containerHeightPx = containerHeightPx,
+                        rightSidebarWidthPx = rightSidebarWidthPx,
+                        marginPx = marginPx,
+                        leftBarWidthPx = leftBarWidthPx,
+                        verticalBias = verticalBias,
+                    )
+                }
+                collapsedPos = initPos
+                val (nx, ny) = RadialMouseLayoutHelper.toNormalizedPos(
+                    pos = initPos,
+                    collapsedSizePx = collapsedSizePx,
+                    containerWidthPx = containerWidthPx,
+                    containerHeightPx = containerHeightPx,
+                    rightSidebarWidthPx = rightSidebarWidthPx,
+                    marginPx = marginPx,
+                    leftBarWidthPx = leftBarWidthPx,
+                )
+                savedNormX = nx
+                savedNormY = ny
+                hasInitializedPos = true
+            } else if (!collapsedDragTracker.isActive()) {
+                val targetNormY = if (initialCollapsedNormY in 0f..1f) initialCollapsedNormY else verticalBias
+                val targetNormX = if (savedNormX in 0f..1f) savedNormX else 1f
+                savedNormY = if (initialCollapsedNormY in 0f..1f) initialCollapsedNormY else savedNormY
+                collapsedPos = RadialMouseLayoutHelper.fromNormalizedPos(
+                    normX = targetNormX,
+                    normY = if (savedNormY in 0f..1f) savedNormY else targetNormY,
+                    collapsedSizePx = collapsedSizePx,
+                    containerWidthPx = containerWidthPx,
+                    containerHeightPx = containerHeightPx,
+                    rightSidebarWidthPx = rightSidebarWidthPx,
+                    marginPx = marginPx,
+                    leftBarWidthPx = leftBarWidthPx,
+                )
+            }
+        }
+    }
+
+    val targetEdgeShift = RadialMouseLayoutHelper.computeEdgeShift(
+        cursorUnshiftedX = cursorUnshiftedScreenPos.first,
+        cursorUnshiftedY = cursorUnshiftedScreenPos.second,
+        leadX = radialLeadX,
+        leadY = radialLeadY,
+        wheelSizePx = wheelSizePx,
+        containerWidthPx = containerWidthPx,
+        containerHeightPx = containerHeightPx,
+        rightSidebarWidthPx = rightSidebarWidthPx,
+        marginPx = marginPx,
+        expanded = expanded,
+    )
+
+    val activelyDragging = isCenterDragging || isPetalDragging
+    LaunchedEffect(expanded, targetEdgeShift, activelyDragging) {
+        if (activelyDragging) {
+            edgeShiftAnim.snapTo(targetEdgeShift)
+            activeEdgeShift = targetEdgeShift
+            latestOnEdgeShiftChange(targetEdgeShift)
         } else {
-            latestOnEdgeShiftChange(Offset.Zero)
+            edgeShiftAnim.animateTo(
+                targetValue = targetEdgeShift,
+                animationSpec = spring(dampingRatio = 0.92f, stiffness = 750f),
+            ) {
+                activeEdgeShift = value
+                latestOnEdgeShiftChange(value)
+            }
         }
     }
 
     val leftTriggersVisible = expanded &&
         showLeftMouseButtons &&
-        (isCenterDragging || leftBarLeftHeld || leftBarRightHeld)
+        !hasActiveLeftDrawer
 
     LaunchedEffect(leftTriggersVisible) {
         onLeftBarTriggersVisibleChange(leftTriggersVisible)
@@ -580,33 +795,20 @@ fun RadialVirtualMouseOverlay(
         label = "virtual_mouse_alpha",
     )
 
-    val currentEdgeShift = RadialMouseLayoutHelper.computeEdgeShift(
-        cursorUnshiftedX = cursorUnshiftedScreenPos.first,
-        cursorUnshiftedY = cursorUnshiftedScreenPos.second,
-        leadX = radialLeadX,
-        leadY = radialLeadY,
-        wheelSizePx = wheelSizePx,
-        containerWidthPx = containerWidthPx,
-        containerHeightPx = containerHeightPx,
-        rightSidebarWidthPx = rightSidebarWidthPx,
-        marginPx = marginPx,
-        expanded = expanded,
-    )
     val visualWheelTopLeft = RadialMouseLayoutHelper.computeRigidWheelTopLeft(
         cursorUnshiftedX = cursorUnshiftedScreenPos.first,
         cursorUnshiftedY = cursorUnshiftedScreenPos.second,
-        edgeShift = currentEdgeShift,
+        edgeShift = activeEdgeShift,
         leadX = radialLeadX,
         leadY = radialLeadY,
     )
 
     val triggerColumnWidthDp = with(density) { leftBarWidthPx.coerceAtLeast(52.dp.toPx()).toDp() }
-    val topTriggerPaddingDp = if (showLeftTelemetry) 122.dp else 44.dp
+    val topTriggerPaddingDp = if (showLeftTelemetry) 122.dp else 20.dp
 
     Box(modifier = modifier.fillMaxSize()) {
-        // Dynamic 无界趣连 Left Black-Bar Dual-Thumb `右键` (top) & `左键` (bottom) triggers:
-        // Appear ONLY while actively dragging `✛` (or holding a trigger) so the left black bar stays
-        // completely free for the 3-zone edge drawers at idle.
+        // Persistent Left Black-Bar Dual-Thumb `右键` (top) & `左键` (bottom) triggers while Virtual Mouse is expanded:
+        // stays visible and interactive on open without tearing down on `✛` release!
         AnimatedVisibility(
             visible = leftTriggersVisible,
             enter = fadeIn(animationSpec = tween(durationMillis = 120)),
@@ -619,7 +821,10 @@ fun RadialVirtualMouseOverlay(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(top = topTriggerPaddingDp, bottom = 44.dp),
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .displayCutoutPadding()
+                    .padding(top = topTriggerPaddingDp, bottom = 20.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.SpaceBetween,
             ) {
@@ -648,17 +853,28 @@ fun RadialVirtualMouseOverlay(
             }
         }
 
-        if (!expanded) {
+        AnimatedVisibility(
+            visible = !expanded && hasInitializedPos,
+            enter = scaleIn(initialScale = 0.78f, animationSpec = tween(140)) + fadeIn(tween(120)),
+            exit = scaleOut(targetScale = 0.78f, animationSpec = tween(100)) + fadeOut(tween(90)),
+            modifier = Modifier.offset { IntOffset(collapsedPos.x.roundToInt(), collapsedPos.y.roundToInt()) },
+        ) {
             // Collapsed floating circular mouse icon — raw kernel screen coords (zero jitter!)
             Box(
                 modifier = Modifier
-                    .offset { IntOffset(collapsedPos.x.roundToInt(), collapsedPos.y.roundToInt()) }
                     .size(collapsedSizeDp)
                     .alpha(idleAlpha)
                     .clip(CircleShape)
                     .background(Color(0xBD545C68))
                     .border(1.dp, Color.White.copy(alpha = 0.28f), CircleShape)
-                    .semantics { contentDescription = "VirtualMouseToggle" }
+                    .semantics {
+                        contentDescription = "VirtualMouseToggle"
+                        onClick {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            latestOnExpandedChange(true)
+                            true
+                        }
+                    }
                     .pointerInteropFilter { event ->
                         when (event.actionMasked) {
                             MotionEvent.ACTION_DOWN,
@@ -693,7 +909,7 @@ fun RadialVirtualMouseOverlay(
                                     ?: return@pointerInteropFilter true
                                 if (delta != Offset.Zero && collapsedDragTracker.totalMovedPx > tapSlopPx) {
                                     lastInteractMs = System.currentTimeMillis()
-                                    collapsedPos = RadialMouseLayoutHelper.clampCollapsedPos(
+                                    val nextPos = RadialMouseLayoutHelper.clampCollapsedPos(
                                         pos = collapsedPos + delta,
                                         collapsedSizePx = collapsedSizePx,
                                         containerWidthPx = latestContainerW,
@@ -702,6 +918,18 @@ fun RadialVirtualMouseOverlay(
                                         marginPx = marginPx,
                                         leftBarWidthPx = latestLeftBarW,
                                     )
+                                    collapsedPos = nextPos
+                                    val (nx, ny) = RadialMouseLayoutHelper.toNormalizedPos(
+                                        pos = nextPos,
+                                        collapsedSizePx = collapsedSizePx,
+                                        containerWidthPx = latestContainerW,
+                                        containerHeightPx = latestContainerH,
+                                        rightSidebarWidthPx = latestRightSidebarW,
+                                        marginPx = marginPx,
+                                        leftBarWidthPx = latestLeftBarW,
+                                    )
+                                    savedNormX = nx
+                                    savedNormY = ny
                                 }
                                 true
                             }
@@ -709,11 +937,13 @@ fun RadialVirtualMouseOverlay(
                             MotionEvent.ACTION_POINTER_UP -> {
                                 val pid = event.getPointerId(event.actionIndex)
                                 val moved = collapsedDragTracker.totalMovedPx
-                                if (collapsedDragTracker.endIfMatches(pid) && moved <= tapSlopPx) {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    val (cx, cy) = latestGetCursorUnlifted()
-                                    syncEdgeShiftForCursor(cx, cy, isExpanded = true)
-                                    latestOnExpandedChange(true)
+                                if (collapsedDragTracker.endIfMatches(pid)) {
+                                    if (moved <= tapSlopPx) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        latestOnExpandedChange(true)
+                                    } else {
+                                        latestOnCollapsedNormChanged(savedNormX, savedNormY)
+                                    }
                                 }
                                 true
                             }
@@ -722,11 +952,13 @@ fun RadialVirtualMouseOverlay(
                                 val wasActive = collapsedDragTracker.isActive()
                                 val moved = collapsedDragTracker.totalMovedPx
                                 collapsedDragTracker.reset()
-                                if (wasActive && moved <= tapSlopPx) {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    val (cx, cy) = latestGetCursorUnlifted()
-                                    syncEdgeShiftForCursor(cx, cy, isExpanded = true)
-                                    latestOnExpandedChange(true)
+                                if (wasActive) {
+                                    if (moved <= tapSlopPx) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        latestOnExpandedChange(true)
+                                    } else {
+                                        latestOnCollapsedNormChanged(savedNormX, savedNormY)
+                                    }
                                 }
                                 wasActive
                             }
@@ -749,24 +981,35 @@ fun RadialVirtualMouseOverlay(
                     modifier = Modifier.size(22.dp),
                 )
             }
-        } else {
+        }
+
+        AnimatedVisibility(
+            visible = expanded,
+            enter = scaleIn(initialScale = 0.72f, animationSpec = tween(150)) + fadeIn(tween(130)),
+            exit = scaleOut(targetScale = 0.72f, animationSpec = tween(120)) + fadeOut(tween(100)),
+            modifier = Modifier.offset {
+                IntOffset(
+                    (visualWheelTopLeft.x - wheelPadPx).roundToInt(),
+                    (visualWheelTopLeft.y - wheelPadPx).roundToInt(),
+                )
+            },
+        ) {
             // 无界趣连 Five-Zone Frosted Radial Mouse Wheel — raw kernel screen coords (zero jitter!)
             Box(
                 modifier = Modifier
-                    .offset {
-                        IntOffset(
-                            visualWheelTopLeft.x.roundToInt(),
-                            visualWheelTopLeft.y.roundToInt(),
-                        )
-                    }
-                    .size(wheelSizeDp)
+                    .size(wheelContainerSizeDp)
                     .alpha(idleAlpha)
                     .semantics { contentDescription = "RadialVirtualMouseWheel" },
             ) {
-                Canvas(
+                Box(
                     modifier = Modifier
-                        .fillMaxSize()
-                        .pointerInteropFilter { event ->
+                        .align(Alignment.Center)
+                        .size(wheelSizeDp),
+                ) {
+                    Canvas(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInteropFilter { event ->
                             when (event.actionMasked) {
                                 MotionEvent.ACTION_DOWN,
                                 MotionEvent.ACTION_POINTER_DOWN -> {
@@ -836,7 +1079,7 @@ fun RadialVirtualMouseOverlay(
                                                 // Strict 1:1 cursor + rigid wheel + synchronous 2D edge shift
                                                 latestMoveCursorApplied(delta.x, delta.y)
                                                 val (nextUx, nextUy) = latestGetCursorUnlifted()
-                                                syncEdgeShiftForCursor(nextUx, nextUy, isExpanded = true)
+                                                syncEdgeShiftImmediate(nextUx, nextUy, isExpanded = true)
                                             }
 
                                             RadialMouseHitTest.isDraggableButtonZone(zone) -> {
@@ -845,7 +1088,7 @@ fun RadialVirtualMouseOverlay(
                                                     isPetalDragging = true
                                                     latestMoveCursorApplied(delta.x, delta.y)
                                                     val (nextUx, nextUy) = latestGetCursorUnlifted()
-                                                    syncEdgeShiftForCursor(nextUx, nextUy, isExpanded = true)
+                                                    syncEdgeShiftImmediate(nextUx, nextUy, isExpanded = true)
                                                 }
                                             }
 
@@ -876,11 +1119,11 @@ fun RadialVirtualMouseOverlay(
                                         if (wheelGestureState.zone == RadialMouseZone.SCROLL_TOP &&
                                             !wheelGestureState.didScrollDrag
                                         ) {
-                                            val notch: Short = if (wheelGestureState.downLocalY < wheelRadiusPx * 0.45f) {
-                                                120
-                                            } else {
-                                                -120
-                                            }
+                                            val notch = RadialMouseHitTest.scrollTopTapDelta(
+                                                localY = wheelGestureState.downLocalY,
+                                                centerRadiusPx = wheelCenterRadiusPx,
+                                                outerRadiusPx = wheelRadiusPx,
+                                            )
                                             latestSendWheel(0, notch)
                                         }
                                         endWheelGesture()
@@ -894,11 +1137,11 @@ fun RadialVirtualMouseOverlay(
                                         if (wheelGestureState.zone == RadialMouseZone.SCROLL_TOP &&
                                             !wheelGestureState.didScrollDrag
                                         ) {
-                                            val notch: Short = if (wheelGestureState.downLocalY < wheelRadiusPx * 0.45f) {
-                                                120
-                                            } else {
-                                                -120
-                                            }
+                                            val notch = RadialMouseHitTest.scrollTopTapDelta(
+                                                localY = wheelGestureState.downLocalY,
+                                                centerRadiusPx = wheelCenterRadiusPx,
+                                                outerRadiusPx = wheelRadiusPx,
+                                            )
                                             latestSendWheel(0, notch)
                                         }
                                         endWheelGesture()
@@ -975,66 +1218,90 @@ fun RadialVirtualMouseOverlay(
                     )
                 }
 
-                // Crisp Chinese petal labels (non-interactive overlay on Canvas)
-                Text(
-                    text = "滚动",
-                    color = Color.White,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.align(Alignment.TopCenter).offset(y = 14.dp),
-                )
-                Text(
-                    text = "中键",
-                    color = Color.White,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.align(Alignment.BottomCenter).offset(y = (-14).dp),
-                )
-                Text(
-                    text = "左\n键",
-                    color = Color.White,
-                    fontSize = 11.sp,
-                    lineHeight = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.align(Alignment.CenterStart).offset(x = 16.dp),
-                )
-                Text(
-                    text = "右\n键",
-                    color = Color.White,
-                    fontSize = 11.sp,
-                    lineHeight = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.align(Alignment.CenterEnd).offset(x = (-16).dp),
-                )
-                Icon(
-                    imageVector = Icons.Default.OpenWith,
-                    contentDescription = "拖动鼠标",
-                    tint = Color.White,
-                    modifier = Modifier.align(Alignment.Center).size(22.dp),
-                )
+                    // Crisp Chinese petal labels + subtle ▲/▼ indicators inside `SCROLL_TOP` (non-interactive overlay on Canvas)
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 5.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Text(
+                            text = "▲",
+                            color = Color.White.copy(alpha = 0.80f),
+                            fontSize = 8.sp,
+                            lineHeight = 9.sp,
+                        )
+                        Text(
+                            text = "滚动",
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            lineHeight = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = "▼",
+                            color = Color.White.copy(alpha = 0.80f),
+                            fontSize = 8.sp,
+                            lineHeight = 9.sp,
+                        )
+                    }
+                    Text(
+                        text = "中键",
+                        color = Color.White,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.align(Alignment.BottomCenter).offset(y = (-14).dp),
+                    )
+                    Text(
+                        text = "左\n键",
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        lineHeight = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.align(Alignment.CenterStart).offset(x = 16.dp),
+                    )
+                    Text(
+                        text = "右\n键",
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        lineHeight = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.align(Alignment.CenterEnd).offset(x = (-16).dp),
+                    )
+                    Icon(
+                        imageVector = Icons.Default.OpenWith,
+                        contentDescription = "拖动鼠标",
+                        tint = Color.White,
+                        modifier = Modifier.align(Alignment.Center).size(22.dp),
+                    )
+                }
 
-                // Top-right mini `×` collapse button
+                // Top-right `×` collapse button positioned cleanly outside petal hit sectors with >= 48.dp touch target
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .offset(x = (-4).dp, y = 2.dp)
-                        .size(closeBtnSizeDp)
-                        .clip(CircleShape)
-                        .background(Color(0xD8767E8C))
-                        .border(1.dp, Color.White.copy(alpha = 0.35f), CircleShape)
+                        .size(closeBtnTouchSizeDp)
                         .clickable {
                             releaseAllButtons()
-                            latestOnEdgeShiftChange(Offset.Zero)
                             latestOnExpandedChange(false)
                         },
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "收起虚拟鼠标",
-                        tint = Color.White,
-                        modifier = Modifier.size(14.dp),
-                    )
+                    Box(
+                        modifier = Modifier
+                            .size(closeBtnVisibleSizeDp)
+                            .clip(CircleShape)
+                            .background(Color(0xD8767E8C))
+                            .border(1.dp, Color.White.copy(alpha = 0.35f), CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "收起虚拟鼠标",
+                            tint = Color.White,
+                            modifier = Modifier.size(15.dp),
+                        )
+                    }
                 }
             }
         }
@@ -1071,6 +1338,7 @@ private fun LeftBarMouseTrigger(
 
     Column(
         modifier = Modifier
+            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
             .width(48.dp)
             .clip(RoundedCornerShape(12.dp))
             .background(if (pressed) Color(0xCC2563EB) else Color(0x551E293B))
@@ -1079,6 +1347,14 @@ private fun LeftBarMouseTrigger(
                 if (pressed) Color(0xFF93C5FD) else Color.White.copy(alpha = 0.14f),
                 RoundedCornerShape(12.dp),
             )
+            .semantics {
+                contentDescription = if (isRightButton) "VirtualMouseLeftBarRightClick" else "VirtualMouseLeftBarLeftClick"
+                onClick {
+                    latestOnPressedChange(true)
+                    latestOnPressedChange(false)
+                    true
+                }
+            }
             .pointerInteropFilter { event ->
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN,

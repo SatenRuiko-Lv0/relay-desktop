@@ -20,13 +20,13 @@ enum class InputMode {
 data class TouchSettings(
     val pointerSensitivity: Float = 1.15f,
     val naturalScroll: Boolean = true,
-    val scrollSpeed: Float = 1.5f,
+    val scrollSpeed: Float = 1.0f,
     val cursorFollowOnZoom: Boolean = true,
     val longPressMs: Long = 420L,
 ) {
     fun sanitized(): TouchSettings = copy(
         pointerSensitivity = if (pointerSensitivity.isFinite()) pointerSensitivity.coerceIn(0.4f, 3.0f) else 1.15f,
-        scrollSpeed = if (scrollSpeed.isFinite()) scrollSpeed.coerceIn(0.4f, 3.5f) else 1.5f,
+        scrollSpeed = if (scrollSpeed.isFinite()) scrollSpeed.coerceIn(0.4f, 3.5f) else 1.0f,
         longPressMs = longPressMs.coerceIn(280L, 900L),
     )
 }
@@ -77,6 +77,11 @@ interface TouchInputDispatcher {
         sendMouseButton(button, false)
     }
 
+    /** Synchronous zero-hold click (`DOWN -> UP`) used on rapid double-taps to avoid 45ms timer races. */
+    fun sendMouseClickImmediate(button: FfiMouseButton) {
+        sendMouseClick(button)
+    }
+
     fun sendMouseWheel(dx: Short, dy: Short)
     fun sendTouchEvent(points: List<FfiTouchPoint>)
     fun onLocalCursorDelta(dxNorm: Float, dyNorm: Float)
@@ -118,6 +123,8 @@ class TouchEngine(
         private const val TWO_FINGER_TAP_TIMEOUT_MS = 300L
         private const val THREE_FINGER_TAP_TIMEOUT_MS = 320L
         private const val DOUBLE_TAP_WINDOW_MS = 260L
+        private const val DOUBLE_TAP_HOLD_DRAG_MS = 90L
+        private const val DOUBLE_TAP_DRAG_SLOP_RATIO = 0.35f
         private const val PINCH_ACTIVATION_PX = 28f
         private const val PINCH_ACTIVATION_RATIO = 0.14f
         private const val INERTIA_FRICTION = 0.88f
@@ -160,6 +167,7 @@ class TouchEngine(
     private enum class PointerGesture {
         IDLE,
         ONE_FINGER_MAYBE_TAP,
+        ONE_FINGER_DOUBLE_TAP_MAYBE_DRAG,
         ONE_FINGER_LONG_PRESS_READY,
         ONE_FINGER_MOVE,
         ONE_FINGER_DRAG,
@@ -172,6 +180,8 @@ class TouchEngine(
     }
 
     private var gesture = PointerGesture.IDLE
+    private var activeSinglePointerId = MotionEvent.INVALID_POINTER_ID
+    private var lastDirectTouchNorm: Pair<Float, Float>? = null
     private var gestureStartTimeMs = 0L
     private var lastEventTimeMs = 0L
     private var lastTapUpTimeMs = 0L
@@ -233,6 +243,47 @@ class TouchEngine(
         dispatcher.onViewportTransformChanged(viewportTransform)
     }
 
+    /** Quick preset zoom (e.g., 1.5x / 2.0x / 1.0x) usable in BOTH Trackpad and Direct Touch modes. */
+    fun setZoomScale(targetScale: Float) {
+        if (!targetScale.isFinite() || targetScale <= ViewportTransform.MIN_SCALE + 0.05f) {
+            resetZoom()
+            return
+        }
+        val focusX = viewportTransform.viewWidth * 0.5f
+        val focusY = viewportTransform.viewHeight * 0.5f
+        viewportTransform = viewportTransform
+            .resetZoom()
+            .applyZoomAndPan(
+                focusX = focusX,
+                focusY = focusY,
+                zoomFactor = targetScale.coerceIn(ViewportTransform.MIN_SCALE, ViewportTransform.MAX_SCALE),
+                panDeltaX = 0f,
+                panDeltaY = 0f,
+            )
+        dispatcher.onViewportTransformChanged(viewportTransform)
+    }
+
+    /** Initializes local cursor cleanly inside the visible desktop when expanding Virtual Mouse in Direct Touch. */
+    fun syncCursorForVirtualMouseOpen() {
+        val current = currentCursorNormalized()
+        val target = if (mode == InputMode.DIRECT_TOUCH) {
+            val recent = lastDirectTouchNorm
+            if (recent != null && recent.first in 0f..1f && recent.second in 0f..1f) {
+                recent
+            } else if (current.first in 0.02f..0.98f && current.second in 0.02f..0.98f) {
+                current
+            } else {
+                0.5f to 0.5f
+            }
+        } else {
+            current.first.coerceIn(0f, 1f) to current.second.coerceIn(0f, 1f)
+        }
+        fallbackCursorNormX = target.first
+        fallbackCursorNormY = target.second
+        dispatcher.onLocalCursorAbs(target.first, target.second)
+        dispatcher.sendMouseMoveAbs(normalizedToU16(target.first), normalizedToU16(target.second))
+    }
+
     fun setCanvasEdgeOffsets(offsetXPx: Float, offsetYPx: Float) {
         val updated = viewportTransform.withEdgeOffsets(offsetXPx, offsetYPx)
         if (updated != viewportTransform) {
@@ -279,6 +330,7 @@ class TouchEngine(
             }
         }
         gesture = PointerGesture.IDLE
+        activeSinglePointerId = MotionEvent.INVALID_POINTER_ID
         accumScrollX = 0f
         accumScrollY = 0f
     }
@@ -291,6 +343,22 @@ class TouchEngine(
         mode == InputMode.TRACKPAD && gesture == PointerGesture.ONE_FINGER_MAYBE_TAP
 
     fun longPressDeadlineMs(): Long = gestureStartTimeMs + settings.longPressMs
+
+    fun isWaitingForDoubleTapHold(): Boolean =
+        mode == InputMode.TRACKPAD && gesture == PointerGesture.ONE_FINGER_DOUBLE_TAP_MAYBE_DRAG
+
+    fun doubleTapHoldDeadlineMs(): Long = gestureStartTimeMs + DOUBLE_TAP_HOLD_DRAG_MS
+
+    /** Promotes a held second tap past [DOUBLE_TAP_HOLD_DRAG_MS] into `ONE_FINGER_DRAG`. */
+    fun checkDoubleTapHold(nowMs: Long): Boolean {
+        if (!isWaitingForDoubleTapHold()) return false
+        if ((nowMs - gestureStartTimeMs) < DOUBLE_TAP_HOLD_DRAG_MS) return false
+        gesture = PointerGesture.ONE_FINGER_DRAG
+        pressMouseButton(FfiMouseButton.LEFT)
+        val (fx, fy) = feedbackPointForCursor(downStartX, downStartY)
+        dispatcher.onTouchFeedback(TouchFeedbackEvent(TouchFeedbackType.DRAG_START, fx, fy, nowMs))
+        return true
+    }
 
     /**
      * Checks whether an ongoing stationary 1-finger press has crossed `settings.longPressMs`.
@@ -660,6 +728,7 @@ class TouchEngine(
             TouchActionType.DOWN -> {
                 stopInertialScroll()
                 val p = ptrs[0]
+                activeSinglePointerId = p.id
                 gestureStartTimeMs = t
                 lastEventTimeMs = t
                 downStartX = p.x
@@ -670,8 +739,9 @@ class TouchEngine(
                 val withinDoubleTapWindow = (t - lastTapUpTimeMs) in 0L..DOUBLE_TAP_WINDOW_MS &&
                     hypot(p.x - lastTapUpX, p.y - lastTapUpY) <= touchSlopPx * 1.4f
                 if (withinDoubleTapWindow) {
-                    gesture = PointerGesture.ONE_FINGER_DRAG
-                    pressMouseButton(FfiMouseButton.LEFT)
+                    // Defer LEFT DOWN until finger moves past drag slop or crosses hold threshold
+                    // so rapid double-taps emit two clean synchronous clicks without accidental drags.
+                    gesture = PointerGesture.ONE_FINGER_DOUBLE_TAP_MAYBE_DRAG
                 } else {
                     gesture = PointerGesture.ONE_FINGER_MAYBE_TAP
                 }
@@ -694,11 +764,18 @@ class TouchEngine(
                 }
                 if (ptrs.size == 1 &&
                     (gesture == PointerGesture.ONE_FINGER_MAYBE_TAP ||
+                        gesture == PointerGesture.ONE_FINGER_DOUBLE_TAP_MAYBE_DRAG ||
                         gesture == PointerGesture.ONE_FINGER_LONG_PRESS_READY ||
                         gesture == PointerGesture.ONE_FINGER_MOVE ||
                         gesture == PointerGesture.ONE_FINGER_DRAG)
                 ) {
                     val p = ptrs[0]
+                    if (p.id != activeSinglePointerId) {
+                        activeSinglePointerId = p.id
+                        prevSingleX = p.x
+                        prevSingleY = p.y
+                        return true
+                    }
                     val dx = p.x - prevSingleX
                     val dy = p.y - prevSingleY
                     prevSingleX = p.x
@@ -710,6 +787,18 @@ class TouchEngine(
                             checkLongPress(t)
                         } else {
                             gesture = PointerGesture.ONE_FINGER_MOVE
+                        }
+                    }
+
+                    if (gesture == PointerGesture.ONE_FINGER_DOUBLE_TAP_MAYBE_DRAG) {
+                        val moved = hypot(p.x - downStartX, p.y - downStartY)
+                        if (moved > touchSlopPx * DOUBLE_TAP_DRAG_SLOP_RATIO ||
+                            (t - gestureStartTimeMs) >= DOUBLE_TAP_HOLD_DRAG_MS
+                        ) {
+                            gesture = PointerGesture.ONE_FINGER_DRAG
+                            pressMouseButton(FfiMouseButton.LEFT)
+                            val (fx, fy) = feedbackPointForCursor(p.x, p.y)
+                            dispatcher.onTouchFeedback(TouchFeedbackEvent(TouchFeedbackType.DRAG_START, fx, fy, t))
                         }
                     }
 
@@ -742,6 +831,17 @@ class TouchEngine(
             }
 
             TouchActionType.POINTER_UP -> {
+                val upPtr = ptrs.getOrNull(frame.actionIndex)
+                if (upPtr != null && upPtr.id == activeSinglePointerId) {
+                    val remaining = ptrs.firstOrNull { it.id != upPtr.id }
+                    if (remaining != null) {
+                        activeSinglePointerId = remaining.id
+                        prevSingleX = remaining.x
+                        prevSingleY = remaining.y
+                    } else {
+                        activeSinglePointerId = MotionEvent.INVALID_POINTER_ID
+                    }
+                }
                 handleMultiFingerPointerUp(t)
             }
 
@@ -761,6 +861,15 @@ class TouchEngine(
                             lastTapUpX = ptrs[0].x
                             lastTapUpY = ptrs[0].y
                         }
+                    }
+
+                    PointerGesture.ONE_FINGER_DOUBLE_TAP_MAYBE_DRAG -> {
+                        // Rapid second tap lifted before drag slop/hold: emit crisp synchronous click!
+                        syncHostCursorToVisiblePointer()
+                        dispatcher.sendMouseClickImmediate(FfiMouseButton.LEFT)
+                        val (fx, fy) = feedbackPointForCursor(ptrs[0].x, ptrs[0].y)
+                        dispatcher.onTouchFeedback(TouchFeedbackEvent(TouchFeedbackType.LEFT_CLICK, fx, fy, t))
+                        lastTapUpTimeMs = 0L
                     }
 
                     PointerGesture.ONE_FINGER_LONG_PRESS_READY -> {
@@ -803,12 +912,14 @@ class TouchEngine(
                     else -> Unit
                 }
                 gesture = PointerGesture.IDLE
+                activeSinglePointerId = MotionEvent.INVALID_POINTER_ID
             }
 
             TouchActionType.CANCEL -> {
                 releaseAllMouseButtons()
                 stopInertialScroll()
                 gesture = PointerGesture.IDLE
+                activeSinglePointerId = MotionEvent.INVALID_POINTER_ID
             }
         }
         return true
@@ -872,6 +983,7 @@ class TouchEngine(
                 }
                 val p = cappedPtrs[0]
                 val norm = viewportTransform.screenToNormalized(p.x, p.y)
+                lastDirectTouchNorm = norm.normX to norm.normY
                 activeTouchPointers[p.id] = norm
                 batch.add(FfiTouchPoint(p.id.toUInt(), FfiTouchPhase.DOWN, norm.u16X, norm.u16Y))
             }
@@ -921,6 +1033,7 @@ class TouchEngine(
             TouchActionType.UP -> {
                 for (p in cappedPtrs) {
                     val norm = viewportTransform.screenToNormalized(p.x, p.y)
+                    lastDirectTouchNorm = norm.normX to norm.normY
                     batch.add(FfiTouchPoint(p.id.toUInt(), FfiTouchPhase.UP, norm.u16X, norm.u16Y))
                 }
                 activeTouchPointers.clear()

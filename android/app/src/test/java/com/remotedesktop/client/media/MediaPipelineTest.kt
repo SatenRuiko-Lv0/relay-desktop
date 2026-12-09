@@ -553,4 +553,68 @@ class MediaPipelineTest {
             pipeline.stop()
         }
     }
+
+    @Test
+    fun `requestIdrThrottled scales cooldown with ewmaRttMs while preserving SURFACE_RECREATED bypass`() {
+        val nowMs = AtomicLong(1_000L)
+        val feedback = RecordingFeedback()
+        val adapters = CopyOnWriteArrayList<FakeCodecAdapter>()
+
+        val pipeline = MediaPipeline(
+            feedback = feedback,
+            codecFactory = VideoCodecFactory { cfg, _ ->
+                FakeCodecAdapter(config = cfg).also { adapters.add(it) }
+            },
+            surfaceValidator = { true },
+            clockMs = { nowMs.get() },
+            watchdogDelaysMs = longArrayOf(60_000L),
+        )
+
+        try {
+            assertEquals(350L, pipeline.currentIdrCooldownMs())
+            pipeline.updateEwmaRttMs(-10.0)
+            assertEquals(350L, pipeline.currentIdrCooldownMs())
+            pipeline.updateEwmaRttMs(Double.NaN)
+            assertEquals(350L, pipeline.currentIdrCooldownMs())
+            pipeline.updateEwmaRttMs(150.0)
+            assertEquals(350L, pipeline.currentIdrCooldownMs())
+            pipeline.updateEwmaRttMs(500.0)
+            assertEquals(750L, pipeline.currentIdrCooldownMs())
+            pipeline.updateEwmaRttMs(1_200.0)
+            assertEquals(1_500L, pipeline.currentIdrCooldownMs())
+
+            pipeline.updateEwmaRttMs(500.0)
+            val (holder1, _) = mockHolderWithSurface()
+            val (holder2, _) = mockHolderWithSurface()
+            val cfg = FfiVideoConfig(FfiVideoCodec.H264, 1920u, 1080u, 60u, ByteArray(0))
+            val pFrame = byteArrayOf(0, 0, 0, 1, 0x41, 1, 2)
+
+            pipeline.surfaceCreated(holder1)
+            pipeline.onVideoConfig(cfg)
+            waitUntil { adapters.size == 1 }
+
+            // First P-frame while awaiting IDR triggers RECOVERY at t=1000
+            pipeline.onVideoFrame(FfiVideoFrame(1u, 10uL, false, pFrame))
+            waitUntil { feedback.idrRequests.count { it == FfiIdrReason.RECOVERY } == 1 }
+
+            // At t=1400 (400ms elapsed: > 350ms default, < 750ms RTT-aware cooldown), must stay throttled
+            nowMs.addAndGet(400L)
+            pipeline.onVideoFrame(FfiVideoFrame(2u, 20uL, false, pFrame))
+            Thread.sleep(50)
+            assertEquals(1, feedback.idrRequests.count { it == FfiIdrReason.RECOVERY })
+
+            // At t=1750 (750ms elapsed == cooldown), next RECOVERY IDR is permitted
+            nowMs.addAndGet(350L)
+            pipeline.onVideoFrame(FfiVideoFrame(3u, 30uL, false, pFrame))
+            waitUntil { feedback.idrRequests.count { it == FfiIdrReason.RECOVERY } == 2 }
+
+            // Only 10ms later, surface recreation must STILL bypass the 750ms cooldown immediately
+            pipeline.surfaceDestroyed(holder1)
+            nowMs.addAndGet(10L)
+            pipeline.surfaceCreated(holder2)
+            waitUntil { feedback.idrRequests.contains(FfiIdrReason.SURFACE_RECREATED) }
+        } finally {
+            pipeline.stop()
+        }
+    }
 }

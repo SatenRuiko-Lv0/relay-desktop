@@ -31,6 +31,32 @@ import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.time.TimeSource
 
+enum class DragAxis {
+    ANY,
+    HORIZONTAL_ONLY,
+}
+
+internal enum class AxisLockDecision {
+    UNDECIDED,
+    LOCK_HORIZONTAL,
+    ABORT_VERTICAL,
+}
+
+internal object DragAxisHelper {
+    fun decide(dx: Float, dy: Float, touchSlopPx: Float, axis: DragAxis): AxisLockDecision {
+        if (!dx.isFinite() || !dy.isFinite()) return AxisLockDecision.UNDECIDED
+        if (axis == DragAxis.ANY) return AxisLockDecision.LOCK_HORIZONTAL
+        val slop = touchSlopPx.coerceAtLeast(1f)
+        val absDx = abs(dx)
+        val absDy = abs(dy)
+        return when {
+            absDy > slop && absDy >= absDx -> AxisLockDecision.ABORT_VERTICAL
+            absDx > slop && absDx > absDy * 1.25f -> AxisLockDecision.LOCK_HORIZONTAL
+            else -> AxisLockDecision.UNDECIDED
+        }
+    }
+}
+
 class DampedDragAnimation(
     private val animationScope: CoroutineScope,
     val initialValue: Float,
@@ -40,6 +66,7 @@ class DampedDragAnimation(
     val pressedScale: Float,
     val canDrag: (Offset) -> Boolean = { true },
     val consumeDrag: Boolean = false,
+    val dragAxis: DragAxis = DragAxis.ANY,
     val onDragStarted: DampedDragAnimation.(position: Offset) -> Unit,
     val onDragStopped: DampedDragAnimation.() -> Unit,
     val onDragCancelled: DampedDragAnimation.() -> Unit = onDragStopped,
@@ -79,12 +106,13 @@ class DampedDragAnimation(
             return ((value - valueRange.start) / span).coerceIn(0f, 1f)
         }
 
-    val modifier: Modifier = Modifier.pointerInput(Unit) {
+    val modifier: Modifier = Modifier.pointerInput(dragAxis, consumeDrag) {
         inspectDragGestures(
             consumeDrag = consumeDrag,
+            dragAxis = dragAxis,
+            onPressStart = { press() },
             onDragStart = { down ->
                 onDragStarted(down.position)
-                press()
             },
             onDragEnd = {
                 onDragStopped()
@@ -181,28 +209,109 @@ class DampedDragAnimation(
 
 suspend fun PointerInputScope.inspectDragGestures(
     consumeDrag: Boolean = false,
+    dragAxis: DragAxis = DragAxis.ANY,
+    onPressStart: (down: PointerInputChange) -> Unit = {},
     onDragStart: (down: PointerInputChange) -> Unit = {},
     onDragEnd: (change: PointerInputChange) -> Unit = {},
     onDragCancel: () -> Unit = {},
     onDrag: (change: PointerInputChange, dragAmount: Offset) -> Unit,
 ) {
+    val slop = viewConfiguration.touchSlop.coerceAtLeast(1f)
     awaitEachGesture {
-        val initialDown = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
         val down = awaitFirstDown(requireUnconsumed = false)
-        onDragStart(down)
-        onDrag(initialDown, Offset.Zero)
-        val upEvent = dragPointer(
-            pointerId = initialDown.id,
-            onDrag = { change ->
-                val delta = change.positionChange()
-                if (consumeDrag) change.consume()
-                onDrag(change, delta)
-            },
-        )
-        if (upEvent == null) {
-            onDragCancel()
+        onPressStart(down)
+        if (dragAxis == DragAxis.ANY) {
+            onDragStart(down)
+            onDrag(down, Offset.Zero)
+            val upEvent = dragPointer(
+                pointerId = down.id,
+                onDrag = { change ->
+                    val delta = change.positionChange()
+                    if (consumeDrag) change.consume()
+                    onDrag(change, delta)
+                },
+            )
+            if (upEvent == null) {
+                onDragCancel()
+            } else {
+                onDragEnd(upEvent)
+            }
         } else {
-            onDragEnd(upEvent)
+            var pointerId = down.id
+            var totalDelta = Offset.Zero
+            var locked = false
+            var aborted = false
+            var tapUpChange: PointerInputChange? = null
+
+            while (true) {
+                val event = awaitPointerEvent()
+                val change = event.changes.fastFirstOrNull { it.id == pointerId }
+                if (change == null || change.isConsumed) {
+                    aborted = true
+                    break
+                }
+                if (change.changedToUpIgnoreConsumed()) {
+                    val otherDown = event.changes.fastFirstOrNull { it.pressed }
+                    if (otherDown == null) {
+                        tapUpChange = change
+                        break
+                    } else {
+                        pointerId = otherDown.id
+                        continue
+                    }
+                }
+                val step = change.positionChange()
+                if (step != Offset.Zero) {
+                    totalDelta += step
+                    when (DragAxisHelper.decide(totalDelta.x, totalDelta.y, slop, DragAxis.HORIZONTAL_ONLY)) {
+                        AxisLockDecision.ABORT_VERTICAL -> {
+                            aborted = true
+                            break
+                        }
+                        AxisLockDecision.LOCK_HORIZONTAL -> {
+                            if (consumeDrag) change.consume()
+                            locked = true
+                            onDragStart(down)
+                            onDrag(change, totalDelta)
+                            pointerId = change.id
+                            break
+                        }
+                        AxisLockDecision.UNDECIDED -> Unit
+                    }
+                }
+            }
+
+            if (aborted) {
+                onDragCancel()
+                return@awaitEachGesture
+            }
+
+            if (tapUpChange != null && !locked) {
+                if (consumeDrag && !tapUpChange.isConsumed) {
+                    tapUpChange.consume()
+                }
+                onDragStart(down)
+                onDrag(down, Offset.Zero)
+                onDragEnd(tapUpChange)
+                return@awaitEachGesture
+            }
+
+            val upEvent = dragPointer(
+                pointerId = pointerId,
+                onDrag = { change ->
+                    val delta = change.positionChange()
+                    if (consumeDrag) change.consume()
+                    onDrag(change, delta)
+                },
+            )
+            if (upEvent == null) {
+                onDragCancel()
+            } else {
+                if (consumeDrag && !upEvent.isConsumed) {
+                    upEvent.consume()
+                }
+                onDragEnd(upEvent)
+            }
         }
     }
 }

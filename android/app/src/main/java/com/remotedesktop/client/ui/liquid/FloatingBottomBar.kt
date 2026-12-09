@@ -161,7 +161,7 @@ fun FloatingBottomBar(
         )
     }
 
-    val tabsBackdrop = rememberLayerBackdrop()
+    val tabsBackdrop = if (activeGlass) rememberLayerBackdrop() else null
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
     val isLtr = LocalLayoutDirection.current == LayoutDirection.Ltr
@@ -188,15 +188,20 @@ fun FloatingBottomBar(
         animationSpec = if (isHolding) {
             spring(dampingRatio = 0.56f, stiffness = 560f)
         } else {
-            spring(dampingRatio = 0.35f, stiffness = 310f)
+            spring(dampingRatio = 0.48f, stiffness = 360f)
         },
         label = "floatingBarElasticPull",
     )
     val pullTension by remember(maxPullXPx, maxPullYPx) {
         derivedStateOf {
-            val nx = if (maxPullXPx > 0f) abs(panelRubberOffset.x) / maxPullXPx else 0f
-            val ny = if (maxPullYPx > 0f) abs(panelRubberOffset.y) / maxPullYPx else 0f
-            hypot(nx, ny).coerceAtMost(1.35f)
+            if (!isHolding && abs(panelRubberOffset.x) < 0.5f && abs(panelRubberOffset.y) < 0.5f) {
+                0f
+            } else {
+                val nx = if (maxPullXPx > 0f) abs(panelRubberOffset.x) / maxPullXPx else 0f
+                val ny = if (maxPullYPx > 0f) abs(panelRubberOffset.y) / maxPullYPx else 0f
+                val raw = hypot(nx, ny).coerceAtMost(1.35f)
+                if (!isHolding && raw < 0.01f) 0f else raw
+            }
         }
     }
 
@@ -225,6 +230,8 @@ fun FloatingBottomBar(
             initialScale = 1f,
             pressedScale = 82f / 56f,
             canDrag = { true },
+            consumeDrag = true,
+            dragAxis = DragAxis.ANY,
             onDragStarted = { position ->
                 isHolding = true
                 tugHapticFired = false
@@ -322,7 +329,11 @@ fun FloatingBottomBar(
 
     val baseHighlight = rememberGravityRotatedHighlight(IosClearSpecular, extraDegrees = -45f)
     val pillHighlight = rememberGravityRotatedHighlight(IosClearSpecular, extraDegrees = 90f)
-    val combinedBackdrop = backdrop?.let { rememberCombinedBackdrop(it, tabsBackdrop) }
+    val combinedBackdrop = if (activeGlass && tabsBackdrop != null) {
+        rememberCombinedBackdrop(backdrop, tabsBackdrop)
+    } else {
+        null
+    }
 
     Box(
         modifier = modifier.width(IntrinsicSize.Min),
@@ -408,7 +419,7 @@ fun FloatingBottomBar(
             }
         }
 
-        if (activeGlass) {
+        if (activeGlass && tabsBackdrop != null) {
             CompositionLocalProvider(
                 LocalFloatingBottomBarTabScale provides {
                     lerp(1f, 1.2f, dampedDragAnimation.pressProgress)
@@ -442,7 +453,9 @@ fun FloatingBottomBar(
                         .graphicsLayer {
                             val progressOffset = dampedDragAnimation.value * tabWidthPx
                             val baseTx = if (isLtr) progressOffset else -progressOffset
-                            translationX = baseTx + panelRubberOffset.x * 1.36f
+                            val maxPillTx = (totalWidthPx - tabWidthPx - 8.dp.toPx()).coerceAtLeast(0f)
+                            val rawTx = baseTx + panelRubberOffset.x * 1.36f
+                            translationX = if (isLtr) rawTx.coerceIn(0f, maxPillTx) else rawTx.coerceIn(-maxPillTx, 0f)
                             translationY = panelRubberOffset.y * 1.32f
                         }
                         .drawBackdrop(
@@ -500,7 +513,9 @@ fun FloatingBottomBar(
                         .graphicsLayer {
                             val progressOffset = dampedDragAnimation.value * tabWidthPx
                             val baseTx = if (isLtr) progressOffset else -progressOffset
-                            translationX = baseTx + panelRubberOffset.x * 1.25f
+                            val maxPillTx = (totalWidthPx - tabWidthPx - 8.dp.toPx()).coerceAtLeast(0f)
+                            val rawTx = baseTx + panelRubberOffset.x * 1.25f
+                            translationX = if (isLtr) rawTx.coerceIn(0f, maxPillTx) else rawTx.coerceIn(-maxPillTx, 0f)
                             translationY = panelRubberOffset.y * 1.15f
                         }
                         .clip(pillShape)

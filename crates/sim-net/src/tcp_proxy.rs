@@ -94,6 +94,27 @@ async fn handle_tcp_conn(
         return Ok(());
     }
 
+    let hops_init = leg.hops_snapshot();
+    let fakeip_syn_ack_ms: u64 = hops_init
+        .iter()
+        .map(|h| h.config().tcp_fakeip_syn_ack_ms)
+        .sum();
+    let cold_stall_ms: u64 = hops_init
+        .iter()
+        .map(|h| h.config().tcp_cold_handshake_stall_ms)
+        .sum();
+
+    if fakeip_syn_ack_ms > 0 {
+        tokio::select! {
+            biased;
+            _ = wait_for_cut(&mut cut_rx) => {
+                let _ = client_stream.shutdown().await;
+                return Ok(());
+            }
+            _ = tokio::time::sleep(Duration::from_millis(fakeip_syn_ack_ms)) => {}
+        }
+    }
+
     let upstream_stream = tokio::select! {
         biased;
         _ = wait_for_cut(&mut cut_rx) => {
@@ -103,6 +124,20 @@ async fn handle_tcp_conn(
         res = TcpStream::connect(upstream_addr) => res?,
     };
     let _ = upstream_stream.set_nodelay(true);
+
+    if cold_stall_ms > 0 {
+        telemetry
+            .cold_handshake_stalls_injected
+            .fetch_add(1, Ordering::Relaxed);
+        tokio::select! {
+            biased;
+            _ = wait_for_cut(&mut cut_rx) => {
+                let _ = client_stream.shutdown().await;
+                return Ok(());
+            }
+            _ = tokio::time::sleep(Duration::from_millis(cold_stall_ms)) => {}
+        }
+    }
 
     telemetry.active_tcp_conns.fetch_add(1, Ordering::Relaxed);
     let flow_id = NEXT_TCP_FLOW_ID.fetch_add(1, Ordering::Relaxed);

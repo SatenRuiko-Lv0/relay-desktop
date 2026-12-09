@@ -26,9 +26,10 @@ use crate::traits::{
 };
 use crate::wss::{connect_tcp_verified_addrs, normalize_and_validate_ws_url, resolve_ws_addrs};
 
-const RAW_TCP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
-/// Anti-bufferbloat kernel socket buffer cap (256 KB) matching `relay-server/src/tcp_relay.rs`.
-const RAW_TCP_SOCKET_BUF_BYTES: usize = 256 * 1024;
+const RAW_TCP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
+/// BDP-sized kernel socket buffer cap (1 MB) matching `relay-server/src/tcp_relay.rs`
+/// so 60fps @ 200-500ms high-RTT dual-proxy links are never bottlenecked by small OS TCP buffers.
+const RAW_TCP_SOCKET_BUF_BYTES: usize = 1024 * 1024;
 
 pub(crate) fn configure_raw_tcp_client_socket(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
@@ -249,6 +250,7 @@ pub struct RawTcpTransport {
     config: TransportConnectConfig,
     initial_control_status: RelayStatus,
     reflected_public_addr: Option<SocketAddr>,
+    supports_keepalive: bool,
     ctrl_tx: Mutex<Option<OwnedWriteHalf>>,
     ctrl_rx: Mutex<Option<TcpRecvState>>,
     media_tx: Mutex<Option<OwnedWriteHalf>>,
@@ -270,13 +272,15 @@ impl RawTcpTransport {
     /// Connects `Channel::Control` over Raw TCP (`RPT1`) using the host/port of `endpoint.wss_url`.
     pub async fn connect_control(config: TransportConnectConfig) -> Result<Self, TransportError> {
         let (url, _host) = normalize_and_validate_ws_url(&config.endpoint)?;
-        let timeout = Duration::from_millis(
-            config
-                .wss_connect_timeout_ms
-                .clamp(1_000, RAW_TCP_HANDSHAKE_TIMEOUT.as_millis() as u64),
-        );
+        let timeout_ms = if config.wss_connect_timeout_ms == crate::traits::DEFAULT_WSS_CONNECT_TIMEOUT_MS {
+            RAW_TCP_HANDSHAKE_TIMEOUT.as_millis() as u64
+        } else {
+            config.wss_connect_timeout_ms.clamp(2_000, 10_000)
+        };
+        let timeout = Duration::from_millis(timeout_ms);
         let (tcp, challenge, reply) =
             dial_and_register_raw_tcp(&url, &config, Channel::Control, timeout).await?;
+        let supports_keepalive = reply.supports_raw_tcp_keepalive();
 
         let (read_half, write_half) = tcp.into_split();
         let (ctrl_closed_tx, _ctrl_closed_rx) = watch::channel(false);
@@ -288,6 +292,7 @@ impl RawTcpTransport {
             config,
             initial_control_status: reply.status,
             reflected_public_addr: challenge.reflected_addr,
+            supports_keepalive,
             ctrl_tx: Mutex::new(Some(write_half)),
             ctrl_rx: Mutex::new(Some(TcpRecvState::new(read_half))),
             media_tx: Mutex::new(None),
@@ -309,6 +314,11 @@ impl RawTcpTransport {
     /// Returns the NAT-reflected public TCP `SocketAddr` observed by `relay-server` during `RPN1`.
     pub fn reflected_public_addr(&self) -> Option<SocketAddr> {
         self.reflected_public_addr
+    }
+
+    /// Returns `true` if the relay advertised backward-compatible `rpt-ka=1` keepalive support.
+    pub fn supports_keepalive(&self) -> bool {
+        self.supports_keepalive
     }
 }
 
@@ -410,16 +420,23 @@ impl Transport for RawTcpTransport {
         let state = guard.as_mut().ok_or_else(closed_err)?;
 
         let buf = loop {
-            tokio::select! {
-                biased;
-                res = closed_rx.changed() => {
-                    if res.is_err() || *closed_rx.borrow() {
-                        return Err(closed_err());
+            let rec = loop {
+                tokio::select! {
+                    biased;
+                    res = closed_rx.changed() => {
+                        if res.is_err() || *closed_rx.borrow() {
+                            return Err(closed_err());
+                        }
+                        continue;
                     }
-                    continue;
+                    r = state.read_record() => break r?,
                 }
-                r = state.read_record() => break r?,
+            };
+            if rec.is_empty() && channel == Channel::Control {
+                // Ignore any 0-byte keepalive record on Control.
+                continue;
             }
+            break rec;
         };
 
         if buf.len() > MAX_WIRE_RECORD_LEN {
@@ -452,7 +469,7 @@ impl Transport for RawTcpTransport {
         let mut ctrl_closed_rx = self.ctrl_closed_tx.subscribe();
         let mut cancel_rx = self.media_cancel_tx.subscribe();
 
-        let dial_timeout = Duration::from_millis(self.config.wss_connect_timeout_ms.max(2_000));
+        let dial_timeout = Duration::from_millis(self.config.wss_connect_timeout_ms.clamp(2_000, 10_000));
         let dial_res = tokio::select! {
             biased;
             _ = wait_ctrl_closed(&mut ctrl_closed_rx) => return Err(TransportError::Closed),
@@ -501,6 +518,44 @@ impl Transport for RawTcpTransport {
 
     fn take_media_peak_stall_ms(&self) -> u64 {
         self.media_stall.take_peak_ms()
+    }
+
+    async fn send_keepalive(&self) -> Result<(), TransportError> {
+        if !self.supports_keepalive {
+            // Preserve 100% compatibility with legacy v0.4.0 relays that do not advertise rpt-ka=1.
+            return Ok(());
+        }
+        let mut closed_rx = self.ctrl_closed_tx.subscribe();
+        if *closed_rx.borrow() {
+            return Err(TransportError::Closed);
+        }
+        let mut guard = loop {
+            tokio::select! {
+                biased;
+                res = closed_rx.changed() => {
+                    if res.is_err() || *closed_rx.borrow() {
+                        return Err(TransportError::Closed);
+                    }
+                    continue;
+                }
+                g = self.ctrl_tx.lock() => break g,
+            }
+        };
+        if *closed_rx.borrow() {
+            return Err(TransportError::Closed);
+        }
+        let write_half = guard.as_mut().ok_or(TransportError::Closed)?;
+        tokio::select! {
+            biased;
+            res = closed_rx.changed() => {
+                let _ = res;
+                return Err(TransportError::Closed);
+            }
+            write_res = write_half.write_all(&[0u8; 4]) => {
+                write_res.map_err(TransportError::Io)?;
+            }
+        }
+        Ok(())
     }
 
     async fn close(&self) -> Result<(), TransportError> {

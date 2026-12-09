@@ -163,8 +163,9 @@ private object AndroidMediaCodecFactory : VideoCodecFactory {
  * - Synchronizes `currentSurface`/`currentConfig`/`pendingPreSurfaceIdr` under [stateLock] to
  *   eliminate lost-IDR races across cold start and portrait↔landscape `SurfaceView` recreation.
  * - Waits up to 200ms in `surfaceDestroyed` for `MediaCodec.stopAndRelease()` before returning.
- * - Bypasses the 350ms IDR throttle cooldown on `SURFACE_RECREATED` and runs a 0-frame recovery
- *   IDR watchdog (`600ms / 1500ms / 3000ms`) while connected with a valid `Surface`.
+ * - Bypasses the RTT-aware IDR throttle cooldown (min 350ms, 1.5x EWMA RTT up to 1500ms) on
+ *   `SURFACE_RECREATED` and runs a 0-frame recovery IDR watchdog (`600ms / 1500ms / 3000ms`) while
+ *   connected with a valid `Surface`.
  * - Prepends Annex-B SPS/PPS from `activeConfig.extradata` inline before H.264 IDRs when absent.
  */
 class MediaPipeline internal constructor(
@@ -195,6 +196,8 @@ class MediaPipeline internal constructor(
         private const val DEFAULT_OUTPUT_DRAIN_WINDOW_MS = 500L
         private const val DEFAULT_SURFACE_DESTROY_SYNC_TIMEOUT_MS = 200L
         private const val IDR_REQUEST_COOLDOWN_MS = 350L
+        private const val IDR_REQUEST_MAX_COOLDOWN_MS = 1_500L
+        private const val NO_IDR_REQUEST_YET = Long.MIN_VALUE
         private const val WATCHDOG_MAX_POLL_MS = 50L
         private val DEFAULT_WATCHDOG_DELAYS_MS = longArrayOf(600L, 1_500L, 3_000L)
 
@@ -228,7 +231,10 @@ class MediaPipeline internal constructor(
     private val sessionConnected = AtomicBoolean(false)
     private val hasSurfaceEverBeenDestroyed = AtomicBoolean(false)
     private var awaitingRecoveryIdrOnEnqueue = false
-    private val lastIdrRequestMs = AtomicLong(0L)
+    private val lastIdrRequestMs = AtomicLong(NO_IDR_REQUEST_YET)
+
+    @Volatile
+    private var ewmaRttMs: Double = 0.0
 
     @Volatile
     private var currentSurface: Surface? = null
@@ -251,6 +257,22 @@ class MediaPipeline internal constructor(
 
     fun setOnVideoSizeChangedListener(listener: ((width: Int, height: Int) -> Unit)?) {
         onVideoSizeChanged = listener
+    }
+
+    /** Updates smoothed EWMA RTT (ms) so recovery/decode-error IDR cooldown scales with path RTT. */
+    fun updateEwmaRttMs(rttMs: Double) {
+        ewmaRttMs = if (rttMs.isFinite() && rttMs > 0.0) rttMs else 0.0
+    }
+
+    internal fun currentIdrCooldownMs(): Long {
+        val rtt = ewmaRttMs
+        if (!rtt.isFinite() || rtt <= 0.0) {
+            return IDR_REQUEST_COOLDOWN_MS
+        }
+        return max(
+            IDR_REQUEST_COOLDOWN_MS,
+            (rtt * 1.5).toLong().coerceAtMost(IDR_REQUEST_MAX_COOLDOWN_MS),
+        )
     }
 
     /** Notifies the 0-frame recovery watchdog whether the session is currently `Connected`. */
@@ -277,7 +299,8 @@ class MediaPipeline internal constructor(
             currentConfig = null
             hasSurfaceEverBeenDestroyed.set(false)
             awaitingRecoveryIdrOnEnqueue = false
-            lastIdrRequestMs.set(0L)
+            lastIdrRequestMs.set(NO_IDR_REQUEST_YET)
+            ewmaRttMs = 0.0
             val it = queue.iterator()
             while (it.hasNext()) {
                 val item = it.next()
@@ -601,13 +624,16 @@ class MediaPipeline internal constructor(
 
     private fun requestIdrThrottled(reason: FfiIdrReason, bypassCooldown: Boolean = false) {
         val now = clockMs()
-        if (bypassCooldown) {
+        if (bypassCooldown || reason == FfiIdrReason.SURFACE_RECREATED) {
             lastIdrRequestMs.set(now)
             feedback.requestIdr(reason)
             return
         }
+        val cooldownMs = currentIdrCooldownMs()
         val prev = lastIdrRequestMs.get()
-        if (now - prev >= IDR_REQUEST_COOLDOWN_MS && lastIdrRequestMs.compareAndSet(prev, now)) {
+        if ((prev == NO_IDR_REQUEST_YET || now - prev >= cooldownMs) &&
+            lastIdrRequestMs.compareAndSet(prev, now)
+        ) {
             feedback.requestIdr(reason)
         }
     }

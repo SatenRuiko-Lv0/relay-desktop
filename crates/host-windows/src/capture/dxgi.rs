@@ -17,12 +17,13 @@ mod win_impl {
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIFactory1, IDXGIOutput1,
         IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT,
-        DXGI_OUTDUPL_FRAME_INFO,
+        DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT,
     };
+    use windows::Win32::Foundation::RECT;
 
     use super::*;
     use crate::capture::enumerate_win32_monitors;
-    use crate::pipeline::hash_frame_bytes;
+    use crate::pipeline::{dirty_rects_unchanged, hash_frame_bytes};
 
     const MAX_INITIAL_EMPTY_PRESENT_SKIPS: u8 = 5;
 
@@ -38,6 +39,8 @@ mod win_impl {
         fps: u8,
         seq: u64,
         last_hash: Option<u64>,
+        last_bgra: Option<std::sync::Arc<Vec<u8>>>,
+        meta_buf: Vec<u8>,
         has_desktop_image: bool,
         empty_present_skips: u8,
     }
@@ -68,6 +71,8 @@ mod win_impl {
                     fps,
                     seq: 0,
                     last_hash: None,
+                    last_bgra: None,
+                    meta_buf: Vec::new(),
                     has_desktop_image: false,
                     empty_present_skips: 0,
                 })
@@ -98,6 +103,7 @@ mod win_impl {
                 self.bounds = bounds;
                 self.duplication = dupl;
                 self.last_hash = None;
+                self.last_bgra = None;
                 self.has_desktop_image = false;
                 self.empty_present_skips = 0;
                 Ok(())
@@ -363,6 +369,64 @@ mod win_impl {
                     } else {
                         self.has_desktop_image = true;
                     }
+                    // Query DXGI dirty-rect / moved-rect metadata when we already have a cached frame
+                    // so unchanged frames skip GPU->CPU copies and 16MB FNV-1a hashing completely.
+                    let mut dirty_rects_only: Option<Vec<(i32, i32, i32, i32)>> = None;
+                    if self.has_desktop_image && self.last_bgra.is_some() {
+                        let meta_bytes = frame_info.TotalMetadataBufferSize as usize;
+                        if meta_bytes == 0 && frame_info.AccumulatedFrames == 0 {
+                            return Ok(None);
+                        }
+                        if meta_bytes > 0 {
+                            if self.meta_buf.len() < meta_bytes {
+                                self.meta_buf.resize(meta_bytes, 0);
+                            }
+                            let mut move_bytes_req = 0u32;
+                            let move_cap =
+                                meta_bytes / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
+                            let move_res = if move_cap > 0 {
+                                self.duplication.GetFrameMoveRects(
+                                    meta_bytes as u32,
+                                    self.meta_buf.as_mut_ptr() as *mut DXGI_OUTDUPL_MOVE_RECT,
+                                    &mut move_bytes_req,
+                                )
+                            } else {
+                                Ok(())
+                            };
+                            let move_count = (move_bytes_req as usize)
+                                / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>().max(1);
+                            if move_res.is_ok() && move_count == 0 {
+                                let dirty_cap = meta_bytes / std::mem::size_of::<RECT>();
+                                let mut dirty_bytes_req = 0u32;
+                                if dirty_cap > 0
+                                    && self
+                                        .duplication
+                                        .GetFrameDirtyRects(
+                                            meta_bytes as u32,
+                                            self.meta_buf.as_mut_ptr() as *mut RECT,
+                                            &mut dirty_bytes_req,
+                                        )
+                                        .is_ok()
+                                {
+                                    let dirty_count = (dirty_bytes_req as usize)
+                                        / std::mem::size_of::<RECT>().max(1);
+                                    if dirty_count == 0 {
+                                        return Ok(None);
+                                    }
+                                    let rect_slice = std::slice::from_raw_parts(
+                                        self.meta_buf.as_ptr() as *const RECT,
+                                        dirty_count,
+                                    );
+                                    let rects: Vec<(i32, i32, i32, i32)> = rect_slice
+                                        .iter()
+                                        .map(|r| (r.left, r.top, r.right, r.bottom))
+                                        .collect();
+                                    dirty_rects_only = Some(rects);
+                                }
+                            }
+                        }
+                    }
+
                     let Some(res) = resource else {
                         return Ok(None);
                     };
@@ -399,8 +463,18 @@ mod win_impl {
                     let h = self.height as usize;
                     let dst_stride = w * 4;
                     let src_stride = mapped.RowPitch as usize;
-                    let mut bgra = vec![0u8; dst_stride * h];
                     let src_ptr = mapped.pData as *const u8;
+
+                    if let (Some(ref rects), Some(ref prev)) = (&dirty_rects_only, &self.last_bgra) {
+                        if dirty_rects_unchanged(prev, dst_stride, w, h, rects, |y| {
+                            std::slice::from_raw_parts(src_ptr.add(y * src_stride), dst_stride)
+                        }) {
+                            self.context.Unmap(&self.staging, 0);
+                            return Ok(None);
+                        }
+                    }
+
+                    let mut bgra = vec![0u8; dst_stride * h];
                     for y in 0..h {
                         let src_row = std::slice::from_raw_parts(src_ptr.add(y * src_stride), dst_stride);
                         bgra[y * dst_stride..(y + 1) * dst_stride].copy_from_slice(src_row);
@@ -415,6 +489,8 @@ mod win_impl {
                     let frame_hash = hash_frame_bytes(&bgra);
                     let dirty = self.last_hash != Some(frame_hash);
                     self.last_hash = Some(frame_hash);
+                    let bgra_arc = std::sync::Arc::new(bgra);
+                    self.last_bgra = Some(std::sync::Arc::clone(&bgra_arc));
 
                     let frame = CapturedFrame {
                         seq: self.seq,
@@ -422,7 +498,7 @@ mod win_impl {
                         width: self.width,
                         height: self.height,
                         stride: dst_stride,
-                        bgra: std::sync::Arc::new(bgra),
+                        bgra: bgra_arc,
                         dirty,
                         frame_hash,
                     };

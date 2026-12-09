@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -19,6 +21,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -32,6 +35,8 @@ import androidx.compose.material.icons.filled.DragHandle
 import androidx.compose.material.icons.filled.KeyboardHide
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.VerticalAlignBottom
+import androidx.compose.material.icons.filled.VerticalAlignTop
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -57,6 +62,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -402,6 +409,8 @@ fun FloatingVirtualMousePad(
 fun FloatingKeyboardBar(
     keySender: KeyEventSender,
     directCommitEnabled: Boolean,
+    dockedTop: Boolean = false,
+    onToggleDockPosition: () -> Unit = {},
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -414,6 +423,16 @@ fun FloatingKeyboardBar(
     var stickyTick by remember { mutableIntStateOf(0) }
     var showFnRow by remember { mutableStateOf(false) }
     var imeField by remember { mutableStateOf(TextFieldValue("")) }
+
+    val pinnedUpShortcut = remember {
+        ShortcutCatalog.keyboardStripShortcuts.first { it.id == "up" }
+    }
+    val pinnedDownShortcut = remember {
+        ShortcutCatalog.keyboardStripShortcuts.first { it.id == "down" }
+    }
+    val scrollableStripShortcuts = remember {
+        ShortcutCatalog.keyboardStripShortcuts.filterNot { it.id == "up" || it.id == "down" }
+    }
 
     LaunchedEffect(Unit) {
         runCatching {
@@ -441,11 +460,21 @@ fun FloatingKeyboardBar(
         }
     }
 
+    val safeInsetsModifier = if (dockedTop) {
+        Modifier
+            .statusBarsPadding()
+            .displayCutoutPadding()
+    } else {
+        Modifier
+            .imePadding()
+            .navigationBarsPadding()
+            .displayCutoutPadding()
+    }
+
     Surface(
         modifier = modifier
             .fillMaxWidth()
-            .imePadding()
-            .navigationBarsPadding()
+            .then(safeInsetsModifier)
             .pointerInput(Unit) {
                 awaitPointerEventScope {
                     while (true) {
@@ -463,7 +492,7 @@ fun FloatingKeyboardBar(
                 .padding(horizontal = 8.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            // Row 1: Sticky modifiers + F-key toggle + quick PC keys
+            // Row 1: Sticky modifiers + pinned ↑/↓ arrows + F-key toggle + quick PC keys
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -493,6 +522,23 @@ fun FloatingKeyboardBar(
                     )
                 }
 
+                listOf(pinnedUpShortcut, pinnedDownShortcut).forEach { arrow ->
+                    KeyCapChip(
+                        label = arrow.label,
+                        highlighted = false,
+                        minTouchTarget = true,
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            if (stickyTracker.hasAnyActive()) {
+                                stickyTracker.tapKeyAndConsume(arrow.scancode, arrow.vk)
+                                stickyTick++
+                            } else {
+                                shortcutTracker.triggerTap(arrow)
+                            }
+                        },
+                    )
+                }
+
                 KeyCapChip(
                     label = if (showFnRow) "Fn▲" else "F1-12",
                     highlighted = showFnRow,
@@ -500,7 +546,7 @@ fun FloatingKeyboardBar(
                     onClick = { showFnRow = !showFnRow },
                 )
 
-                ShortcutCatalog.keyboardStripShortcuts.forEach { shortcut ->
+                scrollableStripShortcuts.forEach { shortcut ->
                     KeyCapChip(
                         label = shortcut.label,
                         highlighted = false,
@@ -622,7 +668,46 @@ fun FloatingKeyboardBar(
 
                 Box(
                     modifier = Modifier
-                        .height(38.dp)
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (dockedTop) Color(0xFF1D4ED8) else Color(0xFF1E293B))
+                        .border(
+                            1.dp,
+                            if (dockedTop) Color(0xFF93C5FD) else Color(0xFF334155),
+                            RoundedCornerShape(10.dp),
+                        )
+                        .semantics {
+                            contentDescription = if (dockedTop) "置底键盘" else "置顶键盘"
+                        }
+                        .clickable {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onToggleDockPosition()
+                        }
+                        .padding(horizontal = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (dockedTop) Icons.Default.VerticalAlignBottom else Icons.Default.VerticalAlignTop,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Text(
+                            text = if (dockedTop) "置底" else "置顶",
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .background(Color(0xFF2563EB))
                         .clickable {
@@ -647,7 +732,7 @@ fun FloatingKeyboardBar(
 
                 Box(
                     modifier = Modifier
-                        .height(38.dp)
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .background(Color(0xFF334155))
                         .clickable {
@@ -675,12 +760,17 @@ private fun KeyCapChip(
     label: String,
     highlighted: Boolean,
     highlightColor: Color = Color(0xFF2563EB),
+    minTouchTarget: Boolean = false,
     onClick: () -> Unit,
 ) {
     Surface(
         shape = RoundedCornerShape(8.dp),
         color = if (highlighted) highlightColor else Color(0xFF1E293B),
         modifier = Modifier
+            .then(
+                if (minTouchTarget) Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                else Modifier.defaultMinSize(minHeight = 36.dp)
+            )
             .border(
                 width = 1.dp,
                 color = if (highlighted) Color(0xFF93C5FD) else Color(0xFF334155),
@@ -688,12 +778,16 @@ private fun KeyCapChip(
             )
             .clickable(onClick = onClick),
     ) {
-        Text(
-            text = label,
-            color = Color.White,
-            fontSize = 12.sp,
-            fontWeight = if (highlighted) FontWeight.Bold else FontWeight.Medium,
+        Box(
+            contentAlignment = Alignment.Center,
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-        )
+        ) {
+            Text(
+                text = label,
+                color = Color.White,
+                fontSize = 12.sp,
+                fontWeight = if (highlighted) FontWeight.Bold else FontWeight.Medium,
+            )
+        }
     }
 }

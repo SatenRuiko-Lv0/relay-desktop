@@ -1,8 +1,8 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -119,8 +119,27 @@ fn is_global_unicast_ipv6(ip: IpAddr) -> bool {
     }
 }
 
+/// Returns `true` for FakeIP (`198.18.0.0/15`, RFC 2544 / Clash / Mihomo / sing-box)
+/// virtual proxy ranges that must never be advertised or probed as P2P/LAN candidates.
+pub fn is_fakeip_or_tun_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 198 && (o[1] & 0xfe) == 18
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                let o = v4.octets();
+                o[0] == 198 && (o[1] & 0xfe) == 18
+            } else {
+                false
+            }
+        }
+    }
+}
+
 fn is_usable_lan_ip(ip: IpAddr, include_loopback: bool) -> bool {
-    if ip.is_unspecified() || ip.is_multicast() {
+    if ip.is_unspecified() || ip.is_multicast() || is_fakeip_or_tun_ip(ip) {
         return false;
     }
     if ip.is_loopback() && !include_loopback {
@@ -150,31 +169,44 @@ fn probe_outbound_ip(target: &str) -> Option<IpAddr> {
 }
 
 #[cfg(windows)]
-fn is_virtual_adapter_name(name: &str) -> bool {
+fn is_tun_adapter_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     [
-        "vethernet",
-        "wsl",
-        "hyper-v",
-        "vmware",
-        "virtualbox",
-        "vbox",
-        "docker",
-        "tailscale",
-        "zerotier",
         "clash",
         "mihomo",
         "sing-box",
         "wintun",
         "wireguard",
         "tap-windows",
-        "radmin",
-        "hamachi",
-        "npcap",
-        "loopback",
+        "tailscale",
+        "zerotier",
+        "utun",
+        "vgate",
+        "tun",
     ]
     .iter()
     .any(|kw| lower.contains(kw))
+}
+
+#[cfg(windows)]
+fn is_virtual_adapter_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    is_tun_adapter_name(&lower)
+        || [
+            "vethernet",
+            "wsl",
+            "hyper-v",
+            "vmware",
+            "virtualbox",
+            "vbox",
+            "docker",
+            "radmin",
+            "hamachi",
+            "npcap",
+            "loopback",
+        ]
+        .iter()
+        .any(|kw| lower.contains(kw))
 }
 
 #[cfg(windows)]
@@ -241,6 +273,13 @@ fn enumerate_os_lan_ips(include_loopback: bool) -> Vec<(u8, IpAddr)> {
             let if_type = a.IfType;
             let friendly = unsafe { pwstr_to_string(a.FriendlyName) };
             let description = unsafe { pwstr_to_string(a.Description) };
+            let is_tun = if_type == IFTYPE_TUNNEL
+                || is_tun_adapter_name(&friendly)
+                || is_tun_adapter_name(&description);
+            if is_tun {
+                adapter = a.Next;
+                continue;
+            }
             let is_virtual_switch =
                 is_virtual_adapter_name(&friendly) || is_virtual_adapter_name(&description);
             let is_physical_lan = !is_virtual_switch
@@ -540,7 +579,9 @@ impl LanProber {
         let mut targets = Vec::new();
         for raw in addrs.iter().take(MAX_LAN_ADDRS) {
             if let Ok(addr) = raw.parse::<SocketAddr>() {
-                targets.push(addr);
+                if !is_fakeip_or_tun_ip(addr.ip()) {
+                    targets.push(addr);
+                }
             }
         }
         if targets.is_empty() {
@@ -607,6 +648,13 @@ impl LanProber {
 
         let mut pending_public_hit: Option<(LanProbeHit, bool, Instant)> = None;
         let mut winning_hit: Option<(LanProbeHit, bool)> = None;
+        let mut public_samples: HashMap<SocketAddr, Vec<Duration>> = HashMap::new();
+        let mut public_followup_sent: HashSet<SocketAddr> = HashSet::new();
+        let effective_public_threshold = if rtt_threshold >= Duration::from_millis(20) {
+            rtt_threshold.saturating_sub(Duration::from_millis(10))
+        } else {
+            rtt_threshold
+        };
 
         let recv_loop = async {
             let mut v4_buf = [0u8; 2048];
@@ -745,16 +793,55 @@ impl LanProber {
                             .find(|(nonce, _)| *nonce == ack.probe_nonce)
                         {
                             let rtt = attempt_started.elapsed();
-                            if rtt < rtt_threshold {
-                                let hit = LanProbeHit { peer_addr, rtt };
-                                if is_private_lan_ip(peer_addr.ip()) || !has_private_target {
-                                    winning_hit = Some((hit, is_v6));
+                            if is_private_lan_ip(peer_addr.ip()) {
+                                if rtt < rtt_threshold {
+                                    winning_hit = Some((LanProbeHit { peer_addr, rtt }, is_v6));
                                     return Ok(());
                                 }
-                                if pending_public_hit.is_none() {
-                                    let commit_at =
-                                        (Instant::now() + PUBLIC_HIT_LAN_TIEBREAK).min(deadline);
-                                    pending_public_hit = Some((hit, is_v6, commit_at));
+                            } else if rtt < rtt_threshold {
+                                let samples = public_samples.entry(peer_addr).or_default();
+                                samples.push(rtt);
+                                if samples.len() < 2 {
+                                    if public_followup_sent.insert(peer_addr) {
+                                        if let Ok(pkt) = send_burst(&mut sent_attempts) {
+                                            match peer_addr {
+                                                SocketAddr::V4(_) => {
+                                                    if let Some(sock) = v4_sock.as_ref() {
+                                                        let _ = sock.send_to(&pkt, peer_addr).await;
+                                                    }
+                                                }
+                                                SocketAddr::V6(_) => {
+                                                    if let Some(sock) = v6_sock.as_ref() {
+                                                        let _ = sock.send_to(&pkt, peer_addr).await;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
+                                let mut sorted = samples.clone();
+                                sorted.sort_unstable();
+                                let mid = sorted.len() / 2;
+                                let median_rtt = if sorted.len().is_multiple_of(2) {
+                                    (sorted[mid - 1] + sorted[mid]) / 2
+                                } else {
+                                    sorted[mid]
+                                };
+                                if median_rtt <= effective_public_threshold {
+                                    let hit = LanProbeHit {
+                                        peer_addr,
+                                        rtt: median_rtt,
+                                    };
+                                    if !has_private_target {
+                                        winning_hit = Some((hit, is_v6));
+                                        return Ok(());
+                                    }
+                                    if pending_public_hit.is_none() {
+                                        let commit_at =
+                                            (Instant::now() + PUBLIC_HIT_LAN_TIEBREAK).min(deadline);
+                                        pending_public_hit = Some((hit, is_v6, commit_at));
+                                    }
                                 }
                             }
                         }
@@ -2145,8 +2232,9 @@ impl Default for LanUpgradeConfig {
 struct ClientPunchState {
     v4_sock: Mutex<Option<UdpSocket>>,
     v6_sock: Mutex<Option<UdpSocket>>,
-    v4_port: u16,
-    v6_port: Option<u16>,
+    v4_port: AtomicU16,
+    v6_port: AtomicU16,
+    v6_supported: AtomicBool,
     probe_token: [u8; 16],
     include_loopback: bool,
     stun_v4: RwLock<Option<SocketAddr>>,
@@ -2154,21 +2242,27 @@ struct ClientPunchState {
 }
 
 impl ClientPunchState {
-    fn bind(include_loopback: bool) -> Option<Self> {
+    fn bind_v4_udp() -> Option<(UdpSocket, u16)> {
         let std_v4 = std::net::UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
             .ok()?;
         std_v4.set_nonblocking(true).ok()?;
-        let v4_port = std_v4.local_addr().ok()?.port();
-        let v4_sock = UdpSocket::from_std(std_v4).ok()?;
+        let port = std_v4.local_addr().ok()?.port();
+        let sock = UdpSocket::from_std(std_v4).ok()?;
+        Some((sock, port))
+    }
 
-        let (v6_sock, v6_port) = match bind_ipv6_only_udp()
-            .ok()
-            .and_then(|s| {
-                let port = s.local_addr().ok()?.port();
-                UdpSocket::from_std(s).ok().map(|ts| (ts, port))
-            }) {
-            Some((ts, port)) => (Some(ts), Some(port)),
-            None => (None, None),
+    fn bind_v6_udp() -> Option<(UdpSocket, u16)> {
+        let s = bind_ipv6_only_udp().ok()?;
+        let port = s.local_addr().ok()?.port();
+        let ts = UdpSocket::from_std(s).ok()?;
+        Some((ts, port))
+    }
+
+    fn bind(include_loopback: bool) -> Option<Self> {
+        let (v4_sock, v4_port) = Self::bind_v4_udp()?;
+        let (v6_sock, v6_port, v6_supported) = match Self::bind_v6_udp() {
+            Some((ts, port)) => (Some(ts), port, true),
+            None => (None, 0, false),
         };
 
         let mut probe_token = [0u8; 16];
@@ -2177,8 +2271,9 @@ impl ClientPunchState {
         Some(Self {
             v4_sock: Mutex::new(Some(v4_sock)),
             v6_sock: Mutex::new(v6_sock),
-            v4_port,
-            v6_port,
+            v4_port: AtomicU16::new(v4_port),
+            v6_port: AtomicU16::new(v6_port),
+            v6_supported: AtomicBool::new(v6_supported),
             probe_token,
             include_loopback,
             stun_v4: RwLock::new(None),
@@ -2186,7 +2281,37 @@ impl ClientPunchState {
         })
     }
 
+    /// Ensures pre-bound UDP sockets exist after a failed QUIC dial or cancelled upgrade attempt,
+    /// re-binding fresh sockets and clearing stale STUN reflexive mappings if a socket was consumed.
+    async fn rebind_missing_sockets(&self) {
+        {
+            let mut g4 = self.v4_sock.lock().await;
+            if g4.is_none() {
+                if let Some((sock, port)) = Self::bind_v4_udp() {
+                    self.v4_port.store(port, Ordering::Release);
+                    *g4 = Some(sock);
+                    *self.stun_v4.write().await = None;
+                }
+            }
+        }
+        if self.v6_supported.load(Ordering::Acquire) {
+            let mut g6 = self.v6_sock.lock().await;
+            if g6.is_none() {
+                if let Some((sock, port)) = Self::bind_v6_udp() {
+                    self.v6_port.store(port, Ordering::Release);
+                    *g6 = Some(sock);
+                    *self.stun_v6.write().await = None;
+                }
+            }
+        }
+    }
+
+    async fn has_v4_socket(&self) -> bool {
+        self.v4_sock.lock().await.is_some()
+    }
+
     async fn discover_stun(&self, quic_addr: &str, timeout: Duration) {
+        self.rebind_missing_sockets().await;
         let (v4_target, v6_target) = resolve_stun_targets(quic_addr).await;
         if let Some(target) = v4_target {
             let guard = self.v4_sock.lock().await;
@@ -2231,7 +2356,8 @@ impl ClientPunchState {
                 push_unique(obs6.to_string());
             }
         }
-        if let Some(v6_port) = self.v6_port {
+        let v6_port = self.v6_port.load(Ordering::Acquire);
+        if v6_port != 0 {
             for raw in enumerate_lan_candidates(v6_port, &[], self.include_loopback) {
                 if let Ok(sa) = raw.parse::<SocketAddr>() {
                     if sa.is_ipv6() && (is_global_unicast_ipv6(sa.ip()) || is_private_lan_ip(sa.ip())) {
@@ -2240,10 +2366,13 @@ impl ClientPunchState {
                 }
             }
         }
-        for raw in enumerate_lan_candidates(self.v4_port, &[], self.include_loopback) {
-            if let Ok(sa) = raw.parse::<SocketAddr>() {
-                if sa.is_ipv4() {
-                    push_unique(raw);
+        let v4_port = self.v4_port.load(Ordering::Acquire);
+        if v4_port != 0 {
+            for raw in enumerate_lan_candidates(v4_port, &[], self.include_loopback) {
+                if let Ok(sa) = raw.parse::<SocketAddr>() {
+                    if sa.is_ipv4() {
+                        push_unique(raw);
+                    }
                 }
             }
         }
@@ -2254,6 +2383,7 @@ impl ClientPunchState {
     }
 
     async fn take_sockets(&self) -> (Option<UdpSocket>, Option<UdpSocket>) {
+        self.rebind_missing_sockets().await;
         let v4 = self.v4_sock.lock().await.take();
         let v6 = self.v6_sock.lock().await.take();
         (v4, v6)
@@ -2263,16 +2393,32 @@ impl ClientPunchState {
         if let Some(s) = v4 {
             let mut g = self.v4_sock.lock().await;
             if g.is_none() {
+                if let Ok(addr) = s.local_addr() {
+                    self.v4_port.store(addr.port(), Ordering::Release);
+                }
                 *g = Some(s);
             }
         }
         if let Some(s) = v6 {
             let mut g = self.v6_sock.lock().await;
             if g.is_none() {
+                if let Ok(addr) = s.local_addr() {
+                    self.v6_port.store(addr.port(), Ordering::Release);
+                }
                 *g = Some(s);
             }
         }
     }
+}
+
+const CANDIDATE_HYSTERESIS_FAILURES: u32 = 2;
+const CANDIDATE_COOLDOWN: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy, Default)]
+struct CandidateHysteresis {
+    consecutive_failures: u32,
+    cooldown_until: Option<Instant>,
+    last_cert_pin: Option<[u8; 32]>,
 }
 
 struct LanMediaState {
@@ -2286,6 +2432,7 @@ struct LanMediaState {
     upgrade_lock: Mutex<()>,
     media_notify_tx: watch::Sender<u64>,
     _media_notify_rx: watch::Receiver<u64>,
+    candidate_failures: std::sync::Mutex<HashMap<SocketAddr, CandidateHysteresis>>,
 }
 
 impl LanMediaState {
@@ -2303,7 +2450,50 @@ impl LanMediaState {
             upgrade_lock: Mutex::new(()),
             media_notify_tx,
             _media_notify_rx,
+            candidate_failures: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    fn is_candidate_cooled_down(
+        &self,
+        addr: &SocketAddr,
+        cert_pin: Option<[u8; 32]>,
+        now: Instant,
+    ) -> bool {
+        let mut guard = self.candidate_failures.lock().unwrap();
+        let Some(entry) = guard.get_mut(addr) else {
+            return false;
+        };
+        if entry.last_cert_pin != cert_pin {
+            return false;
+        }
+        match entry.cooldown_until {
+            Some(until) if now < until => true,
+            Some(_) => {
+                entry.cooldown_until = None;
+                entry.consecutive_failures = 0;
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn record_candidate_failure(&self, addr: SocketAddr, cert_pin: Option<[u8; 32]>) {
+        let mut guard = self.candidate_failures.lock().unwrap();
+        let entry = guard.entry(addr).or_default();
+        if entry.last_cert_pin != cert_pin {
+            entry.consecutive_failures = 0;
+            entry.cooldown_until = None;
+            entry.last_cert_pin = cert_pin;
+        }
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        if entry.consecutive_failures >= CANDIDATE_HYSTERESIS_FAILURES {
+            entry.cooldown_until = Some(Instant::now() + CANDIDATE_COOLDOWN);
+        }
+    }
+
+    fn record_candidate_success(&self, addr: &SocketAddr) {
+        self.candidate_failures.lock().unwrap().remove(addr);
     }
 
     fn cancel_in_flight_upgrades(&self) {
@@ -2454,6 +2644,14 @@ impl LanTransport {
     /// Returns a reference to the bound [`LanDirectListener`], if any.
     pub fn listener(&self) -> Option<&Arc<LanDirectListener>> {
         self.listener.as_ref()
+    }
+
+    /// Returns `true` if a pre-bound client punch IPv4 UDP socket is currently held.
+    pub async fn has_client_punch_v4_socket(&self) -> bool {
+        match self.client_punch {
+            Some(ref punch) => punch.has_v4_socket().await,
+            None => false,
+        }
     }
 }
 
@@ -2745,7 +2943,28 @@ impl Transport for LanTransport {
             }
         }
 
-        let has_public_candidate = candidates.addrs.iter().any(|raw| {
+        let effective_tls_sha256 = self.upgrade_cfg.tls_sha256.or(peer_cert_pin);
+        let now = Instant::now();
+        let filtered_addrs: Vec<String> = candidates
+            .addrs
+            .iter()
+            .filter(|raw| {
+                if let Ok(sa) = raw.parse::<SocketAddr>() {
+                    !is_fakeip_or_tun_ip(sa.ip())
+                        && !self
+                            .state
+                            .is_candidate_cooled_down(&sa, effective_tls_sha256, now)
+                } else {
+                    false
+                }
+            })
+            .cloned()
+            .collect();
+        if filtered_addrs.is_empty() {
+            return Ok(None);
+        }
+
+        let has_public_candidate = filtered_addrs.iter().any(|raw| {
             raw.parse::<SocketAddr>()
                 .is_ok_and(|sa| !is_private_lan_ip(sa.ip()))
         });
@@ -2764,13 +2983,14 @@ impl Transport for LanTransport {
             _ = wait_upgrade_cancelled(&mut cancel_rx, epoch) => {
                 if let Some(ref punch) = self.client_punch {
                     punch.restore_sockets(pre_v4, pre_v6).await;
+                    punch.rebind_missing_sockets().await;
                 }
                 return Ok(None);
             }
             r = LanProber::probe_candidates_on_sockets(
                 &mut pre_v4,
                 &mut pre_v6,
-                &candidates.addrs,
+                &filtered_addrs,
                 candidates.probe_token,
                 self.upgrade_cfg.probe_timeout,
                 self.upgrade_cfg.rtt_threshold,
@@ -2780,10 +3000,12 @@ impl Transport for LanTransport {
             punch.restore_sockets(pre_v4, pre_v6).await;
         }
         let Some((hit, winning_sock)) = probe_res? else {
+            if let Some(ref punch) = self.client_punch {
+                punch.rebind_missing_sockets().await;
+            }
             return Ok(None);
         };
 
-        let effective_tls_sha256 = self.upgrade_cfg.tls_sha256.or(peer_cert_pin);
         let server_name = self
             .upgrade_cfg
             .server_name
@@ -2793,7 +3015,12 @@ impl Transport for LanTransport {
 
         let direct = tokio::select! {
             biased;
-            _ = wait_upgrade_cancelled(&mut cancel_rx, epoch) => return Ok(None),
+            _ = wait_upgrade_cancelled(&mut cancel_rx, epoch) => {
+                if let Some(ref punch) = self.client_punch {
+                    punch.rebind_missing_sockets().await;
+                }
+                return Ok(None);
+            }
             r = QuicDirectMedia::connect_with_socket(
                 bound_std_sock,
                 hit.peer_addr,
@@ -2805,6 +3032,11 @@ impl Transport for LanTransport {
                 Ok(d) => d,
                 Err(err) => {
                     tracing::debug!(peer = %hit.peer_addr, error = %err, "Direct P2P/LAN QUIC dial declined; keeping relay Media");
+                    self.state
+                        .record_candidate_failure(hit.peer_addr, effective_tls_sha256);
+                    if let Some(ref punch) = self.client_punch {
+                        punch.rebind_missing_sockets().await;
+                    }
                     return Ok(None);
                 }
             }
@@ -2814,6 +3046,9 @@ impl Transport for LanTransport {
             biased;
             _ = wait_upgrade_cancelled(&mut cancel_rx, epoch) => {
                 direct.close().await;
+                if let Some(ref punch) = self.client_punch {
+                    punch.rebind_missing_sockets().await;
+                }
                 return Ok(None);
             }
             r = tokio::time::timeout(LAN_DIRECT_TOKEN_SEND_TIMEOUT, direct.send(&candidates.probe_token)) => r,
@@ -2823,11 +3058,21 @@ impl Transport for LanTransport {
             Ok(Err(err)) => {
                 tracing::debug!(peer = %hit.peer_addr, error = %err, "LAN direct token send failed; keeping relay Media");
                 direct.close().await;
+                self.state
+                    .record_candidate_failure(hit.peer_addr, effective_tls_sha256);
+                if let Some(ref punch) = self.client_punch {
+                    punch.rebind_missing_sockets().await;
+                }
                 return Ok(None);
             }
             Err(_) => {
                 tracing::debug!(peer = %hit.peer_addr, "LAN direct token send timed out; keeping relay Media");
                 direct.close().await;
+                self.state
+                    .record_candidate_failure(hit.peer_addr, effective_tls_sha256);
+                if let Some(ref punch) = self.client_punch {
+                    punch.rebind_missing_sockets().await;
+                }
                 return Ok(None);
             }
         }
@@ -2837,6 +3082,9 @@ impl Transport for LanTransport {
                 biased;
                 _ = wait_upgrade_cancelled(&mut cancel_rx, epoch) => {
                     direct.close().await;
+                    if let Some(ref punch) = self.client_punch {
+                        punch.rebind_missing_sockets().await;
+                    }
                     return Ok(None);
                 }
                 ok = direct.upgrade_control_client(&candidates.probe_token) => ok,
@@ -2855,15 +3103,25 @@ impl Transport for LanTransport {
         {
             drop(_install_guard);
             direct.close().await;
+            if let Some(ref punch) = self.client_punch {
+                punch.rebind_missing_sockets().await;
+            }
             return Ok(None);
         }
         if self.is_lan_direct_active() {
             drop(_install_guard);
             direct.close().await;
+            if let Some(ref punch) = self.client_punch {
+                punch.rebind_missing_sockets().await;
+            }
             return Ok(Some(self.kind()));
         }
 
+        self.state.record_candidate_success(&hit.peer_addr);
         self.state.install_direct(direct).await;
+        if let Some(ref punch) = self.client_punch {
+            punch.rebind_missing_sockets().await;
+        }
         Ok(Some(self.kind()))
     }
 

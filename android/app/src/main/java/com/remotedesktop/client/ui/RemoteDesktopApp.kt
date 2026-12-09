@@ -151,6 +151,26 @@ fun RemoteDesktopApp(
                 onToggleLeftMouseButtons = { enabled ->
                     appPreferences.updateSettings { it.copy(showLeftMouseButtons = enabled) }
                 },
+                keyboardDockedTop = uiSettings.keyboardDockedTop,
+                onToggleKeyboardDock = {
+                    appPreferences.updateSettings { it.copy(keyboardDockedTop = !it.keyboardDockedTop) }
+                },
+                sidebarVerticalBias = uiSettings.sidebarVerticalBias,
+                onAdjustVerticalBias = { bias ->
+                    appPreferences.updateSettings {
+                        it.copy(
+                            sidebarVerticalBias = bias.coerceIn(0f, 1f),
+                            radialMouseNormY = bias.coerceIn(0f, 1f),
+                        )
+                    }
+                },
+                radialMouseNormX = uiSettings.radialMouseNormX,
+                radialMouseNormY = uiSettings.radialMouseNormY,
+                onUpdateRadialMouseNormPos = { nx, ny ->
+                    appPreferences.updateSettings {
+                        it.copy(radialMouseNormX = nx, radialMouseNormY = ny)
+                    }
+                },
                 onPushClipboard = onPushClipboard,
                 onPersistTouchSettings = { mode, ts ->
                     appPreferences.updateSettings {
@@ -223,6 +243,13 @@ private fun RemoteSessionScreen(
     onToggleVirtualMouseWheel: (Boolean) -> Unit,
     showLeftMouseButtons: Boolean,
     onToggleLeftMouseButtons: (Boolean) -> Unit,
+    keyboardDockedTop: Boolean,
+    onToggleKeyboardDock: () -> Unit,
+    sidebarVerticalBias: Float,
+    onAdjustVerticalBias: (Float) -> Unit,
+    radialMouseNormX: Float,
+    radialMouseNormY: Float,
+    onUpdateRadialMouseNormPos: (Float, Float) -> Unit,
     onPushClipboard: () -> Unit,
     onPersistTouchSettings: (InputMode, TouchSettings) -> Unit,
 ) {
@@ -349,10 +376,18 @@ private fun RemoteSessionScreen(
             viewportTransform = touchEngine.viewportTransform
         }
     }
+    val doubleTapHoldRunnable = remember(touchEngine) {
+        Runnable {
+            touchEngine.checkDoubleTapHold(SystemClock.uptimeMillis())
+            trackpadPointerDragging = touchEngine.isPointerDragActive()
+            viewportTransform = touchEngine.viewportTransform
+        }
+    }
 
     DisposableEffect(touchEngine) {
         onDispose {
             mainHandler.removeCallbacks(longPressRunnable)
+            mainHandler.removeCallbacks(doubleTapHoldRunnable)
         }
     }
 
@@ -531,10 +566,15 @@ private fun RemoteSessionScreen(
                     trackpadPointerDragging = touchEngine.isPointerDragActive()
                     syncTransformAndCursorImmediately()
                     mainHandler.removeCallbacks(longPressRunnable)
+                    mainHandler.removeCallbacks(doubleTapHoldRunnable)
                     if (touchEngine.isWaitingForLongPress()) {
                         val remainingMs = (touchEngine.longPressDeadlineMs() - motionEvent.eventTime)
                             .coerceIn(16L, touchSettings.longPressMs)
                         mainHandler.postDelayed(longPressRunnable, remainingMs)
+                    } else if (touchEngine.isWaitingForDoubleTapHold()) {
+                        val remainingMs = (touchEngine.doubleTapHoldDeadlineMs() - motionEvent.eventTime)
+                            .coerceIn(16L, 120L)
+                        mainHandler.postDelayed(doubleTapHoldRunnable, remainingMs)
                     }
                     if (touchEngine.isInertialScrollActive()) {
                         startInertialTicker?.invoke()
@@ -596,10 +636,21 @@ private fun RemoteSessionScreen(
                 touchSettings = touchSettings,
                 expanded = virtualMouseExpanded,
                 cursorUnshiftedScreenPos = cursorUnshiftedPos,
+                hasActiveLeftDrawer = activeLeftDrawer != null,
+                initialCollapsedNormX = radialMouseNormX,
+                initialCollapsedNormY = radialMouseNormY,
+                verticalBias = sidebarVerticalBias,
+                onCollapsedPosNormChanged = onUpdateRadialMouseNormPos,
                 onCanvasEdgeShiftChange = { shift -> applyEdgeShiftImmediately(shift) },
                 onExpandedChange = { expanded ->
                     virtualMouseExpanded = expanded
-                    if (!expanded) {
+                    if (expanded) {
+                        if (showLeftMouseButtons) {
+                            activeLeftDrawer = null
+                        }
+                        touchEngine.syncCursorForVirtualMouseOpen()
+                        syncTransformAndCursorImmediately()
+                    } else {
                         touchEngine.setCanvasEdgeOffsets(0f, 0f)
                         syncTransformAndCursorImmediately()
                     }
@@ -670,6 +721,7 @@ private fun RemoteSessionScreen(
                 },
                 onSwitchHost = { host ->
                     mainHandler.removeCallbacks(longPressRunnable)
+                    mainHandler.removeCallbacks(doubleTapHoldRunnable)
                     keyboardBarVisible = false
                     activeLeftDrawer = null
                     virtualMouseExpanded = false
@@ -749,6 +801,15 @@ private fun RemoteSessionScreen(
                 syncTransformAndCursorImmediately()
                 showBanner("已还原 1.0x 画面比例")
             },
+            keyboardDockedTop = keyboardDockedTop,
+            onToggleKeyboardDock = onToggleKeyboardDock,
+            sidebarVerticalBias = sidebarVerticalBias,
+            onAdjustVerticalBias = onAdjustVerticalBias,
+            onSetZoomScale = { scale ->
+                touchEngine.setZoomScale(scale)
+                syncTransformAndCursorImmediately()
+                showBanner(if (scale <= 1.05f) "已还原 1.0x 画面比例" else "已缩放至 ${"%.1f".format(scale)}x")
+            },
             onSendQualityConfig = { cfg -> rustBridge.sendQualityConfig(cfg) },
             onSendDisplayConfig = { cfg -> rustBridge.sendDisplayConfig(cfg) },
             onSetTransportMode = { mode -> rustBridge.setTransportMode(mode) },
@@ -762,6 +823,7 @@ private fun RemoteSessionScreen(
             },
             onDisconnect = {
                 mainHandler.removeCallbacks(longPressRunnable)
+                mainHandler.removeCallbacks(doubleTapHoldRunnable)
                 keyboardBarVisible = false
                 activeLeftDrawer = null
                 virtualMouseExpanded = false

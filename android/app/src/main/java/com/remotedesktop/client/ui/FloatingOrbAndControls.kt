@@ -1,11 +1,15 @@
 package com.remotedesktop.client.ui
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -15,6 +19,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -38,6 +44,8 @@ import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Keyboard
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Monitor
 import androidx.compose.material.icons.filled.Mouse
 import androidx.compose.material.icons.filled.PowerSettingsNew
@@ -47,7 +55,10 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.VerticalAlignBottom
+import androidx.compose.material.icons.filled.VerticalAlignTop
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material.icons.filled.ZoomOutMap
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -64,9 +75,12 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
@@ -92,10 +106,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 import com.kyant.capsule.ContinuousCapsule
 import com.remotedesktop.client.input.InputMode
 import com.remotedesktop.client.input.TouchSettings
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import uniffi.core_client_ffi.FfiDisplayConfig
 import uniffi.core_client_ffi.FfiQualityConfig
 import uniffi.core_client_ffi.FfiSessionState
@@ -167,6 +184,15 @@ private fun resolveActiveTransport(
     stats: FfiSessionStats,
 ): FfiTransportKind? =
     stats.activeTransport ?: (sessionState as? FfiSessionState.Connected)?.transport
+
+internal fun resolveDisplayRttMs(stats: FfiSessionStats): Long {
+    val ewma = stats.ewmaRttMs
+    return if (ewma.isFinite() && ewma > 0.0) {
+        ewma.roundToLong()
+    } else {
+        stats.lastRttMs.toLong()
+    }
+}
 
 private fun isLanDirectTransport(kind: FfiTransportKind?): Boolean =
     kind == FfiTransportKind.WSS_LAN_DIRECT ||
@@ -286,7 +312,7 @@ fun LeftTelemetryOverlay(
         }
     }
 
-    val rttMs = stats.lastRttMs.toLong()
+    val rttMs = resolveDisplayRttMs(stats)
     val rttColor = when {
         lanDirect || rttMs in 1L..45L -> Color(0xFF4ADE80)
         rttMs in 46L..150L -> Color(0xFFFBBF24)
@@ -417,6 +443,11 @@ fun FloatingOrbAndControls(
     onDisconnect: () -> Unit,
     onSendMouseWheel: (Short, Short) -> Unit = { _, _ -> },
     onRightDrawerExpandedChange: (Boolean) -> Unit = {},
+    keyboardDockedTop: Boolean = false,
+    onToggleKeyboardDock: () -> Unit = {},
+    sidebarVerticalBias: Float = 0.5f,
+    onAdjustVerticalBias: (Float) -> Unit = {},
+    onSetZoomScale: (Float) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val haptic = LocalHapticFeedback.current
@@ -484,7 +515,7 @@ fun FloatingOrbAndControls(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
-                .padding(bottom = if (keyboardBarVisible) 104.dp else 18.dp),
+                .padding(bottom = if (keyboardBarVisible && !keyboardDockedTop) 104.dp else 18.dp),
         ) {
             Surface(
                 shape = ContinuousCapsule,
@@ -501,14 +532,16 @@ fun FloatingOrbAndControls(
             }
         }
 
-        // Floating Quick Keyboard + Sticky Modifiers Bar
+        // Floating Quick Keyboard + Sticky Modifiers Bar (dockable Top or Bottom)
         if (keyboardBarVisible) {
             FloatingKeyboardBar(
                 keySender = keySender,
                 directCommitEnabled = panelUiState.directCommitEnabled,
+                dockedTop = keyboardDockedTop,
+                onToggleDockPosition = onToggleKeyboardDock,
                 onClose = onToggleKeyboardBar,
                 modifier = Modifier
-                    .align(Alignment.BottomCenter)
+                    .align(if (keyboardDockedTop) Alignment.TopCenter else Alignment.BottomCenter)
                     .padding(end = if (sidebarVisible) RIGHT_SIDEBAR_WIDTH_DP else 0.dp),
             )
         }
@@ -536,6 +569,10 @@ fun FloatingOrbAndControls(
                 onToggleVirtualMouseWheel = onToggleVirtualMouseWheel,
                 showLeftMouseButtons = showLeftMouseButtons,
                 onToggleLeftMouseButtons = onToggleLeftMouseButtons,
+                keyboardDockedTop = keyboardDockedTop,
+                onToggleKeyboardDock = onToggleKeyboardDock,
+                sidebarVerticalBias = sidebarVerticalBias,
+                onAdjustVerticalBias = onAdjustVerticalBias,
                 panelUiState = panelUiState,
                 onPanelUiStateChange = onPanelUiStateChange,
                 pressTracker = pressTracker,
@@ -545,7 +582,9 @@ fun FloatingOrbAndControls(
                     drawerExpanded = false
                     onToggleOrientation()
                 },
+                onSetZoomScale = onSetZoomScale,
                 onResetZoom = onResetZoom,
+                onSendMouseWheel = onSendMouseWheel,
                 onSendQualityConfig = onSendQualityConfig,
                 onSendDisplayConfig = onSendDisplayConfig,
                 onSetTransportMode = onSetTransportMode,
@@ -604,30 +643,40 @@ fun FloatingOrbAndControls(
                 modifier = Modifier.align(Alignment.CenterEnd),
             )
         } else {
-            // Minimal edge handle when user collapses the right sidebar
+            // Minimal edge handle when user collapses the right sidebar (>= 48.dp touch target + safe insets)
+            val edgeVerticalBias = (sidebarVerticalBias.coerceIn(0f, 1f) * 2f - 1f)
             Box(
                 modifier = Modifier
-                    .align(Alignment.CenterEnd)
-                    .padding(end = 2.dp)
-                    .width(20.dp)
-                    .height(54.dp)
-                    .clip(RoundedCornerShape(topStart = 12.dp, bottomStart = 12.dp))
-                    .background(Color(0x99111827))
-                    .border(
-                        0.75.dp,
-                        Color.White.copy(alpha = 0.22f),
-                        RoundedCornerShape(topStart = 12.dp, bottomStart = 12.dp),
-                    )
+                    .align(BiasAlignment(horizontalBias = 1f, verticalBias = edgeVerticalBias))
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .displayCutoutPadding()
+                    .defaultMinSize(minWidth = 48.dp, minHeight = 56.dp)
                     .semantics { contentDescription = "FloatingOrb" }
-                    .clickable { onToggleSidebarVisible() },
-                contentAlignment = Alignment.Center,
+                    .clickable { onToggleSidebarVisible() }
+                    .padding(end = 2.dp),
+                contentAlignment = Alignment.CenterEnd,
             ) {
-                Icon(
-                    imageVector = Icons.Default.ChevronLeft,
-                    contentDescription = "展开侧边栏",
-                    tint = Color.White.copy(alpha = 0.85f),
-                    modifier = Modifier.size(16.dp),
-                )
+                Box(
+                    modifier = Modifier
+                        .width(22.dp)
+                        .height(54.dp)
+                        .clip(RoundedCornerShape(topStart = 12.dp, bottomStart = 12.dp))
+                        .background(Color(0x99111827))
+                        .border(
+                            0.75.dp,
+                            Color.White.copy(alpha = 0.22f),
+                            RoundedCornerShape(topStart = 12.dp, bottomStart = 12.dp),
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.ChevronLeft,
+                        contentDescription = "展开侧边栏",
+                        tint = Color.White.copy(alpha = 0.85f),
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
             }
         }
 
@@ -635,7 +684,7 @@ fun FloatingOrbAndControls(
         if (sidebarVisible && rightBarScrolling && !drawerExpanded) {
             val thumbHeightDp = 64.dp
             val thumbHeightPx = with(density) { thumbHeightDp.toPx() }
-            val thumbPadPx = with(density) { 10.dp.toPx() }
+            val thumbPadPx = with(density) { 18.dp.toPx() }
             val thumbTopPx = RightBarScrollHelper.computeThumbTopPx(
                 fingerYPx = scrollThumbFingerYPx,
                 trackHeightPx = scrollTrackHeightPx,
@@ -645,6 +694,8 @@ fun FloatingOrbAndControls(
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
                     .padding(end = RIGHT_SIDEBAR_WIDTH_DP - 3.dp)
                     .offset { IntOffset(0, thumbTopPx.roundToInt()) }
                     .size(width = 6.dp, height = thumbHeightDp)
@@ -700,24 +751,27 @@ private fun RightRemoteSidebar(
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
+    val coroutineScope = rememberCoroutineScope()
     val scrollSlopPx = with(density) { RightBarScrollHelper.SCROLL_SLOP_DP.dp.toPx() }
-    val scrollStepPx = with(density) { 14.dp.toPx() }
+    val scrollStepPx = with(density) { 10.dp.toPx() }
     var trackHeightPx by remember { mutableFloatStateOf(0f) }
 
     val latestTouchSettings by rememberUpdatedState(touchSettings)
     val latestDrawerExpanded by rememberUpdatedState(drawerExpanded)
     val latestOnSendWheel by rememberUpdatedState(onSendMouseWheel)
     val latestOnScrollState by rememberUpdatedState(onScrollStripStateChanged)
+    var inertiaJob by remember { mutableStateOf<Job?>(null) }
 
     DisposableEffect(Unit) {
         onDispose {
+            inertiaJob?.cancel()
             latestOnScrollState(false, 0f, trackHeightPx)
         }
     }
 
     val activeTransport = resolveActiveTransport(sessionState, stats)
     val lanDirect = isLanDirectTransport(activeTransport)
-    val rttMs = stats.lastRttMs.toLong()
+    val rttMs = resolveDisplayRttMs(stats)
     val signalColor = when {
         sessionState !is FfiSessionState.Connected -> Color(0xFFFBBF24)
         lanDirect || rttMs in 1L..45L -> Color(0xFF34D399)
@@ -737,6 +791,9 @@ private fun RightRemoteSidebar(
             .width(RIGHT_SIDEBAR_WIDTH_DP)
             .fillMaxHeight()
             .background(Color(0xD605070B))
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .displayCutoutPadding()
             .onSizeChanged { sz -> trackHeightPx = sz.height.toFloat() }
             .pointerInput(scrollSlopPx, scrollStepPx) {
                 // Initial pass disambiguates tap (<12dp -> child clickable fires) vs vertical scroll (>=12dp -> cancels tap!)
@@ -744,9 +801,12 @@ private fun RightRemoteSidebar(
                     while (true) {
                         val downEv = awaitPointerEvent(PointerEventPass.Initial)
                         val down = downEv.changes.firstOrNull { it.pressed } ?: continue
+                        inertiaJob?.cancel()
                         val pointerId = down.id
                         val downY = down.position.y
                         var prevY = downY
+                        var prevMoveMs = down.uptimeMillis
+                        var velYPxPerSec = 0f
                         var scrolling = false
                         var scrollAccum = 0f
                         try {
@@ -767,6 +827,7 @@ private fun RightRemoteSidebar(
                                 ) {
                                     scrolling = true
                                     prevY = curY
+                                    prevMoveMs = ch.uptimeMillis
                                     latestOnScrollState(true, curY, trackHeightPx)
                                     val ts = latestTouchSettings
                                     val (wheelDy, rem) = RightBarScrollHelper.accumulateWheelDelta(
@@ -775,6 +836,7 @@ private fun RightRemoteSidebar(
                                         stepPx = scrollStepPx,
                                         naturalScroll = ts.naturalScroll,
                                         scrollSpeed = ts.scrollSpeed,
+                                        notchDelta = 60,
                                     )
                                     scrollAccum = rem
                                     if (wheelDy.toInt() != 0) {
@@ -783,9 +845,13 @@ private fun RightRemoteSidebar(
                                     ch.consume()
                                 } else if (scrolling) {
                                     val dy = curY - prevY
+                                    val dtMs = (ch.uptimeMillis - prevMoveMs).coerceIn(1L, 100L)
                                     prevY = curY
+                                    prevMoveMs = ch.uptimeMillis
                                     latestOnScrollState(true, curY, trackHeightPx)
                                     if (dy != 0f) {
+                                        val instVel = dy / (dtMs / 1000f)
+                                        velYPxPerSec = velYPxPerSec * 0.45f + instVel * 0.55f
                                         val ts = latestTouchSettings
                                         val (wheelDy, rem) = RightBarScrollHelper.accumulateWheelDelta(
                                             prevAccumPx = scrollAccum,
@@ -793,6 +859,7 @@ private fun RightRemoteSidebar(
                                             stepPx = scrollStepPx,
                                             naturalScroll = ts.naturalScroll,
                                             scrollSpeed = ts.scrollSpeed,
+                                            notchDelta = 60,
                                         )
                                         scrollAccum = rem
                                         if (wheelDy.toInt() != 0) {
@@ -805,6 +872,35 @@ private fun RightRemoteSidebar(
                         } finally {
                             if (scrolling) {
                                 latestOnScrollState(false, 0f, trackHeightPx)
+                                val releaseVel = velYPxPerSec
+                                if (abs(releaseVel) >= 120f && !latestDrawerExpanded) {
+                                    inertiaJob = coroutineScope.launch {
+                                        var v = releaseVel.coerceIn(-2800f, 2800f)
+                                        var rem = scrollAccum
+                                        var lastFrameNs = 0L
+                                        while (abs(v) >= 55f && !latestDrawerExpanded) {
+                                            withFrameNanos { ns ->
+                                                val dtSec = if (lastFrameNs == 0L) 0.016f
+                                                else ((ns - lastFrameNs) / 1_000_000_000f).coerceIn(0.004f, 0.04f)
+                                                lastFrameNs = ns
+                                                val ts = latestTouchSettings
+                                                val (wheelDy, nextRem) = RightBarScrollHelper.accumulateWheelDelta(
+                                                    prevAccumPx = rem,
+                                                    dyPx = v * dtSec,
+                                                    stepPx = scrollStepPx,
+                                                    naturalScroll = ts.naturalScroll,
+                                                    scrollSpeed = ts.scrollSpeed,
+                                                    notchDelta = 60,
+                                                )
+                                                rem = nextRem
+                                                if (wheelDy.toInt() != 0) {
+                                                    latestOnSendWheel(0, wheelDy)
+                                                }
+                                                v *= 0.86f
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -818,23 +914,23 @@ private fun RightRemoteSidebar(
                     }
                 }
             }
-            .padding(vertical = 10.dp),
+            .padding(vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.SpaceBetween,
     ) {
-        // Top tiny collapse chevron
+        // Top collapse chevron (>= 48.dp touch target + safe insets)
         Box(
             modifier = Modifier
-                .size(28.dp, 20.dp)
-                .clip(RoundedCornerShape(6.dp))
+                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                .clip(RoundedCornerShape(10.dp))
                 .clickable(onClick = onCollapseSidebar),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
                 imageVector = Icons.Default.ChevronRight,
                 contentDescription = "隐藏侧边栏",
-                tint = Color(0xFF64748B),
-                modifier = Modifier.size(16.dp),
+                tint = Color(0xFF94A3B8),
+                modifier = Modifier.size(18.dp),
             )
         }
 
@@ -907,7 +1003,7 @@ private fun SidebarActionItem(
             .background(if (active) Color(0xCC2563EB) else Color.Transparent)
             .semantics { contentDescription = contentDesc }
             .clickable(onClick = onClick)
-            .padding(vertical = 8.dp),
+            .padding(vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
@@ -988,13 +1084,19 @@ private fun UuRightControlDrawer(
     onToggleVirtualMouseWheel: (Boolean) -> Unit,
     showLeftMouseButtons: Boolean,
     onToggleLeftMouseButtons: (Boolean) -> Unit,
+    keyboardDockedTop: Boolean,
+    onToggleKeyboardDock: () -> Unit,
+    sidebarVerticalBias: Float,
+    onAdjustVerticalBias: (Float) -> Unit,
     panelUiState: ControlPanelUiState,
     onPanelUiStateChange: (ControlPanelUiState) -> Unit,
     pressTracker: ShortcutPressTracker,
     onToggleInputMode: (InputMode) -> Unit,
     onUpdateTouchSettings: (TouchSettings) -> Unit,
     onToggleOrientation: () -> Unit,
+    onSetZoomScale: (Float) -> Unit,
     onResetZoom: () -> Unit,
+    onSendMouseWheel: (Short, Short) -> Unit,
     onSendQualityConfig: (FfiQualityConfig) -> Unit,
     onSendDisplayConfig: (FfiDisplayConfig) -> Unit,
     onSetTransportMode: (FfiTransportMode) -> Unit,
@@ -1010,6 +1112,7 @@ private fun UuRightControlDrawer(
     val lanDirect = isLanDirectTransport(activeTransport)
     val transportLabel = formatTransportLabel(activeTransport)
     val totalTrafficMb = formatBytesMb(stats.rxBytes + stats.txBytes)
+    val displayRttMs = resolveDisplayRttMs(stats)
 
     fun applyDisplayUpdate(updated: ControlPanelUiState) {
         onPanelUiStateChange(updated)
@@ -1031,69 +1134,89 @@ private fun UuRightControlDrawer(
             .pointerInput(Unit) {
                 awaitPointerEventScope {
                     while (true) {
-                        val event = awaitPointerEvent()
-                        event.changes.forEach { it.consume() }
+                        awaitPointerEvent(PointerEventPass.Final)
                     }
                 }
             },
         color = Color(0xED171A21),
         tonalElevation = 8.dp,
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            when (currentPage) {
-                DrawerPage.HOME -> {
-                    // Top telemetry header (data usage + live LAN/Relay status)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+        AnimatedContent(
+            targetState = currentPage,
+            transitionSpec = {
+                val forward = targetState.ordinal >= initialState.ordinal
+                val enter = slideInHorizontally(tween(180)) { w -> if (forward) w / 4 else -w / 4 } + fadeIn(tween(150))
+                val exit = slideOutHorizontally(tween(140)) { w -> if (forward) -w / 5 else w / 5 } + fadeOut(tween(110))
+                enter togetherWith exit
+            },
+            label = "uu_drawer_page",
+        ) { page ->
+            val pageScrollState = remember(page) { ScrollState(0) }
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .displayCutoutPadding()
+                    .verticalScroll(pageScrollState)
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                when (page) {
+                    DrawerPage.HOME -> {
+                        // Top telemetry header (data usage + live LAN/Relay status)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(7.dp)
+                                            .clip(CircleShape)
+                                            .background(if (lanDirect) Color(0xFF34D399) else Color(0xFF60A5FA)),
+                                    )
+                                    Text(
+                                        text = "$transportLabel · ${displayRttMs}ms · ${"%.0f".format(stats.rxFps)}fps",
+                                        color = if (lanDirect) Color(0xFF34D399) else Color.White,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
+                                Text(
+                                    text = "本次连接已使用数据流量 $totalTrafficMb",
+                                    color = Color(0xFF94A3B8),
+                                    fontSize = 11.sp,
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                    .clip(CircleShape)
+                                    .clickable(onClick = onClose),
+                                contentAlignment = Alignment.Center,
                             ) {
                                 Box(
                                     modifier = Modifier
-                                        .size(7.dp)
+                                        .size(30.dp)
                                         .clip(CircleShape)
-                                        .background(if (lanDirect) Color(0xFF34D399) else Color(0xFF60A5FA)),
-                                )
-                                Text(
-                                    text = "$transportLabel · ${stats.lastRttMs}ms · ${"%.0f".format(stats.rxFps)}fps",
-                                    color = if (lanDirect) Color(0xFF34D399) else Color.White,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
+                                        .background(Color(0xFF262B36)),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "关闭抽屉",
+                                        tint = Color(0xFFCBD5E1),
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
                             }
-                            Text(
-                                text = "本次连接已使用数据流量 $totalTrafficMb",
-                                color = Color(0xFF94A3B8),
-                                fontSize = 11.sp,
-                            )
                         }
-                        Box(
-                            modifier = Modifier
-                                .size(28.dp)
-                                .clip(CircleShape)
-                                .background(Color(0xFF262B36))
-                                .clickable(onClick = onClose),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Close,
-                                contentDescription = "关闭抽屉",
-                                tint = Color(0xFFCBD5E1),
-                                modifier = Modifier.size(16.dp),
-                            )
-                        }
-                    }
 
                     // UU-style Horizontal Quick Tile Strip
                     Row(
@@ -1139,6 +1262,23 @@ private fun UuRightControlDrawer(
                             active = panelUiState.privacyScreen,
                             onClick = {
                                 applyDisplayUpdate(panelUiState.copy(privacyScreen = !panelUiState.privacyScreen))
+                            },
+                        )
+                        UuQuickTile(
+                            icon = Icons.Default.ZoomIn,
+                            label = when {
+                                zoomScale < 1.25f -> "放大1.5x"
+                                zoomScale < 1.75f -> "放大2.0x"
+                                else -> "还原1.0x"
+                            },
+                            active = zoomScale > 1.05f,
+                            onClick = {
+                                val nextScale = when {
+                                    zoomScale < 1.25f -> 1.5f
+                                    zoomScale < 1.75f -> 2.0f
+                                    else -> 1.0f
+                                }
+                                onSetZoomScale(nextScale)
                             },
                         )
                         if (zoomScale > 1.05f) {
@@ -1260,6 +1400,84 @@ private fun UuRightControlDrawer(
                                 )
                             }
                         }
+                    }
+
+                    // Post-open Vertical & Top/Bottom Position Adjustment Controls (>= 48.dp touch targets)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0xFF232732))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "上下调整与停靠位置",
+                            color = Color.White,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            DrawerAdjustButton(
+                                icon = Icons.Default.KeyboardArrowUp,
+                                label = "▲ 上移",
+                                contentDesc = "向上调整位置",
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onAdjustVerticalBias((sidebarVerticalBias - 0.25f).coerceIn(0f, 1f))
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                            DrawerAdjustButton(
+                                icon = Icons.Default.KeyboardArrowDown,
+                                label = "▼ 下移",
+                                contentDesc = "向下调整位置",
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onAdjustVerticalBias((sidebarVerticalBias + 0.25f).coerceIn(0f, 1f))
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            DrawerAdjustButton(
+                                icon = Icons.Default.KeyboardArrowUp,
+                                label = "▲ 上滚",
+                                contentDesc = "向上滚动一格",
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onSendMouseWheel(0, 120)
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                            DrawerAdjustButton(
+                                icon = Icons.Default.KeyboardArrowDown,
+                                label = "▼ 下滚",
+                                contentDesc = "向下滚动一格",
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onSendMouseWheel(0, -120)
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        DrawerAdjustButton(
+                            icon = if (keyboardDockedTop) Icons.Default.VerticalAlignBottom else Icons.Default.VerticalAlignTop,
+                            label = if (keyboardDockedTop) "键盘当前置顶 · 点击置底" else "键盘当前置底 · 点击置顶",
+                            contentDesc = if (keyboardDockedTop) "置底键盘" else "置顶键盘",
+                            active = keyboardDockedTop,
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onToggleKeyboardDock()
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
                     }
 
                     // 3 Clean Sub-Page Navigation Rows (matching UU Remote `显示 / 快捷操作 / 更多`)
@@ -1601,7 +1819,9 @@ private fun UuRightControlDrawer(
 
                     Text("传输通道", color = Color(0xFF94A3B8), fontSize = 12.sp, fontWeight = FontWeight.Medium)
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         listOf(
@@ -1645,7 +1865,51 @@ private fun UuRightControlDrawer(
             }
 
             Spacer(Modifier.height(8.dp))
+            }
         }
+    }
+}
+
+@Composable
+private fun DrawerAdjustButton(
+    icon: ImageVector,
+    label: String,
+    contentDesc: String,
+    active: Boolean = false,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (active) Color(0xFF1D4ED8) else Color(0xFF2D3342))
+            .border(
+                0.75.dp,
+                if (active) Color(0xFF93C5FD) else Color.White.copy(alpha = 0.08f),
+                RoundedCornerShape(10.dp),
+            )
+            .semantics { contentDescription = contentDesc }
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = Color.White,
+            modifier = Modifier.size(16.dp),
+        )
+        Spacer(Modifier.width(4.dp))
+        Text(
+            text = label,
+            color = Color.White,
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -1662,9 +1926,10 @@ private fun UuSubPageHeader(
     ) {
         Row(
             modifier = Modifier
-                .clip(RoundedCornerShape(8.dp))
+                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                .clip(RoundedCornerShape(10.dp))
                 .clickable(onClick = onBack)
-                .padding(end = 8.dp, top = 4.dp, bottom = 4.dp),
+                .padding(horizontal = 6.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
@@ -1683,18 +1948,25 @@ private fun UuSubPageHeader(
         }
         Box(
             modifier = Modifier
-                .size(28.dp)
+                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                 .clip(CircleShape)
-                .background(Color(0xFF262B36))
                 .clickable(onClick = onClose),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(
-                imageVector = Icons.Default.Close,
-                contentDescription = "关闭抽屉",
-                tint = Color(0xFFCBD5E1),
-                modifier = Modifier.size(16.dp),
-            )
+            Box(
+                modifier = Modifier
+                    .size(30.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFF262B36)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = "关闭抽屉",
+                    tint = Color(0xFFCBD5E1),
+                    modifier = Modifier.size(16.dp),
+                )
+            }
         }
     }
 }
