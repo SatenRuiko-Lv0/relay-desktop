@@ -3705,11 +3705,14 @@ fn network_route_cache_isolates_tcp_relay_fallback_from_auto_quic() {
 
 #[tokio::test]
 async fn raw_tcp_slow_cold_handshake_over_4s_succeeds_and_legacy_vs_upgraded_keepalive() {
-    use core_proto::{RawTcpChallenge, RawTcpRegisterPacket, RAW_TCP_MAGIC, RAW_TCP_REGISTER_HEADER_LEN};
+    use core_proto::{
+        RawTcpChallenge, RawTcpRegisterPacket, RawTcpServerProof, RAW_TCP_MAGIC,
+        RAW_TCP_REGISTER_HEADER_LEN,
+    };
     use core_transport::RawTcpTransport;
     use tokio::io::AsyncReadExt;
 
-    // 1. Legacy v0.4.0 RPT1 server with 4.3s cold handshake stall (> old 4s limit, < new 8s limit)
+    // 1. Authenticated RPT1 server with 4.3s cold handshake stall (> old 4s limit, < new 8s limit)
     //    and NO `rpt-ka=1` tag in RelayReply.reason.
     let legacy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let legacy_addr = legacy_listener.local_addr().unwrap();
@@ -3730,7 +3733,7 @@ async fn raw_tcp_slow_cold_handshake_over_4s_succeeds_and_legacy_vs_upgraded_kee
 
         let mut hdr = [0u8; RAW_TCP_REGISTER_HEADER_LEN];
         tcp.read_exact(&mut hdr).await.unwrap();
-        let room_len = u16::from_be_bytes([hdr[47], hdr[48]]) as usize;
+        let room_len = u16::from_be_bytes([hdr[63], hdr[64]]) as usize;
         let mut full = hdr.to_vec();
         let mut rbuf = vec![0u8; room_len];
         tcp.read_exact(&mut rbuf).await.unwrap();
@@ -3738,12 +3741,24 @@ async fn raw_tcp_slow_cold_handshake_over_4s_succeeds_and_legacy_vs_upgraded_kee
         let pkt = RawTcpRegisterPacket::decode(&full).unwrap();
         assert!(pkt.verify_mac("tok-slow", &nonce));
 
-        // Legacy v0.4.0 reply WITHOUT `rpt-ka=1`
+        // Reply WITHOUT `rpt-ka=1`, authenticated with `RPS1` server proof.
         let rr = RelayReply {
             status: RelayStatus::RegisteredWaiting,
             reason: "host standby registered".to_string(),
         };
-        tcp.write_all(&rr.encode().unwrap()).await.unwrap();
+        let proof = RawTcpServerProof::new_signed(
+            "tok-slow",
+            &nonce,
+            &pkt.client_nonce,
+            pkt.role,
+            pkt.channel,
+            pkt.conn_id,
+            &pkt.room_id,
+            &rr,
+        );
+        let mut reply_and_proof = rr.encode().unwrap();
+        reply_and_proof.extend_from_slice(&proof.encode());
+        tcp.write_all(&reply_and_proof).await.unwrap();
 
         // Wait briefly for a normal record; MUST NOT receive [0,0,0,0] keepalive!
         let mut len_buf = [0u8; 4];
@@ -3951,4 +3966,341 @@ async fn lan_fakeip_filtering_multi_probe_rtt_and_stun_socket_recovery_on_failed
     probe_handle.shutdown();
     lan.close().await.unwrap();
     let _ = wss_shutdown.send(true);
+}
+
+#[tokio::test]
+async fn sec01_raw_tcp_rejects_spoofed_server_without_valid_rps1_proof() {
+    use core_proto::{
+        RawTcpChallenge, RawTcpRegisterPacket, RawTcpServerProof, RAW_TCP_MAGIC,
+        RAW_TCP_REGISTER_HEADER_LEN,
+    };
+    use core_transport::RawTcpTransport;
+    use tokio::io::AsyncReadExt;
+
+    // Case 1: Spoofed Raw TCP server sends forged RPS1 proof (attacker lacks relay_token).
+    let spoof_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let spoof_addr = spoof_listener.local_addr().unwrap();
+    let spoof_srv = tokio::spawn(async move {
+        for send_bad_proof in [true, false] {
+            let (mut tcp, peer) = spoof_listener.accept().await.unwrap();
+            let mut magic = [0u8; 4];
+            tcp.read_exact(&mut magic).await.unwrap();
+            assert_eq!(magic, RAW_TCP_MAGIC);
+            let chal = RawTcpChallenge {
+                nonce: [0x5Au8; 16],
+                reflected_addr: Some(peer),
+            };
+            tcp.write_all(&chal.encode()).await.unwrap();
+            let mut hdr = [0u8; RAW_TCP_REGISTER_HEADER_LEN];
+            tcp.read_exact(&mut hdr).await.unwrap();
+            let room_len = u16::from_be_bytes([hdr[63], hdr[64]]) as usize;
+            let mut full = hdr.to_vec();
+            let mut rbuf = vec![0u8; room_len];
+            tcp.read_exact(&mut rbuf).await.unwrap();
+            full.extend_from_slice(&rbuf);
+            let pkt = RawTcpRegisterPacket::decode(&full).unwrap();
+
+            let rr = RelayReply {
+                status: RelayStatus::PeerPaired,
+                reason: "spoofed peer paired".into(),
+            };
+            let mut out = rr.encode().unwrap();
+            if send_bad_proof {
+                let bad_proof = RawTcpServerProof::new_signed(
+                    "attacker-wrong-token",
+                    &chal.nonce,
+                    &pkt.client_nonce,
+                    pkt.role,
+                    pkt.channel,
+                    pkt.conn_id,
+                    &pkt.room_id,
+                    &rr,
+                );
+                out.extend_from_slice(&bad_proof.encode());
+            }
+            let _ = tcp.write_all(&out).await;
+            let _ = tcp.shutdown().await;
+        }
+    });
+
+    let ep = RelayEndpointConfig {
+        wss_url: format!("wss://127.0.0.1:{}/v1/connect", spoof_addr.port()),
+        quic_addr: None,
+        relay_token: "real-secret-token".into(),
+        tls_sha256: None,
+        allow_insecure_local: true,
+    };
+
+    // Attempt 1: Bad RPS1 MAC -> rejected with InvalidMac!
+    let res1 = RawTcpTransport::connect_control(TransportConnectConfig::new(
+        Role::Client,
+        "room-spoof",
+        42,
+        ep.clone(),
+    ))
+    .await;
+    assert!(
+        matches!(res1, Err(TransportError::Proto(core_proto::ProtoError::InvalidMac))),
+        "spoofed Raw TCP server with bad RPS1 proof must be rejected with InvalidMac"
+    );
+
+    // Attempt 2: Missing RPS1 (EOF right after RelayReply) -> rejected!
+    let res2 = RawTcpTransport::connect_control(TransportConnectConfig::new(
+        Role::Client,
+        "room-spoof",
+        43,
+        ep,
+    ))
+    .await;
+    assert!(
+        res2.is_err(),
+        "spoofed Raw TCP server omitting RPS1 proof must be rejected"
+    );
+    spoof_srv.await.unwrap();
+}
+
+#[tokio::test]
+async fn net08_auto_transport_dual_failure_does_not_poison_raw_tcp_fallback_cache() {
+    // 1. Bind a local listener that immediately closes sockets so BOTH Raw TCP and WSS fail.
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    let dead_task = tokio::spawn(async move {
+        for _ in 0..4 {
+            if let Ok((sock, _)) = dead_listener.accept().await {
+                drop(sock);
+            }
+        }
+    });
+
+    let cache = Arc::new(NetworkRouteCache::default());
+    let ep_dead = RelayEndpointConfig {
+        wss_url: format!("wss://127.0.0.1:{}/v1/connect", dead_addr.port()),
+        quic_addr: None,
+        relay_token: "tok-net08".into(),
+        tls_sha256: None,
+        allow_insecure_local: true,
+    };
+    let mut cfg_dead = TransportConnectConfig::new(Role::Client, "room-net08", 7, ep_dead.clone());
+    cfg_dead.mode = TransportMode::TcpRelay;
+    let key_dead = RouteCacheKey::from_config(&cfg_dead);
+    let res = AutoTransport::connect(cfg_dead, &cache).await;
+    assert!(res.is_err());
+
+    assert!(
+        !cache.should_skip_raw_tcp(&key_dead, Instant::now()),
+        "dual Raw TCP + WSS failure MUST NOT poison the 60s Raw TCP fallback cache"
+    );
+    dead_task.abort();
+
+    // 2. Contrast with WSS-only server (Raw TCP fails, WSS succeeds) -> MUST record fallback cache!
+    let cert = generate_test_cert();
+    let tls_cfg = build_server_tls(&cert, vec![]);
+    let (wss_addr, wss_shutdown, _) = spawn_mock_wss_server(
+        Some(tls_cfg),
+        MockWssConfig {
+            expected_token: "tok-net08".into(),
+            expected_path: "/v1/connect".into(),
+            emit_notice_on_ctrl: None,
+            ctrl_echo: false,
+            media_echo: false,
+        },
+    )
+    .await;
+    let ep_wss = RelayEndpointConfig {
+        wss_url: format!("wss://127.0.0.1:{}/v1/connect", wss_addr.port()),
+        quic_addr: None,
+        relay_token: "tok-net08".into(),
+        tls_sha256: Some(cert.sha256),
+        allow_insecure_local: false,
+    };
+    let mut cfg_wss = TransportConnectConfig::new(Role::Client, "room-net08-ok", 8, ep_wss.clone());
+    cfg_wss.mode = TransportMode::TcpRelay;
+    let key_wss = RouteCacheKey::from_config(&cfg_wss);
+    let tr = AutoTransport::connect(cfg_wss, &cache)
+        .await
+        .expect("WSS fallback must succeed against WSS-only server");
+    assert_eq!(tr.kind(), TransportKind::Wss);
+    assert!(
+        cache.should_skip_raw_tcp(&key_wss, Instant::now()),
+        "Raw TCP failure followed by WSS success MUST record 60s Raw TCP fallback cache"
+    );
+    tr.close().await.unwrap();
+    let _ = wss_shutdown.send(true);
+}
+
+#[tokio::test]
+async fn net05_and_net06_lan_reaccept_control_fallback_late_relay_delivery_and_abort_socket_restore()
+{
+    // Real relay-server WSS hub so Host and Client share a genuine relay Control + Media pipe
+    // underneath LanTransport (needed to verify Control fallback + late inner relay delivery).
+    let cert = generate_test_cert();
+    let tls_cfg = build_server_tls(&cert, vec![]);
+    let hub = relay_server::hub::RelayHub::new("tok-net0506".to_string());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let srv_task = tokio::spawn(relay_server::wss::run_wss_listener(
+        listener,
+        tls_cfg,
+        Arc::clone(&hub),
+        "/v1/connect".to_string(),
+        shutdown_rx,
+    ));
+
+    let endpoint = RelayEndpointConfig {
+        wss_url: format!("wss://127.0.0.1:{}/v1/connect", relay_addr.port()),
+        quic_addr: None,
+        relay_token: "tok-net0506".into(),
+        tls_sha256: Some(cert.sha256),
+        allow_insecure_local: false,
+    };
+
+    let mut host_cfg = TransportConnectConfig::new(Role::Host, "r-net0506", 0, endpoint.clone());
+    host_cfg.lan_listen_addr = Some("127.0.0.1:0".parse().unwrap());
+    host_cfg.lan_include_loopback = true;
+    host_cfg.lan_allow_private_self_signed = true;
+    host_cfg.lan_upgrade_control = true;
+    host_cfg.lan_probe_timeout_ms = 600;
+    host_cfg.lan_rtt_threshold_ms = 50;
+    let host_wss: Arc<dyn Transport> =
+        Arc::new(WssTransport::connect_control(host_cfg.clone()).await.unwrap());
+    let host_lan = Arc::new(LanTransport::from_connect_config(
+        Arc::clone(&host_wss),
+        &host_cfg,
+    ));
+
+    let mut client_cfg = TransportConnectConfig::new(Role::Client, "r-net0506", 55, endpoint);
+    client_cfg.lan_allow_private_self_signed = true;
+    client_cfg.lan_upgrade_control = true;
+    client_cfg.lan_probe_timeout_ms = 600;
+    client_cfg.lan_rtt_threshold_ms = 50;
+    let client_wss: Arc<dyn Transport> = Arc::new(
+        WssTransport::connect_control(client_cfg.clone())
+            .await
+            .unwrap(),
+    );
+    let client_lan = Arc::new(LanTransport::from_connect_config(
+        Arc::clone(&client_wss),
+        &client_cfg,
+    ));
+
+    // Host receives PeerPaired notice with peer_conn_id=55 and binds Media.
+    let notice = host_lan.recv(Channel::Control).await.unwrap();
+    if let TransportMessage::RelayNotice(r) = notice {
+        assert_eq!(r.status, RelayStatus::PeerPaired);
+        assert_eq!(r.peer_conn_id(), Some(55));
+        host_lan.set_media_conn_id(55);
+    } else {
+        panic!("expected PeerPaired notice on Host");
+    }
+    host_lan.open_media().await.unwrap();
+    client_lan.open_media().await.unwrap();
+
+    // 1. First direct upgrade (Media + Control).
+    let cands = host_lan.local_lan_candidates().unwrap();
+    assert_eq!(
+        client_lan.try_lan_upgrade(cands.clone()).await.unwrap(),
+        Some(TransportKind::WssLanDirect)
+    );
+    for _ in 0..50 {
+        if host_lan.kind() == TransportKind::WssLanDirect {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(host_lan.kind(), TransportKind::WssLanDirect);
+
+    // 2. NET-06a: Inject a late pre-upgrade Control frame onto the underlying relay WSS pipe
+    //    AFTER direct Control is active -> Host's LanTransport::recv(Control) MUST still deliver it!
+    client_wss
+        .send(Channel::Control, b"late-key-up-via-relay")
+        .await
+        .unwrap();
+    let late_msg = tokio::time::timeout(Duration::from_secs(2), host_lan.recv(Channel::Control))
+        .await
+        .expect("timed out waiting for late inner relay control record")
+        .unwrap();
+    assert_eq!(
+        late_msg,
+        TransportMessage::WireRecord(Bytes::from_static(b"late-key-up-via-relay"))
+    );
+
+    // 3. NET-06b: Drop direct QUIC on client side -> Control send/recv MUST seamlessly fall back
+    //    to WSS relay without tearing down the session!
+    client_lan.revert_to_relay_media().await;
+    assert_eq!(client_lan.kind(), TransportKind::Wss);
+    client_lan
+        .send(Channel::Control, b"post-fallback-ctrl-1")
+        .await
+        .expect("Control send after direct drop must fall back seamlessly to relay");
+    let got_fb = tokio::time::timeout(Duration::from_secs(2), host_lan.recv(Channel::Control))
+        .await
+        .expect("Host must receive post-fallback relay control frame")
+        .unwrap();
+    assert_eq!(
+        got_fb,
+        TransportMessage::WireRecord(Bytes::from_static(b"post-fallback-ctrl-1"))
+    );
+    // Ensure Host detects direct drop too when sending Control back (reverts seamlessly to WSS).
+    for _ in 0..3 {
+        host_lan
+            .send(Channel::Control, b"host-ctrl-back-after-drop")
+            .await
+            .expect("Host Control send after direct drop must fall back to relay");
+        if host_lan.kind() == TransportKind::Wss {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let got_back = tokio::time::timeout(Duration::from_secs(2), client_lan.recv(Channel::Control))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        got_back,
+        TransportMessage::WireRecord(Bytes::from_static(b"host-ctrl-back-after-drop"))
+    );
+
+    // 4. NET-05a: Host `accept_task` loops continuously -> a SECOND direct upgrade succeeds!
+    assert_eq!(
+        client_lan.try_lan_upgrade(cands).await.unwrap(),
+        Some(TransportKind::WssLanDirect),
+        "Host LanTransport accept_task must accept subsequent direct upgrades after a drop"
+    );
+    for _ in 0..50 {
+        if host_lan.kind() == TransportKind::WssLanDirect {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(host_lan.kind(), TransportKind::WssLanDirect);
+
+    // 5. NET-05b: Aborting an in-flight `try_lan_upgrade` restores the pre-bound punch UDP socket.
+    client_lan.revert_to_relay_media().await;
+    let token = [0x99u8; 16];
+    let (probe_addr, probe_handle) =
+        LanProber::spawn_responder("127.0.0.1:0".parse().unwrap(), token)
+            .await
+            .unwrap();
+    let stall_cands = core_proto::LanCandidates {
+        addrs: vec!["203.0.113.2:4433".into(), probe_addr.to_string()],
+        probe_token: token,
+    };
+    let client_lan_abort = Arc::clone(&client_lan);
+    let upgrade_handle = tokio::spawn(async move {
+        let _ = client_lan_abort.try_lan_upgrade(stall_cands).await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    upgrade_handle.abort();
+    let _ = upgrade_handle.await;
+    assert!(
+        client_lan.has_client_punch_v4_socket().await,
+        "PunchSocketGuard MUST restore client_punch UDP socket when try_lan_upgrade is aborted"
+    );
+
+    probe_handle.shutdown();
+    client_lan.close().await.unwrap();
+    host_lan.close().await.unwrap();
+    let _ = shutdown_tx.send(true);
+    let _ = srv_task.await;
 }

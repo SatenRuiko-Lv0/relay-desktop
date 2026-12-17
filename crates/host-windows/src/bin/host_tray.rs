@@ -1,5 +1,7 @@
+use std::path::PathBuf;
+
 use clap::Parser;
-use host_windows::config::{init_dpi_awareness, DEFAULT_IPC_ADDR};
+use host_windows::config::{default_data_dir, init_dpi_awareness, DEFAULT_IPC_ADDR};
 
 #[derive(Debug, Parser)]
 #[command(name = "host-tray", about = "Thin Windows system tray shell for host-daemon")]
@@ -7,20 +9,25 @@ struct Args {
     /// Host daemon HTTP/IPC base URL
     #[arg(long, default_value_t = format!("http://{DEFAULT_IPC_ADDR}"))]
     ipc_url: String,
+
+    /// Host data directory containing ipc_token (defaults to %LOCALAPPDATA%\\RustDeskP2P\\host)
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
 }
 
 fn main() -> anyhow::Result<()> {
     init_dpi_awareness();
     let args = Args::parse();
+    let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
 
     #[cfg(windows)]
     {
-        win_tray::run_tray(&args.ipc_url)
+        win_tray::run_tray(&args.ipc_url, data_dir)
     }
 
     #[cfg(not(windows))]
     {
-        let _ = args.ipc_url;
+        let _ = (args.ipc_url, data_dir);
         anyhow::bail!("host-tray requires Windows");
     }
 }
@@ -29,10 +36,13 @@ fn main() -> anyhow::Result<()> {
 mod win_tray {
     use std::io::{Read, Write};
     use std::net::TcpStream;
+    use std::path::PathBuf;
     use std::sync::OnceLock;
     use std::time::Duration;
 
     use anyhow::Result;
+    use host_windows::config::read_ipc_token;
+    use host_windows::ipc::{split_http_response, IPC_TOKEN_HEADER};
     use serde_json::{json, Value};
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -56,6 +66,11 @@ mod win_tray {
     const CMD_EXIT_TRAY: usize = 1004;
 
     static IPC_URL: OnceLock<String> = OnceLock::new();
+    static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+    fn current_ipc_token() -> Option<String> {
+        DATA_DIR.get().and_then(|d| read_ipc_token(d))
+    }
 
     fn http_sync(base_url: &str, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
         let trimmed = base_url.trim().trim_end_matches('/');
@@ -68,13 +83,18 @@ mod win_tray {
             Some(v) => serde_json::to_vec(v)?,
             None => Vec::new(),
         };
+        let token_hdr = current_ipc_token()
+            .map(|t| format!("{IPC_TOKEN_HEADER}: {t}\r\n"))
+            .unwrap_or_default();
         let req = if body.is_some() {
             format!(
-                "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\n{token_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body_bytes.len()
             )
         } else {
-            format!("{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n")
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\n{token_hdr}Connection: close\r\n\r\n"
+            )
         };
         stream.write_all(req.as_bytes())?;
         if !body_bytes.is_empty() {
@@ -84,12 +104,8 @@ mod win_tray {
 
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw)?;
-        let hdr_end = raw
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .unwrap_or(raw.len().saturating_sub(4))
-            + 4;
-        let v: Value = serde_json::from_slice(&raw[hdr_end..])?;
+        let (_code, body_slice) = split_http_response(&raw)?;
+        let v: Value = serde_json::from_slice(body_slice)?;
         Ok(v)
     }
 
@@ -148,7 +164,11 @@ mod win_tray {
                 let base = IPC_URL.get().map(String::as_str).unwrap_or("http://127.0.0.1:19850");
                 match cmd {
                     CMD_OPEN_WEBUI => {
-                        let url_w = to_wide(&format!("{base}/"));
+                        let open_url = match current_ipc_token() {
+                            Some(tok) => format!("{base}/#token={tok}"),
+                            None => format!("{base}/"),
+                        };
+                        let url_w = to_wide(&open_url);
                         let _ = ShellExecuteW(
                             Some(hwnd),
                             w!("open"),
@@ -208,8 +228,9 @@ mod win_tray {
         }
     }
 
-    pub fn run_tray(ipc_url: &str) -> Result<()> {
+    pub fn run_tray(ipc_url: &str, data_dir: PathBuf) -> Result<()> {
         let _ = IPC_URL.set(ipc_url.to_owned());
+        let _ = DATA_DIR.set(data_dir);
         let _ = http_sync(
             ipc_url,
             "POST",

@@ -2862,6 +2862,14 @@ fn callback_dispatcher_purges_stale_generation_and_caps_idr_queue() {
         *g = true;
         listener.gate.1.notify_all();
     }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while listener.frames.lock().unwrap().len() < 16 {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for capped 16 gen-2 IDR frames before dispatcher drop"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
     drop(dispatcher);
 
     let configs = listener.configs.lock().unwrap().clone();
@@ -2997,4 +3005,313 @@ fn controller_monitor_list_switch_and_clear_route_cache_roundtrip() {
         host_handle.shutdown().await;
         let _ = tokio::time::timeout(Duration::from_secs(2), host_task).await;
     });
+}
+
+#[test]
+fn med04_connect_online_host_emits_no_spurious_disconnected_and_stale_purge_preserves_idr_gate() {
+    // Part 1: connect_online_host with fresh VPS-Key enrollment transitions Pairing -> Connecting -> Connected
+    // WITHOUT emitting a spurious Disconnected between Pairing and Connecting!
+    let endpoint = make_test_endpoint("tok-med04-ffi");
+    let sb = LoopbackSwitchboard::new("tok-med04-ffi");
+    let host_identity = IdentityKeypair::generate();
+    let host_trust_repo = Arc::new(InMemoryTrustStoreRepo::new());
+
+    let mut host_cfg = fast_session_config();
+    host_cfg.allow_vps_key_auto_enroll = true;
+    host_cfg.vps_enroll_relay_token = Some("tok-med04-ffi".into());
+
+    let rt = bridge::runtime().unwrap();
+    let (host_handle, _host_events, host_task) = {
+        let _g = rt.enter();
+        HostSessionManager::start(
+            "room-med04-ffi",
+            host_identity.clone(),
+            host_trust_repo,
+            sb.acceptor(),
+            host_cfg,
+        )
+        .unwrap()
+    };
+
+    let listener = RecordingListener::new();
+    let ctrl = SessionController::new_with_connector(
+        Arc::new(InMemoryCredentialStore::new()),
+        sb.connector(),
+        fast_session_config(),
+        Box::new(ListenerAdapter(Arc::clone(&listener))),
+    )
+    .unwrap();
+
+    let ffi_relay = FfiRelayConfig::from(endpoint);
+    let host_pub_hex = hex::encode(host_identity.public_bytes());
+    let paired = ctrl
+        .connect_online_host(
+            ffi_relay,
+            "room-med04-ffi".into(),
+            host_pub_hex,
+            "Pixel-MED04".into(),
+            false,
+        )
+        .expect("connect_online_host must enroll and connect cleanly");
+    assert_eq!(paired.room_id, "room-med04-ffi");
+
+    assert!(listener.wait_until(Duration::from_secs(5), |ev| {
+        ev.states
+            .iter()
+            .any(|s| matches!(s, FfiSessionState::Connected { .. }))
+    }));
+
+    let snap = listener.snapshot();
+    let pair_idx = snap
+        .states
+        .iter()
+        .position(|s| matches!(s, FfiSessionState::Pairing))
+        .expect("must observe Pairing state during fresh connect_online_host");
+    let conn_idx = snap
+        .states
+        .iter()
+        .position(|s| matches!(s, FfiSessionState::Connected { .. }))
+        .expect("must observe Connected state");
+    assert!(pair_idx < conn_idx);
+    assert!(
+        !snap.states[pair_idx..conn_idx]
+            .iter()
+            .any(|s| matches!(s, FfiSessionState::Disconnected)),
+        "connect_online_host MUST NOT emit a spurious Disconnected flash between Pairing and Connected; states={:?}",
+        snap.states
+    );
+
+    ctrl.disconnect();
+    rt.block_on(async {
+        sb.close_acceptor();
+        host_handle.shutdown().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), host_task).await;
+    });
+
+    // Part 2: Stale purge_before_gen(old) does NOT reset awaiting_idr_after_drop, and stale gen StateChanged is dropped!
+    let rec2 = RecordingListener::new();
+    let disp = CallbackDispatcher::spawn(Arc::new(ListenerAdapter(Arc::clone(&rec2)))).unwrap();
+    disp.purge_before_gen(5);
+    // Enter awaiting_idr_after_drop via upstream discontinuity:
+    disp.push_video_discontinuity(5, 100);
+    // Stale purge_before_gen(4) MUST NOT clear awaiting_idr_after_drop!
+    disp.purge_before_gen(4);
+    // Push a non-IDR P-frame on gen 5 -> must remain suppressed (replaced by discontinuity sentinel, not real data)
+    disp.push_for_gen(
+        5,
+        CallbackItem::VideoFrame(FfiVideoFrame {
+            seq_id: 101,
+            timestamp_us: 101,
+            is_idr: false,
+            data: vec![0, 0, 0, 1, 0x41],
+        }),
+    );
+    // Stale gen 4 StateChanged(Disconnected) MUST be dropped while gen 5 Connected is delivered!
+    disp.push_for_gen(4, CallbackItem::StateChanged(FfiSessionState::Disconnected));
+    disp.push_for_gen(
+        5,
+        CallbackItem::StateChanged(FfiSessionState::Connected {
+            transport: FfiTransportKind::Wss,
+        }),
+    );
+    assert!(rec2.wait_until(Duration::from_secs(2), |ev| {
+        ev.states
+            .iter()
+            .any(|s| matches!(s, FfiSessionState::Connected { .. }))
+    }));
+    let snap2 = rec2.snapshot();
+    assert!(
+        !snap2
+            .states
+            .iter()
+            .any(|s| matches!(s, FfiSessionState::Disconnected)),
+        "stale gen-4 StateChanged(Disconnected) must be dropped"
+    );
+    assert!(
+        !snap2
+            .video_frames
+            .iter()
+            .any(|f| !f.is_idr && !f.data.is_empty()),
+        "stale purge_before_gen(4) must NOT clear awaiting_idr_after_drop and leak headless P-frames"
+    );
+    drop(disp);
+}
+
+#[test]
+fn med08_dispatcher_close_and_clear_skips_tokio_join_and_isolates_callback_panics() {
+    use core_client_ffi::FfiMonitorList;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    // Part 1: Panicking SessionListener callback is caught by catch_unwind; rp-ffi-cb stays alive!
+    struct PanickingListener {
+        panicked_once: AtomicBool,
+        frames_ok: Arc<Mutex<Vec<u32>>>,
+        states: Arc<Mutex<Vec<FfiSessionState>>>,
+        cvar: Arc<(Mutex<usize>, Condvar)>,
+    }
+    impl SessionListener for PanickingListener {
+        fn on_state_changed(&self, state: FfiSessionState) {
+            self.states.lock().unwrap().push(state);
+            let mut n = self.cvar.0.lock().unwrap();
+            *n += 1;
+            self.cvar.1.notify_all();
+        }
+        fn on_video_config(&self, _config: FfiVideoConfig) {}
+        fn on_video_frame(&self, frame: FfiVideoFrame) {
+            if frame.seq_id == 1 && !self.panicked_once.swap(true, Ordering::SeqCst) {
+                panic!("simulated JNI listener panic");
+            }
+            self.frames_ok.lock().unwrap().push(frame.seq_id);
+            let mut n = self.cvar.0.lock().unwrap();
+            *n += 1;
+            self.cvar.1.notify_all();
+        }
+        fn on_audio_config(&self, _config: FfiAudioConfig) {}
+        fn on_audio_frame(&self, _frame: FfiAudioFrame) {}
+        fn on_cursor_state(&self, _state: FfiCursorState) {}
+        fn on_cursor_image(&self, _image: FfiCursorImage) {}
+        fn on_clipboard(&self, _seq_hash: u64, _text: String) {}
+        fn on_monitor_list(&self, _list: FfiMonitorList) {}
+        fn on_stats(&self, _stats: FfiSessionStats) {}
+        fn on_error(&self, _error: FfiError) {}
+    }
+
+    let frames_ok = Arc::new(Mutex::new(Vec::new()));
+    let states = Arc::new(Mutex::new(Vec::new()));
+    let cvar = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let disp_panic = CallbackDispatcher::spawn(Arc::new(PanickingListener {
+        panicked_once: AtomicBool::new(false),
+        frames_ok: Arc::clone(&frames_ok),
+        states: Arc::clone(&states),
+        cvar: Arc::clone(&cvar),
+    }))
+    .unwrap();
+    disp_panic.push_for_gen(
+        1,
+        CallbackItem::VideoFrame(FfiVideoFrame {
+            seq_id: 1,
+            timestamp_us: 1,
+            is_idr: true,
+            data: vec![1],
+        }),
+    );
+    disp_panic.push_for_gen(
+        1,
+        CallbackItem::VideoFrame(FfiVideoFrame {
+            seq_id: 2,
+            timestamp_us: 2,
+            is_idr: true,
+            data: vec![2],
+        }),
+    );
+    disp_panic.push_for_gen(1, CallbackItem::StateChanged(FfiSessionState::Connecting));
+    {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut g = cvar.0.lock().unwrap();
+        while *g < 2 {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero(), "rp-ffi-cb thread died after listener panic");
+            let (ng, _) = cvar.1.wait_timeout(g, rem).unwrap();
+            g = ng;
+        }
+    }
+    assert_eq!(*frames_ok.lock().unwrap(), vec![2]);
+    assert_eq!(*states.lock().unwrap(), vec![FfiSessionState::Connecting]);
+    drop(disp_panic);
+
+    // Part 2 & 3: close_and_clear() discards pending queued callbacks, AND dropping
+    // CallbackDispatcher from a Tokio worker thread returns immediately without blocking on join()!
+    struct BlockingListener {
+        entered: Arc<(Mutex<bool>, Condvar)>,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+        delivered_frames: Arc<AtomicUsize>,
+    }
+    impl SessionListener for BlockingListener {
+        fn on_state_changed(&self, _state: FfiSessionState) {
+            {
+                let mut e = self.entered.0.lock().unwrap();
+                *e = true;
+                self.entered.1.notify_all();
+            }
+            let mut g = self.gate.0.lock().unwrap();
+            while !*g {
+                g = self.gate.1.wait(g).unwrap();
+            }
+        }
+        fn on_video_config(&self, _config: FfiVideoConfig) {}
+        fn on_video_frame(&self, _frame: FfiVideoFrame) {
+            self.delivered_frames.fetch_add(1, Ordering::SeqCst);
+        }
+        fn on_audio_config(&self, _config: FfiAudioConfig) {}
+        fn on_audio_frame(&self, _frame: FfiAudioFrame) {}
+        fn on_cursor_state(&self, _state: FfiCursorState) {}
+        fn on_cursor_image(&self, _image: FfiCursorImage) {}
+        fn on_clipboard(&self, _seq_hash: u64, _text: String) {}
+        fn on_monitor_list(&self, _list: FfiMonitorList) {}
+        fn on_stats(&self, _stats: FfiSessionStats) {}
+        fn on_error(&self, _error: FfiError) {}
+    }
+
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let delivered_frames = Arc::new(AtomicUsize::new(0));
+    let disp_block = CallbackDispatcher::spawn(Arc::new(BlockingListener {
+        entered: Arc::clone(&entered),
+        gate: Arc::clone(&gate),
+        delivered_frames: Arc::clone(&delivered_frames),
+    }))
+    .unwrap();
+
+    // Block rp-ffi-cb inside on_state_changed, then queue 20 video frames.
+    disp_block.push_for_gen(1, CallbackItem::StateChanged(FfiSessionState::Connecting));
+    {
+        let mut e = entered.0.lock().unwrap();
+        while !*e {
+            e = entered.1.wait(e).unwrap();
+        }
+    }
+    for seq in 1..=20u32 {
+        disp_block.push_for_gen(
+            1,
+            CallbackItem::VideoFrame(FfiVideoFrame {
+                seq_id: seq,
+                timestamp_us: seq as u64,
+                is_idr: true,
+                data: vec![0, 0, 0, 1],
+            }),
+        );
+    }
+
+    // Drop disp_block INSIDE a Tokio worker thread while rp-ffi-cb is still blocked on `gate`!
+    let rt = bridge::runtime().unwrap();
+    let drop_elapsed = rt.block_on(async move {
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            tokio::spawn(async move {
+                let t0 = Instant::now();
+                drop(disp_block);
+                t0.elapsed()
+            }),
+        )
+        .await
+        .expect("dropping CallbackDispatcher on a Tokio worker MUST NOT block waiting for rp-ffi-cb join()")
+        .unwrap()
+    });
+    assert!(
+        drop_elapsed < Duration::from_millis(200),
+        "Tokio worker drop took too long: {drop_elapsed:?}"
+    );
+
+    // Unblock rp-ffi-cb and give it a brief moment -> ZERO of the 20 queued frames may be delivered!
+    {
+        let mut g = gate.0.lock().unwrap();
+        *g = true;
+        gate.1.notify_all();
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(
+        delivered_frames.load(Ordering::SeqCst),
+        0,
+        "close_and_clear() on Drop must discard all pending queued callbacks"
+    );
 }

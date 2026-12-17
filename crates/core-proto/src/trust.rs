@@ -41,6 +41,25 @@ impl TrustStore {
         self.devices.insert(device.device_id.clone(), device);
     }
 
+    /// Inserts a newly enrolled device or updates an existing non-revoked device ONLY when the
+    /// existing record has the exact same `client_id_pub` (the caller must have already verified
+    /// the client's Ed25519 signature under `device.client_id_pub`).
+    ///
+    /// Strictly refuses to overwrite any revoked device or any existing `device_id` bound to a
+    /// different Ed25519 public key.
+    pub fn enroll_verified(&mut self, device: TrustedDevice) -> Result<(), AuthRejectCode> {
+        if let Some(existing) = self.devices.get(&device.device_id) {
+            if existing.revoked {
+                return Err(AuthRejectCode::DeviceRevoked);
+            }
+            if !bool::from(existing.client_id_pub.ct_eq(&device.client_id_pub)) {
+                return Err(AuthRejectCode::InvalidSignature);
+            }
+        }
+        self.devices.insert(device.device_id.clone(), device);
+        Ok(())
+    }
+
     /// Looks up an active (non-revoked) device matching both `device_id` and `client_id_pub`.
     pub fn lookup_active(
         &self,

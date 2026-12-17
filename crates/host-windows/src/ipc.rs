@@ -1,20 +1,24 @@
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use core_client::{HostAnnounceStatus, HostHandle, TrustStoreRepository};
+use core_client::{
+    validate_endpoint_config, HostAnnounceStatus, HostHandle, TrustStoreRepository,
+};
 use core_proto::{DisplayConfig, MonitorInfo, MonitorList, RelayEndpointConfig};
 use qrcode::QrCode;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Notify};
 use tracing::{debug, warn};
 
 use crate::autostart::{self, AutostartStatus};
-use crate::capture::{enumerate_monitors, CaptureBounds};
+use crate::capture::{enumerate_monitors, monitor_device_name, CaptureBounds};
 use crate::config::{load_relay_endpoint, HostSettings, SharedDeviceAuditStore};
 use crate::control::{is_process_elevated, ControlDispatcher, InputRecord};
 use crate::display::{DisplayManager, DisplayState};
@@ -23,6 +27,9 @@ use crate::flow::HostFlowBridge;
 
 const MAX_HTTP_REQ_BYTES: usize = 128 * 1024;
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum allowed pairing code TTL via `/host/pairing/create` (`SEC-03`: 24h cap).
+pub const MAX_PAIRING_TTL_MS: u64 = 86_400_000;
+pub const IPC_TOKEN_HEADER: &str = "X-Relay-Token";
 
 /// Live capture target parameters broadcast from session/IPC control to capture & encode threads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,16 +38,20 @@ pub struct CaptureTarget {
     pub height: u16,
     pub fps: u8,
     pub monitor_index: u32,
+    pub scale_to_target: bool,
 }
 
 /// Shared host state exposed to the localhost HTTP/IPC server, desktop GUI app, and WebUI.
 pub struct HostIpcState {
     pub room_id: String,
     pub data_dir: PathBuf,
+    pub ipc_token: String,
+    pub allow_empty_token_for_test: bool,
     pub host_name: RwLock<String>,
     pub allow_vps_key_connect: AtomicBool,
     pub lan_probe: AtomicBool,
     pub relay_cfg_uri: Option<String>,
+    pub relay_config_error: Option<String>,
     pub device_audit: Arc<SharedDeviceAuditStore>,
     pub announce_status_tx: watch::Sender<HostAnnounceStatus>,
     pub restart_notify: Arc<Notify>,
@@ -82,6 +93,7 @@ struct DeviceIdReq {
 
 #[derive(Debug, Deserialize)]
 struct RegisterUiReq {
+    #[allow(dead_code)]
     #[serde(default)]
     pid: Option<u32>,
 }
@@ -146,6 +158,7 @@ pub struct HostStateSnapshot {
     pub relay_configured: bool,
     pub relay_wss_url: Option<String>,
     pub relay_cfg_uri: Option<String>,
+    pub relay_config_error: Option<String>,
     pub allow_vps_key_connect: bool,
     pub lan_probe: bool,
     pub active_transport: Option<String>,
@@ -174,6 +187,11 @@ pub struct QualityConfigJson {
 }
 
 impl HostIpcState {
+    /// Returns the per-boot 256-bit hex IPC authentication token required on `/host/*` routes.
+    pub fn ipc_token(&self) -> &str {
+        &self.ipc_token
+    }
+
     /// Returns the live ordered monitor list (using `mock_monitors` in mock mode when configured,
     /// or a single mock monitor reflecting `display_mgr.current()`).
     pub fn current_monitors(&self) -> Vec<MonitorInfo> {
@@ -233,6 +251,10 @@ impl HostIpcState {
             target.top.saturating_add(target.height as i32),
         );
         self.dispatcher.set_capture_bounds(bounds);
+        if !self.mock_capture {
+            self.display_mgr
+                .set_active_monitor_device(monitor_device_name(target.index));
+        }
         self.active_monitor_index
             .store(target.index, Ordering::Release);
         (self.clear_media_queues)();
@@ -246,6 +268,7 @@ impl HostIpcState {
             height: target.height,
             fps: cur_fps,
             monitor_index: target.index,
+            scale_to_target: false,
         });
         self.announce_status_tx.send_modify(|st| {
             st.width = target.width;
@@ -293,6 +316,7 @@ impl HostIpcState {
             relay_configured: self.relay_config.is_some(),
             relay_wss_url: self.relay_config.as_ref().map(|r| r.wss_url.clone()),
             relay_cfg_uri: self.relay_cfg_uri.clone(),
+            relay_config_error: self.relay_config_error.clone(),
             allow_vps_key_connect: self.allow_vps_key_connect.load(Ordering::Acquire),
             lan_probe: self.lan_probe.load(Ordering::Acquire),
             active_transport,
@@ -319,11 +343,85 @@ impl HostIpcState {
     }
 }
 
+/// Splits a raw HTTP/1.x response into `(status_code, body_slice)` without ever panicking on
+/// empty or `< 4`-byte truncated connections (`WIN-02`).
+pub fn split_http_response(raw: &[u8]) -> Result<(u16, &[u8]), HostError> {
+    let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err(HostError::Ipc(format!(
+            "incomplete HTTP response ({} bytes)",
+            raw.len()
+        )));
+    };
+    let hdr_end = pos + 4;
+    let mut hdrs = [httparse::EMPTY_HEADER; 32];
+    let mut resp = httparse::Response::new(&mut hdrs);
+    let parsed = resp
+        .parse(&raw[..hdr_end])
+        .map_err(|e| HostError::Ipc(format!("malformed HTTP response headers: {e}")))?;
+    if !parsed.is_complete() {
+        return Err(HostError::Ipc("incomplete HTTP response headers".into()));
+    }
+    let code = resp
+        .code
+        .ok_or_else(|| HostError::Ipc("missing HTTP status code".into()))?;
+    Ok((code, &raw[hdr_end..]))
+}
+
+fn validate_loopback_host(host: Option<&str>, port: u16) -> bool {
+    let Some(raw) = host else {
+        return false;
+    };
+    let h = raw.trim();
+    h.eq_ignore_ascii_case(&format!("127.0.0.1:{port}"))
+        || h.eq_ignore_ascii_case(&format!("[::1]:{port}"))
+        || h.eq_ignore_ascii_case(&format!("localhost:{port}"))
+}
+
+fn validate_origin_and_fetch_site(
+    origin: Option<&str>,
+    sec_fetch_site: Option<&str>,
+    port: u16,
+) -> bool {
+    if let Some(sfs) = sec_fetch_site {
+        if sfs.trim().eq_ignore_ascii_case("cross-site") {
+            return false;
+        }
+    }
+    if let Some(raw) = origin {
+        let o = raw.trim();
+        let allowed = o.eq_ignore_ascii_case(&format!("http://127.0.0.1:{port}"))
+            || o.eq_ignore_ascii_case(&format!("http://[::1]:{port}"))
+            || o.eq_ignore_ascii_case(&format!("http://localhost:{port}"));
+        if !allowed {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_json_content_type(content_type: Option<&str>) -> bool {
+    let Some(raw) = content_type else {
+        return false;
+    };
+    let media_type = raw.split(';').next().unwrap_or("").trim();
+    media_type.eq_ignore_ascii_case("application/json")
+}
+
+fn verify_relay_token(provided: Option<&str>, expected: &str) -> bool {
+    let Some(p) = provided else {
+        return false;
+    };
+    let pb = p.trim().as_bytes();
+    let eb = expected.as_bytes();
+    !eb.is_empty() && pb.len() == eb.len() && bool::from(pb.ct_eq(eb))
+}
+
 pub async fn run_ipc_server(
     listener: TcpListener,
     state: Arc<HostIpcState>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), HostError> {
+    let bound_addr = listener.local_addr()?;
     loop {
         tokio::select! {
             biased;
@@ -342,7 +440,7 @@ pub async fn run_ipc_server(
                 };
                 let state = Arc::clone(&state);
                 tokio::spawn(async move {
-                    if let Err(err) = handle_http_conn(stream, state).await {
+                    if let Err(err) = handle_http_conn(stream, bound_addr, state).await {
                         debug!(peer = %peer, error = %err, "IPC connection error");
                     }
                 });
@@ -355,6 +453,12 @@ pub async fn run_ipc_server(
 struct ParsedHttpRequest {
     method: String,
     path: String,
+    host: Option<String>,
+    origin: Option<String>,
+    sec_fetch_site: Option<String>,
+    content_type: Option<String>,
+    relay_token: Option<String>,
+    duplicate_security_header: bool,
     body: Vec<u8>,
 }
 
@@ -402,12 +506,41 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<ParsedHttpRe
     let path = raw_path.split('?').next().unwrap_or(raw_path).to_string();
 
     let mut content_length: usize = 0;
+    let mut host: Option<String> = None;
+    let mut origin: Option<String> = None;
+    let mut sec_fetch_site: Option<String> = None;
+    let mut content_type: Option<String> = None;
+    let mut relay_token: Option<String> = None;
+    let mut duplicate_security_header = false;
+
     for h in req.headers.iter() {
+        let val = std::str::from_utf8(h.value)
+            .map_err(|_| HostError::Ipc("non-UTF8 HTTP header value".into()))?
+            .trim();
         if h.name.eq_ignore_ascii_case("content-length") {
-            let val = std::str::from_utf8(h.value).unwrap_or("").trim();
             content_length = val
                 .parse()
                 .map_err(|_| HostError::Ipc("invalid Content-Length".into()))?;
+        } else if h.name.eq_ignore_ascii_case("host") {
+            if host.replace(val.to_owned()).is_some() {
+                duplicate_security_header = true;
+            }
+        } else if h.name.eq_ignore_ascii_case("origin") {
+            if origin.replace(val.to_owned()).is_some() {
+                duplicate_security_header = true;
+            }
+        } else if h.name.eq_ignore_ascii_case("sec-fetch-site") {
+            if sec_fetch_site.replace(val.to_owned()).is_some() {
+                duplicate_security_header = true;
+            }
+        } else if h.name.eq_ignore_ascii_case("content-type") {
+            if content_type.replace(val.to_owned()).is_some() {
+                duplicate_security_header = true;
+            }
+        } else if h.name.eq_ignore_ascii_case(IPC_TOKEN_HEADER)
+            && relay_token.replace(val.to_owned()).is_some()
+        {
+            duplicate_security_header = true;
         }
     }
     if content_length > MAX_HTTP_REQ_BYTES {
@@ -424,7 +557,17 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<ParsedHttpRe
     }
     body.truncate(content_length);
 
-    Ok(Some(ParsedHttpRequest { method, path, body }))
+    Ok(Some(ParsedHttpRequest {
+        method,
+        path,
+        host,
+        origin,
+        sec_fetch_site,
+        content_type,
+        relay_token,
+        duplicate_security_header,
+        body,
+    }))
 }
 
 async fn write_response(
@@ -468,7 +611,11 @@ fn render_ascii_qr(data: &str) -> String {
 
 const LEGACY_ELEVATED_TASK_MSG: &str = "检测到旧版管理员开机任务，当前免提权模式无法直接移除；如不再需要，请在管理员终端执行一次：schtasks /Delete /TN RelayDesktopHost /F";
 
-async fn handle_http_conn(mut stream: TcpStream, state: Arc<HostIpcState>) -> Result<(), HostError> {
+async fn handle_http_conn(
+    mut stream: TcpStream,
+    bound_addr: SocketAddr,
+    state: Arc<HostIpcState>,
+) -> Result<(), HostError> {
     let req = match tokio::time::timeout(HTTP_READ_TIMEOUT, read_http_request(&mut stream)).await {
         Ok(Ok(Some(r))) => r,
         Ok(Ok(None)) => return Ok(()),
@@ -493,6 +640,62 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<HostIpcState>) -> Re
             return Ok(());
         }
     };
+
+    // SEC-03: Strict Host, Origin, Sec-Fetch-Site, Content-Type, and X-Relay-Token guards.
+    if req.duplicate_security_header {
+        return write_json(
+            &mut stream,
+            400,
+            "Bad Request",
+            &json!({"ok": false, "error": "duplicate security header"}),
+        )
+        .await;
+    }
+    let port = bound_addr.port();
+    if !validate_loopback_host(req.host.as_deref(), port) {
+        return write_json(
+            &mut stream,
+            403,
+            "Forbidden",
+            &json!({"ok": false, "error": "forbidden Host header"}),
+        )
+        .await;
+    }
+    if !validate_origin_and_fetch_site(
+        req.origin.as_deref(),
+        req.sec_fetch_site.as_deref(),
+        port,
+    ) {
+        return write_json(
+            &mut stream,
+            403,
+            "Forbidden",
+            &json!({"ok": false, "error": "forbidden cross-site origin"}),
+        )
+        .await;
+    }
+    if req.method.eq_ignore_ascii_case("POST")
+        && !validate_json_content_type(req.content_type.as_deref())
+    {
+        return write_json(
+            &mut stream,
+            415,
+            "Unsupported Media Type",
+            &json!({"ok": false, "error": "Content-Type must be application/json"}),
+        )
+        .await;
+    }
+    if (req.path.starts_with("/host/") || req.path == "/host")
+        && !verify_relay_token(req.relay_token.as_deref(), state.ipc_token())
+    {
+        return write_json(
+            &mut stream,
+            401,
+            "Unauthorized",
+            &json!({"ok": false, "error": "missing or invalid X-Relay-Token"}),
+        )
+        .await;
+    }
 
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") | ("GET", "/app") => {
@@ -607,7 +810,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<HostIpcState>) -> Re
 
             let default_ttl_ms = core_proto::DEFAULT_PAIRING_TTL_MS;
             let ttl_ms = requested_ttl_s
-                .map(|s| (s * 1000.0).ceil().clamp(1.0, (86_400_000u64 * 365) as f64) as u64)
+                .map(|s| (s * 1000.0).ceil().clamp(1.0, MAX_PAIRING_TTL_MS as f64) as u64)
                 .unwrap_or(default_ttl_ms);
             let actual_now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -796,17 +999,45 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<HostIpcState>) -> Re
                         needs_restart = true;
                     }
                 } else {
-                    if let Err(err) = load_relay_endpoint(trimmed) {
+                    // WIN-04: Validate with full endpoint policy and persist canonical rp-cfg:// URI
+                    // (never raw local file paths or empty-token/invalid-host URIs).
+                    let ep = match load_relay_endpoint(trimmed) {
+                        Ok(ep) => ep,
+                        Err(err) => {
+                            return write_json(
+                                &mut stream,
+                                400,
+                                "Bad Request",
+                                &json!({"ok": false, "error": format!("无效的 VPS 接入码: {err}")}),
+                            )
+                            .await;
+                        }
+                    };
+                    if let Err(err) =
+                        validate_endpoint_config(&ep, state.allow_empty_token_for_test)
+                    {
                         return write_json(
                             &mut stream,
                             400,
                             "Bad Request",
-                            &json!({"ok": false, "error": format!("无效的 VPS 接入码: {err}")}),
+                            &json!({"ok": false, "error": format!("VPS 接入码校验未通过: {err}")}),
                         )
                         .await;
                     }
-                    if settings.relay_cfg_uri.as_deref() != Some(trimmed) {
-                        settings.relay_cfg_uri = Some(trimmed.to_owned());
+                    let canonical_uri = match ep.to_uri() {
+                        Ok(u) => u,
+                        Err(err) => {
+                            return write_json(
+                                &mut stream,
+                                400,
+                                "Bad Request",
+                                &json!({"ok": false, "error": format!("VPS 接入码序列化失败: {err}")}),
+                            )
+                            .await;
+                        }
+                    };
+                    if settings.relay_cfg_uri.as_deref() != Some(canonical_uri.as_str()) {
+                        settings.relay_cfg_uri = Some(canonical_uri);
                         needs_restart = true;
                     }
                 }
@@ -839,11 +1070,13 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<HostIpcState>) -> Re
                         state.media_epoch.fetch_add(1, Ordering::AcqRel);
                         state.need_video_config_flag.store(true, Ordering::Release);
                         let cur_mon = state.active_monitor_index.load(Ordering::Acquire);
+                        let prev_target = *state.capture_reconfigure_tx.borrow();
                         let _ = state.capture_reconfigure_tx.send(CaptureTarget {
-                            width: next.target_width,
-                            height: next.target_height,
+                            width: prev_target.width,
+                            height: prev_target.height,
                             fps: next.fps,
                             monitor_index: cur_mon,
+                            scale_to_target: prev_target.scale_to_target,
                         });
                         state.announce_status_tx.send_modify(|st| {
                             st.fps = next.fps;
@@ -1045,23 +1278,19 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<HostIpcState>) -> Re
             Ok(())
         }
         ("POST", "/host/ui/register") => {
-            let pid = if req.body.is_empty() {
-                None
-            } else {
-                match serde_json::from_slice::<RegisterUiReq>(&req.body) {
-                    Ok(v) => v.pid,
-                    Err(err) => {
-                        return write_json(
-                            &mut stream,
-                            400,
-                            "Bad Request",
-                            &json!({"ok": false, "error": format!("invalid JSON: {err}")}),
-                        )
-                        .await;
-                    }
+            if !req.body.is_empty() {
+                if let Err(err) = serde_json::from_slice::<RegisterUiReq>(&req.body) {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &json!({"ok": false, "error": format!("invalid JSON: {err}")}),
+                    )
+                    .await;
                 }
-            };
-            *state.tray_pid.lock().unwrap() = pid;
+            }
+            // SEC-03: Never accept arbitrary caller-supplied PIDs for future taskkill execution.
+            *state.tray_pid.lock().unwrap() = None;
             state.ui_shell_alive.store(true, Ordering::Release);
             write_json(
                 &mut stream,
@@ -1081,17 +1310,8 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<HostIpcState>) -> Re
                 )
                 .await;
             }
-            let pid = state.tray_pid.lock().unwrap().take();
-            if let Some(pid) = pid {
-                #[cfg(windows)]
-                {
-                    let _ = std::process::Command::new("taskkill")
-                        .args(["/PID", &pid.to_string(), "/F"])
-                        .output();
-                }
-                #[cfg(not(windows))]
-                let _ = pid;
-            }
+            // SEC-03: Only clear logical UI shell state; NEVER execute taskkill on arbitrary PIDs.
+            let _ = state.tray_pid.lock().unwrap().take();
             state.ui_shell_alive.store(false, Ordering::Release);
             write_json(
                 &mut stream,
@@ -1157,14 +1377,17 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<HostIpcState>) -> Re
             if next.target_width != cur.target_width
                 || next.target_height != cur.target_height
                 || next.fps != cur.fps
+                || next.virtual_display != cur.virtual_display
             {
                 let cur_mon = state.active_monitor_index.load(Ordering::Acquire);
                 let prev_target = *state.capture_reconfigure_tx.borrow();
-                let (w, h) = if req_body.target_width.is_some() || req_body.target_height.is_some()
-                {
-                    (next.target_width, next.target_height)
+                let explicit_dims = req_body.target_width.is_some()
+                    || req_body.target_height.is_some()
+                    || next.virtual_display;
+                let (w, h, scale_to_target) = if explicit_dims {
+                    (next.target_width, next.target_height, true)
                 } else {
-                    (prev_target.width, prev_target.height)
+                    (prev_target.width, prev_target.height, prev_target.scale_to_target)
                 };
                 state.media_epoch.fetch_add(1, Ordering::AcqRel);
                 state.need_video_config_flag.store(true, Ordering::Release);
@@ -1173,6 +1396,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<HostIpcState>) -> Re
                     height: h,
                     fps: next.fps,
                     monitor_index: cur_mon,
+                    scale_to_target,
                 });
                 state.announce_status_tx.send_modify(|st| {
                     st.width = w;

@@ -110,16 +110,30 @@ impl RunningTestRelay {
     }
 }
 
-async fn http_req(addr: SocketAddr, method: &str, path: &str, body: Option<&[u8]>) -> (u16, String, Vec<u8>) {
+async fn http_req_raw(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    host_header: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    content_type: Option<&str>,
+    body: Option<&[u8]>,
+) -> (u16, String, Vec<u8>) {
     let mut stream = TcpStream::connect(addr).await.unwrap();
-    let req = if let Some(b) = body {
-        format!(
-            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            b.len()
-        )
-    } else {
-        format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
-    };
+    let mut req = format!("{method} {path} HTTP/1.1\r\n");
+    if let Some(h) = host_header {
+        req.push_str(&format!("Host: {h}\r\n"));
+    }
+    for (k, v) in extra_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if let Some(ct) = content_type {
+        req.push_str(&format!("Content-Type: {ct}\r\n"));
+    }
+    if let Some(b) = body {
+        req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+    }
+    req.push_str("Connection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).await.unwrap();
     if let Some(b) = body {
         stream.write_all(b).await.unwrap();
@@ -142,9 +156,35 @@ async fn http_req(addr: SocketAddr, method: &str, path: &str, body: Option<&[u8]
     (code, ct, raw[hdr_end..].to_vec())
 }
 
-async fn http_json(addr: SocketAddr, method: &str, path: &str, val: Option<&Value>) -> (u16, Value) {
+async fn http_req(
+    addr: SocketAddr,
+    token: Option<&str>,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+) -> (u16, String, Vec<u8>) {
+    let host_str = addr.to_string();
+    let mut hdrs = Vec::new();
+    if let Some(tok) = token {
+        hdrs.push(("X-Relay-Token", tok));
+    }
+    let ct = if body.is_some() || method.eq_ignore_ascii_case("POST") {
+        Some("application/json")
+    } else {
+        None
+    };
+    http_req_raw(addr, method, path, Some(&host_str), &hdrs, ct, body).await
+}
+
+async fn http_json(
+    addr: SocketAddr,
+    token: &str,
+    method: &str,
+    path: &str,
+    val: Option<&Value>,
+) -> (u16, Value) {
     let bytes = val.map(|v| serde_json::to_vec(v).unwrap());
-    let (code, _, body) = http_req(addr, method, path, bytes.as_deref()).await;
+    let (code, _, body) = http_req(addr, Some(token), method, path, bytes.as_deref()).await;
     let parsed = serde_json::from_slice(&body).unwrap_or(json!(null));
     (code, parsed)
 }
@@ -179,18 +219,18 @@ async fn ipc_routes_webui_400_404_and_duplicate_bind_guard() {
     assert!(HostRuntime::start(dup_cfg).await.is_err());
 
     // GET / WebUI
-    let (code, ct, html) = http_req(ipc, "GET", "/", None).await;
+    let (code, ct, html) = http_req(ipc, None, "GET", "/", None).await;
     assert_eq!(code, 200);
     assert!(ct.contains("text/html"));
     assert!(String::from_utf8_lossy(&html).contains("Windows Host Daemon"));
 
     // GET /health
-    let (code, health) = http_json(ipc, "GET", "/health", None).await;
+    let (code, health) = http_json(ipc, host.ipc_token(), "GET", "/health", None).await;
     assert_eq!(code, 200);
     assert_eq!(health["ok"], json!(true));
 
     // GET /host/state exact schema
-    let (code, st) = http_json(ipc, "GET", "/host/state", None).await;
+    let (code, st) = http_json(ipc, host.ipc_token(), "GET", "/host/state", None).await;
     assert_eq!(code, 200);
     assert_eq!(st["room_id"], json!(host.room_id()));
     assert_eq!(st["ui_shell_alive"], json!(true));
@@ -200,8 +240,7 @@ async fn ipc_routes_webui_400_404_and_duplicate_bind_guard() {
     assert_eq!(st["quality_config"]["prefer_codec"], json!(0));
 
     // Empty/unknown revoke -> 200 OK { revoked: false }
-    let (code, rev) = http_json(
-        ipc,
+    let (code, rev) = http_json(ipc, host.ipc_token(),
         "POST",
         "/host/devices/revoke",
         Some(&json!({"device_id": ""})),
@@ -211,11 +250,11 @@ async fn ipc_routes_webui_400_404_and_duplicate_bind_guard() {
     assert_eq!(rev["revoked"], json!(false));
 
     // Malformed JSON -> 400
-    let (code, _, _) = http_req(ipc, "POST", "/host/display", Some(b"{bad_json")).await;
+    let (code, _, _) = http_req(ipc, Some(host.ipc_token()), "POST", "/host/display", Some(b"{bad_json")).await;
     assert_eq!(code, 400);
 
     // Unknown route -> 404
-    let (code, _) = http_json(ipc, "GET", "/host/does_not_exist", None).await;
+    let (code, _) = http_json(ipc, host.ipc_token(), "GET", "/host/does_not_exist", None).await;
     assert_eq!(code, 404);
 
     host.shutdown().await;
@@ -246,8 +285,7 @@ async fn live_end_to_end_pairing_h264_input_privacy_ui_kill_and_revocation() {
     let ipc = host.ipc_addr();
 
     // 1. Create one-time pairing via HTTP IPC
-    let (code, pair_resp) = http_json(
-        ipc,
+    let (code, pair_resp) = http_json(ipc, host.ipc_token(),
         "POST",
         "/host/pairing/create",
         Some(&json!({ "ttl_s": 300.0 })),
@@ -283,7 +321,7 @@ async fn live_end_to_end_pairing_h264_input_privacy_ui_kill_and_revocation() {
     assert_eq!(cred.room_id, host.room_id());
 
     // Verify paired device appears in /host/devices
-    let (_, devs_resp) = http_json(ipc, "GET", "/host/devices", None).await;
+    let (_, devs_resp) = http_json(ipc, host.ipc_token(), "GET", "/host/devices", None).await;
     let devs = devs_resp["devices"].as_array().unwrap();
     assert_eq!(devs.len(), 1);
     assert_eq!(devs[0]["device_id"], json!(client_device_id));
@@ -440,12 +478,12 @@ async fn live_end_to_end_pairing_h264_input_privacy_ui_kill_and_revocation() {
     .expect("timed out waiting for CursorState + recovery IDR");
 
     // 5. Kill UI shell mid-stream -> ui_shell_alive=false while active stream continues!
-    let (code, kill_resp) = http_json(ipc, "POST", "/host/ui/kill", Some(&json!({}))).await;
+    let (code, kill_resp) = http_json(ipc, host.ipc_token(), "POST", "/host/ui/kill", Some(&json!({}))).await;
     assert_eq!(code, 200);
     assert_eq!(kill_resp["ui_shell_alive"], json!(false));
 
     // Verify telemetry & non-interrupted media after UI kill
-    let (_, st) = http_json(ipc, "GET", "/host/state", None).await;
+    let (_, st) = http_json(ipc, host.ipc_token(), "GET", "/host/state", None).await;
     assert_eq!(st["ui_shell_alive"], json!(false));
     assert_eq!(st["active_sessions"], json!(1));
     assert!(st["forced_idr_count"].as_u64().unwrap() >= 1);
@@ -475,7 +513,7 @@ async fn live_end_to_end_pairing_h264_input_privacy_ui_kill_and_revocation() {
 
     let mut restored = false;
     for _ in 0..40 {
-        let (_, s) = http_json(ipc, "GET", "/host/state", None).await;
+        let (_, s) = http_json(ipc, host.ipc_token(), "GET", "/host/state", None).await;
         if s["active_sessions"] == 0 && s["display_config"]["privacy_screen"] == false {
             restored = true;
             break;
@@ -503,8 +541,7 @@ async fn live_end_to_end_pairing_h264_input_privacy_ui_kill_and_revocation() {
     .await
     .expect("reconnect timed out");
 
-    let (code, rev_ok) = http_json(
-        ipc,
+    let (code, rev_ok) = http_json(ipc, host.ipc_token(),
         "POST",
         "/host/devices/revoke",
         Some(&json!({ "device_id": client_device_id })),
@@ -643,6 +680,7 @@ async fn live_sim_net_weak_network_streaming_and_flow_control() {
 
     let (_, pair_resp) = http_json(
         host.ipc_addr(),
+        host.ipc_token(),
         "POST",
         "/host/pairing/create",
         Some(&json!({})),
@@ -756,8 +794,7 @@ async fn pairing_ttl_s_enforces_short_expiration() {
     let ipc = host.ipc_addr();
 
     // Short TTL (50ms) must reject pairing after 150ms
-    let (code, short_resp) = http_json(
-        ipc,
+    let (code, short_resp) = http_json(ipc, host.ipc_token(),
         "POST",
         "/host/pairing/create",
         Some(&json!({ "ttl_s": 0.05 })),
@@ -794,8 +831,7 @@ async fn pairing_ttl_s_enforces_short_expiration() {
     );
 
     // Default / 300s TTL must succeed
-    let (code, ok_resp) = http_json(
-        ipc,
+    let (code, ok_resp) = http_json(ipc, host.ipc_token(),
         "POST",
         "/host/pairing/create",
         Some(&json!({ "ttl_s": 300.0 })),
@@ -844,6 +880,7 @@ async fn display_config_resolution_and_fps_switch_emits_updated_video_config() {
 
     let (_, pair_resp) = http_json(
         host.ipc_addr(),
+        host.ipc_token(),
         "POST",
         "/host/pairing/create",
         Some(&json!({})),
@@ -1027,7 +1064,7 @@ async fn session_replaced_and_rapid_reconnect_emit_video_config_and_idr_first() 
     };
 
     // Pair Client A
-    let (_, p1) = http_json(ipc, "POST", "/host/pairing/create", Some(&json!({}))).await;
+    let (_, p1) = http_json(ipc, host.ipc_token(), "POST", "/host/pairing/create", Some(&json!({}))).await;
     let store_a = Arc::new(InMemoryCredentialStore::new());
     let id_a = store_a.load_or_create_identity().unwrap();
     let cred_a = pair_from_bundle_uri(
@@ -1042,7 +1079,7 @@ async fn session_replaced_and_rapid_reconnect_emit_video_config_and_idr_first() 
     .unwrap();
 
     // Pair Client B
-    let (_, p2) = http_json(ipc, "POST", "/host/pairing/create", Some(&json!({}))).await;
+    let (_, p2) = http_json(ipc, host.ipc_token(), "POST", "/host/pairing/create", Some(&json!({}))).await;
     let store_b = Arc::new(InMemoryCredentialStore::new());
     let id_b = store_b.load_or_create_identity().unwrap();
     let cred_b = pair_from_bundle_uri(
@@ -1191,7 +1228,7 @@ async fn flow_red_recovers_to_yellow_and_idr_on_drain_timeout_without_media_acks
     .unwrap();
     let ipc = host.ipc_addr();
 
-    let (_, pair_resp) = http_json(ipc, "POST", "/host/pairing/create", Some(&json!({}))).await;
+    let (_, pair_resp) = http_json(ipc, host.ipc_token(), "POST", "/host/pairing/create", Some(&json!({}))).await;
     let cred_store = Arc::new(InMemoryCredentialStore::new());
     let client_id = cred_store.load_or_create_identity().unwrap();
     let connector = Arc::new(DefaultTransportConnector::new(Arc::new(
@@ -1229,7 +1266,7 @@ async fn flow_red_recovers_to_yellow_and_idr_on_drain_timeout_without_media_acks
                     latest_seq = latest_seq.max(seq_id);
                 }
             }
-            let (_, st) = http_json(ipc, "GET", "/host/state", None).await;
+            let (_, st) = http_json(ipc, host.ipc_token(), "GET", "/host/state", None).await;
             if st["flow_state"] == "Red" && initial_frames >= 8 {
                 entered_red = true;
                 red_idr_count = st["forced_idr_count"].as_u64().unwrap();
@@ -1260,7 +1297,7 @@ async fn flow_red_recovers_to_yellow_and_idr_on_drain_timeout_without_media_acks
                 extra_frames_while_red += 1;
             }
         }
-        let (_, st) = http_json(ipc, "GET", "/host/state", None).await;
+        let (_, st) = http_json(ipc, host.ipc_token(), "GET", "/host/state", None).await;
         assert_eq!(
             st["forced_idr_count"].as_u64().unwrap(),
             red_idr_count,
@@ -1292,7 +1329,7 @@ async fn flow_red_recovers_to_yellow_and_idr_on_drain_timeout_without_media_acks
                 })
                 .await;
         }
-        let (_, st) = http_json(ipc, "GET", "/host/state", None).await;
+        let (_, st) = http_json(ipc, host.ipc_token(), "GET", "/host/state", None).await;
         assert_eq!(
             st["forced_idr_count"].as_u64().unwrap(),
             red_idr_count,
@@ -1409,7 +1446,7 @@ async fn high_fps_session_replaced_and_rapid_reconnect_stress_ordering() {
     };
 
     // Pair Client A and Client B
-    let (_, p1) = http_json(ipc, "POST", "/host/pairing/create", Some(&json!({}))).await;
+    let (_, p1) = http_json(ipc, host.ipc_token(), "POST", "/host/pairing/create", Some(&json!({}))).await;
     let store_a = Arc::new(InMemoryCredentialStore::new());
     let id_a = store_a.load_or_create_identity().unwrap();
     let cred_a = pair_from_bundle_uri(
@@ -1423,7 +1460,7 @@ async fn high_fps_session_replaced_and_rapid_reconnect_stress_ordering() {
     .await
     .unwrap();
 
-    let (_, p2) = http_json(ipc, "POST", "/host/pairing/create", Some(&json!({}))).await;
+    let (_, p2) = http_json(ipc, host.ipc_token(), "POST", "/host/pairing/create", Some(&json!({}))).await;
     let store_b = Arc::new(InMemoryCredentialStore::new());
     let id_b = store_b.load_or_create_identity().unwrap();
     let cred_b = pair_from_bundle_uri(
@@ -1580,7 +1617,7 @@ async fn sim_net_50ms_rtt_session_replaced_emits_video_config_and_idr_first() {
     };
 
     // Pair Client A and Client B over sim-net 50ms RTT
-    let (_, p1) = http_json(ipc, "POST", "/host/pairing/create", Some(&json!({}))).await;
+    let (_, p1) = http_json(ipc, host.ipc_token(), "POST", "/host/pairing/create", Some(&json!({}))).await;
     let mut b1 = core_proto::PairingBundle::from_uri(p1["pair_uri"].as_str().unwrap()).unwrap();
     b1.relay_config = client_ep.clone();
     let store_a = Arc::new(InMemoryCredentialStore::new());
@@ -1596,7 +1633,7 @@ async fn sim_net_50ms_rtt_session_replaced_emits_video_config_and_idr_first() {
     .await
     .unwrap();
 
-    let (_, p2) = http_json(ipc, "POST", "/host/pairing/create", Some(&json!({}))).await;
+    let (_, p2) = http_json(ipc, host.ipc_token(), "POST", "/host/pairing/create", Some(&json!({}))).await;
     let mut b2 = core_proto::PairingBundle::from_uri(p2["pair_uri"].as_str().unwrap()).unwrap();
     b2.relay_config = client_ep;
     let store_b = Arc::new(InMemoryCredentialStore::new());
@@ -1691,7 +1728,7 @@ async fn static_desktop_dxgi_timeout_delivers_video_config_and_idr_on_connect_re
     .unwrap();
     let ipc = host.ipc_addr();
 
-    let (_, pair_resp) = http_json(ipc, "POST", "/host/pairing/create", Some(&json!({}))).await;
+    let (_, pair_resp) = http_json(ipc, host.ipc_token(), "POST", "/host/pairing/create", Some(&json!({}))).await;
     let store = Arc::new(InMemoryCredentialStore::new());
     let cid = store.load_or_create_identity().unwrap();
     let connector = Arc::new(DefaultTransportConnector::new(Arc::new(
@@ -1815,7 +1852,7 @@ async fn rapid_five_cycle_reconnect_and_lan_upgrade_emits_fresh_video_config_and
     .unwrap();
     let ipc = host.ipc_addr();
 
-    let (_, pair_resp) = http_json(ipc, "POST", "/host/pairing/create", Some(&json!({}))).await;
+    let (_, pair_resp) = http_json(ipc, host.ipc_token(), "POST", "/host/pairing/create", Some(&json!({}))).await;
     let store = Arc::new(InMemoryCredentialStore::new());
     let cid = store.load_or_create_identity().unwrap();
     let connector = Arc::new(DefaultTransportConnector::new(Arc::new(
@@ -1969,13 +2006,13 @@ async fn multi_monitor_enumeration_hot_switch_and_ipc_roundtrip() {
     let ipc = host.ipc_addr();
 
     // 1. /host/state exposes monitor list & active_monitor_index == 0.
-    let (code, st0) = http_json(ipc, "GET", "/host/state", None).await;
+    let (code, st0) = http_json(ipc, host.ipc_token(), "GET", "/host/state", None).await;
     assert_eq!(code, 200);
     assert_eq!(st0["active_monitor_index"], 0);
     assert_eq!(st0["monitors"].as_array().unwrap().len(), 2);
     assert_eq!(st0["monitors"][1]["left"], -1920);
 
-    let (_, pair_resp) = http_json(ipc, "POST", "/host/pairing/create", Some(&json!({}))).await;
+    let (_, pair_resp) = http_json(ipc, host.ipc_token(), "POST", "/host/pairing/create", Some(&json!({}))).await;
     let store = Arc::new(InMemoryCredentialStore::new());
     let cid = store.load_or_create_identity().unwrap();
     let connector = Arc::new(DefaultTransportConnector::new(Arc::new(
@@ -2060,12 +2097,11 @@ async fn multi_monitor_enumeration_hot_switch_and_ipc_roundtrip() {
     .await
     .expect("expected Monitor 1 (480x270) MonitorList + VideoConfig + IDR after switch_monitor(1)");
 
-    let (_, st1) = http_json(ipc, "GET", "/host/state", None).await;
+    let (_, st1) = http_json(ipc, host.ipc_token(), "GET", "/host/state", None).await;
     assert_eq!(st1["active_monitor_index"], 1);
 
     // 3. Live switch 1 -> 0 via localhost IPC POST /host/display.
-    let (dcode, _) = http_json(
-        ipc,
+    let (dcode, _) = http_json(ipc, host.ipc_token(),
         "POST",
         "/host/display",
         Some(&json!({ "monitor_index": 0 })),
@@ -2097,7 +2133,7 @@ async fn multi_monitor_enumeration_hot_switch_and_ipc_roundtrip() {
     .await
     .expect("expected Monitor 0 (320x180) update after POST /host/display");
 
-    let (_, st2) = http_json(ipc, "GET", "/host/state", None).await;
+    let (_, st2) = http_json(ipc, host.ipc_token(), "GET", "/host/state", None).await;
     assert_eq!(st2["active_monitor_index"], 0);
 
     client_handle.disconnect().await.unwrap();
@@ -2178,7 +2214,7 @@ async fn live_idr_storm_coalescing_for_recovery_vs_immediate_surface_recreated()
     let host = HostRuntime::start(host_cfg).await.unwrap();
     let ipc = host.ipc_addr();
 
-    let (_, pair_resp) = http_json(ipc, "POST", "/host/pairing/create", Some(&json!({}))).await;
+    let (_, pair_resp) = http_json(ipc, host.ipc_token(), "POST", "/host/pairing/create", Some(&json!({}))).await;
     let pair_uri = pair_resp["pair_uri"].as_str().unwrap().to_string();
 
     let cred_store = Arc::new(InMemoryCredentialStore::new());
@@ -2221,7 +2257,7 @@ async fn live_idr_storm_coalescing_for_recovery_vs_immediate_surface_recreated()
     .expect("expected initial IDR");
     assert!(got_initial_idr);
 
-    let (_, st_before) = http_json(ipc, "GET", "/host/state", None).await;
+    let (_, st_before) = http_json(ipc, host.ipc_token(), "GET", "/host/state", None).await;
     let base_forced = st_before["forced_idr_count"].as_u64().unwrap();
 
     // Burst 5 rapid Recovery / DecodeError IDR requests inside 50ms -> must coalesce to 1!
@@ -2235,7 +2271,7 @@ async fn live_idr_storm_coalescing_for_recovery_vs_immediate_surface_recreated()
             .unwrap();
     }
     tokio::time::sleep(Duration::from_millis(250)).await;
-    let (_, st_after_burst) = http_json(ipc, "GET", "/host/state", None).await;
+    let (_, st_after_burst) = http_json(ipc, host.ipc_token(), "GET", "/host/state", None).await;
     let delta_burst = st_after_burst["forced_idr_count"].as_u64().unwrap() - base_forced;
     assert_eq!(
         delta_burst, 1,
@@ -2248,7 +2284,7 @@ async fn live_idr_storm_coalescing_for_recovery_vs_immediate_surface_recreated()
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let (_, st_after_surface) = http_json(ipc, "GET", "/host/state", None).await;
+    let (_, st_after_surface) = http_json(ipc, host.ipc_token(), "GET", "/host/state", None).await;
     let delta_surface = st_after_surface["forced_idr_count"].as_u64().unwrap() - base_forced;
     assert!(
         delta_surface >= 2,
@@ -2259,4 +2295,261 @@ async fn live_idr_storm_coalescing_for_recovery_vs_immediate_surface_recreated()
     let _ = tokio::time::timeout(Duration::from_secs(2), client_task).await;
     host.shutdown().await;
     relay.shutdown().await;
+}
+
+
+#[tokio::test]
+async fn sec03_ipc_auth_csrf_dns_rebinding_non_loopback_and_ttl_cap() {
+    // 1. Non-loopback ipc_listen must be rejected at HostRuntime::start
+    let tmp_bad = TempDir::new().unwrap();
+    let bad_cfg = HostConfig {
+        ipc_listen: "0.0.0.0:19855".parse().unwrap(),
+        data_dir: tmp_bad.path().to_path_buf(),
+        mock_capture: true,
+        ..HostConfig::default()
+    };
+    assert!(
+        HostRuntime::start(bad_cfg).await.is_err(),
+        "non-loopback ipc_listen must be rejected"
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let host = HostRuntime::start(HostConfig {
+        ipc_listen: "127.0.0.1:0".parse().unwrap(),
+        relay_cfg: None,
+        data_dir: tmp.path().to_path_buf(),
+        mock_capture: true,
+        capture_mode: CaptureMode::Mock,
+        encoder_preference: EncoderPreference::Software,
+        input_mode: InputMode::DryRun,
+        ..HostConfig::default()
+    })
+    .await
+    .unwrap();
+    let ipc = host.ipc_addr();
+    let host_str = ipc.to_string();
+    let tok = host.ipc_token().to_owned();
+
+    // Token file must exist on disk and match runtime token
+    assert_eq!(
+        host_windows::config::read_ipc_token(tmp.path()).as_deref(),
+        Some(tok.as_str())
+    );
+
+    // 2. Missing or wrong X-Relay-Token on /host/* -> 401
+    let (code, _, _) = http_req(ipc, None, "GET", "/host/state", None).await;
+    assert_eq!(code, 401);
+    let (code, _, _) = http_req(ipc, Some("deadbeef"), "GET", "/host/state", None).await;
+    assert_eq!(code, 401);
+
+    // 3. DNS rebinding bad Host header -> 403
+    let (code, _, _) = http_req_raw(
+        ipc,
+        "GET",
+        "/host/state",
+        Some("evil.example.com:19850"),
+        &[("X-Relay-Token", tok.as_str())],
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(code, 403);
+
+    // 4. Cross-site Origin / Sec-Fetch-Site -> 403
+    let (code, _, _) = http_req_raw(
+        ipc,
+        "POST",
+        "/host/shutdown",
+        Some(&host_str),
+        &[
+            ("Origin", "https://attacker.example"),
+            ("X-Relay-Token", tok.as_str()),
+        ],
+        Some("application/json"),
+        Some(b"{}"),
+    )
+    .await;
+    assert_eq!(code, 403);
+
+    let (code, _, _) = http_req_raw(
+        ipc,
+        "GET",
+        "/host/state",
+        Some(&host_str),
+        &[
+            ("Sec-Fetch-Site", "cross-site"),
+            ("X-Relay-Token", tok.as_str()),
+        ],
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(code, 403);
+
+    // 5. POST without application/json Content-Type -> 415
+    let (code, _, _) = http_req_raw(
+        ipc,
+        "POST",
+        "/host/config",
+        Some(&host_str),
+        &[("X-Relay-Token", tok.as_str())],
+        Some("text/plain"),
+        Some(b"{}"),
+    )
+    .await;
+    assert_eq!(code, 415);
+
+    // 6. /host/ui/register + /host/ui/kill never terminates an arbitrary PID (e.g. our own PID)
+    let my_pid = std::process::id();
+    let (code, _) = http_json(ipc, &tok, "POST", "/host/ui/register", Some(&json!({"pid": my_pid}))).await;
+    assert_eq!(code, 200);
+    let (code, kill_v) = http_json(ipc, &tok, "POST", "/host/ui/kill", Some(&json!({}))).await;
+    assert_eq!(code, 200);
+    assert_eq!(kill_v["ui_shell_alive"], json!(false));
+
+    // 7. Clean shutdown removes matching ipc_token file
+    host.shutdown().await;
+    assert!(host_windows::config::read_ipc_token(tmp.path()).is_none());
+}
+
+#[tokio::test]
+async fn win04_invalid_persisted_relay_cfg_does_not_brick_ipc_and_post_config_rejects_bad_uri() {
+    let tmp = TempDir::new().unwrap();
+    // Seed a broken local file path into host_settings.json (simulating old broken persistence)
+    let mut settings = host_windows::config::HostSettings::load(tmp.path());
+    settings.relay_cfg_uri = Some("C:\\nonexistent\\deleted_relay.toml".to_string());
+    settings.save(tmp.path()).unwrap();
+
+    // HostRuntime must still boot cleanly and expose IPC instead of bricking in a retry loop
+    let host = HostRuntime::start(HostConfig {
+        ipc_listen: "127.0.0.1:0".parse().unwrap(),
+        relay_cfg: settings.relay_cfg_uri.clone(),
+        data_dir: tmp.path().to_path_buf(),
+        mock_capture: true,
+        capture_mode: CaptureMode::Mock,
+        encoder_preference: EncoderPreference::Software,
+        input_mode: InputMode::DryRun,
+        ..HostConfig::default()
+    })
+    .await
+    .unwrap();
+    let ipc = host.ipc_addr();
+    let tok = host.ipc_token().to_owned();
+
+    let (code, st) = http_json(ipc, &tok, "GET", "/host/state", None).await;
+    assert_eq!(code, 200);
+    assert_eq!(st["relay_configured"], json!(false));
+    assert!(st["relay_config_error"].as_str().is_some_and(|s| !s.is_empty()));
+
+    // POST /host/config rejects unauthenticated/invalid relay URI with 400
+    let (code, err_v) = http_json(
+        ipc,
+        &tok,
+        "POST",
+        "/host/config",
+        Some(&json!({"relay_cfg_uri": "ws://public.example.com:9443/v1/connect"})),
+    )
+    .await;
+    assert_eq!(code, 400);
+    assert_eq!(err_v["ok"], json!(false));
+
+    host.shutdown().await;
+}
+
+#[test]
+fn audit_win_unit_regressions_inp01_inp07_inp08_win02_win06_win07_net07() {
+    // WIN-02: split_http_response must never panic on 0..3 byte or headerless responses
+    for sample in [b"".as_slice(), b"A", b"HTT", b"HTTP/1.1 200 OK\r\n"] {
+        assert!(host_windows::ipc::split_http_response(sample).is_err());
+    }
+    let (code, body) = host_windows::ipc::split_http_response(b"HTTP/1.1 200 OK\r\n\r\n{\"ok\":true}").unwrap();
+    assert_eq!(code, 200);
+    assert_eq!(body, b"{\"ok\":true}");
+
+    // INP-01: ControlDispatcher tracks held keys and releases them on reset_session_caches
+    let disp = host_windows::control::ControlDispatcher::new(true);
+    disp.dispatch_input(&core_client::InputEvent::KeyEvent(KeyEvent {
+        scancode: 0x001D,
+        vk: 0x11,
+        pressed: true,
+        modifiers: 0,
+    }))
+    .unwrap();
+    disp.dispatch_input(&core_client::InputEvent::KeyEvent(KeyEvent {
+        scancode: 0xE05B,
+        vk: 0x5B,
+        pressed: true,
+        modifiers: 0,
+    }))
+    .unwrap();
+    assert_eq!(disp.pressed_keys_count(), 2);
+    disp.reset_session_caches();
+    assert_eq!(disp.pressed_keys_count(), 0);
+
+    // INP-07: all-zero alpha color cursor gets opaque pixels restored from 1bpp AND mask
+    let mut rgba = vec![
+        10, 20, 30, 0, // pixel 0: AND=0 -> opaque -> alpha becomes 255
+        40, 50, 60, 0, // pixel 1: AND=1 -> transparent -> stays 0
+    ];
+    let and_mask = [0b0100_0000u8, 0, 0, 0]; // bit 7 = 0 (opaque), bit 6 = 1 (transparent)
+    assert!(host_windows::control::cursor::apply_and_mask_1bpp_to_rgba(
+        &mut rgba,
+        &and_mask,
+        2,
+        1,
+        false,
+    ));
+    assert_eq!(rgba[3], 255);
+    assert_eq!(rgba[7], 0);
+
+    // INP-08: Host clipboard A -> B -> A repeat cycle is never silently dropped
+    let mut clip = host_windows::control::clipboard::ClipboardHandler::new(true);
+    let sync_a = ClipboardSync {
+        text: "alpha".into(),
+        seq_hash: host_windows::control::clipboard::ClipboardHandler::compute_seq_hash("alpha"),
+    };
+    assert!(clip.apply_remote(&sync_a).unwrap());
+    // Same text echoed locally is suppressed
+    assert!(clip.on_local_clipboard_text("alpha").is_none());
+    // Local copies "beta" -> emitted
+    let sync_b = clip.on_local_clipboard_text("beta").expect("beta emitted");
+    assert_eq!(sync_b.text, "beta");
+    // Remote sends "alpha" again -> MUST be accepted (not blocked by stale hash!)
+    assert!(clip.apply_remote(&sync_a).unwrap());
+    // Local later copies "beta" again -> MUST be emitted!
+    let sync_b2 = clip.on_local_clipboard_text("beta").expect("beta repeat emitted");
+    assert_eq!(sync_b2.text, "beta");
+
+    // WIN-06: should_change_physical_mode skips physical refresh downgrade when only fps/privacy changes
+    assert!(!host_windows::display::win32::should_change_physical_mode(
+        false, 0, 0, 2560, 1600
+    ));
+    assert!(!host_windows::display::win32::should_change_physical_mode(
+        false, 2560, 1600, 2560, 1600
+    ));
+    assert!(!host_windows::display::win32::should_change_physical_mode(
+        true, 1920, 1080, 2560, 1600
+    ));
+    assert!(host_windows::display::win32::should_change_physical_mode(
+        false, 1920, 1080, 2560, 1600
+    ));
+
+    // WIN-07: decode_with_code_page decodes GBK (CP936) Chinese text accurately on Windows
+    #[cfg(windows)]
+    {
+        // "拒绝访问" in GBK (CP936): BE DC BE F8 B7 C3 CE CA
+        let gbk = [0xBEu8, 0xDC, 0xBE, 0xF8, 0xB7, 0xC3, 0xCE, 0xCA];
+        let decoded = host_windows::autostart::decode_with_code_page(&gbk, 936).unwrap();
+        assert_eq!(decoded, "拒绝访问");
+    }
+
+    // NET-07: LAN -> WAN transition resets baseline RTT so WAN doesn't collapse to 5 fps
+    let mut flow = host_windows::flow::HostFlowBridge::new(core_proto::FlowConfig::default()).unwrap();
+    flow.apply_transport_profile(true);
+    flow.on_control_rtt_sample(5, 1_000);
+    assert_eq!(flow.baseline_rtt_ms(), 5);
+    flow.apply_transport_profile(false);
+    flow.on_control_rtt_sample(300, 2_000);
+    assert_eq!(flow.baseline_rtt_ms(), 300);
+    assert_eq!(flow.excess_rtt_ms(), 0);
 }

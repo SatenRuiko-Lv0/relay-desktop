@@ -38,6 +38,7 @@ rand = { workspace = true }
 serde = { workspace = true }
 serde_json = "1.0"
 sha2 = { workspace = true }
+subtle = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
@@ -50,12 +51,14 @@ wry = "0.51"
 windows-core = "0.61.2"
 windows = { version = "0.61.3", features = [
     "Foundation",
+    "Graphics",
     "Graphics_Capture",
     "Graphics_DirectX",
     "Graphics_DirectX_Direct3D11",
     "System",
     "Win32_Devices_Display",
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",
@@ -69,6 +72,7 @@ windows = { version = "0.61.3", features = [
     "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_System_Power",
+    "Win32_System_Registry",
     "Win32_Security",
     "Win32_System_StationsAndDesktops",
     "Win32_System_SystemServices",

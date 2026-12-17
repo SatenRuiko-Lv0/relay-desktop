@@ -45,6 +45,9 @@ impl Drop for WinPrivacyThread {
     }
 }
 
+#[cfg(windows)]
+const WM_PRIVACY_SYNC_BOUNDS: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
+
 impl PrivacyScreen {
     pub fn new(headless_only: bool) -> Self {
         Self {
@@ -69,28 +72,100 @@ impl PrivacyScreen {
         }
     }
 
+    /// Re-synchronizes the privacy blackout window bounds to the current virtual desktop
+    /// rectangle (e.g. immediately after a physical display mode or monitor topology change).
+    pub fn refresh_bounds(&self) {
+        #[cfg(windows)]
+        {
+            use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+            use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+            let guard = self.state.lock().unwrap();
+            if guard.active {
+                if let Some(ref t) = guard.thread {
+                    if t.hwnd_raw != 0 {
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(t.hwnd_raw as *mut core::ffi::c_void)),
+                                WM_PRIVACY_SYNC_BOUNDS,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub fn show(&self) -> Result<(), HostError> {
+        #[cfg(windows)]
+        {
+            self.show_with_spawner(spawn_privacy_window)
+        }
+        #[cfg(not(windows))]
+        {
+            self.show_with_spawner(|| {
+                Err(HostError::Display(
+                    "PrivacyScreen Win32 overlay requires Windows".into(),
+                ))
+            })
+        }
+    }
+
+    #[cfg(windows)]
+    fn show_with_spawner<F>(&self, spawner: F) -> Result<(), HostError>
+    where
+        F: FnOnce() -> Result<WinPrivacyThread, HostError>,
+    {
         let mut guard = self.state.lock().unwrap();
         if guard.active {
             return Ok(());
         }
-        guard.active = true;
         if self.headless_only {
+            guard.active = true;
             return Ok(());
         }
 
-        #[cfg(windows)]
-        {
-            match spawn_privacy_window() {
-                Ok(t) => {
-                    guard.thread = Some(t);
-                }
-                Err(err) => {
-                    tracing::warn!(%err, "PrivacyScreen Win32 overlay unavailable in current session; tracking logical blackout state");
-                }
+        // WIN-08: Fail closed — never claim privacy_screen is active if Win32 window creation
+        // or SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) fails.
+        match spawner() {
+            Ok(t) => {
+                guard.thread = Some(t);
+                guard.active = true;
+                Ok(())
+            }
+            Err(err) => {
+                guard.active = false;
+                guard.thread = None;
+                tracing::warn!(%err, "PrivacyScreen Win32 overlay failed; rolling back active state");
+                Err(err)
             }
         }
-        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    fn show_with_spawner<F>(&self, spawner: F) -> Result<(), HostError>
+    where
+        F: FnOnce() -> Result<(), HostError>,
+    {
+        let mut guard = self.state.lock().unwrap();
+        if guard.active {
+            return Ok(());
+        }
+        if self.headless_only {
+            guard.active = true;
+            return Ok(());
+        }
+        match spawner() {
+            Ok(()) => {
+                guard.active = true;
+                Ok(())
+            }
+            Err(err) => {
+                guard.active = false;
+                Err(err)
+            }
+        }
     }
 
     pub fn hide(&self) -> Result<(), HostError> {
@@ -120,11 +195,11 @@ fn spawn_privacy_window() -> Result<WinPrivacyThread, HostError> {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
         GetSystemMetrics, PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes,
-        SetWindowDisplayAffinity, ShowWindow, TranslateMessage, LWA_ALPHA, MSG,
-        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-        SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WM_DESTROY, WNDCLASSW,
-        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-        WS_POPUP,
+        SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TranslateMessage, HWND_TOPMOST,
+        LWA_ALPHA, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE,
+        WM_DESTROY, WM_DISPLAYCHANGE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     unsafe extern "system" fn wnd_proc(
@@ -134,6 +209,22 @@ fn spawn_privacy_window() -> Result<WinPrivacyThread, HostError> {
         lparam: LPARAM,
     ) -> LRESULT {
         match msg {
+            WM_DISPLAYCHANGE | WM_PRIVACY_SYNC_BOUNDS => {
+                let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+                let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    vx,
+                    vy,
+                    vw,
+                    vh,
+                    SWP_NOACTIVATE,
+                );
+                LRESULT(0)
+            }
             WM_CLOSE => {
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)

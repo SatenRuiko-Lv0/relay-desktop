@@ -27,7 +27,7 @@ use core_proto::frame::{MAX_LAN_ADDRS, MAX_LAN_ADDR_LEN};
 use core_proto::{
     decode_cleartext_for, encode_cleartext, encode_quic_record, Channel, EnvelopeKind, Frame,
     FramePayload, FrameType, LanCandidates, LanProbe, LanProbeAck, RelayStatus, Role,
-    MAX_WIRE_RECORD_LEN, RELAY_REPLY_MAGIC,
+    MAX_CONTROL_WIRE_RECORD_LEN, MAX_WIRE_RECORD_LEN, RELAY_REPLY_MAGIC,
 };
 
 use crate::error::TransportError;
@@ -1608,9 +1608,11 @@ impl LanDirectListener {
                 let conn_slot: Arc<std::sync::Mutex<Option<quinn::Connection>>> =
                     Arc::new(std::sync::Mutex::new(None));
                 let conn_slot_inner = Arc::clone(&conn_slot);
-                let res = tokio::select! {
+                let mut evict_rx = evict_rx;
+                // Step 1: Bound QUIC handshake + Stream 0 token validation within 2s.
+                let validated = tokio::select! {
                     biased;
-                    _ = evict_rx => {
+                    _ = &mut evict_rx => {
                         if let Some(conn) = conn_slot.lock().unwrap().take() {
                             conn.close(0u32.into(), b"lan_evicted");
                         }
@@ -1624,70 +1626,71 @@ impl LanDirectListener {
                         let Ok((send, recv)) = conn.accept_bi().await else {
                             return None;
                         };
-                        let mut state = QuicRecvState::new(recv);
+                        let mut state = QuicRecvState::new_with_max(recv, MAX_WIRE_RECORD_LEN);
                         match state.read_record().await {
                             Ok(token)
                                 if token.len() == 16
                                     && bool::from(token.as_slice().ct_eq(&expected_token)) =>
                             {
-                                let ctrl_pair = if allow_control_upgrade {
-                                    match tokio::time::timeout(
-                                        LAN_CTRL_UPGRADE_TIMEOUT,
-                                        conn.accept_bi(),
-                                    )
-                                    .await
-                                    {
-                                        Ok(Ok((mut ctrl_send, ctrl_recv))) => {
-                                            let mut ctrl_state = QuicRecvState::new(ctrl_recv);
-                                            let valid = matches!(
-                                                tokio::time::timeout(
-                                                    LAN_CTRL_UPGRADE_TIMEOUT,
-                                                    ctrl_state.read_record(),
-                                                )
-                                                .await,
-                                                Ok(Ok(rec))
-                                                    if rec.len() == 20
-                                                        && &rec[0..4] == LAN_CTRL_HELLO_MAGIC
-                                                        && bool::from(rec[4..20].ct_eq(&expected_token))
-                                            );
-                                            if valid {
-                                                if let Ok(ok_framed) =
-                                                    encode_quic_record(LAN_CTRL_OK_MAGIC)
-                                                {
-                                                    if ctrl_send.write_all(&ok_framed).await.is_ok() {
-                                                        Some((ctrl_send, ctrl_state))
-                                                    } else {
-                                                        None
-                                                    }
-                                                } else {
-                                                    None
-                                                }
-                                            } else {
-                                                None
-                                            }
-                                        }
-                                        _ => None,
-                                    }
-                                } else {
-                                    None
-                                };
-                                Some(QuicDirectMedia::from_accepted_state_with_control(
-                                    conn, send, state, ctrl_pair,
-                                ))
+                                Some((conn, send, state))
                             }
                             _ => None,
                         }
                     }) => r,
                 };
-                match res {
-                    Ok(Some(direct)) => (task_id, Some(direct)),
+
+                let (conn, send, state) = match validated {
+                    Ok(Some(v)) => v,
                     _ => {
                         if let Some(conn) = conn_slot.lock().unwrap().take() {
                             conn.close(0u32.into(), b"lan_token_rejected");
                         }
-                        (task_id, None)
+                        return (task_id, None);
                     }
-                }
+                };
+
+                // Step 2: Optional Stream 1 Control upgrade negotiation runs OUTSIDE the 2s
+                // Stream 0 validation timeout so slower P2P handshakes never get killed as
+                // `lan_token_rejected`; on timeout it smoothly degrades to Media-only direct.
+                let ctrl_pair = if allow_control_upgrade {
+                    let ctrl_res = tokio::select! {
+                        biased;
+                        _ = &mut evict_rx => {
+                            conn.close(0u32.into(), b"lan_evicted");
+                            return (task_id, None);
+                        }
+                        r = tokio::time::timeout(LAN_CTRL_UPGRADE_TIMEOUT, async {
+                            let Ok((mut ctrl_send, ctrl_recv)) = conn.accept_bi().await else {
+                                return None;
+                            };
+                            let mut ctrl_state =
+                                QuicRecvState::new_with_max(ctrl_recv, MAX_CONTROL_WIRE_RECORD_LEN);
+                            let valid = matches!(
+                                ctrl_state.read_record().await,
+                                Ok(rec)
+                                    if rec.len() == 20
+                                        && &rec[0..4] == LAN_CTRL_HELLO_MAGIC
+                                        && bool::from(rec[4..20].ct_eq(&expected_token))
+                            );
+                            if !valid {
+                                return None;
+                            }
+                            let ok_framed = encode_quic_record(LAN_CTRL_OK_MAGIC).ok()?;
+                            ctrl_send.write_all(&ok_framed).await.ok()?;
+                            Some((ctrl_send, ctrl_state))
+                        }) => r,
+                    };
+                    ctrl_res.ok().flatten()
+                } else {
+                    None
+                };
+
+                (
+                    task_id,
+                    Some(QuicDirectMedia::from_accepted_state_with_control(
+                        conn, send, state, ctrl_pair,
+                    )),
+                )
             });
         }
     }
@@ -1709,6 +1712,8 @@ impl Drop for LanDirectListener {
 const LAN_DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_millis(1_500);
 const LAN_DIRECT_TOKEN_SEND_TIMEOUT: Duration = Duration::from_millis(500);
 const LAN_CTRL_UPGRADE_TIMEOUT: Duration = Duration::from_millis(750);
+const LAN_CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(8);
+const LAN_MEDIA_WRITE_TIMEOUT: Duration = Duration::from_secs(12);
 const LAN_CTRL_HELLO_MAGIC: &[u8; 4] = b"CTRL";
 const LAN_CTRL_OK_MAGIC: &[u8; 4] = b"COK!";
 
@@ -1965,7 +1970,7 @@ impl QuicDirectMedia {
         let res = tokio::time::timeout(LAN_CTRL_UPGRADE_TIMEOUT, async {
             let (mut send, recv) = self.connection.open_bi().await.ok()?;
             send.write_all(&framed_hello).await.ok()?;
-            let mut state = QuicRecvState::new(recv);
+            let mut state = QuicRecvState::new_with_max(recv, MAX_CONTROL_WIRE_RECORD_LEN);
             let ack = state.read_record().await.ok()?;
             if ack.as_slice() == LAN_CTRL_OK_MAGIC {
                 Some((send, state))
@@ -1990,6 +1995,13 @@ impl QuicDirectMedia {
     }
 
     pub async fn send_control(&self, record: &[u8]) -> Result<SendMetrics, TransportError> {
+        if record.len() > MAX_CONTROL_WIRE_RECORD_LEN {
+            return Err(core_proto::ProtoError::OversizedPayload {
+                len: record.len(),
+                max: MAX_CONTROL_WIRE_RECORD_LEN,
+            }
+            .into());
+        }
         let framed = encode_quic_record(record)?;
         let mut closed_rx = self.closed_tx.subscribe();
         if *closed_rx.borrow() {
@@ -2012,15 +2024,29 @@ impl QuicDirectMedia {
         }
         let send = guard.as_mut().ok_or(TransportError::Closed)?;
         let started = Instant::now();
-        tokio::select! {
+        let write_outcome: Result<(), TransportError> = tokio::select! {
             biased;
             res = closed_rx.changed() => {
                 let _ = res;
-                return Err(TransportError::Closed);
+                Err(TransportError::Closed)
             }
-            write_res = send.write_all(&framed) => {
-                write_res.map_err(|e| TransportError::Quic(e.to_string()))?;
+            timed = tokio::time::timeout(LAN_CONTROL_WRITE_TIMEOUT, send.write_all(&framed)) => {
+                match timed {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(e)) => Err(TransportError::Quic(e.to_string())),
+                    Err(_) => Err(TransportError::Timeout {
+                        stage: "lan_control_write",
+                        timeout_ms: LAN_CONTROL_WRITE_TIMEOUT.as_millis() as u64,
+                    }),
+                }
             }
+        };
+        if let Err(err) = write_outcome {
+            if let Some(mut s) = guard.take() {
+                let _ = s.reset(0u32.into());
+            }
+            self.disable_control();
+            return Err(err);
         }
         let elapsed_ms = started.elapsed().as_millis() as u64;
         self.ctrl_stall.record(elapsed_ms);
@@ -2048,10 +2074,10 @@ impl QuicDirectMedia {
                 r = recv.read_record() => break r?,
             }
         };
-        if buf.len() > MAX_WIRE_RECORD_LEN {
+        if buf.len() > MAX_CONTROL_WIRE_RECORD_LEN {
             return Err(core_proto::ProtoError::OversizedPayload {
                 len: buf.len(),
-                max: MAX_WIRE_RECORD_LEN,
+                max: MAX_CONTROL_WIRE_RECORD_LEN,
             }
             .into());
         }
@@ -2088,17 +2114,28 @@ impl QuicDirectMedia {
         }
         let send = guard.as_mut().ok_or(TransportError::MediaNotOpen)?;
         let started = Instant::now();
-        tokio::select! {
+        let write_outcome: Result<(), TransportError> = tokio::select! {
             biased;
             res = closed_rx.changed() => {
-                if res.is_err() || *closed_rx.borrow() {
-                    return Err(TransportError::MediaNotOpen);
+                let _ = res;
+                Err(TransportError::MediaNotOpen)
+            }
+            timed = tokio::time::timeout(LAN_MEDIA_WRITE_TIMEOUT, send.write_all(&framed)) => {
+                match timed {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(e)) => Err(TransportError::Quic(e.to_string())),
+                    Err(_) => Err(TransportError::Timeout {
+                        stage: "lan_media_write",
+                        timeout_ms: LAN_MEDIA_WRITE_TIMEOUT.as_millis() as u64,
+                    }),
                 }
-                return Err(TransportError::MediaNotOpen);
             }
-            write_res = send.write_all(&framed) => {
-                write_res.map_err(|e| TransportError::Quic(e.to_string()))?;
+        };
+        if let Err(err) = write_outcome {
+            if let Some(mut s) = guard.take() {
+                let _ = s.reset(0u32.into());
             }
+            return Err(err);
         }
         let elapsed_ms = started.elapsed().as_millis() as u64;
         self.stall.record(elapsed_ms);
@@ -2411,6 +2448,95 @@ impl ClientPunchState {
     }
 }
 
+/// RAII guard restoring taken pre-bound client punch sockets even if an in-flight
+/// `try_lan_upgrade` future is cancelled or aborted mid-probe, preserving NAT hole-punch ports.
+struct PunchSocketGuard {
+    punch: Option<Arc<ClientPunchState>>,
+    v4: Option<UdpSocket>,
+    v6: Option<UdpSocket>,
+}
+
+impl PunchSocketGuard {
+    fn new(punch: Option<Arc<ClientPunchState>>, v4: Option<UdpSocket>, v6: Option<UdpSocket>) -> Self {
+        Self { punch, v4, v6 }
+    }
+
+    async fn restore_now(&mut self) {
+        let v4 = self.v4.take();
+        let v6 = self.v6.take();
+        if let Some(ref punch) = self.punch {
+            punch.restore_sockets(v4, v6).await;
+        }
+    }
+}
+
+impl Drop for PunchSocketGuard {
+    fn drop(&mut self) {
+        let Some(ref punch) = self.punch else {
+            return;
+        };
+        let mut rem_v4 = self.v4.take();
+        let mut rem_v6 = self.v6.take();
+        let mut need_async_rebind = false;
+
+        if let Ok(mut g) = punch.v4_sock.try_lock() {
+            if let Some(s) = rem_v4.take() {
+                if g.is_none() {
+                    if let Ok(addr) = s.local_addr() {
+                        punch.v4_port.store(addr.port(), Ordering::Release);
+                    }
+                    *g = Some(s);
+                }
+            } else if g.is_none() {
+                if let Some((sock, port)) = ClientPunchState::bind_v4_udp() {
+                    punch.v4_port.store(port, Ordering::Release);
+                    *g = Some(sock);
+                    if let Ok(mut stun) = punch.stun_v4.try_write() {
+                        *stun = None;
+                    }
+                } else {
+                    need_async_rebind = true;
+                }
+            }
+        } else {
+            need_async_rebind = true;
+        }
+
+        if let Ok(mut g) = punch.v6_sock.try_lock() {
+            if let Some(s) = rem_v6.take() {
+                if g.is_none() {
+                    if let Ok(addr) = s.local_addr() {
+                        punch.v6_port.store(addr.port(), Ordering::Release);
+                    }
+                    *g = Some(s);
+                }
+            } else if g.is_none() && punch.v6_supported.load(Ordering::Acquire) {
+                if let Some((sock, port)) = ClientPunchState::bind_v6_udp() {
+                    punch.v6_port.store(port, Ordering::Release);
+                    *g = Some(sock);
+                    if let Ok(mut stun) = punch.stun_v6.try_write() {
+                        *stun = None;
+                    }
+                } else {
+                    need_async_rebind = true;
+                }
+            }
+        } else {
+            need_async_rebind = true;
+        }
+
+        if rem_v4.is_some() || rem_v6.is_some() || need_async_rebind {
+            let punch_clone = Arc::clone(punch);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    punch_clone.restore_sockets(rem_v4, rem_v6).await;
+                    punch_clone.rebind_missing_sockets().await;
+                });
+            }
+        }
+    }
+}
+
 const CANDIDATE_HYSTERESIS_FAILURES: u32 = 2;
 const CANDIDATE_COOLDOWN: Duration = Duration::from_secs(60);
 
@@ -2680,6 +2806,14 @@ impl Transport for LanTransport {
         self.inner.initial_control_status()
     }
 
+    fn initial_peer_conn_id(&self) -> Option<u64> {
+        self.inner.initial_peer_conn_id()
+    }
+
+    fn set_media_conn_id(&self, conn_id: u64) {
+        self.inner.set_media_conn_id(conn_id);
+    }
+
     fn is_media_open(&self) -> bool {
         self.is_lan_direct_active() || self.inner.is_media_open()
     }
@@ -2704,7 +2838,14 @@ impl Transport for LanTransport {
                 match direct.send_control(record).await {
                     Ok(metrics) => return Ok(metrics),
                     Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "direct LAN Control send failed; reverting seamlessly to relay Control"
+                        );
                         self.revert_to_relay_media().await;
+                        if !self.state.transport_closed.load(Ordering::Acquire) {
+                            return self.inner.send(Channel::Control, record).await;
+                        }
                         return Err(err);
                     }
                 }
@@ -2796,6 +2937,15 @@ impl Transport for LanTransport {
                                     continue;
                                 }
                                 self.revert_to_relay_media().await;
+                                if !inner_ctrl_dead
+                                    && !self.state.transport_closed.load(Ordering::Acquire)
+                                {
+                                    tracing::warn!(
+                                        error = %err,
+                                        "direct LAN Control recv failed; falling back seamlessly to relay Control"
+                                    );
+                                    continue;
+                                }
                                 return Err(err);
                             }
                         }
@@ -2804,11 +2954,10 @@ impl Transport for LanTransport {
                         match r {
                             Ok(msg @ TransportMessage::RelayNotice(_)) => return Ok(msg),
                             Ok(msg @ TransportMessage::WireRecord(_)) => {
-                                if direct.is_control_rx_committed() {
-                                    // Discard stale pre-upgrade relay records once peer is active
-                                    // on direct Stream 1 so ReplayGuard never sees lower nonces.
-                                    continue;
-                                }
+                                // Forward late-arriving in-flight pre-upgrade relay Control frames
+                                // (e.g. MouseButton(UP) / KeyEvent(UP) racing behind 1ms LAN
+                                // RequestIdr) so the session's sliding-window ReplayGuard delivers
+                                // unseen input releases instead of silently dropping them.
                                 return Ok(msg);
                             }
                             Err(_) => {
@@ -2844,16 +2993,28 @@ impl Transport for LanTransport {
             let lst = Arc::clone(listener);
             let allow_ctrl = self.upgrade_cfg.upgrade_control;
             *task_guard = Some(tokio::spawn(async move {
-                if let Ok(direct) = lst.accept_direct_with_options(allow_ctrl).await {
-                    let _guard = st.upgrade_lock.lock().await;
-                    if !st.lan_active.load(Ordering::Acquire) {
-                        tracing::info!(
-                            direct_control = direct.has_control(),
-                            "Host accepted direct LAN QUIC connection"
-                        );
-                        st.install_direct(direct).await;
-                    } else {
-                        direct.close().await;
+                loop {
+                    if st.transport_closed.load(Ordering::Acquire) {
+                        break;
+                    }
+                    match lst.accept_direct_with_options(allow_ctrl).await {
+                        Ok(direct) => {
+                            let _guard = st.upgrade_lock.lock().await;
+                            if st.transport_closed.load(Ordering::Acquire) {
+                                direct.close().await;
+                                break;
+                            }
+                            if !st.lan_active.load(Ordering::Acquire) {
+                                tracing::info!(
+                                    direct_control = direct.has_control(),
+                                    "Host accepted direct LAN QUIC connection"
+                                );
+                                st.install_direct(direct).await;
+                            } else {
+                                direct.close().await;
+                            }
+                        }
+                        Err(_) => break,
                     }
                 }
             }));
@@ -2968,7 +3129,7 @@ impl Transport for LanTransport {
             raw.parse::<SocketAddr>()
                 .is_ok_and(|sa| !is_private_lan_ip(sa.ip()))
         });
-        let (mut pre_v4, mut pre_v6) = if has_public_candidate {
+        let (pre_v4, pre_v6) = if has_public_candidate {
             if let Some(ref punch) = self.client_punch {
                 punch.take_sockets().await
             } else {
@@ -2977,28 +3138,27 @@ impl Transport for LanTransport {
         } else {
             (None, None)
         };
+        let mut punch_guard = PunchSocketGuard::new(self.client_punch.clone(), pre_v4, pre_v6);
 
         let probe_res = tokio::select! {
             biased;
             _ = wait_upgrade_cancelled(&mut cancel_rx, epoch) => {
+                punch_guard.restore_now().await;
                 if let Some(ref punch) = self.client_punch {
-                    punch.restore_sockets(pre_v4, pre_v6).await;
                     punch.rebind_missing_sockets().await;
                 }
                 return Ok(None);
             }
             r = LanProber::probe_candidates_on_sockets(
-                &mut pre_v4,
-                &mut pre_v6,
+                &mut punch_guard.v4,
+                &mut punch_guard.v6,
                 &filtered_addrs,
                 candidates.probe_token,
                 self.upgrade_cfg.probe_timeout,
                 self.upgrade_cfg.rtt_threshold,
             ) => r,
         };
-        if let Some(ref punch) = self.client_punch {
-            punch.restore_sockets(pre_v4, pre_v6).await;
-        }
+        punch_guard.restore_now().await;
         let Some((hit, winning_sock)) = probe_res? else {
             if let Some(ref punch) = self.client_punch {
                 punch.rebind_missing_sockets().await;

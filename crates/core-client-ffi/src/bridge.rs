@@ -155,17 +155,27 @@ impl CallbackDispatcher {
 
     /// Purges all queued callbacks tagged with a previous session generation (`1..min_gen`)
     /// so stale frames/configs/states from a disconnected session never leak into a new session.
-    pub fn purge_before_gen(&self, min_gen: u64) {
+    ///
+    /// Returns `true` if at least one queued `StateChanged` item was dropped during the purge,
+    /// allowing the caller to avoid suppressing a replacement state transition when `last_state`
+    /// already matched the dropped item.
+    pub fn purge_before_gen(&self, min_gen: u64) -> bool {
         let mut inner = self.state.mutex.lock().unwrap();
-        if min_gen > inner.min_session_gen {
-            inner.min_session_gen = min_gen;
+        let advanced = min_gen > inner.min_session_gen;
+        if !advanced {
+            return false;
         }
+        inner.min_session_gen = min_gen;
         let mut kept = VecDeque::with_capacity(inner.queue.len());
         let mut non_idr = 0usize;
         let mut idr = 0usize;
         let mut audio = 0usize;
+        let mut purged_state_change = false;
         while let Some(entry) = inner.queue.pop_front() {
             if entry.session_gen != 0 && entry.session_gen < inner.min_session_gen {
+                if matches!(entry.item, CallbackItem::StateChanged(_)) {
+                    purged_state_change = true;
+                }
                 continue;
             }
             match &entry.item {
@@ -181,6 +191,20 @@ impl CallbackDispatcher {
         inner.idr_video_count = idr;
         inner.audio_count = audio;
         inner.awaiting_idr_after_drop = false;
+        purged_state_change
+    }
+
+    /// Immediately closes the dispatcher, discards all pending queued callbacks, and wakes
+    /// the dispatcher thread so teardown never delivers stale frames or hangs on drop.
+    pub fn close_and_clear(&self) {
+        let mut inner = self.state.mutex.lock().unwrap();
+        inner.closed = true;
+        inner.queue.clear();
+        inner.non_idr_video_count = 0;
+        inner.idr_video_count = 0;
+        inner.audio_count = 0;
+        inner.awaiting_idr_after_drop = false;
+        self.state.cvar.notify_all();
     }
 
     /// Signals an explicit upstream video discontinuity (e.g. `event_tx` shed a non-IDR frame)
@@ -388,12 +412,11 @@ impl CallbackDispatcher {
 
 impl Drop for CallbackDispatcher {
     fn drop(&mut self) {
+        self.close_and_clear();
+        // Never self-join `rp-ffi-cb` or block a Tokio worker thread on a slow JNI callback.
+        if thread::current().id() != self.thread_id
+            && tokio::runtime::Handle::try_current().is_err()
         {
-            let mut inner = self.state.mutex.lock().unwrap();
-            inner.closed = true;
-            self.state.cvar.notify_all();
-        }
-        if thread::current().id() != self.thread_id {
             if let Some(handle) = self.join_handle.lock().unwrap().take() {
                 let _ = handle.join();
             }
@@ -406,6 +429,9 @@ fn run_callback_loop(state: Arc<CallbackQueueState>, listener: Arc<dyn SessionLi
         let item = {
             let mut inner = state.mutex.lock().unwrap();
             loop {
+                if inner.closed {
+                    break None;
+                }
                 if let Some(entry) = inner.queue.pop_front() {
                     match &entry.item {
                         CallbackItem::VideoFrame(vf) if !vf.is_idr => {
@@ -424,9 +450,6 @@ fn run_callback_loop(state: Arc<CallbackQueueState>, listener: Arc<dyn SessionLi
                     }
                     break Some(entry.item);
                 }
-                if inner.closed {
-                    break None;
-                }
                 inner = state.cvar.wait(inner).unwrap();
             }
         };
@@ -435,7 +458,7 @@ fn run_callback_loop(state: Arc<CallbackQueueState>, listener: Arc<dyn SessionLi
             break;
         };
 
-        match item {
+        let dispatch_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match item {
             CallbackItem::StateChanged(s) => listener.on_state_changed(s),
             CallbackItem::VideoConfig(cfg) => listener.on_video_config(cfg),
             CallbackItem::VideoFrame(frame) => listener.on_video_frame(frame),
@@ -447,6 +470,11 @@ fn run_callback_loop(state: Arc<CallbackQueueState>, listener: Arc<dyn SessionLi
             CallbackItem::MonitorList(list) => listener.on_monitor_list(list),
             CallbackItem::Stats(stats) => listener.on_stats(stats),
             CallbackItem::Error(err) => listener.on_error(err),
+        }));
+        if dispatch_res.is_err() {
+            tracing::warn!(
+                "SessionListener callback panicked on rp-ffi-cb; caught to keep callback thread alive"
+            );
         }
     }
 }
@@ -527,13 +555,11 @@ pub async fn forward_session_events(
         match ev {
             SessionEvent::StateChanged(s) => {
                 let ffi_state: FfiSessionState = s.into();
-                {
-                    let mut guard = last_state.write().unwrap();
-                    if lifecycle_gen.load(Ordering::SeqCst) != session_gen {
-                        break;
-                    }
-                    *guard = ffi_state.clone();
+                let mut guard = last_state.write().unwrap();
+                if lifecycle_gen.load(Ordering::SeqCst) != session_gen {
+                    break;
                 }
+                *guard = ffi_state.clone();
                 dispatcher.push_for_gen(session_gen, CallbackItem::StateChanged(ffi_state));
             }
             SessionEvent::AuthRejected { code, reason } => {
@@ -608,11 +634,21 @@ pub async fn forward_session_events(
             }
             SessionEvent::MonitorList(ml) => {
                 let ffi_list: FfiMonitorList = ml.into();
-                *last_monitors.write().unwrap() = ffi_list.clone();
+                let mut guard = last_monitors.write().unwrap();
+                if lifecycle_gen.load(Ordering::SeqCst) != session_gen {
+                    break;
+                }
+                *guard = ffi_list.clone();
                 dispatcher.push_for_gen(session_gen, CallbackItem::MonitorList(ffi_list));
             }
             SessionEvent::StatsUpdated(raw) => {
-                let computed = rate_tracker.lock().unwrap().compute(&raw);
+                let computed = {
+                    let mut guard = rate_tracker.lock().unwrap();
+                    if lifecycle_gen.load(Ordering::SeqCst) != session_gen {
+                        break;
+                    }
+                    guard.compute(&raw)
+                };
                 dispatcher.push_for_gen(session_gen, CallbackItem::Stats(computed));
             }
             SessionEvent::Authenticated { .. }

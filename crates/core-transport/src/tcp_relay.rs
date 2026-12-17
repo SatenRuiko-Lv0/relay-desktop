@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use rand::rngs::OsRng;
+use rand::RngCore;
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -14,9 +16,10 @@ use tokio::time::Instant;
 use url::Url;
 
 use core_proto::{
-    encode_quic_record, Channel, RawTcpChallenge, RawTcpRegisterPacket, RelayReply, RelayStatus,
+    encode_quic_record, Channel, ProtoError, RawTcpChallenge, RawTcpRegisterPacket,
+    RawTcpServerProof, RelayReply, RelayStatus, MAX_CONTROL_WIRE_RECORD_LEN,
     MAX_RELAY_REPLY_MSG_LEN, MAX_WIRE_RECORD_LEN, RAW_TCP_CHALLENGE_MAGIC, RAW_TCP_MAGIC,
-    RELAY_REPLY_HEADER_LEN, RELAY_REPLY_MAGIC, RELAY_VERSION,
+    RAW_TCP_SERVER_PROOF_LEN, RELAY_REPLY_HEADER_LEN, RELAY_REPLY_MAGIC, RELAY_VERSION,
 };
 
 use crate::error::TransportError;
@@ -27,8 +30,13 @@ use crate::traits::{
 use crate::wss::{connect_tcp_verified_addrs, normalize_and_validate_ws_url, resolve_ws_addrs};
 
 const RAW_TCP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
+/// Per-write stall timeout for `Channel::Control` (`8s`).
+const RAW_TCP_CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(8);
 /// Per-write stall timeout for `Channel::Media` (`12s`, matching RustDesk `SEND_TIMEOUT_VIDEO`).
 const RAW_TCP_MEDIA_WRITE_TIMEOUT: Duration = Duration::from_secs(12);
+/// Initial record buffer allocation cap (grows progressively as bytes actually arrive).
+const INITIAL_RECORD_BUF_CAP: usize = 8 * 1024;
+const RECORD_READ_CHUNK_BYTES: usize = 16 * 1024;
 
 pub(crate) fn configure_raw_tcp_client_socket(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
@@ -63,25 +71,26 @@ async fn wait_epoch_changed(rx: &mut watch::Receiver<u64>, start_epoch: u64) {
     }
 }
 
-/// Cancellation-safe `[u32 BE len][body]` reader over a raw TCP half-stream.
+/// Cancellation-safe progressive `[u32 BE len][body]` reader over a raw TCP half-stream.
+/// Allocates a small initial buffer and grows only as actual bytes arrive from the network.
 pub(crate) struct TcpRecvState {
     stream: OwnedReadHalf,
+    max_record_len: usize,
     len_buf: [u8; 4],
     len_pos: usize,
     target_len: Option<usize>,
     body_buf: Vec<u8>,
-    body_pos: usize,
 }
 
 impl TcpRecvState {
-    pub(crate) fn new(stream: OwnedReadHalf) -> Self {
+    pub(crate) fn new_with_max(stream: OwnedReadHalf, max_record_len: usize) -> Self {
         Self {
             stream,
+            max_record_len,
             len_buf: [0u8; 4],
             len_pos: 0,
             target_len: None,
             body_buf: Vec::new(),
-            body_pos: 0,
         }
     }
 
@@ -95,24 +104,30 @@ impl TcpRecvState {
                 }
             }
             let len = u32::from_be_bytes(self.len_buf) as usize;
-            if len > MAX_WIRE_RECORD_LEN {
+            if len > self.max_record_len {
                 self.len_pos = 0;
-                return Err(core_proto::ProtoError::OversizedPayload {
+                return Err(ProtoError::OversizedPayload {
                     len,
-                    max: MAX_WIRE_RECORD_LEN,
+                    max: self.max_record_len,
                 }
                 .into());
             }
             self.target_len = Some(len);
-            self.body_buf = if len > 0 { vec![0u8; len] } else { Vec::new() };
-            self.body_pos = 0;
+            self.body_buf = if len > 0 {
+                Vec::with_capacity(len.min(INITIAL_RECORD_BUF_CAP))
+            } else {
+                Vec::new()
+            };
         }
 
         let len = self.target_len.unwrap_or(0);
-        while self.body_pos < len {
-            match self.stream.read(&mut self.body_buf[self.body_pos..len]).await {
+        let mut chunk = [0u8; RECORD_READ_CHUNK_BYTES];
+        while self.body_buf.len() < len {
+            let remaining = len - self.body_buf.len();
+            let to_read = remaining.min(chunk.len());
+            match self.stream.read(&mut chunk[..to_read]).await {
                 Ok(0) => return Err(TransportError::Closed),
-                Ok(n) => self.body_pos += n,
+                Ok(n) => self.body_buf.extend_from_slice(&chunk[..n]),
                 Err(e) => return Err(TransportError::Io(e)),
             }
         }
@@ -120,7 +135,6 @@ impl TcpRecvState {
         let out = std::mem::take(&mut self.body_buf);
         self.len_pos = 0;
         self.target_len = None;
-        self.body_pos = 0;
         Ok(out)
     }
 }
@@ -191,10 +205,20 @@ async fn read_raw_relay_reply(stream: &mut TcpStream) -> Result<RelayReply, Tran
     Ok(RelayReply::decode(&full)?)
 }
 
+async fn read_raw_server_proof(stream: &mut TcpStream) -> Result<RawTcpServerProof, TransportError> {
+    let mut buf = [0u8; RAW_TCP_SERVER_PROOF_LEN];
+    stream
+        .read_exact(&mut buf)
+        .await
+        .map_err(|_| TransportError::Closed)?;
+    Ok(RawTcpServerProof::decode(&buf)?)
+}
+
 async fn dial_and_register_raw_tcp(
     url: &Url,
     config: &TransportConnectConfig,
     channel: Channel,
+    conn_id: u64,
     timeout: Duration,
 ) -> Result<(TcpStream, RawTcpChallenge, RelayReply), TransportError> {
     let (addrs, enforce_local_ip) = resolve_ws_addrs(url, &config.endpoint).await?;
@@ -212,13 +236,17 @@ async fn dial_and_register_raw_tcp(
         tcp.write_all(&RAW_TCP_MAGIC).await?;
         let challenge = read_raw_tcp_challenge(&mut tcp).await?;
 
+        let mut client_nonce = [0u8; 16];
+        OsRng.fill_bytes(&mut client_nonce);
+
         let pkt = RawTcpRegisterPacket::new_signed(
             config.role,
             channel,
-            config.conn_id,
+            conn_id,
             &config.room_id,
             &config.endpoint.relay_token,
             &challenge.nonce,
+            client_nonce,
         )?;
         let encoded = pkt.encode()?;
         tcp.write_all(&encoded).await?;
@@ -228,6 +256,22 @@ async fn dial_and_register_raw_tcp(
             return Err(TransportError::RelayAuthRejected {
                 reason: reply.reason,
             });
+        }
+        // Strictly verify mutual HMAC-SHA256 server proof (`RPS1`) proving the remote server
+        // actually holds `relay_token` and authenticating `(server_nonce, client_nonce, role,
+        // channel, conn_id, room_id, reply.status, reply.reason)`.
+        let proof = read_raw_server_proof(&mut tcp).await?;
+        if !proof.verify(
+            &config.endpoint.relay_token,
+            &challenge.nonce,
+            &client_nonce,
+            config.role,
+            channel,
+            conn_id,
+            &config.room_id,
+            &reply,
+        ) {
+            return Err(ProtoError::InvalidMac.into());
         }
         Ok((tcp, challenge, reply))
     })
@@ -248,6 +292,8 @@ pub struct RawTcpTransport {
     url: Url,
     config: TransportConnectConfig,
     initial_control_status: RelayStatus,
+    initial_peer_conn_id: Option<u64>,
+    media_conn_id_override: AtomicU64,
     reflected_public_addr: Option<SocketAddr>,
     supports_keepalive: bool,
     ctrl_tx: Mutex<Option<OwnedWriteHalf>>,
@@ -278,8 +324,10 @@ impl RawTcpTransport {
         };
         let timeout = Duration::from_millis(timeout_ms);
         let (tcp, challenge, reply) =
-            dial_and_register_raw_tcp(&url, &config, Channel::Control, timeout).await?;
+            dial_and_register_raw_tcp(&url, &config, Channel::Control, config.conn_id, timeout)
+                .await?;
         let supports_keepalive = reply.supports_raw_tcp_keepalive();
+        let initial_peer_conn_id = reply.peer_conn_id();
 
         let (read_half, write_half) = tcp.into_split();
         let (ctrl_closed_tx, _ctrl_closed_rx) = watch::channel(false);
@@ -290,10 +338,15 @@ impl RawTcpTransport {
             url,
             config,
             initial_control_status: reply.status,
+            initial_peer_conn_id,
+            media_conn_id_override: AtomicU64::new(initial_peer_conn_id.unwrap_or(0)),
             reflected_public_addr: challenge.reflected_addr,
             supports_keepalive,
             ctrl_tx: Mutex::new(Some(write_half)),
-            ctrl_rx: Mutex::new(Some(TcpRecvState::new(read_half))),
+            ctrl_rx: Mutex::new(Some(TcpRecvState::new_with_max(
+                read_half,
+                MAX_CONTROL_WIRE_RECORD_LEN,
+            ))),
             media_tx: Mutex::new(None),
             media_rx: Mutex::new(None),
             media_init_lock: Mutex::new(()),
@@ -335,11 +388,32 @@ impl Transport for RawTcpTransport {
         self.initial_control_status
     }
 
+    fn initial_peer_conn_id(&self) -> Option<u64> {
+        self.initial_peer_conn_id
+    }
+
+    fn set_media_conn_id(&self, conn_id: u64) {
+        if conn_id != 0 {
+            self.media_conn_id_override.store(conn_id, Ordering::Release);
+        }
+    }
+
     fn is_media_open(&self) -> bool {
         self.media_open.load(Ordering::Acquire)
     }
 
     async fn send(&self, channel: Channel, record: &[u8]) -> Result<SendMetrics, TransportError> {
+        let max_len = match channel {
+            Channel::Control => MAX_CONTROL_WIRE_RECORD_LEN,
+            Channel::Media => MAX_WIRE_RECORD_LEN,
+        };
+        if record.len() > max_len {
+            return Err(ProtoError::OversizedPayload {
+                len: record.len(),
+                max: max_len,
+            }
+            .into());
+        }
         let framed = encode_quic_record(record)?;
         let (tx_mutex, stall, closed_tx) = match channel {
             Channel::Control => (&self.ctrl_tx, &self.ctrl_stall, &self.ctrl_closed_tx),
@@ -371,33 +445,24 @@ impl Transport for RawTcpTransport {
         let write_half = guard.as_mut().ok_or_else(closed_err)?;
 
         let started = Instant::now();
-        let write_outcome: Result<(), TransportError> = if channel == Channel::Media {
-            tokio::select! {
-                biased;
-                res = closed_rx.changed() => {
-                    let _ = res;
-                    Err(closed_err())
-                }
-                timed = tokio::time::timeout(RAW_TCP_MEDIA_WRITE_TIMEOUT, write_half.write_all(&framed)) => {
-                    match timed {
-                        Ok(Ok(())) => Ok(()),
-                        Ok(Err(e)) => Err(TransportError::Io(e)),
-                        Err(_) => Err(TransportError::Timeout {
-                            stage: "raw_tcp_media_write",
-                            timeout_ms: RAW_TCP_MEDIA_WRITE_TIMEOUT.as_millis() as u64,
-                        }),
-                    }
-                }
+        let (write_timeout, stage) = match channel {
+            Channel::Control => (RAW_TCP_CONTROL_WRITE_TIMEOUT, "raw_tcp_control_write"),
+            Channel::Media => (RAW_TCP_MEDIA_WRITE_TIMEOUT, "raw_tcp_media_write"),
+        };
+        let write_outcome: Result<(), TransportError> = tokio::select! {
+            biased;
+            res = closed_rx.changed() => {
+                let _ = res;
+                Err(closed_err())
             }
-        } else {
-            tokio::select! {
-                biased;
-                res = closed_rx.changed() => {
-                    let _ = res;
-                    Err(closed_err())
-                }
-                write_res = write_half.write_all(&framed) => {
-                    write_res.map_err(TransportError::Io)
+            timed = tokio::time::timeout(write_timeout, write_half.write_all(&framed)) => {
+                match timed {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(e)) => Err(TransportError::Io(e)),
+                    Err(_) => Err(TransportError::Timeout {
+                        stage,
+                        timeout_ms: write_timeout.as_millis() as u64,
+                    }),
                 }
             }
         };
@@ -499,11 +564,17 @@ impl Transport for RawTcpTransport {
         let mut cancel_rx = self.media_cancel_tx.subscribe();
 
         let dial_timeout = Duration::from_millis(self.config.wss_connect_timeout_ms.clamp(2_000, 10_000));
+        let override_cid = self.media_conn_id_override.load(Ordering::Acquire);
+        let eff_conn_id = if override_cid != 0 {
+            override_cid
+        } else {
+            self.config.conn_id
+        };
         let dial_res = tokio::select! {
             biased;
             _ = wait_ctrl_closed(&mut ctrl_closed_rx) => return Err(TransportError::Closed),
             _ = wait_epoch_changed(&mut cancel_rx, start_epoch) => return Err(TransportError::MediaNotOpen),
-            res = dial_and_register_raw_tcp(&self.url, &self.config, Channel::Media, dial_timeout) => res,
+            res = dial_and_register_raw_tcp(&self.url, &self.config, Channel::Media, eff_conn_id, dial_timeout) => res,
         };
         let (tcp, _challenge, _reply) = dial_res?;
 
@@ -519,7 +590,10 @@ impl Transport for RawTcpTransport {
         let (read_half, write_half) = tcp.into_split();
         let _ = self.media_closed_tx.send(false);
         *self.media_tx.lock().await = Some(write_half);
-        *self.media_rx.lock().await = Some(TcpRecvState::new(read_half));
+        *self.media_rx.lock().await = Some(TcpRecvState::new_with_max(
+            read_half,
+            MAX_WIRE_RECORD_LEN,
+        ));
         self.media_open.store(true, Ordering::Release);
         Ok(())
     }
@@ -574,28 +648,41 @@ impl Transport for RawTcpTransport {
             return Err(TransportError::Closed);
         }
         let write_half = guard.as_mut().ok_or(TransportError::Closed)?;
-        tokio::select! {
+        let write_outcome: Result<(), TransportError> = tokio::select! {
             biased;
             res = closed_rx.changed() => {
                 let _ = res;
-                return Err(TransportError::Closed);
+                Err(TransportError::Closed)
             }
-            write_res = write_half.write_all(&[0u8; 4]) => {
-                write_res.map_err(TransportError::Io)?;
+            timed = tokio::time::timeout(RAW_TCP_CONTROL_WRITE_TIMEOUT, write_half.write_all(&[0u8; 4])) => {
+                match timed {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(e)) => Err(TransportError::Io(e)),
+                    Err(_) => Err(TransportError::Timeout {
+                        stage: "raw_tcp_keepalive_write",
+                        timeout_ms: RAW_TCP_CONTROL_WRITE_TIMEOUT.as_millis() as u64,
+                    }),
+                }
             }
+        };
+        if let Err(err) = write_outcome {
+            *guard = None;
+            let _ = self.ctrl_closed_tx.send(true);
+            return Err(err);
         }
         Ok(())
     }
 
     async fn close(&self) -> Result<(), TransportError> {
         let _ = self.ctrl_closed_tx.send(true);
-        let _ = self.close_media().await;
+        // Close Control first so relay-server tears down the paired session promptly before Media FIN.
         let old_tx = self.ctrl_tx.lock().await.take();
         let old_rx = self.ctrl_rx.lock().await.take();
         if let Some(mut tx) = old_tx {
-            let _ = tx.shutdown().await;
+            let _ = tokio::time::timeout(Duration::from_millis(100), tx.shutdown()).await;
         }
         drop(old_rx);
+        let _ = self.close_media().await;
         Ok(())
     }
 }

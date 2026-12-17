@@ -24,6 +24,7 @@ try {
 }
 
 $AssetName = "relay-host-app-windows-x86_64.exe"
+$SumsName = "SHA256SUMS.txt"
 $ExeName = "relay-host-app.exe"
 $TargetExe = Join-Path $InstallDir $ExeName
 $RunRegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
@@ -63,20 +64,60 @@ function Write-ErrLine {
 function Test-HostHealth {
     param([int]$Port)
     try {
-        $resp = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -Method Get -TimeoutSec 1 -ErrorAction Stop
+        $resp = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -Method Get -TimeoutSec 1 -UseBasicParsing -ErrorAction Stop
         return ($null -ne $resp -and $resp.ok -eq $true)
     } catch {
         return $false
     }
 }
 
+function Get-HostIpcToken {
+    param([string]$HostDataDir)
+    if ([string]::IsNullOrWhiteSpace($HostDataDir)) {
+        return $null
+    }
+    $tokenPath = Join-Path $HostDataDir "ipc_token"
+    if (-not (Test-Path -LiteralPath $tokenPath -PathType Leaf)) {
+        return $null
+    }
+    try {
+        $raw = Get-Content -LiteralPath $tokenPath -Raw -ErrorAction Stop
+        if ($null -eq $raw) {
+            return $null
+        }
+        $trimmed = $raw.Trim()
+        if ($trimmed -match '^[0-9a-fA-F]{64}$') {
+            return $trimmed
+        }
+        return $null
+    } catch {
+        return $null
+    }
+}
+
 function Request-GracefulShutdown {
-    param([int]$Port)
+    param(
+        [int]$Port,
+        [string]$HostDataDir = $DataDir
+    )
     if (-not (Test-HostHealth -Port $Port)) {
         return $false
     }
     try {
-        Invoke-RestMethod -Uri "http://127.0.0.1:$Port/host/shutdown" -Method Post -Body "{}" -ContentType "application/json" -TimeoutSec 2 -ErrorAction Stop | Out-Null
+        $reqParams = @{
+            Uri             = "http://127.0.0.1:$Port/host/shutdown"
+            Method          = "Post"
+            Body            = "{}"
+            ContentType     = "application/json"
+            TimeoutSec      = 2
+            UseBasicParsing = $true
+            ErrorAction     = "Stop"
+        }
+        $token = Get-HostIpcToken -HostDataDir $HostDataDir
+        if ($token) {
+            $reqParams["Headers"] = @{ "X-Relay-Token" = $token }
+        }
+        Invoke-RestMethod @reqParams | Out-Null
         return $true
     } catch {
         return $false
@@ -180,6 +221,19 @@ function Test-PeBinary {
     }
 }
 
+function Get-FileSha256Hex {
+    param([string]$FilePath)
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    $fs = [System.IO.File]::OpenRead($FilePath)
+    try {
+        $hashBytes = $sha256.ComputeHash($fs)
+    } finally {
+        $fs.Dispose()
+        $sha256.Dispose()
+    }
+    return ([System.BitConverter]::ToString($hashBytes).Replace("-", "").ToLowerInvariant())
+}
+
 function Verify-Sha256File {
     param(
         [string]$FilePath,
@@ -203,7 +257,7 @@ function Verify-Sha256File {
     if (-not $expectedHash) {
         throw "SHA256SUMS.txt does not contain an entry for '$ExpectedName'."
     }
-    $actualHash = (Get-FileHash -LiteralPath $FilePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $actualHash = Get-FileSha256Hex -FilePath $FilePath
     if ($actualHash -ne $expectedHash) {
         throw "SHA-256 mismatch for $ExpectedName (expected $expectedHash, got $actualHash)."
     }
@@ -298,159 +352,201 @@ if ($Uninstall) {
     }
     Write-Step "Uninstall complete."
     Exit-Script 0
-}
+} else {
+    $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("relay-host-install-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+    $stageExe = "$TargetExe.new.$PID"
 
-$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("relay-host-install-" + [Guid]::NewGuid().ToString("N"))
-New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
-$stageExe = "$TargetExe.new.$PID"
-
-try {
-    $candidateExe = Join-Path $tmpDir $ExeName
-    if (-not [string]::IsNullOrWhiteSpace($Bin)) {
-        if (-not (Test-Path -LiteralPath $Bin -PathType Leaf)) {
-            Write-ErrLine "Specified binary not found: $Bin"
-            Exit-Script 1
-        }
-        Write-Step "Using local binary: $Bin"
-        Copy-Item -LiteralPath $Bin -Destination $candidateExe -Force
-    } else {
-        $baseUrl = if ($Version -eq "latest") {
-            "https://github.com/$Repo/releases/latest/download"
+    try {
+        $candidateExe = Join-Path $tmpDir $ExeName
+        if (-not [string]::IsNullOrWhiteSpace($Bin)) {
+            if (-not (Test-Path -LiteralPath $Bin -PathType Leaf)) {
+                Write-ErrLine "Specified binary not found: $Bin"
+                Exit-Script 1
+            }
+            Write-Step "Using local binary: $Bin"
+            Copy-Item -LiteralPath $Bin -Destination $candidateExe -Force
         } else {
-            "https://github.com/$Repo/releases/download/$Version"
-        }
-        $headers = @{ "User-Agent" = "relay-desktop-installer" }
-        if ($env:GITHUB_TOKEN) {
-            $headers["Authorization"] = "Bearer $($env:GITHUB_TOKEN)"
-        }
-        $dlUrl = "$baseUrl/$AssetName"
-        Write-Step "Downloading $dlUrl ..."
-        Invoke-WebRequest -Uri $dlUrl -OutFile $candidateExe -Headers $headers -UseBasicParsing -ErrorAction Stop
+            $githubApiBase = if ($env:RELAY_GITHUB_API_BASE) { $env:RELAY_GITHUB_API_BASE.TrimEnd("/") } else { "https://api.github.com" }
+            $githubWebBase = if ($env:RELAY_GITHUB_WEB_BASE) { $env:RELAY_GITHUB_WEB_BASE.TrimEnd("/") } else { "https://github.com" }
+            $githubToken = if ($env:GITHUB_TOKEN) { $env:GITHUB_TOKEN.Trim() } else { "" }
 
-        if (-not $NoVerifySha256) {
-            $sumsUrl = "$baseUrl/SHA256SUMS.txt"
-            $sumsPath = Join-Path $tmpDir "SHA256SUMS.txt"
-            $sumsDownloaded = $false
-            try {
-                Invoke-WebRequest -Uri $sumsUrl -OutFile $sumsPath -Headers $headers -UseBasicParsing -ErrorAction Stop
-                $sumsDownloaded = $true
-            } catch {
-                $statusCode = $null
-                if ($_.Exception.Response -and $_.Exception.Response.StatusCode) {
-                    $statusCode = [int]$_.Exception.Response.StatusCode
+            if (-not [string]::IsNullOrEmpty($githubToken)) {
+                if ($githubToken -match '[\r\n]') {
+                    throw "GITHUB_TOKEN must not contain newline characters."
                 }
-                if ($statusCode -eq 404) {
-                    Write-WarnLine "SHA256SUMS.txt not found on release ($Version); skipping checksum check."
+                $apiUrl = if ($Version -eq "latest") {
+                    "$githubApiBase/repos/$Repo/releases/latest"
                 } else {
-                    throw "Failed to download SHA256SUMS.txt: $($_.Exception.Message)"
+                    "$githubApiBase/repos/$Repo/releases/tags/$Version"
+                }
+                $apiHeaders = @{
+                    "User-Agent"    = "relay-desktop-installer"
+                    "Accept"        = "application/vnd.github+json"
+                    "Authorization" = "Bearer $githubToken"
+                }
+                $assetHeaders = @{
+                    "User-Agent"    = "relay-desktop-installer"
+                    "Accept"        = "application/octet-stream"
+                    "Authorization" = "Bearer $githubToken"
+                }
+                Write-Step "Querying authenticated GitHub Release ($Repo @ $Version)..."
+                $release = Invoke-RestMethod -Uri $apiUrl -Headers $apiHeaders -UseBasicParsing -ErrorAction Stop
+                $assets = @()
+                if ($null -ne $release -and $null -ne $release.assets) {
+                    $assets = @($release.assets)
+                }
+                $binAsset = $assets | Where-Object { $_.name -eq $AssetName } | Select-Object -First 1
+                if ($null -eq $binAsset -or -not $binAsset.id) {
+                    throw "Could not locate asset '$AssetName' in release $Repo@$Version."
+                }
+                $binAssetUrl = "$githubApiBase/repos/$Repo/releases/assets/$($binAsset.id)"
+                Write-Step "Downloading $AssetName from authenticated GitHub Release asset #$($binAsset.id)..."
+                Invoke-WebRequest -Uri $binAssetUrl -OutFile $candidateExe -Headers $assetHeaders -UseBasicParsing -ErrorAction Stop
+
+                if (-not $NoVerifySha256) {
+                    $sumsAsset = $assets | Where-Object { $_.name -eq $SumsName } | Select-Object -First 1
+                    if ($null -eq $sumsAsset -or -not $sumsAsset.id) {
+                        throw "$SumsName is not attached to release $Repo@$Version; refusing to install unverified binary (pass -NoVerifySha256 to explicitly opt out)."
+                    }
+                    $sumsPath = Join-Path $tmpDir $SumsName
+                    $sumsAssetUrl = "$githubApiBase/repos/$Repo/releases/assets/$($sumsAsset.id)"
+                    Write-Step "Downloading $SumsName from authenticated GitHub Release asset #$($sumsAsset.id)..."
+                    Invoke-WebRequest -Uri $sumsAssetUrl -OutFile $sumsPath -Headers $assetHeaders -UseBasicParsing -ErrorAction Stop
+                    Verify-Sha256File -FilePath $candidateExe -SumsPath $sumsPath -ExpectedName $AssetName
+                }
+            } else {
+                $baseUrl = if ($Version -eq "latest") {
+                    "$githubWebBase/$Repo/releases/latest/download"
+                } else {
+                    "$githubWebBase/$Repo/releases/download/$Version"
+                }
+                $headers = @{ "User-Agent" = "relay-desktop-installer" }
+                $dlUrl = "$baseUrl/$AssetName"
+                Write-Step "Downloading $dlUrl ..."
+                Invoke-WebRequest -Uri $dlUrl -OutFile $candidateExe -Headers $headers -UseBasicParsing -ErrorAction Stop
+
+                if (-not $NoVerifySha256) {
+                    $sumsUrl = "$baseUrl/$SumsName"
+                    $sumsPath = Join-Path $tmpDir $SumsName
+                    try {
+                        Invoke-WebRequest -Uri $sumsUrl -OutFile $sumsPath -Headers $headers -UseBasicParsing -ErrorAction Stop
+                    } catch {
+                        $statusCode = $null
+                        if ($_.Exception.Response -and $_.Exception.Response.StatusCode) {
+                            $statusCode = [int]$_.Exception.Response.StatusCode
+                        }
+                        if ($statusCode -eq 404) {
+                            throw "$SumsName not found on release $Repo@$Version (HTTP 404); refusing to install unverified binary (pass -NoVerifySha256 to explicitly opt out)."
+                        }
+                        throw "Failed to download $SumsName from $sumsUrl (pass -NoVerifySha256 only to explicitly opt out): $($_.Exception.Message)"
+                    }
+                    Verify-Sha256File -FilePath $candidateExe -SumsPath $sumsPath -ExpectedName $AssetName
                 }
             }
-            if ($sumsDownloaded) {
-                Verify-Sha256File -FilePath $candidateExe -SumsPath $sumsPath -ExpectedName $AssetName
+        }
+
+        Test-PeBinary -Path $candidateExe -AllowSmall:$AllowSmallTestBinary
+
+        if (-not (Test-Path -LiteralPath $InstallDir)) {
+            New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+        }
+
+        Stop-InstalledHost -ExpectedPath $TargetExe -Port $IpcPort
+
+        Copy-Item -LiteralPath $candidateExe -Destination $stageExe -Force
+        $replaced = $false
+        $lastErr = $null
+        for ($attempt = 0; $attempt -lt 10; $attempt++) {
+            try {
+                Move-Item -LiteralPath $stageExe -Destination $TargetExe -Force -ErrorAction Stop
+                $replaced = $true
+                break
+            } catch {
+                $lastErr = $_
+                Start-Sleep -Milliseconds 300
             }
         }
-    }
-
-    Test-PeBinary -Path $candidateExe -AllowSmall:$AllowSmallTestBinary
-
-    if (-not (Test-Path -LiteralPath $InstallDir)) {
-        New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-    }
-
-    Stop-InstalledHost -ExpectedPath $TargetExe -Port $IpcPort
-
-    Copy-Item -LiteralPath $candidateExe -Destination $stageExe -Force
-    $replaced = $false
-    $lastErr = $null
-    for ($attempt = 0; $attempt -lt 10; $attempt++) {
-        try {
-            Move-Item -LiteralPath $stageExe -Destination $TargetExe -Force -ErrorAction Stop
-            $replaced = $true
-            break
-        } catch {
-            $lastErr = $_
-            Start-Sleep -Milliseconds 300
+        if (-not $replaced) {
+            if (Test-Path -LiteralPath $stageExe) {
+                Remove-Item -LiteralPath $stageExe -Force -ErrorAction SilentlyContinue
+            }
+            Write-ErrLine "Unable to replace $TargetExe ($($lastErr.Exception.Message))."
+            Write-ErrLine "An existing instance (likely an older elevated version) is still open."
+            Write-ErrLine "Please right-click the Relay Desktop tray icon -> Exit once, then re-run this installer (zero UAC from this version onward)."
+            Exit-Script 3
         }
-    }
-    if (-not $replaced) {
+        Write-Step "Installed to $TargetExe (per-user, zero UAC)."
+
+        if (-not $NoAutostart) {
+            if (-not (Test-Path -LiteralPath $RunRegPath)) {
+                New-Item -Path $RunRegPath -Force | Out-Null
+            }
+            $runCmd = "`"$TargetExe`" --minimized"
+            Set-ItemProperty -Path $RunRegPath -Name $RunValueName -Value $runCmd -Type String -Force
+            Write-Step "Enabled per-user logon autostart (HKCU Run, no UAC prompt)."
+        }
+
+        if (-not $NoShortcut) {
+            try {
+                New-ShortcutFile -ShortcutPath $StartMenuShortcut -TargetPath $TargetExe -WorkingDir $InstallDir
+                Write-Step "Created Start Menu shortcut: $StartMenuShortcut"
+                if ($DesktopShortcut) {
+                    New-ShortcutFile -ShortcutPath $DesktopShortcutPath -TargetPath $TargetExe -WorkingDir $InstallDir
+                    Write-Step "Created Desktop shortcut: $DesktopShortcutPath"
+                }
+            } catch {
+                Write-WarnLine "Could not create shortcut: $($_.Exception.Message)"
+            }
+        }
+
+        if (Test-LegacyElevatedTask) {
+            Write-WarnLine "Detected legacy elevated logon task '$LegacyTaskName'. Relay Desktop now runs without UAC; to remove the old task once, run in an elevated terminal: schtasks /Delete /TN $LegacyTaskName /F"
+        }
+
+        if (-not $NoLaunch) {
+            $launchArgs = New-Object System.Collections.Generic.List[string]
+            if ($Minimized) {
+                $launchArgs.Add("--minimized") | Out-Null
+            }
+            if ($IpcPort -ne 19850) {
+                $launchArgs.Add("--ipc-listen") | Out-Null
+                $launchArgs.Add("127.0.0.1:$IpcPort") | Out-Null
+            }
+            if ($launchArgs.Count -gt 0) {
+                Start-Process -FilePath $TargetExe -ArgumentList $launchArgs.ToArray() -WorkingDirectory $InstallDir | Out-Null
+            } else {
+                Start-Process -FilePath $TargetExe -WorkingDirectory $InstallDir | Out-Null
+            }
+            $healthy = $false
+            for ($i = 0; $i -lt 32; $i++) {
+                Start-Sleep -Milliseconds 250
+                if (Test-HostHealth -Port $IpcPort) {
+                    $healthy = $true
+                    break
+                }
+            }
+            if ($healthy) {
+                Write-Step "Relay Desktop is running and healthy on http://127.0.0.1:$IpcPort ."
+            } else {
+                Write-WarnLine "Launched $TargetExe, waiting for IPC port $IpcPort timed out."
+            }
+        }
+
+        Write-Step "Done."
+        Exit-Script 0
+    } catch {
+        if ($_.Exception.Message -like "install-host-windows exited with code *") {
+            throw
+        }
+        Write-ErrLine $_.Exception.Message
+        Exit-Script 1
+    } finally {
         if (Test-Path -LiteralPath $stageExe) {
             Remove-Item -LiteralPath $stageExe -Force -ErrorAction SilentlyContinue
         }
-        Write-ErrLine "Unable to replace $TargetExe ($($lastErr.Exception.Message))."
-        Write-ErrLine "An existing instance (likely an older elevated version) is still open."
-        Write-ErrLine "Please right-click the Relay Desktop tray icon -> Exit once, then re-run this installer (zero UAC from this version onward)."
-        Exit-Script 3
-    }
-    Write-Step "Installed to $TargetExe (per-user, zero UAC)."
-
-    if (-not $NoAutostart) {
-        if (-not (Test-Path -LiteralPath $RunRegPath)) {
-            New-Item -Path $RunRegPath -Force | Out-Null
+        if (Test-Path -LiteralPath $tmpDir) {
+            Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
         }
-        $runCmd = "`"$TargetExe`" --minimized"
-        Set-ItemProperty -Path $RunRegPath -Name $RunValueName -Value $runCmd -Type String -Force
-        Write-Step "Enabled per-user logon autostart (HKCU Run, no UAC prompt)."
-    }
-
-    if (-not $NoShortcut) {
-        try {
-            New-ShortcutFile -ShortcutPath $StartMenuShortcut -TargetPath $TargetExe -WorkingDir $InstallDir
-            Write-Step "Created Start Menu shortcut: $StartMenuShortcut"
-            if ($DesktopShortcut) {
-                New-ShortcutFile -ShortcutPath $DesktopShortcutPath -TargetPath $TargetExe -WorkingDir $InstallDir
-                Write-Step "Created Desktop shortcut: $DesktopShortcutPath"
-            }
-        } catch {
-            Write-WarnLine "Could not create shortcut: $($_.Exception.Message)"
-        }
-    }
-
-    if (Test-LegacyElevatedTask) {
-        Write-WarnLine "Detected legacy elevated logon task '$LegacyTaskName'. Relay Desktop now runs without UAC; to remove the old task once, run in an elevated terminal: schtasks /Delete /TN $LegacyTaskName /F"
-    }
-
-    if (-not $NoLaunch) {
-        $launchArgs = New-Object System.Collections.Generic.List[string]
-        if ($Minimized) {
-            $launchArgs.Add("--minimized") | Out-Null
-        }
-        if ($IpcPort -ne 19850) {
-            $launchArgs.Add("--ipc-listen") | Out-Null
-            $launchArgs.Add("127.0.0.1:$IpcPort") | Out-Null
-        }
-        if ($launchArgs.Count -gt 0) {
-            Start-Process -FilePath $TargetExe -ArgumentList $launchArgs.ToArray() -WorkingDirectory $InstallDir | Out-Null
-        } else {
-            Start-Process -FilePath $TargetExe -WorkingDirectory $InstallDir | Out-Null
-        }
-        $healthy = $false
-        for ($i = 0; $i -lt 32; $i++) {
-            Start-Sleep -Milliseconds 250
-            if (Test-HostHealth -Port $IpcPort) {
-                $healthy = $true
-                break
-            }
-        }
-        if ($healthy) {
-            Write-Step "Relay Desktop is running and healthy on http://127.0.0.1:$IpcPort ."
-        } else {
-            Write-WarnLine "Launched $TargetExe, waiting for IPC port $IpcPort timed out."
-        }
-    }
-
-    Write-Step "Done."
-    Exit-Script 0
-} catch {
-    if ($_.Exception.Message -like "install-host-windows exited with code *") {
-        throw
-    }
-    Write-ErrLine $_.Exception.Message
-    Exit-Script 1
-} finally {
-    if (Test-Path -LiteralPath $stageExe) {
-        Remove-Item -LiteralPath $stageExe -Force -ErrorAction SilentlyContinue
-    }
-    if (Test-Path -LiteralPath $tmpDir) {
-        Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }

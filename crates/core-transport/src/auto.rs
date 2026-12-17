@@ -260,14 +260,16 @@ impl AutoTransport {
                             raw_tcp_fallback_reason = %raw_tcp_fallback_reason,
                             error = %raw_err,
                             wss_url = %key.wss_url,
-                            "RawTcpTransport (RPT1) unavailable on relay endpoint; falling back to WSS (60s TTL)"
+                            "RawTcpTransport (RPT1) unavailable on relay endpoint; attempting WSS fallback"
                         );
+                        let wss = WssTransport::connect_control(config).await?;
+                        // Record the 60s Raw TCP -> WSS fallback cache ONLY AFTER WSS succeeds so
+                        // dual-failure outages (offline, DNS blip, relay restart) never poison the cache.
                         cache.record_raw_tcp_fallback(
                             &key,
                             &raw_tcp_fallback_reason,
                             Instant::now(),
                         );
-                        let wss = WssTransport::connect_control(config).await?;
                         Ok(wrap_lan(wss, &lan_cfg))
                     }
                 }

@@ -107,10 +107,23 @@ if ! command -v curl >/dev/null 2>&1; then
   exit 1
 fi
 
-INSTALL_BIN="${ROOT_PREFIX}/usr/local/bin/relay-server"
-EFFECTIVE_CONFIG_DIR="${ROOT_PREFIX}${CONFIG_DIR}"
-CONFIG_FILE="${EFFECTIVE_CONFIG_DIR}/relay.toml"
+TARGET_BIN="/usr/local/bin/relay-server"
+TARGET_CONFIG_DIR="${CONFIG_DIR%/}"
+[[ -z "$TARGET_CONFIG_DIR" ]] && TARGET_CONFIG_DIR="/"
+if [[ "$TARGET_CONFIG_DIR" == "/" ]]; then
+  TARGET_CONFIG_FILE="/relay.toml"
+else
+  TARGET_CONFIG_FILE="${TARGET_CONFIG_DIR}/relay.toml"
+fi
+INSTALL_BIN="${ROOT_PREFIX}${TARGET_BIN}"
+EFFECTIVE_CONFIG_DIR="${ROOT_PREFIX}${TARGET_CONFIG_DIR}"
+CONFIG_FILE="${ROOT_PREFIX}${TARGET_CONFIG_FILE}"
 UNIT_FILE="${ROOT_PREFIX}/etc/systemd/system/relay-server.service"
+
+RUN_HOST_HOOKS=0
+if [[ -z "$ROOT_PREFIX" || "${RELAY_TEST_RUN_HOST_HOOKS:-0}" == "1" ]]; then
+  RUN_HOST_HOOKS=1
+fi
 
 if [[ "$UPDATE_ONLY" -eq 1 && ! -f "$CONFIG_FILE" ]]; then
   echo "Error: --update requested, but ${CONFIG_FILE} does not exist. Re-run without --update for a fresh install." >&2
@@ -122,25 +135,36 @@ if [[ ! -f "$CONFIG_FILE" || "$FORCE_INIT" -eq 1 ]]; then
   NEEDS_INIT=1
 fi
 
-read_toml_port() {
+read_toml_value() {
   local file="$1"
   local key="$2"
-  local fallback="$3"
-  local val
-  val="$(awk -F'=' -v k="$key" '
+  awk -F'=' -v k="$key" '
+    BEGIN { sq = sprintf("%c", 39) }
     /^[[:space:]]*#/ { next }
+    /^[[:space:]]*\[/ { exit }
     {
       lhs = $1
       gsub(/^[[:space:]]+|[[:space:]]+$/, "", lhs)
       if (lhs == k) {
         rhs = substr($0, index($0, "=") + 1)
         sub(/[[:space:]]*#.*/, "", rhs)
-        gsub(/^[[:space:]"]+|[[:space:]"\r]+$/, "", rhs)
+        gsub(/^[[:space:]]+|[[:space:]\r]+$/, "", rhs)
+        if (length(rhs) >= 2 && ((substr(rhs, 1, 1) == "\"" && substr(rhs, length(rhs), 1) == "\"") || (substr(rhs, 1, 1) == sq && substr(rhs, length(rhs), 1) == sq))) {
+          rhs = substr(rhs, 2, length(rhs) - 2)
+        }
         print rhs
         exit
       }
     }
-  ' "$file")"
+  ' "$file"
+}
+
+read_toml_port() {
+  local file="$1"
+  local key="$2"
+  local fallback="$3"
+  local val
+  val="$(read_toml_value "$file" "$key")"
   if [[ "$val" =~ :([0-9]+)$ ]]; then
     printf '%s' "${BASH_REMATCH[1]}"
   else
@@ -148,9 +172,35 @@ read_toml_port() {
   fi
 }
 
+build_health_url() {
+  local raw="$1"
+  local port_override="$2"
+  local host="127.0.0.1"
+  local port="$port_override"
+  if [[ "$raw" =~ ^\[([^\]]+)\]:([0-9]+)$ ]]; then
+    host="${BASH_REMATCH[1]}"
+    [[ -z "$port" ]] && port="${BASH_REMATCH[2]}"
+    case "$host" in
+      "::"|"::0"|"0:0:0:0:0:0:0:0") host="::1" ;;
+    esac
+    printf 'http://[%s]:%s/health' "$host" "$port"
+  elif [[ "$raw" =~ ^([^:]+):([0-9]+)$ ]]; then
+    host="${BASH_REMATCH[1]}"
+    [[ -z "$port" ]] && port="${BASH_REMATCH[2]}"
+    if [[ "$host" == "0.0.0.0" ]]; then
+      host="127.0.0.1"
+    fi
+    printf 'http://%s:%s/health' "$host" "$port"
+  else
+    printf 'http://127.0.0.1:%s/health' "${port:-9445}"
+  fi
+}
+
+ADMIN_LISTEN_RAW=""
 if [[ "$NEEDS_INIT" -eq 0 ]]; then
-  [[ "$WSS_PORT_SET" -eq 0 ]] && WSS_PORT="$(read_toml_port "$CONFIG_FILE" "listen" "$WSS_PORT")"
+  [[ "$WSS_PORT_SET" -eq 0 ]] && WSS_PORT="$(read_toml_port "$CONFIG_FILE" "wss_listen" "$WSS_PORT")"
   [[ "$QUIC_PORT_SET" -eq 0 ]] && QUIC_PORT="$(read_toml_port "$CONFIG_FILE" "quic_listen" "$QUIC_PORT")"
+  ADMIN_LISTEN_RAW="$(read_toml_value "$CONFIG_FILE" "admin_listen")"
   [[ "$ADMIN_PORT_SET" -eq 0 ]] && ADMIN_PORT="$(read_toml_port "$CONFIG_FILE" "admin_listen" "$ADMIN_PORT")"
 elif [[ -z "$PUBLIC_HOST" ]]; then
   PUBLIC_HOST="$(curl -4fsSL --max-time 5 https://api.ipify.org 2>/dev/null || curl -4fsSL --max-time 5 https://ifconfig.me/ip 2>/dev/null || true)"
@@ -164,7 +214,7 @@ fi
 
 ASSET_NAME="relay-server-linux-x86_64"
 SUMS_NAME="SHA256SUMS.txt"
-TMP_DIR="$(mktemp -d)"
+TMP_DIR="$(umask 077 && mktemp -d)"
 STAGE_BIN=""
 cleanup() {
   if [[ -n "$STAGE_BIN" && -e "$STAGE_BIN" ]]; then
@@ -238,7 +288,9 @@ PY
         } else if (c == "}") {
           if (depth == 1) {
             obj = obj "}"
-            name_pat = "\"name\"[[:space:]]*:[[:space:]]*\"" target "\""
+            target_re = target
+            gsub(/\./, "[.]", target_re)
+            name_pat = "\"name\"[[:space:]]*:[[:space:]]*\"" target_re "\""
             if (obj ~ name_pat) {
               if (match(obj, /"id"[[:space:]]*:[[:space:]]*[0-9]+/)) {
                 seg = substr(obj, RSTART, RLENGTH)
@@ -298,8 +350,8 @@ verify_sha256() {
   fi
 
   if ! actual="$(compute_sha256 "$file")"; then
-    echo "Warning: sha256sum/shasum/openssl not available; skipping checksum check." >&2
-    return 0
+    echo "Error: none of sha256sum, shasum, or openssl is available to verify SHA-256 checksum (install one, or re-run with --no-verify-sha256 to explicitly opt out)." >&2
+    exit 1
   fi
 
   if [[ "$actual" != "$expected" ]]; then
@@ -326,8 +378,24 @@ verify_elf_binary() {
   fi
 }
 
+write_curl_auth_config() {
+  local cfg_path="$1"
+  local token="$2"
+  if [[ "$token" == *$'\n'* || "$token" == *$'\r'* ]]; then
+    echo "Error: GITHUB_TOKEN must not contain newline characters." >&2
+    exit 1
+  fi
+  local escaped="${token//\\/\\\\}"
+  escaped="${escaped//\"/\\\"}"
+  (
+    umask 077
+    printf 'header = "Authorization: Bearer %s"\n' "$escaped" >"$cfg_path"
+  )
+  chmod 0600 "$cfg_path"
+}
+
 download_release_files() {
-  local api_url base_url release_json asset_id sums_id http_code
+  local api_url base_url release_json curl_auth_cfg asset_id sums_id http_code
   if [[ "$VERSION" == "latest" ]]; then
     api_url="https://api.github.com/repos/${REPO}/releases/latest"
     base_url="https://github.com/${REPO}/releases/latest/download"
@@ -339,9 +407,11 @@ download_release_files() {
   if [[ -n "${GITHUB_TOKEN:-}" ]]; then
     echo "[install] Downloading ${ASSET_NAME} from authenticated GitHub Release (${REPO} @ ${VERSION})..."
     release_json="${TMP_DIR}/release.json"
+    curl_auth_cfg="${TMP_DIR}/curl-auth.cfg"
+    write_curl_auth_config "$curl_auth_cfg" "$GITHUB_TOKEN"
     curl -fsSL \
+      -K "$curl_auth_cfg" \
       -H "Accept: application/vnd.github+json" \
-      -H "Authorization: Bearer ${GITHUB_TOKEN}" \
       -o "$release_json" \
       "$api_url"
     asset_id="$(resolve_github_asset_id "$release_json" "$ASSET_NAME")"
@@ -350,21 +420,22 @@ download_release_files() {
       exit 1
     fi
     curl -fsSL \
+      -K "$curl_auth_cfg" \
       -H "Accept: application/octet-stream" \
-      -H "Authorization: Bearer ${GITHUB_TOKEN}" \
       -o "$BIN_TMP" \
       "https://api.github.com/repos/${REPO}/releases/assets/${asset_id}"
     if [[ "$VERIFY_SHA256" -eq 1 ]]; then
       sums_id="$(resolve_github_asset_id "$release_json" "$SUMS_NAME")"
       if [[ -n "$sums_id" ]]; then
         curl -fsSL \
+          -K "$curl_auth_cfg" \
           -H "Accept: application/octet-stream" \
-          -H "Authorization: Bearer ${GITHUB_TOKEN}" \
           -o "$SUMS_TMP" \
           "https://api.github.com/repos/${REPO}/releases/assets/${sums_id}"
         SUMS_READY=1
       else
-        echo "[install] Warning: ${SUMS_NAME} not attached to release ${REPO}@${VERSION}; skipping checksum check." >&2
+        echo "Error: ${SUMS_NAME} is not attached to release ${REPO}@${VERSION}; refusing to install unverified binary (pass --no-verify-sha256 to explicitly opt out)." >&2
+        exit 1
       fi
     fi
   else
@@ -375,9 +446,10 @@ download_release_files() {
       if [[ "$http_code" == "200" ]]; then
         SUMS_READY=1
       elif [[ "$http_code" == "404" ]]; then
-        echo "[install] Warning: ${SUMS_NAME} not found on release ${VERSION}; skipping checksum check." >&2
+        echo "Error: ${SUMS_NAME} not found on release ${REPO}@${VERSION} (HTTP 404); refusing to install unverified binary (pass --no-verify-sha256 to explicitly opt out)." >&2
+        exit 1
       else
-        echo "Error: failed to download ${base_url}/${SUMS_NAME} (HTTP ${http_code:-000})." >&2
+        echo "Error: failed to download ${base_url}/${SUMS_NAME} (HTTP ${http_code:-000}); pass --no-verify-sha256 only to explicitly opt out." >&2
         exit 1
       fi
     fi
@@ -393,7 +465,11 @@ if [[ -n "$LOCAL_BIN" ]]; then
   cp "$LOCAL_BIN" "$BIN_TMP"
 else
   download_release_files
-  if [[ "$VERIFY_SHA256" -eq 1 && "$SUMS_READY" -eq 1 ]]; then
+  if [[ "$VERIFY_SHA256" -eq 1 ]]; then
+    if [[ "$SUMS_READY" -ne 1 ]]; then
+      echo "Error: ${SUMS_NAME} was not downloaded; refusing to install unverified binary (pass --no-verify-sha256 to explicitly opt out)." >&2
+      exit 1
+    fi
     verify_sha256 "$BIN_TMP" "$SUMS_TMP" "$ASSET_NAME"
   fi
 fi
@@ -406,10 +482,52 @@ install -m 0755 "$BIN_TMP" "$STAGE_BIN"
 mv -f "$STAGE_BIN" "$INSTALL_BIN"
 STAGE_BIN=""
 
-if [[ -z "$ROOT_PREFIX" ]]; then
-  if ! id -u "$RELAY_USER" >/dev/null 2>&1; then
-    useradd --system --no-create-home --shell /usr/sbin/nologin "$RELAY_USER"
+ensure_relay_user_and_group() {
+  local nologin_shell
+  if command -v nologin >/dev/null 2>&1; then
+    nologin_shell="$(command -v nologin)"
+  elif [[ -x /usr/sbin/nologin ]]; then
+    nologin_shell="/usr/sbin/nologin"
+  elif [[ -x /sbin/nologin ]]; then
+    nologin_shell="/sbin/nologin"
+  else
+    nologin_shell="/bin/false"
   fi
+
+  local group_exists=0
+  if command -v getent >/dev/null 2>&1; then
+    if getent group "$RELAY_USER" >/dev/null 2>&1; then
+      group_exists=1
+    fi
+  elif [[ -r /etc/group ]] && grep -q "^${RELAY_USER}:" /etc/group; then
+    group_exists=1
+  fi
+
+  if [[ "$group_exists" -eq 0 ]]; then
+    if command -v groupadd >/dev/null 2>&1; then
+      groupadd --system "$RELAY_USER"
+    elif command -v addgroup >/dev/null 2>&1; then
+      addgroup -S "$RELAY_USER"
+    else
+      echo "Error: neither groupadd nor addgroup is available to create system group '${RELAY_USER}'." >&2
+      exit 1
+    fi
+  fi
+
+  if ! id -u "$RELAY_USER" >/dev/null 2>&1; then
+    if command -v useradd >/dev/null 2>&1; then
+      useradd --system -g "$RELAY_USER" --no-create-home --shell "$nologin_shell" "$RELAY_USER"
+    elif command -v adduser >/dev/null 2>&1; then
+      adduser -S -D -H -G "$RELAY_USER" -s "$nologin_shell" "$RELAY_USER"
+    else
+      echo "Error: neither useradd nor adduser is available to create system user '${RELAY_USER}'." >&2
+      exit 1
+    fi
+  fi
+}
+
+if [[ "$RUN_HOST_HOOKS" -eq 1 ]]; then
+  ensure_relay_user_and_group
   install -d -m 0700 -o "$RELAY_USER" -g "$RELAY_USER" "$EFFECTIVE_CONFIG_DIR"
 else
   install -d -m 0700 "$EFFECTIVE_CONFIG_DIR"
@@ -437,7 +555,7 @@ else
   echo "[install] Preserving existing config at ${CONFIG_FILE} (pass --force-init to regenerate)."
 fi
 
-if [[ -z "$ROOT_PREFIX" ]]; then
+if [[ "$RUN_HOST_HOOKS" -eq 1 ]]; then
   chown -R "${RELAY_USER}:${RELAY_USER}" "$EFFECTIVE_CONFIG_DIR"
 fi
 chmod 0700 "$EFFECTIVE_CONFIG_DIR"
@@ -456,7 +574,7 @@ Wants=network-online.target
 Type=simple
 User=${RELAY_USER}
 Group=${RELAY_USER}
-ExecStart=${INSTALL_BIN} run --config ${CONFIG_FILE}
+ExecStart=${TARGET_BIN} run --config ${TARGET_CONFIG_FILE}
 Restart=always
 RestartSec=3
 LimitNOFILE=65536
@@ -464,7 +582,7 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadWritePaths=${EFFECTIVE_CONFIG_DIR}
+ReadWritePaths=${TARGET_CONFIG_DIR}
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
@@ -474,39 +592,49 @@ WantedBy=multi-user.target
 EOF
 
 chmod 0644 "$UNIT_FILE"
-systemctl daemon-reload
-systemctl enable relay-server.service
-systemctl restart relay-server.service
 
-echo ""
-echo "=== relay-server status ==="
-if ! systemctl is-active relay-server.service; then
-  echo "Error: relay-server.service failed to enter active state." >&2
-  journalctl -u relay-server.service -n 30 --no-pager >&2 || true
-  exit 1
-fi
+if [[ "$RUN_HOST_HOOKS" -eq 1 ]]; then
+  systemctl daemon-reload
+  systemctl enable relay-server.service
+  systemctl restart relay-server.service
 
-HEALTH_URL="http://127.0.0.1:${ADMIN_PORT}/health"
-HEALTH_BODY=""
-HEALTH_OK=0
-for ((i = 1; i <= HEALTH_RETRIES; i++)); do
-  if HEALTH_BODY="$(curl -fsS --max-time 2 "$HEALTH_URL" 2>/dev/null)"; then
-    HEALTH_OK=1
-    break
+  echo ""
+  echo "=== relay-server status ==="
+  if ! systemctl is-active relay-server.service; then
+    echo "Error: relay-server.service failed to enter active state." >&2
+    journalctl -u relay-server.service -n 30 --no-pager >&2 || true
+    exit 1
   fi
-  sleep "$HEALTH_INTERVAL"
-done
 
-if [[ "$HEALTH_OK" -ne 1 ]]; then
-  echo "Error: relay-server did not pass health check at ${HEALTH_URL}." >&2
-  journalctl -u relay-server.service -n 30 --no-pager >&2 || true
-  exit 1
+  if [[ -z "$ADMIN_LISTEN_RAW" && -f "$CONFIG_FILE" ]]; then
+    ADMIN_LISTEN_RAW="$(read_toml_value "$CONFIG_FILE" "admin_listen")"
+  fi
+  HEALTH_URL="$(build_health_url "$ADMIN_LISTEN_RAW" "$ADMIN_PORT")"
+  HEALTH_BODY=""
+  HEALTH_OK=0
+  for ((i = 1; i <= HEALTH_RETRIES; i++)); do
+    if HEALTH_BODY="$(curl -g -fsS --max-time 2 "$HEALTH_URL" 2>/dev/null)"; then
+      HEALTH_OK=1
+      break
+    fi
+    sleep "$HEALTH_INTERVAL"
+  done
+
+  if [[ "$HEALTH_OK" -ne 1 ]]; then
+    echo "Error: relay-server did not pass health check at ${HEALTH_URL}." >&2
+    journalctl -u relay-server.service -n 30 --no-pager >&2 || true
+    exit 1
+  fi
+
+  echo "${HEALTH_BODY}"
+  echo ""
+else
+  echo ""
+  echo "[install] Staged under --root ${ROOT_PREFIX}; skipped host user/group creation, systemd activation, and /health check."
 fi
 
-echo "${HEALTH_BODY}"
-echo ""
 if [[ "$NEEDS_INIT" -eq 0 ]]; then
   echo "Update complete (existing relay.toml, TLS certificate, and rp-cfg://v1/... URI preserved)."
 fi
 echo "Firewall reminder: open TCP ${WSS_PORT} (Raw TCP + WSS) and UDP ${QUIC_PORT} (QUIC); keep TCP ${ADMIN_PORT} localhost-only."
-echo "Rotate token anytime: sudo -u ${RELAY_USER} ${INSTALL_BIN} rotate-token --config ${CONFIG_FILE} --kick-existing"
+echo "Rotate token anytime: sudo -u ${RELAY_USER} ${TARGET_BIN} rotate-token --config ${TARGET_CONFIG_FILE} --kick-existing"

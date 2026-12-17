@@ -1,6 +1,7 @@
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
@@ -9,16 +10,38 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use core_proto::{
     encode_quic_record, Channel, RelayRegisterPacket, RelayReply, RelayStatus,
-    MAX_RELAY_REGISTER_LEN, MAX_WIRE_RECORD_LEN, RELAY_REGISTER_HEADER_LEN, RELAY_REPLY_MAGIC,
+    MAX_CONTROL_WIRE_RECORD_LEN, MAX_RELAY_REGISTER_LEN, MAX_WIRE_RECORD_LEN,
+    RELAY_REGISTER_HEADER_LEN, RELAY_REPLY_MAGIC,
 };
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
 use tokio::sync::watch;
 use tracing::{debug, warn};
 
-use crate::hub::{RelayHub, RelayOutbound};
+use crate::hub::{PeerRegistrationGuard, RelayHub, RelayOutbound};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const QUIC_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_BI_STREAMS_PER_QUIC_CONN: usize = 32;
+const INITIAL_RECORD_BUF_CAP: usize = 8 * 1024;
+const RECORD_READ_CHUNK_BYTES: usize = 16 * 1024;
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct QuicConnGuard {
+    hub: Arc<RelayHub>,
+    quic_conn_id: u64,
+}
+impl Drop for QuicConnGuard {
+    fn drop(&mut self) {
+        self.hub.unregister_quic_connection(self.quic_conn_id);
+    }
+}
 
 /// Private self-hosted STUN request magic multiplexed on the QUIC UDP port.
 /// First byte `0x00` has bits 7..6 == 00 (RFC 9443) so it can NEVER collide with QUIC packets.
@@ -190,16 +213,29 @@ pub async fn run_quic_listener(
                 let Some(incoming) = incoming else {
                     break;
                 };
+                let peer_ip = incoming.remote_address().ip();
+                let Some(conn_permit) = hub.try_acquire_connection(peer_ip) else {
+                    debug!(peer = %incoming.remote_address(), "refusing quic connection due to concurrency or rate limit");
+                    incoming.refuse();
+                    continue;
+                };
                 let hub = Arc::clone(&hub);
                 tokio::spawn(async move {
-                    match incoming.await {
-                        Ok(conn) => {
+                    let _permit = conn_permit;
+                    match tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming).await {
+                        Ok(Ok(conn)) => {
                             let conn_id = hub.register_quic_connection(conn.clone());
-                            handle_quic_connection(conn, Arc::clone(&hub), conn_id).await;
-                            hub.unregister_quic_connection(conn_id);
+                            let _quic_guard = QuicConnGuard {
+                                hub: Arc::clone(&hub),
+                                quic_conn_id: conn_id,
+                            };
+                            handle_quic_connection(conn, peer_ip, Arc::clone(&hub), conn_id).await;
                         }
-                        Err(err) => {
+                        Ok(Err(err)) => {
                             debug!(error = %err, "quic incoming handshake failed");
+                        }
+                        Err(_) => {
+                            debug!(%peer_ip, "quic incoming handshake timed out");
                         }
                     }
                 });
@@ -209,14 +245,56 @@ pub async fn run_quic_listener(
     Ok(())
 }
 
-async fn handle_quic_connection(conn: quinn::Connection, hub: Arc<RelayHub>, quic_conn_id: u64) {
+async fn handle_quic_connection(
+    conn: quinn::Connection,
+    peer_ip: IpAddr,
+    hub: Arc<RelayHub>,
+    quic_conn_id: u64,
+) {
     let remote = conn.remote_address();
+    let authenticated = Arc::new(AtomicBool::new(false));
+    let auth_deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+    let mut accepted_streams = 0usize;
     loop {
-        match conn.accept_bi().await {
+        let is_authed = authenticated.load(Ordering::Acquire);
+        let accepted = if is_authed {
+            conn.accept_bi().await
+        } else {
+            match tokio::time::timeout_at(auth_deadline, conn.accept_bi()).await {
+                Ok(res) => res,
+                Err(_) => {
+                    hub.record_rejected_auth_for_ip(peer_ip);
+                    conn.close(0u32.into(), b"handshake_timeout");
+                    break;
+                }
+            }
+        };
+
+        match accepted {
             Ok((send, recv)) => {
+                accepted_streams += 1;
+                if (!authenticated.load(Ordering::Acquire) && accepted_streams > 2)
+                    || accepted_streams > MAX_BI_STREAMS_PER_QUIC_CONN
+                {
+                    hub.record_rejected_auth_for_ip(peer_ip);
+                    conn.close(0u32.into(), b"too_many_streams");
+                    break;
+                }
                 let hub = Arc::clone(&hub);
+                let conn_clone = conn.clone();
+                let authed_clone = Arc::clone(&authenticated);
                 tokio::spawn(async move {
-                    if let Err(err) = handle_quic_stream(send, recv, hub, quic_conn_id).await {
+                    if let Err(err) = handle_quic_stream(
+                        conn_clone,
+                        peer_ip,
+                        authed_clone,
+                        send,
+                        recv,
+                        hub,
+                        quic_conn_id,
+                    )
+                    .await
+                    {
                         debug!(peer = %remote, error = %err, "quic bi-stream closed");
                     }
                 });
@@ -255,6 +333,9 @@ async fn read_register_packet(recv: &mut quinn::RecvStream) -> Result<RelayRegis
 }
 
 async fn handle_quic_stream(
+    conn: quinn::Connection,
+    peer_ip: IpAddr,
+    authenticated: Arc<AtomicBool>,
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
     hub: Arc<RelayHub>,
@@ -263,57 +344,76 @@ async fn handle_quic_stream(
     let pkt = match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_register_packet(&mut recv)).await {
         Ok(Ok(pkt)) => pkt,
         Ok(Err(err)) => {
-            hub.record_rejected_auth();
+            hub.record_rejected_auth_for_ip(peer_ip);
             let reply = RelayReply {
                 status: RelayStatus::AuthRejected,
                 reason: format!("invalid registration packet: {err}"),
             };
             if let Ok(encoded) = reply.encode() {
-                let _ = send.write_all(&encoded).await;
+                let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, send.write_all(&encoded)).await;
             }
             let _ = send.finish();
+            let _ = tokio::time::timeout(Duration::from_millis(250), send.stopped()).await;
+            conn.close(0u32.into(), b"auth_rejected");
             return Ok(());
         }
         Err(_) => {
-            hub.record_rejected_auth();
+            hub.record_rejected_auth_for_ip(peer_ip);
             let reply = RelayReply {
                 status: RelayStatus::AuthRejected,
                 reason: "handshake timeout".to_string(),
             };
             if let Ok(encoded) = reply.encode() {
-                let _ = send.write_all(&encoded).await;
+                let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, send.write_all(&encoded)).await;
             }
             let _ = send.finish();
+            let _ = tokio::time::timeout(Duration::from_millis(250), send.stopped()).await;
+            conn.close(0u32.into(), b"handshake_timeout");
             return Ok(());
         }
     };
 
     let channel = pkt.channel;
     let reg = hub.register_with_transport(&pkt, Some(quic_conn_id));
+    if !reg.accepted {
+        hub.record_ip_auth_failure(peer_ip);
+        if let Ok(init_bytes) = reg.initial_reply.encode() {
+            let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, send.write_all(&init_bytes)).await;
+        }
+        let _ = send.finish();
+        if !authenticated.load(Ordering::Acquire) {
+            let _ = tokio::time::timeout(Duration::from_millis(250), send.stopped()).await;
+            conn.close(0u32.into(), b"auth_rejected");
+        }
+        return Ok(());
+    }
+
+    authenticated.store(true, Ordering::Release);
+    let peer_id = reg.peer_id;
+    let _peer_guard = PeerRegistrationGuard::new(Arc::clone(&hub), peer_id);
+
     let init_bytes = reg
         .initial_reply
         .encode()
         .context("failed to encode initial RelayReply")?;
-    send.write_all(&init_bytes)
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, send.write_all(&init_bytes))
         .await
+        .context("initial raw RelayReply write timeout")?
         .context("failed to write initial raw RelayReply")?;
 
-    if !reg.accepted {
-        let _ = send.finish();
-        return Ok(());
-    }
-
-    let peer_id = reg.peer_id;
     let mut rx = reg.rx;
     let target_slot = reg.target_slot;
     let (close_tx, mut close_rx) = watch::channel(false);
 
-    let writer_task = tokio::spawn(async move {
+    let _writer_guard = AbortOnDrop(tokio::spawn(async move {
         while let Some(outbound) = rx.recv().await {
             match outbound {
                 RelayOutbound::InitialReply(rr) => {
                     if let Ok(encoded) = rr.encode() {
-                        if send.write_all(&encoded).await.is_err() {
+                        if !matches!(
+                            tokio::time::timeout(QUIC_WRITE_TIMEOUT, send.write_all(&encoded)).await,
+                            Ok(Ok(()))
+                        ) {
                             break;
                         }
                     }
@@ -322,7 +422,14 @@ async fn handle_quic_stream(
                     if channel == Channel::Control {
                         if let Ok(encoded) = rr.encode() {
                             if let Ok(framed) = encode_quic_record(&encoded) {
-                                if send.write_all(&framed).await.is_err() {
+                                if !matches!(
+                                    tokio::time::timeout(
+                                        QUIC_WRITE_TIMEOUT,
+                                        send.write_all(&framed),
+                                    )
+                                    .await,
+                                    Ok(Ok(()))
+                                ) {
                                     break;
                                 }
                             }
@@ -331,7 +438,10 @@ async fn handle_quic_stream(
                 }
                 RelayOutbound::Data(bytes) => {
                     if let Ok(framed) = encode_quic_record(&bytes) {
-                        if send.write_all(&framed).await.is_err() {
+                        if !matches!(
+                            tokio::time::timeout(QUIC_WRITE_TIMEOUT, send.write_all(&framed)).await,
+                            Ok(Ok(()))
+                        ) {
                             break;
                         }
                     }
@@ -341,7 +451,11 @@ async fn handle_quic_stream(
                         if let Some(rr) = maybe_rr {
                             if let Ok(encoded) = rr.encode() {
                                 if let Ok(framed) = encode_quic_record(&encoded) {
-                                    let _ = send.write_all(&framed).await;
+                                    let _ = tokio::time::timeout(
+                                        HANDSHAKE_TIMEOUT,
+                                        send.write_all(&framed),
+                                    )
+                                    .await;
                                 }
                             }
                         }
@@ -352,8 +466,13 @@ async fn handle_quic_stream(
             }
         }
         let _ = close_tx.send(true);
-    });
+    }));
 
+    let max_record_len = match channel {
+        Channel::Control => MAX_CONTROL_WIRE_RECORD_LEN,
+        Channel::Media => MAX_WIRE_RECORD_LEN,
+    };
+    let mut chunk = [0u8; RECORD_READ_CHUNK_BYTES];
     loop {
         let mut len_buf = [0u8; 4];
         let read_len_res = tokio::select! {
@@ -370,27 +489,40 @@ async fn handle_quic_stream(
             break;
         }
         let record_len = u32::from_be_bytes(len_buf) as usize;
-        if record_len > MAX_WIRE_RECORD_LEN {
+        if record_len > max_record_len {
             break;
         }
-        let mut buf = vec![0u8; record_len];
-        let read_body_res = tokio::select! {
-            biased;
-            _ = close_rx.changed() => {
-                if *close_rx.borrow() {
+        let mut buf = Vec::with_capacity(record_len.min(INITIAL_RECORD_BUF_CAP));
+        let mut body_ok = true;
+        while buf.len() < record_len {
+            let remaining = record_len - buf.len();
+            let to_read = remaining.min(chunk.len());
+            let read_chunk_res = tokio::select! {
+                biased;
+                _ = close_rx.changed() => {
+                    if *close_rx.borrow() {
+                        body_ok = false;
+                        break;
+                    }
+                    continue;
+                }
+                res = recv.read(&mut chunk[..to_read]) => res,
+            };
+            match read_chunk_res {
+                Ok(Some(n)) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+                _ => {
+                    body_ok = false;
                     break;
                 }
-                continue;
             }
-            res = recv.read_exact(&mut buf) => res,
-        };
-        if read_body_res.is_err() {
+        }
+        if !body_ok {
             break;
         }
 
         let bytes = Bytes::from(buf);
         if bytes.starts_with(&RELAY_REPLY_MAGIC) {
-            hub.record_rejected_auth();
+            hub.record_rejected_auth_for_ip(peer_ip);
             warn!(peer_id, "disconnecting peer attempting to forward forged RelayReply over QUIC");
             break;
         }
@@ -399,15 +531,14 @@ async fn handle_quic_stream(
                 biased;
                 _ = close_rx.changed() => break,
                 res = peer_tx.send(RelayOutbound::Data(bytes)) => {
-                    if res.is_ok() {
-                        hub.record_bytes_relayed(record_len);
+                    match res {
+                        Ok(()) => hub.record_bytes_relayed(record_len),
+                        Err(_) => break,
                     }
                 }
             }
         }
     }
 
-    hub.unregister(peer_id);
-    writer_task.abort();
     Ok(())
 }

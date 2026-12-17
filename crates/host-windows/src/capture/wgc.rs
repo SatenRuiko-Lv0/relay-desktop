@@ -1,16 +1,27 @@
 use crate::capture::{CaptureBounds, CapturedFrame, ScreenCapturer};
 use crate::error::HostError;
 
+/// Returns `true` iff `Direct3D11CaptureFramePool::TryGetNextFrame` returned the benign
+/// null-frame HRESULT (`S_OK` / `0`) indicating no new frame is currently queued (`WIN-03`).
+/// Any non-zero HRESULT (`RO_E_CLOSED`, `DXGI_ERROR_DEVICE_REMOVED`, etc.) is a real failure.
+pub fn is_wgc_no_frame_hresult(code: i32) -> bool {
+    code == 0
+}
+
 #[cfg(windows)]
 mod win_impl {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use windows::core::{factory, Interface};
+    use windows::core::{factory, IInspectable, Interface};
+    use windows::Foundation::TypedEventHandler;
     use windows::Graphics::Capture::{
         Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
     };
     use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
     use windows::Graphics::DirectX::DirectXPixelFormat;
+    use windows::Graphics::SizeInt32;
     use windows::Win32::Foundation::{HMODULE, POINT};
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
     use windows::Win32::Graphics::Direct3D11::{
@@ -21,7 +32,7 @@ mod win_impl {
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
     use windows::Win32::Graphics::Dxgi::IDXGIDevice;
     use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+        GetMonitorInfoW, MonitorFromPoint, HMONITOR, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
     };
     use windows::Win32::System::WinRT::Direct3D11::{
         CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
@@ -36,8 +47,14 @@ mod win_impl {
     pub struct WgcCapturer {
         device: ID3D11Device,
         context: ID3D11DeviceContext,
+        winrt_device: IDirect3DDevice,
+        item: GraphicsCaptureItem,
+        hmonitor: HMONITOR,
+        closed: Arc<AtomicBool>,
+        closed_token: i64,
+        content_size: SizeInt32,
         pool: Direct3D11CaptureFramePool,
-        _session: GraphicsCaptureSession,
+        session: GraphicsCaptureSession,
         staging: ID3D11Texture2D,
         bounds: CaptureBounds,
         width: u16,
@@ -46,6 +63,19 @@ mod win_impl {
         seq: u64,
         last_hash: Option<u64>,
         last_bgra: Option<std::sync::Arc<Vec<u8>>>,
+    }
+
+    // SAFETY: `WgcCapturer` is only ever moved across thread boundaries while exclusively owned
+    // (`&mut self` on the capture thread) and all COM/WinRT objects are initialized in MTA
+    // (`RO_INIT_MULTITHREADED`).
+    unsafe impl Send for WgcCapturer {}
+
+    impl Drop for WgcCapturer {
+        fn drop(&mut self) {
+            let _ = self.item.RemoveClosed(self.closed_token);
+            let _ = self.session.Close();
+            let _ = self.pool.Close();
+        }
     }
 
     impl WgcCapturer {
@@ -132,6 +162,21 @@ mod win_impl {
                     CaptureBounds::from_dimensions(width, height)
                 };
 
+                let closed = Arc::new(AtomicBool::new(false));
+                let closed_cb = Arc::clone(&closed);
+                let closed_token = item
+                    .Closed(&TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(
+                        move |_, _| {
+                            closed_cb.store(true, Ordering::Release);
+                            Ok(())
+                        },
+                    ))
+                    .map_err(|e| {
+                        HostError::Capture(format!(
+                            "GraphicsCaptureItem::Closed subscribe failed: {e}"
+                        ))
+                    })?;
+
                 let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
                     &winrt_device,
                     DirectXPixelFormat::B8G8R8A8UIntNormalized,
@@ -152,8 +197,14 @@ mod win_impl {
                 Ok(Self {
                     device,
                     context,
+                    winrt_device,
+                    item,
+                    hmonitor,
+                    closed,
+                    closed_token,
+                    content_size: size,
                     pool,
-                    _session: session,
+                    session,
                     staging,
                     bounds,
                     width,
@@ -212,6 +263,18 @@ mod win_impl {
         }
 
         fn capture_next(&mut self) -> Result<Option<CapturedFrame>, HostError> {
+            if self.closed.load(Ordering::Acquire) {
+                return Err(HostError::Capture(
+                    "WGC GraphicsCaptureItem closed (monitor disconnected or mode invalidated)"
+                        .into(),
+                ));
+            }
+            if let Err(reason) = unsafe { self.device.GetDeviceRemovedReason() } {
+                return Err(HostError::Capture(format!(
+                    "WGC D3D11 device removed (TDR/reset): {reason}"
+                )));
+            }
+
             let mut maybe_frame = None;
             for _ in 0..4 {
                 match self.pool.TryGetNextFrame() {
@@ -219,14 +282,73 @@ mod win_impl {
                         maybe_frame = Some(f);
                         break;
                     }
-                    Err(_) => {
+                    Err(e) if is_wgc_no_frame_hresult(e.code().0) => {
                         std::thread::sleep(Duration::from_millis(4));
+                    }
+                    Err(e) => {
+                        return Err(HostError::Capture(format!(
+                            "WGC TryGetNextFrame failed (hr=0x{:08x}): {e}",
+                            e.code().0 as u32
+                        )));
                     }
                 }
             }
             let Some(frame) = maybe_frame else {
+                if self.closed.load(Ordering::Acquire) {
+                    return Err(HostError::Capture(
+                        "WGC GraphicsCaptureItem closed while polling frame".into(),
+                    ));
+                }
+                if let Err(reason) = unsafe { self.device.GetDeviceRemovedReason() } {
+                    return Err(HostError::Capture(format!(
+                        "WGC D3D11 device removed while polling frame: {reason}"
+                    )));
+                }
                 return Ok(None);
             };
+
+            let content_size = frame
+                .ContentSize()
+                .map_err(|e| HostError::Capture(format!("WGC frame.ContentSize failed: {e}")))?;
+            if content_size.Width <= 0 || content_size.Height <= 0 {
+                let _ = frame.Close();
+                return Ok(None);
+            }
+            if content_size.Width != self.content_size.Width
+                || content_size.Height != self.content_size.Height
+            {
+                let _ = frame.Close();
+                self.pool
+                    .Recreate(
+                        &self.winrt_device,
+                        DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                        2,
+                        content_size,
+                    )
+                    .map_err(|e| HostError::Capture(format!("WGC pool.Recreate failed: {e}")))?;
+                self.content_size = content_size;
+                let w_even = ((content_size.Width.max(2) as u16) & !1).max(2);
+                let h_even = ((content_size.Height.max(2) as u16) & !1).max(2);
+                self.width = w_even;
+                self.height = h_even;
+                let mut monitor_info = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                self.bounds = unsafe {
+                    if GetMonitorInfoW(self.hmonitor, &mut monitor_info).as_bool() {
+                        let rc = monitor_info.rcMonitor;
+                        CaptureBounds::from_rect(rc.left, rc.top, rc.right, rc.bottom)
+                    } else {
+                        CaptureBounds::from_dimensions(w_even, h_even)
+                    }
+                };
+                self.staging =
+                    unsafe { create_staging(&self.device, self.width as u32, self.height as u32)? };
+                self.last_hash = None;
+                self.last_bgra = None;
+                return Ok(None);
+            }
 
             let surface = frame
                 .Surface()
@@ -244,13 +366,25 @@ mod win_impl {
             unsafe {
                 gpu_tex.GetDesc(&mut desc);
             }
-            let w_even = ((desc.Width.max(2) as u16) & !1).max(2);
-            let h_even = ((desc.Height.max(2) as u16) & !1).max(2);
+            let target_w = (content_size.Width as u32).min(desc.Width);
+            let target_h = (content_size.Height as u32).min(desc.Height);
+            let w_even = ((target_w.max(2) as u16) & !1).max(2);
+            let h_even = ((target_h.max(2) as u16) & !1).max(2);
             if w_even != self.width || h_even != self.height {
                 self.width = w_even;
                 self.height = h_even;
-                self.bounds.width = desc.Width.max(2) as i32;
-                self.bounds.height = desc.Height.max(2) as i32;
+                let mut monitor_info = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                self.bounds = unsafe {
+                    if GetMonitorInfoW(self.hmonitor, &mut monitor_info).as_bool() {
+                        let rc = monitor_info.rcMonitor;
+                        CaptureBounds::from_rect(rc.left, rc.top, rc.right, rc.bottom)
+                    } else {
+                        CaptureBounds::from_dimensions(w_even, h_even)
+                    }
+                };
                 self.staging =
                     unsafe { create_staging(&self.device, self.width as u32, self.height as u32)? };
                 self.last_hash = None;
@@ -276,6 +410,7 @@ mod win_impl {
                     0,
                     Some(&src_box),
                 );
+                let _ = frame.Close();
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 self.context
                     .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))

@@ -9,7 +9,107 @@ use crate::pipeline::hash_frame_bytes;
 #[derive(Debug, Clone)]
 pub struct CapturedCursor {
     pub state: CursorState,
-    pub image: CursorImage,
+    pub image: Option<CursorImage>,
+}
+
+/// Raw cursor observation from the OS (or test fixture) before change-deduplication.
+#[derive(Debug, Clone)]
+pub enum CursorSample {
+    Hidden { x: u16, y: u16 },
+    Visible { state: CursorState, image: CursorImage },
+}
+
+/// Computes a collision-resistant cursor cache hash covering RGBA pixels, dimensions, and hotspot
+/// coordinates (`INP-07`) so cursors with identical pixels but different hotspots never collide.
+pub fn compute_cursor_hash(
+    rgba: &[u8],
+    width: u16,
+    height: u16,
+    hotspot_x: u16,
+    hotspot_y: u16,
+) -> u64 {
+    let mut meta = [0u8; 8];
+    meta[0..2].copy_from_slice(&width.to_le_bytes());
+    meta[2..4].copy_from_slice(&height.to_le_bytes());
+    meta[4..6].copy_from_slice(&hotspot_x.to_le_bytes());
+    meta[6..8].copy_from_slice(&hotspot_y.to_le_bytes());
+    let mut buf = Vec::with_capacity(meta.len() + rgba.len());
+    buf.extend_from_slice(&meta);
+    buf.extend_from_slice(rgba);
+    hash_frame_bytes(&buf).max(1)
+}
+
+/// Repairs non-alpha 24bpp/indexed Win32 color cursors whose 32bpp `GetDIBits` readout yields
+/// all-zero alpha bytes by applying the 1bpp AND mask (`hbmMask`).
+///
+/// Returns `true` if alpha bytes were synthesized from `and_mask_1bpp`.
+pub fn apply_and_mask_1bpp_to_rgba(
+    rgba: &mut [u8],
+    and_mask_1bpp: &[u8],
+    width: u16,
+    height: u16,
+    inverted_palette: bool,
+) -> bool {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+        return false;
+    }
+    if rgba[..w * h * 4].chunks_exact(4).any(|px| px[3] != 0) {
+        return false;
+    }
+    let row_stride = w.div_ceil(32) * 4;
+    if and_mask_1bpp.len() < row_stride * h {
+        return false;
+    }
+
+    let mut any_opaque = false;
+    for y in 0..h {
+        let mask_row = &and_mask_1bpp[y * row_stride..(y + 1) * row_stride];
+        for x in 0..w {
+            let bit = (mask_row[x / 8] >> (7 - (x % 8))) & 1;
+            let is_transparent = if inverted_palette { bit == 0 } else { bit != 0 };
+            let idx = (y * w + x) * 4;
+            if !is_transparent {
+                rgba[idx + 3] = 255;
+                any_opaque = true;
+            } else {
+                rgba[idx + 3] = 0;
+            }
+        }
+    }
+
+    // Fallback for pure-XOR color cursors (AND=1 everywhere, non-zero RGB outlines).
+    if !any_opaque {
+        for px in rgba[..w * h * 4].chunks_exact_mut(4) {
+            if (px[0] | px[1] | px[2]) != 0 {
+                px[3] = 255;
+                any_opaque = true;
+            }
+        }
+    }
+    any_opaque
+}
+
+/// Queries the real OS cursor position and visibility (`CURSOR_SHOWING`) normalized into
+/// `0..=65535` coordinates relative to `bounds` (the actively captured monitor).
+pub fn query_os_cursor_info_in_bounds(bounds: CaptureBounds) -> Option<(u16, u16, bool)> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{GetCursorInfo, CURSORINFO, CURSOR_SHOWING};
+        unsafe {
+            let mut ci = CURSORINFO {
+                cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetCursorInfo(&mut ci).is_ok() {
+                let (nx, ny) = bounds.pixel_to_normalized(ci.ptScreenPos.x, ci.ptScreenPos.y);
+                let visible = (ci.flags.0 & CURSOR_SHOWING.0) != 0 && !ci.hCursor.is_invalid();
+                return Some((nx, ny, visible));
+            }
+        }
+    }
+    query_os_cursor_normalized_in_bounds(bounds).map(|(x, y)| (x, y, true))
 }
 
 /// Queries the real OS cursor position normalized into `0..=65535` coordinates
@@ -41,10 +141,11 @@ pub fn query_os_cursor_normalized() -> Option<(u16, u16)> {
 }
 
 /// Watches the Windows cursor shape (`GetCursorInfo` + `GetIconInfo` + `GetDIBits`)
-/// and emits `CursorImage` only when `cursor_hash` changes.
+/// and emits `CursorImage` / `CursorState` updates whenever shape or visibility changes.
 pub struct CursorShapeWatcher {
     dry_run: bool,
     last_hash: Option<u64>,
+    last_visible: Option<bool>,
     capture_bounds: Arc<RwLock<CaptureBounds>>,
 }
 
@@ -60,12 +161,53 @@ impl CursorShapeWatcher {
         Self {
             dry_run,
             last_hash: None,
+            last_visible: None,
             capture_bounds,
         }
     }
 
     pub fn reset_session_cache(&mut self) {
         self.last_hash = None;
+        self.last_visible = None;
+    }
+
+    pub fn last_visible(&self) -> Option<bool> {
+        self.last_visible
+    }
+
+    /// Processes a single cursor sample and returns a `CapturedCursor` update only when
+    /// visibility or cursor shape hash changed since the last observation (`INP-07`).
+    pub fn process_sample(&mut self, sample: CursorSample) -> Option<CapturedCursor> {
+        match sample {
+            CursorSample::Visible { state, image } => {
+                let hash_changed = self.last_hash != Some(image.cursor_hash);
+                let vis_changed = self.last_visible != Some(true);
+                if !hash_changed && !vis_changed {
+                    return None;
+                }
+                self.last_hash = Some(image.cursor_hash);
+                self.last_visible = Some(true);
+                Some(CapturedCursor {
+                    state,
+                    image: if hash_changed { Some(image) } else { None },
+                })
+            }
+            CursorSample::Hidden { x, y } => {
+                if self.last_visible == Some(false) {
+                    return None;
+                }
+                self.last_visible = Some(false);
+                Some(CapturedCursor {
+                    state: CursorState {
+                        visible: false,
+                        x,
+                        y,
+                        cursor_hash: self.last_hash.unwrap_or(0),
+                    },
+                    image: None,
+                })
+            }
+        }
     }
 
     pub fn poll_if_changed(&mut self) -> Option<CapturedCursor> {
@@ -76,15 +218,8 @@ impl CursorShapeWatcher {
         {
             let bounds = *self.capture_bounds.read().unwrap();
             match win_impl::capture_os_cursor(bounds) {
-                Ok(Some(c)) => {
-                    if self.last_hash == Some(c.image.cursor_hash) {
-                        None
-                    } else {
-                        self.last_hash = Some(c.image.cursor_hash);
-                        Some(c)
-                    }
-                }
-                Ok(None) | Err(_) => None,
+                Ok(sample) => self.process_sample(sample),
+                Err(_) => None,
             }
         }
         #[cfg(not(windows))]
@@ -133,13 +268,19 @@ mod win_impl {
 
     use windows::Win32::Graphics::Gdi::{
         DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO,
-        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HGDIOBJ, RGBQUAD,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         GetCursorInfo, GetIconInfo, CURSORINFO, CURSOR_SHOWING, ICONINFO,
     };
 
     use super::*;
+
+    #[repr(C)]
+    struct BitmapInfo1Bpp {
+        bmi_header: BITMAPINFOHEADER,
+        bmi_colors: [RGBQUAD; 2],
+    }
 
     struct GdiObjGuard(HBITMAP);
     impl Drop for GdiObjGuard {
@@ -152,7 +293,7 @@ mod win_impl {
         }
     }
 
-    pub fn capture_os_cursor(bounds: CaptureBounds) -> Result<Option<CapturedCursor>, ()> {
+    pub fn capture_os_cursor(bounds: CaptureBounds) -> Result<CursorSample, ()> {
         unsafe {
             let mut ci = CURSORINFO {
                 cbSize: std::mem::size_of::<CURSORINFO>() as u32,
@@ -161,9 +302,10 @@ mod win_impl {
             if GetCursorInfo(&mut ci).is_err() {
                 return Err(());
             }
+            let (nx, ny) = bounds.pixel_to_normalized(ci.ptScreenPos.x, ci.ptScreenPos.y);
             let visible = (ci.flags.0 & CURSOR_SHOWING.0) != 0;
             if !visible || ci.hCursor.is_invalid() {
-                return Ok(None);
+                return Ok(CursorSample::Hidden { x: nx, y: ny });
             }
 
             let mut ii = ICONINFO::default();
@@ -179,7 +321,7 @@ mod win_impl {
             }
 
             let rgba_res = if !ii.hbmColor.is_invalid() {
-                read_color_bitmap(hdc, ii.hbmColor)
+                read_color_bitmap(hdc, ii.hbmColor, ii.hbmMask)
             } else if !ii.hbmMask.is_invalid() {
                 read_monochrome_mask(hdc, ii.hbmMask)
             } else {
@@ -189,7 +331,7 @@ mod win_impl {
 
             let (raw_rgba, raw_w, raw_h) = rgba_res?;
             if raw_w == 0 || raw_h == 0 {
-                return Ok(None);
+                return Err(());
             }
             let (rgba, width, height, hotspot_x, hotspot_y) = clamp_cursor_rgba(
                 raw_rgba,
@@ -199,8 +341,7 @@ mod win_impl {
                 ii.yHotspot as u16,
             );
 
-            let cursor_hash = hash_frame_bytes(&rgba).max(1);
-            let (nx, ny) = bounds.pixel_to_normalized(ci.ptScreenPos.x, ci.ptScreenPos.y);
+            let cursor_hash = compute_cursor_hash(&rgba, width, height, hotspot_x, hotspot_y);
 
             let image = CursorImage {
                 cursor_hash,
@@ -211,10 +352,10 @@ mod win_impl {
                 rgba,
             };
             if image.validate().is_err() {
-                return Ok(None);
+                return Err(());
             }
 
-            Ok(Some(CapturedCursor {
+            Ok(CursorSample::Visible {
                 state: CursorState {
                     visible: true,
                     x: nx,
@@ -222,13 +363,14 @@ mod win_impl {
                     cursor_hash,
                 },
                 image,
-            }))
+            })
         }
     }
 
     unsafe fn read_color_bitmap(
         hdc: windows::Win32::Graphics::Gdi::HDC,
         hbm: HBITMAP,
+        hbm_mask: HBITMAP,
     ) -> Result<(Vec<u8>, u16, u16), ()> {
         let mut bmp = BITMAP::default();
         if GetObjectW(
@@ -274,7 +416,81 @@ mod win_impl {
         for px in buf.chunks_exact_mut(4) {
             px.swap(0, 2);
         }
+        // Non-alpha color cursors yield all-zero alpha bytes after 32bpp GetDIBits; recover
+        // opacity from the 1bpp AND mask (`hbmMask`) so they never render invisible (`INP-07`).
+        if !hbm_mask.is_invalid() && buf.chunks_exact(4).all(|px| px[3] == 0) {
+            if let Ok((mask_1bpp, inverted)) = read_1bpp_and_mask(hdc, hbm_mask, w, h) {
+                apply_and_mask_1bpp_to_rgba(&mut buf, &mask_1bpp, w, h, inverted);
+            }
+        }
         Ok((buf, w, h))
+    }
+
+    unsafe fn read_1bpp_and_mask(
+        hdc: windows::Win32::Graphics::Gdi::HDC,
+        hbm_mask: HBITMAP,
+        expected_w: u16,
+        expected_h: u16,
+    ) -> Result<(Vec<u8>, bool), ()> {
+        let mut bmp = BITMAP::default();
+        if GetObjectW(
+            HGDIOBJ(hbm_mask.0),
+            std::mem::size_of::<BITMAP>() as i32,
+            Some(&mut bmp as *mut _ as *mut c_void),
+        ) == 0
+        {
+            return Err(());
+        }
+        let mask_w = bmp.bmWidth.max(0) as u16;
+        let mask_h = bmp.bmHeight.max(0) as u16;
+        if mask_w != expected_w || mask_h < expected_h || mask_w == 0 || mask_h == 0 {
+            return Err(());
+        }
+
+        let mut bi = BitmapInfo1Bpp {
+            bmi_header: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: mask_w as i32,
+                biHeight: -(mask_h as i32), // top-down
+                biPlanes: 1,
+                biBitCount: 1,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            bmi_colors: [
+                RGBQUAD {
+                    rgbBlue: 0,
+                    rgbGreen: 0,
+                    rgbRed: 0,
+                    rgbReserved: 0,
+                },
+                RGBQUAD {
+                    rgbBlue: 255,
+                    rgbGreen: 255,
+                    rgbRed: 255,
+                    rgbReserved: 0,
+                },
+            ],
+        };
+        let row_stride = (mask_w as usize).div_ceil(32) * 4;
+        let mut buf = vec![0u8; row_stride * (mask_h as usize)];
+        let lines = GetDIBits(
+            hdc,
+            hbm_mask,
+            0,
+            mask_h as u32,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            (&mut bi as *mut BitmapInfo1Bpp).cast::<BITMAPINFO>(),
+            DIB_RGB_COLORS,
+        );
+        if lines == 0 {
+            return Err(());
+        }
+        let c0 = bi.bmi_colors[0];
+        let c1 = bi.bmi_colors[1];
+        let inverted = c0.rgbRed > 128 && c1.rgbRed <= 128;
+        buf.truncate(row_stride * (expected_h as usize));
+        Ok((buf, inverted))
     }
 
     unsafe fn read_monochrome_mask(

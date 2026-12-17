@@ -33,6 +33,7 @@ import com.remotedesktop.client.ui.AndroidKeyMapper
 import com.remotedesktop.client.ui.AppPreferences
 import com.remotedesktop.client.ui.KeyEventSender
 import com.remotedesktop.client.ui.RemoteDesktopApp
+import com.remotedesktop.client.ui.StickyModifierTracker
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -49,6 +50,70 @@ import uniffi.core_client_ffi.FfiVideoCodec
 import uniffi.core_client_ffi.FfiVideoConfig
 import uniffi.core_client_ffi.FfiVideoFrame
 
+internal object DeepLinkIntentGuard {
+    fun isSupportedDeepLink(uri: String?): Boolean {
+        val trimmed = uri?.trim().orEmpty()
+        return trimmed.startsWith("rp-pair://") || trimmed.startsWith("rp-cfg://")
+    }
+
+    /**
+     * Captures a supported deep-link URI only on fresh launches (`isFreshCreation == true`)
+     * and strips `intent.data = null` so Activity recreation can never replay an old URI.
+     */
+    fun consumeDeepLinkIntent(intent: Intent?, isFreshCreation: Boolean): String? {
+        if (intent == null) return null
+        val raw = intent.dataString?.trim()
+        val supported = isSupportedDeepLink(raw)
+        if (supported) {
+            intent.data = null
+        }
+        return if (isFreshCreation && supported) raw else null
+    }
+}
+
+/**
+ * Decouples system-bar immersive hiding from initial session orientation locking so
+ * `onWindowFocusChanged(true)` never overrides a user's manual `toggleScreenOrientation()`.
+ */
+internal class SessionOrientationController {
+    var sessionActive: Boolean = false
+        private set
+    var userOverriddenOrientation: Int? = null
+        private set
+
+    fun onSessionActiveChanged(active: Boolean, autoLandscape: Boolean): Int? {
+        if (!active) {
+            sessionActive = false
+            userOverriddenOrientation = null
+            return ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+        val wasActive = sessionActive
+        sessionActive = true
+        if (!wasActive) {
+            userOverriddenOrientation = null
+            return if (autoLandscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else null
+        }
+        if (userOverriddenOrientation != null) {
+            return null
+        }
+        return if (autoLandscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else null
+    }
+
+    fun onUserToggleOrientation(isCurrentlyLandscape: Boolean): Int {
+        val next = if (isCurrentlyLandscape) {
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
+        if (sessionActive) {
+            userOverriddenOrientation = next
+        }
+        return next
+    }
+
+    fun shouldReapplyImmersiveSystemBarsOnFocus(): Boolean = sessionActive
+}
+
 class MainActivity : ComponentActivity() {
 
     private lateinit var rustBridge: RustBridge
@@ -57,12 +122,13 @@ class MainActivity : ComponentActivity() {
     private lateinit var touchEngine: TouchEngine
     private lateinit var clipboardBridge: AndroidClipboardBridge
     private lateinit var appPreferences: AppPreferences
+    private lateinit var stickyModifierTracker: StickyModifierTracker
 
     private val touchFeedbackFlow = MutableSharedFlow<TouchFeedbackEvent>(extraBufferCapacity = 16)
     private val decodedVideoSizeFlow = MutableStateFlow<Pair<Int, Int>?>(null)
     private var isLandscapeUi by mutableStateOf(false)
-    private var immersiveSessionActive = false
-    private var immersiveAutoLandscape = false
+    private var pendingDeepLinkUri by mutableStateOf<String?>(null)
+    private val orientationController = SessionOrientationController()
 
     private val keyEventSender by lazy {
         object : KeyEventSender {
@@ -93,6 +159,7 @@ class MainActivity : ComponentActivity() {
         rustBridge = RustBridge()
         cursorModel = CursorStateModel()
         appPreferences = AppPreferences(this)
+        stickyModifierTracker = StickyModifierTracker(keyEventSender)
 
         val dm = resources.displayMetrics
         val scaledTouchSlopPx = maxOf(
@@ -163,12 +230,16 @@ class MainActivity : ComponentActivity() {
                 }
             },
             touchSlopPx = scaledTouchSlopPx,
+            density = dm.density,
         )
 
         touchEngine.setInputMode(appPreferences.settings.value.defaultInputMode)
         touchEngine.updateSettings(appPreferences.settings.value.toTouchSettings())
 
-        clipboardBridge = AndroidClipboardBridge(this) { seqHash, text ->
+        clipboardBridge = AndroidClipboardBridge(
+            context = this,
+            canSend = { rustBridge.sessionState.value is FfiSessionState.Connected },
+        ) { seqHash, text ->
             rustBridge.sendClipboard(seqHash, text)
         }
 
@@ -237,9 +308,12 @@ class MainActivity : ComponentActivity() {
                     state is FfiSessionState.Replaced ||
                     state is FfiSessionState.AuthRejected
                 ) {
+                    stickyModifierTracker.releaseAll()
                     touchEngine.cancelAllActiveInputs()
                     if (state !is FfiSessionState.Reconnecting) {
                         decodedVideoSizeFlow.value = null
+                        clipboardBridge.guard.reset()
+                        cursorModel.resetForNewSession()
                     }
                 }
             }
@@ -260,7 +334,7 @@ class MainActivity : ComponentActivity() {
         mediaPipeline.start()
         clipboardBridge.start()
 
-        handleViewIntent(intent)
+        captureViewIntent(intent, isFreshCreation = savedInstanceState == null)
 
         setContent {
             RemoteDesktopApp(
@@ -277,57 +351,57 @@ class MainActivity : ComponentActivity() {
                     applyImmersiveMode(active, autoLandscape)
                 },
                 onPushClipboard = { clipboardBridge.pushLocalClipboardIfChanged() },
+                stickyModifierTracker = stickyModifierTracker,
+                pendingDeepLinkUri = pendingDeepLinkUri,
+                onDismissPendingDeepLink = { pendingDeepLinkUri = null },
             )
         }
     }
 
     private fun toggleScreenOrientation() {
-        requestedOrientation = if (isLandscapeUi) {
-            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-        } else {
-            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-        }
+        requestedOrientation = orientationController.onUserToggleOrientation(isLandscapeUi)
     }
 
-    private fun applyImmersiveMode(enabled: Boolean, autoLandscape: Boolean) {
-        immersiveSessionActive = enabled
-        immersiveAutoLandscape = autoLandscape
+    private fun applySystemBarsImmersive(enabled: Boolean) {
         val controller = WindowCompat.getInsetsController(window, window.decorView)
         if (enabled) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             controller.systemBarsBehavior =
                 WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             controller.hide(WindowInsetsCompat.Type.systemBars())
-            if (autoLandscape) {
-                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-            }
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             controller.show(WindowInsetsCompat.Type.systemBars())
-            if (requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) {
-                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-            }
+        }
+    }
+
+    private fun applyImmersiveMode(enabled: Boolean, autoLandscape: Boolean) {
+        applySystemBarsImmersive(enabled)
+        val targetOrientation = orientationController.onSessionActiveChanged(enabled, autoLandscape)
+        if (targetOrientation != null && requestedOrientation != targetOrientation) {
+            requestedOrientation = targetOrientation
         }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        setIntent(intent)
-        handleViewIntent(intent)
+        captureViewIntent(intent, isFreshCreation = true)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
-            if (immersiveSessionActive) {
-                applyImmersiveMode(enabled = true, autoLandscape = immersiveAutoLandscape)
+            if (orientationController.shouldReapplyImmersiveSystemBarsOnFocus()) {
+                applySystemBarsImmersive(enabled = true)
             }
         } else {
+            stickyModifierTracker.releaseAll()
             touchEngine.cancelAllActiveInputs()
         }
     }
 
     override fun onStop() {
+        stickyModifierTracker.releaseAll()
         touchEngine.cancelAllActiveInputs()
         super.onStop()
     }
@@ -358,6 +432,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        stickyModifierTracker.releaseAll()
         touchEngine.cancelAllActiveInputs()
         clipboardBridge.stop()
         rustBridge.attachVideoSink(null)
@@ -367,10 +442,19 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    private fun handleViewIntent(intent: Intent?) {
-        val data = intent?.dataString ?: return
-        if (data.startsWith("rp-pair://") || data.startsWith("rp-cfg://")) {
-            rustBridge.handleDeepLink(data)
+    private fun captureViewIntent(incoming: Intent?, isFreshCreation: Boolean) {
+        val hadSupportedDeepLink = DeepLinkIntentGuard.isSupportedDeepLink(incoming?.dataString)
+        val uri = DeepLinkIntentGuard.consumeDeepLinkIntent(incoming, isFreshCreation)
+        if (incoming != null) {
+            val cleaned = if (hadSupportedDeepLink) {
+                Intent(incoming).apply { data = null }
+            } else {
+                incoming
+            }
+            setIntent(cleaned)
+        }
+        if (uri != null) {
+            pendingDeepLinkUri = uri
         }
     }
 }

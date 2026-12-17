@@ -63,17 +63,20 @@ mod win_app {
     use std::time::Duration;
 
     use anyhow::Result;
+    use core_client::validate_endpoint_config;
     use host_windows::autostart;
     use host_windows::config::{
-        default_data_dir, load_relay_endpoint, HostConfig, HostSettings, DEFAULT_IPC_ADDR,
+        default_data_dir, load_relay_endpoint, read_ipc_token, HostConfig, HostSettings,
+        DEFAULT_IPC_ADDR,
     };
     use host_windows::control::is_process_elevated;
+    use host_windows::ipc::{split_http_response, IPC_TOKEN_HEADER};
     use host_windows::HostRuntime;
     use serde_json::{json, Value};
     use tao::dpi::LogicalSize;
     use tao::event::{Event, WindowEvent};
     use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-    use tao::window::WindowBuilder;
+    use tao::window::{Icon as TaoIcon, WindowBuilder};
     use tokio::sync::watch;
     use tracing::{info, warn};
     use tracing_subscriber::EnvFilter;
@@ -97,8 +100,17 @@ mod win_app {
     #[derive(Debug, Clone)]
     enum AppEvent {
         ShowWindow,
-        RuntimeReady(SocketAddr),
+        RuntimeReady(SocketAddr, String),
         Quit,
+    }
+
+    const EMBEDDED_WINDOW_ICON_RGBA: &[u8] = include_bytes!("../../assets/window_icon_64.rgba");
+    // Win32 MAKEINTRESOURCEW(1): integer resource ID for `1 ICON` embedded by build.rs.
+    #[allow(clippy::manual_dangling_ptr)]
+    const EMBEDDED_ICON_RES_ID: PCWSTR = PCWSTR(1 as *const u16);
+
+    fn load_window_icon() -> Option<TaoIcon> {
+        TaoIcon::from_rgba(EMBEDDED_WINDOW_ICON_RGBA.to_vec(), 64, 64).ok()
     }
 
     const WM_TRAYICON: u32 = WM_APP + 10;
@@ -110,6 +122,7 @@ mod win_app {
     struct TrayGlobals {
         proxy: EventLoopProxy<AppEvent>,
         ipc_addr: Arc<Mutex<Option<SocketAddr>>>,
+        ipc_token: Arc<Mutex<Option<String>>>,
     }
 
     static TRAY_GLOBALS: OnceLock<TrayGlobals> = OnceLock::new();
@@ -119,6 +132,7 @@ mod win_app {
         method: &str,
         path: &str,
         body: Option<&Value>,
+        token: Option<&str>,
         connect_timeout: Duration,
     ) -> Result<Value> {
         let mut stream = TcpStream::connect_timeout(&addr, connect_timeout)?;
@@ -128,13 +142,19 @@ mod win_app {
             Some(v) => serde_json::to_vec(v)?,
             None => Vec::new(),
         };
+        let token_hdr = token
+            .filter(|t| !t.is_empty())
+            .map(|t| format!("{IPC_TOKEN_HEADER}: {t}\r\n"))
+            .unwrap_or_default();
         let req = if body.is_some() {
             format!(
-                "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{token_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body_bytes.len()
             )
         } else {
-            format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{token_hdr}Connection: close\r\n\r\n"
+            )
         };
         stream.write_all(req.as_bytes())?;
         if !body_bytes.is_empty() {
@@ -144,17 +164,19 @@ mod win_app {
 
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw)?;
-        let hdr_end = raw
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .unwrap_or(raw.len().saturating_sub(4))
-            + 4;
-        let v: Value = serde_json::from_slice(&raw[hdr_end..])?;
+        let (_code, body_slice) = split_http_response(&raw)?;
+        let v: Value = serde_json::from_slice(body_slice)?;
         Ok(v)
     }
 
-    fn http_sync(addr: SocketAddr, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
-        http_sync_timeout(addr, method, path, body, Duration::from_secs(2))
+    fn http_sync(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        token: Option<&str>,
+    ) -> Result<Value> {
+        http_sync_timeout(addr, method, path, body, token, Duration::from_secs(2))
     }
 
     unsafe extern "system" fn tray_wnd_proc(
@@ -205,6 +227,7 @@ mod win_app {
                 let cmd = wparam.0 & 0xFFFF;
                 if let Some(g) = TRAY_GLOBALS.get() {
                     let maybe_addr = *g.ipc_addr.lock().unwrap();
+                    let maybe_token = g.ipc_token.lock().unwrap().clone();
                     match cmd {
                         CMD_SHOW_WINDOW => {
                             let _ = g.proxy.send_event(AppEvent::ShowWindow);
@@ -212,7 +235,8 @@ mod win_app {
                         CMD_TOGGLE_PRIVACY => {
                             if let Some(addr) = maybe_addr {
                                 std::thread::spawn(move || {
-                                    if let Ok(st) = http_sync(addr, "GET", "/host/state", None) {
+                                    let tok = maybe_token.as_deref();
+                                    if let Ok(st) = http_sync(addr, "GET", "/host/state", None, tok) {
                                         let cur = st["display_config"]["privacy_screen"]
                                             .as_bool()
                                             .unwrap_or(false);
@@ -221,6 +245,7 @@ mod win_app {
                                             "POST",
                                             "/host/display",
                                             Some(&json!({ "privacy_screen": !cur })),
+                                            tok,
                                         );
                                     }
                                 });
@@ -229,13 +254,20 @@ mod win_app {
                         CMD_TOGGLE_AUTOSTART => {
                             if let Some(addr) = maybe_addr {
                                 std::thread::spawn(move || {
+                                    let tok = maybe_token.as_deref();
                                     let cur = autostart::refresh_status();
                                     let payload = json!({
                                         "enabled": !cur.enabled,
                                         "elevated": false,
                                         "minimized": true
                                     });
-                                    let _ = http_sync(addr, "POST", "/host/autostart", Some(&payload));
+                                    let _ = http_sync(
+                                        addr,
+                                        "POST",
+                                        "/host/autostart",
+                                        Some(&payload),
+                                        tok,
+                                    );
                                 });
                             }
                         }
@@ -262,8 +294,13 @@ mod win_app {
     fn spawn_tray_thread(
         proxy: EventLoopProxy<AppEvent>,
         ipc_addr: Arc<Mutex<Option<SocketAddr>>>,
+        ipc_token: Arc<Mutex<Option<String>>>,
     ) -> Arc<Mutex<Option<isize>>> {
-        let _ = TRAY_GLOBALS.set(TrayGlobals { proxy, ipc_addr });
+        let _ = TRAY_GLOBALS.set(TrayGlobals {
+            proxy,
+            ipc_addr,
+            ipc_token,
+        });
         let hwnd_slot = Arc::new(Mutex::new(None::<isize>));
         let slot_clone = Arc::clone(&hwnd_slot);
 
@@ -306,7 +343,9 @@ mod win_app {
                     uID: 1,
                     uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
                     uCallbackMessage: WM_TRAYICON,
-                    hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+                    hIcon: LoadIconW(Some(hinst.into()), EMBEDDED_ICON_RES_ID)
+                        .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+                        .unwrap_or_default(),
                     ..Default::default()
                 };
                 let tip = "Relay Desktop — 个人私有远程主机";
@@ -452,29 +491,47 @@ mod win_app {
             return Ok(());
         }
 
+        let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
         let target_ipc: SocketAddr = args
             .ipc_listen
             .unwrap_or_else(|| DEFAULT_IPC_ADDR.parse().unwrap());
 
         // Single-instance handoff: if this host IPC endpoint is already active, apply any passed
         // `--relay-cfg`, surface the existing window (unless `--minimized`), and exit cleanly.
-        if http_sync_timeout(target_ipc, "GET", "/health", None, Duration::from_millis(350))
-            .is_ok_and(|v| v["ok"].as_bool() == Some(true))
+        if http_sync_timeout(
+            target_ipc,
+            "GET",
+            "/health",
+            None,
+            None,
+            Duration::from_millis(350),
+        )
+        .is_ok_and(|v| v["ok"].as_bool() == Some(true))
         {
+            let existing_token = read_ipc_token(&data_dir);
             if let Some(ref cli_relay) = args.relay_cfg {
                 if let Ok(ep) = load_relay_endpoint(cli_relay) {
-                    if let Ok(uri) = ep.to_uri() {
-                        let _ = http_sync(
-                            target_ipc,
-                            "POST",
-                            "/host/config",
-                            Some(&json!({ "relay_cfg_uri": uri })),
-                        );
+                    if validate_endpoint_config(&ep, false).is_ok() {
+                        if let Ok(uri) = ep.to_uri() {
+                            let _ = http_sync(
+                                target_ipc,
+                                "POST",
+                                "/host/config",
+                                Some(&json!({ "relay_cfg_uri": uri })),
+                                existing_token.as_deref(),
+                            );
+                        }
                     }
                 }
             }
             if !args.minimized {
-                let _ = http_sync(target_ipc, "POST", "/host/show", Some(&json!({})));
+                let _ = http_sync(
+                    target_ipc,
+                    "POST",
+                    "/host/show",
+                    Some(&json!({})),
+                    existing_token.as_deref(),
+                );
             }
             return Ok(());
         }
@@ -487,16 +544,17 @@ mod win_app {
             })
             .ok();
 
-        let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
         let _ = std::fs::create_dir_all(&data_dir);
 
-        // If user launched with `--relay-cfg <uri-or-file>`, persist it into host_settings.json once.
+        // If user launched with `--relay-cfg <uri-or-file>`, validate & persist canonical URI once.
         if let Some(ref cli_relay) = args.relay_cfg {
             if let Ok(ep) = load_relay_endpoint(cli_relay) {
-                if let Ok(uri) = ep.to_uri() {
-                    let mut settings = HostSettings::load(&data_dir);
-                    settings.relay_cfg_uri = Some(uri);
-                    let _ = settings.save(&data_dir);
+                if validate_endpoint_config(&ep, false).is_ok() {
+                    if let Ok(uri) = ep.to_uri() {
+                        let mut settings = HostSettings::load(&data_dir);
+                        settings.relay_cfg_uri = Some(uri);
+                        let _ = settings.save(&data_dir);
+                    }
                 }
             }
         }
@@ -505,11 +563,17 @@ mod win_app {
         let proxy = event_loop.create_proxy();
 
         let ipc_addr_shared: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
-        let tray_hwnd = spawn_tray_thread(proxy.clone(), Arc::clone(&ipc_addr_shared));
+        let ipc_token_shared: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let tray_hwnd = spawn_tray_thread(
+            proxy.clone(),
+            Arc::clone(&ipc_addr_shared),
+            Arc::clone(&ipc_token_shared),
+        );
 
         let (quit_tx, mut quit_rx) = watch::channel(false);
         let bg_proxy = proxy.clone();
         let bg_ipc = Arc::clone(&ipc_addr_shared);
+        let bg_token = Arc::clone(&ipc_token_shared);
         let bg_data_dir = data_dir.clone();
 
         let runtime_thread = std::thread::Builder::new()
@@ -534,10 +598,12 @@ mod win_app {
                             }
                         };
                         let bound = host_rt.ipc_addr();
+                        let token = host_rt.ipc_token().to_owned();
                         preferred_ipc = bound;
                         *bg_ipc.lock().unwrap() = Some(bound);
+                        *bg_token.lock().unwrap() = Some(token.clone());
                         info!(ipc = %bound, room_id = %host_rt.room_id(), "relay-host-app runtime ready");
-                        let _ = bg_proxy.send_event(AppEvent::RuntimeReady(bound));
+                        let _ = bg_proxy.send_event(AppEvent::RuntimeReady(bound, token));
 
                         let restart_notify = host_rt.restart_notifier();
                         let exit_notify = host_rt.exit_notifier();
@@ -571,12 +637,15 @@ mod win_app {
                 });
             })?;
 
-        let window = WindowBuilder::new()
+        let mut win_builder = WindowBuilder::new()
             .with_title("Relay Desktop — Windows 主机端")
             .with_inner_size(LogicalSize::new(1000.0, 680.0))
             .with_min_inner_size(LogicalSize::new(820.0, 560.0))
-            .with_visible(!args.minimized)
-            .build(&event_loop)?;
+            .with_visible(!args.minimized);
+        if let Some(icon) = load_window_icon() {
+            win_builder = win_builder.with_window_icon(Some(icon));
+        }
+        let window = win_builder.build(&event_loop)?;
 
         let mut web_ctx = WebContext::new(Some(data_dir.join("webview2")));
         let loading_html = r#"<!DOCTYPE html><html><body style="margin:0;height:100vh;display:grid;place-items:center;font-family:'Segoe UI',sans-serif;background:#0c0e14;color:#e2e8f0;"><div style="text-align:center;"><div style="font-size:20px;font-weight:700;">Relay Desktop</div><div style="margin-top:8px;opacity:0.7;font-size:13px;">正在启动本地主机服务...</div></div></body></html>"#;
@@ -591,11 +660,16 @@ mod win_app {
         event_loop.run(move |event, _, control_flow| {
             *control_flow = ControlFlow::Wait;
             match event {
-                Event::UserEvent(AppEvent::RuntimeReady(addr)) => {
+                Event::UserEvent(AppEvent::RuntimeReady(addr, token)) => {
                     if navigated_addr != Some(addr) {
                         navigated_addr = Some(addr);
-                        let url = format!("http://{addr}/app");
+                        let url = format!("http://{addr}/app#token={token}");
                         let _ = webview.load_url(&url);
+                    } else if let Ok(tok_json) = serde_json::to_string(&token) {
+                        let js = format!(
+                            "window.__setRelayToken && window.__setRelayToken({tok_json});"
+                        );
+                        let _ = webview.evaluate_script(&js);
                     }
                 }
                 Event::UserEvent(AppEvent::ShowWindow) => {

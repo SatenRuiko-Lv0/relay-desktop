@@ -1,7 +1,6 @@
 package com.remotedesktop.client.input
 
 import kotlin.math.max
-import kotlin.math.min
 import kotlin.math.roundToInt
 
 data class NormalizedPoint(
@@ -132,8 +131,8 @@ data class ViewportTransform(
             panY = 0f,
         ).aspectFitRect()
 
-        val maxPanX = max(0f, (base.width * safeScale - min(safeViewW, base.width)) * 0.5f)
-        val maxPanY = max(0f, (base.height * safeScale - min(safeViewH, base.height)) * 0.5f)
+        val maxPanX = max(0f, (base.width * safeScale - safeViewW) * 0.5f)
+        val maxPanY = max(0f, (base.height * safeScale - safeViewH) * 0.5f)
 
         val safePanX = if (safeScale <= MIN_SCALE + 1e-4f || !panX.isFinite()) {
             0f

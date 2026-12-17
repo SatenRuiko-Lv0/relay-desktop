@@ -1,5 +1,6 @@
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use core_proto::{KeyEvent, MouseButton, MouseButtonEvent, MouseMoveAbs, MouseMoveRel, MouseWheel};
 
@@ -23,6 +24,7 @@ pub struct MouseKeyHandler {
     dry_run: bool,
     blocked_inputs: AtomicU64,
     pressed_buttons: AtomicU8,
+    pressed_keys: Mutex<BTreeSet<(u16, u16)>>,
     capture_bounds: Arc<RwLock<CaptureBounds>>,
 }
 
@@ -57,12 +59,23 @@ impl MouseKeyHandler {
             dry_run,
             blocked_inputs: AtomicU64::new(0),
             pressed_buttons: AtomicU8::new(0),
+            pressed_keys: Mutex::new(BTreeSet::new()),
             capture_bounds,
         }
     }
 
     pub fn pressed_buttons_mask(&self) -> u8 {
         self.pressed_buttons.load(Ordering::Acquire)
+    }
+
+    /// Returns a sorted snapshot of normalized `(scancode, vk)` pairs currently held down.
+    pub fn pressed_keys(&self) -> Vec<(u16, u16)> {
+        self.pressed_keys.lock().unwrap().iter().copied().collect()
+    }
+
+    /// Returns the number of keyboard keys currently held down by this remote session.
+    pub fn pressed_keys_count(&self) -> usize {
+        self.pressed_keys.lock().unwrap().len()
     }
 
     /// Releases any mouse buttons currently held down by this remote session so disconnects or
@@ -80,6 +93,39 @@ impl MouseKeyHandler {
                 }
             }
         }
+    }
+
+    /// Releases every keyboard key currently held down by this remote session (`INP-01`),
+    /// returning the synthesized `KEYEVENTF_KEYUP` `KeyEvent` list so disconnects, takeovers,
+    /// new authentications, and live monitor switches never leave Ctrl/Alt/Shift/Win stuck.
+    pub fn release_all_keys(&self) -> Vec<KeyEvent> {
+        let keys: Vec<(u16, u16)> = {
+            let mut guard = self.pressed_keys.lock().unwrap();
+            if guard.is_empty() {
+                return Vec::new();
+            }
+            let drained: Vec<(u16, u16)> = guard.iter().copied().collect();
+            guard.clear();
+            drained
+        };
+        let events: Vec<KeyEvent> = keys
+            .into_iter()
+            .map(|(scancode, vk)| KeyEvent {
+                scancode,
+                vk,
+                pressed: false,
+                modifiers: 0,
+            })
+            .collect();
+        if !self.dry_run {
+            #[cfg(windows)]
+            {
+                for &ev in &events {
+                    let _ = win_impl::send_key(ev, &self.blocked_inputs);
+                }
+            }
+        }
+        events
     }
 
     pub fn blocked_input_count(&self) -> u64 {
@@ -146,6 +192,14 @@ impl MouseKeyHandler {
     }
 
     pub fn handle_key_event(&self, ev: KeyEvent) -> Result<(), HostError> {
+        if let Some(key_id) = normalize_key_id(ev.scancode, ev.vk) {
+            let mut guard = self.pressed_keys.lock().unwrap();
+            if ev.pressed {
+                guard.insert(key_id);
+            } else {
+                guard.remove(&key_id);
+            }
+        }
         if self.dry_run {
             return Ok(());
         }
@@ -164,6 +218,28 @@ pub fn split_extended_scancode(scancode: u16) -> (u16, bool) {
     let hi = scancode & 0xFF00;
     let is_ext = hi == 0xE000 || hi == 0xE100;
     (scancode & 0x00FF, is_ext)
+}
+
+/// Normalizes a wire `(scancode, vk)` pair into the canonical key identity used by `send_key`
+/// so extended prefixes (`0xE0xx`/`0xE1xx`) and mismatched `vk` values on scancode key-ups
+/// always match cleanly when tracking held keys.
+pub fn normalize_key_id(scancode: u16, vk: u16) -> Option<(u16, u16)> {
+    let (scan, is_ext) = split_extended_scancode(scancode);
+    if scan != 0 {
+        let hi = scancode & 0xFF00;
+        let norm_scan = if hi == 0xE100 {
+            0xE100 | scan
+        } else if is_ext {
+            0xE000 | scan
+        } else {
+            scan
+        };
+        Some((norm_scan, 0))
+    } else if vk != 0 {
+        Some((0, vk))
+    } else {
+        None
+    }
 }
 
 #[cfg(windows)]

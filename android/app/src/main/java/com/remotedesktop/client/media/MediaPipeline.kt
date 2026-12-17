@@ -268,6 +268,8 @@ class MediaPipeline internal constructor(
         private const val RENDER_STALL_THRESHOLD_MS = 1_500L
         private const val NO_TIMESTAMP_YET = Long.MIN_VALUE
         private const val WATCHDOG_MAX_POLL_MS = 50L
+        private const val IDLE_FPS_POLL_MS = 250L
+        private const val IDLE_STALL_POLL_MS = 100L
         private val DEFAULT_WATCHDOG_DELAYS_MS = longArrayOf(1_500L, 3_500L, 7_000L)
 
         private fun sameVideoConfig(a: FfiVideoConfig?, b: FfiVideoConfig?): Boolean {
@@ -328,6 +330,7 @@ class MediaPipeline internal constructor(
 
     private var pendingPreSurfaceIdr: FfiVideoFrame? = null
     private var pendingPreSurfaceIdrConfig: FfiVideoConfig? = null
+    private var droppedPFramesSincePreSurfaceIdr: Boolean = false
 
     @Volatile
     private var decoderThread: Thread? = null
@@ -385,6 +388,7 @@ class MediaPipeline internal constructor(
         synchronized(stateLock) {
             pendingPreSurfaceIdr = null
             pendingPreSurfaceIdrConfig = null
+            droppedPFramesSincePreSurfaceIdr = false
             currentConfig = null
             hasSurfaceEverBeenDestroyed.set(false)
             awaitingRecoveryIdrOnEnqueue = false
@@ -419,6 +423,7 @@ class MediaPipeline internal constructor(
         synchronized(stateLock) {
             pendingPreSurfaceIdr = null
             pendingPreSurfaceIdrConfig = null
+            droppedPFramesSincePreSurfaceIdr = false
             if (!queue.offerFirst(DecodeItem.Shutdown)) {
                 pruneAllNonIdrFramesLocked()
                 if (!queue.offerFirst(DecodeItem.Shutdown)) {
@@ -447,6 +452,7 @@ class MediaPipeline internal constructor(
             currentConfig = config
             pendingPreSurfaceIdr = null
             pendingPreSurfaceIdrConfig = null
+            droppedPFramesSincePreSurfaceIdr = false
             enqueuePriorityLocked(DecodeItem.Config(config))
         }
     }
@@ -470,13 +476,16 @@ class MediaPipeline internal constructor(
         var requestReason: FfiIdrReason? = null
         synchronized(stateLock) {
             if (isDiscontinuitySentinel) {
-                val hasQueuedIdr = dropVideoBeforeNewestIdrLocked()
-                if (!hasQueuedIdr) {
-                    pruneAllNonIdrFramesLocked()
-                    awaitingRecoveryIdrOnEnqueue = true
-                    enqueuePriorityLocked(DecodeItem.MarkAwaitingIdr)
-                    requestReason = FfiIdrReason.RECOVERY
+                // MED-02: The discontinuity occurred strictly after every frame already in queue
+                // (including any older pre-gap IDR). Unconditionally arm recovery, append a tail
+                // MarkAwaitingIdr barrier, and request a fresh post-gap IDR.
+                if (pendingPreSurfaceIdr != null) {
+                    droppedPFramesSincePreSurfaceIdr = true
                 }
+                pruneAllNonIdrFramesLocked()
+                awaitingRecoveryIdrOnEnqueue = true
+                enqueuePriorityLocked(DecodeItem.MarkAwaitingIdr)
+                requestReason = FfiIdrReason.RECOVERY
                 return@synchronized
             }
             val cfg = currentConfig
@@ -488,6 +497,10 @@ class MediaPipeline internal constructor(
                 if (frame.isIdr && frame.data.isNotEmpty()) {
                     pendingPreSurfaceIdr = frame
                     pendingPreSurfaceIdrConfig = cfg
+                    droppedPFramesSincePreSurfaceIdr = false
+                } else if (!frame.isIdr && pendingPreSurfaceIdr != null) {
+                    // MED-03: Dropping any P-frame after caching a pre-surface IDR breaks the GOP chain.
+                    droppedPFramesSincePreSurfaceIdr = true
                 }
                 return@synchronized
             }
@@ -528,35 +541,55 @@ class MediaPipeline internal constructor(
                 }
             }
         }
-        // Always emit coalesced transport-receipt ACK (even when awaiting IDR or no Surface yet)
-        // so host forward-Media excess-delay probes stay live and never stall.
-        maybeSendReceiptAck(frame.seqId, forceImmediate = frame.isIdr)
+        // Always emit coalesced transport-receipt ACK for real video frames (even when awaiting IDR
+        // or no Surface yet) so host forward-Media excess-delay probes stay live and never stall.
+        if (!isDiscontinuitySentinel) {
+            maybeSendReceiptAck(frame.seqId, forceImmediate = frame.isIdr)
+        }
         requestReason?.let { requestIdrThrottled(it) }
+    }
+
+    private fun replayPendingPreSurfaceIdrAndDecideIdrLocked(): FfiIdrReason? {
+        val cachedIdr = pendingPreSurfaceIdr
+        val cachedCfg = pendingPreSurfaceIdrConfig
+        val droppedSinceCachedIdr = droppedPFramesSincePreSurfaceIdr
+        pendingPreSurfaceIdr = null
+        pendingPreSurfaceIdrConfig = null
+        droppedPFramesSincePreSurfaceIdr = false
+        val replayedCachedIdr = if (cachedIdr != null && sameVideoConfig(cachedCfg, currentConfig)) {
+            enqueueIdrLocked(cachedIdr)
+            if (droppedSinceCachedIdr) {
+                // MED-03: Keep instant first-frame replay of the intra-coded IDR, but block all
+                // subsequent reference-broken P-frames until a fresh post-gap IDR arrives.
+                awaitingRecoveryIdrOnEnqueue = true
+                enqueuePriorityLocked(DecodeItem.MarkAwaitingIdr)
+            } else {
+                awaitingRecoveryIdrOnEnqueue = false
+            }
+            true
+        } else {
+            false
+        }
+        val wasRecreated = hasSurfaceEverBeenDestroyed.compareAndSet(true, false)
+        return when {
+            wasRecreated -> FfiIdrReason.SURFACE_RECREATED
+            replayedCachedIdr && droppedSinceCachedIdr -> FfiIdrReason.RECOVERY
+            currentConfig != null && !replayedCachedIdr -> FfiIdrReason.SURFACE_RECREATED
+            else -> null
+        }
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
         val surface = holder.surface
         if (!running.get()) start()
-        val needIdr: Boolean
+        val idrReason: FfiIdrReason?
         synchronized(stateLock) {
             currentSurface = surface
             enqueuePriorityLocked(DecodeItem.SurfaceChanged(surface))
-            val cachedIdr = pendingPreSurfaceIdr
-            val cachedCfg = pendingPreSurfaceIdrConfig
-            pendingPreSurfaceIdr = null
-            pendingPreSurfaceIdrConfig = null
-            val replayedCachedIdr = if (cachedIdr != null && sameVideoConfig(cachedCfg, currentConfig)) {
-                awaitingRecoveryIdrOnEnqueue = false
-                enqueueIdrLocked(cachedIdr)
-                true
-            } else {
-                false
-            }
-            val wasRecreated = hasSurfaceEverBeenDestroyed.compareAndSet(true, false)
-            needIdr = wasRecreated || (currentConfig != null && !replayedCachedIdr)
+            idrReason = replayPendingPreSurfaceIdrAndDecideIdrLocked()
         }
-        if (needIdr) {
-            requestIdrThrottled(FfiIdrReason.SURFACE_RECREATED, bypassCooldown = true)
+        idrReason?.let { reason ->
+            requestIdrThrottled(reason, bypassCooldown = true)
         }
     }
 
@@ -577,6 +610,7 @@ class MediaPipeline internal constructor(
             hasSurfaceEverBeenDestroyed.set(true)
             pendingPreSurfaceIdr = null
             pendingPreSurfaceIdrConfig = null
+            droppedPFramesSincePreSurfaceIdr = false
             currentSurface = null
             val it = queue.iterator()
             while (it.hasNext()) {
@@ -603,28 +637,16 @@ class MediaPipeline internal constructor(
     override fun onSurfaceTextureAvailable(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
         val surface = Surface(surfaceTexture)
         if (!running.get()) start()
-        val needIdr: Boolean
+        val idrReason: FfiIdrReason?
         synchronized(stateLock) {
             val prevOwned = ownedTextureSurface
             ownedTextureSurface = surface
             currentSurface = surface
             enqueuePriorityLocked(DecodeItem.SurfaceChanged(surface, surfaceToRelease = prevOwned))
-            val cachedIdr = pendingPreSurfaceIdr
-            val cachedCfg = pendingPreSurfaceIdrConfig
-            pendingPreSurfaceIdr = null
-            pendingPreSurfaceIdrConfig = null
-            val replayedCachedIdr = if (cachedIdr != null && sameVideoConfig(cachedCfg, currentConfig)) {
-                awaitingRecoveryIdrOnEnqueue = false
-                enqueueIdrLocked(cachedIdr)
-                true
-            } else {
-                false
-            }
-            val wasRecreated = hasSurfaceEverBeenDestroyed.compareAndSet(true, false)
-            needIdr = wasRecreated || (currentConfig != null && !replayedCachedIdr)
+            idrReason = replayPendingPreSurfaceIdrAndDecideIdrLocked()
         }
-        if (needIdr) {
-            requestIdrThrottled(FfiIdrReason.SURFACE_RECREATED, bypassCooldown = true)
+        idrReason?.let { reason ->
+            requestIdrThrottled(reason, bypassCooldown = true)
         }
     }
 
@@ -642,6 +664,7 @@ class MediaPipeline internal constructor(
             hasSurfaceEverBeenDestroyed.set(true)
             pendingPreSurfaceIdr = null
             pendingPreSurfaceIdrConfig = null
+            droppedPFramesSincePreSurfaceIdr = false
             val prevOwned = ownedTextureSurface
             ownedTextureSurface = null
             currentSurface = null
@@ -823,12 +846,12 @@ class MediaPipeline internal constructor(
         var awaitingIdrAfterReset = true
         var hasRenderedFrame = false
         var unrenderedInputs = 0
-        var lastInputQueuedMs = 0L
+        var lastInputQueuedMs = NO_TIMESTAMP_YET
         var lastSubmittedPtsUs = -1L
-        var lastRenderedMs = 0L
-        var fpsWindowStartMs = 0L
+        var lastRenderedMs = NO_TIMESTAMP_YET
+        var fpsWindowStartMs = NO_TIMESTAMP_YET
         var fpsWindowCount = 0
-        var watchdogStartMs = 0L
+        var watchdogStartMs = NO_TIMESTAMP_YET
         var watchdogStage = 0
 
         fun updateCachedParameterSets(cfg: FfiVideoConfig?) {
@@ -845,7 +868,7 @@ class MediaPipeline internal constructor(
         }
 
         fun resetWatchdog() {
-            watchdogStartMs = 0L
+            watchdogStartMs = NO_TIMESTAMP_YET
             watchdogStage = 0
         }
 
@@ -853,6 +876,7 @@ class MediaPipeline internal constructor(
             val c = codec
             codec = null
             unrenderedInputs = 0
+            lastInputQueuedMs = NO_TIMESTAMP_YET
             lastSubmittedPtsUs = -1L
             runCatching { c?.stopAndRelease() }
         }
@@ -863,7 +887,7 @@ class MediaPipeline internal constructor(
             if (!_firstFrameRendered.value) _firstFrameRendered.value = true
             if (_renderStalled.value) _renderStalled.value = false
             resetWatchdog()
-            if (fpsWindowStartMs == 0L) {
+            if (fpsWindowStartMs == NO_TIMESTAMP_YET) {
                 fpsWindowStartMs = nowMs
                 fpsWindowCount = 1
             } else {
@@ -878,21 +902,24 @@ class MediaPipeline internal constructor(
         }
 
         fun refreshIdleFpsAndStall(nowMs: Long) {
-            if (fpsWindowStartMs > 0L && (nowMs - fpsWindowStartMs) >= 1_000L) {
+            if (fpsWindowStartMs != NO_TIMESTAMP_YET && (nowMs - fpsWindowStartMs) >= 1_000L) {
                 val elapsed = nowMs - fpsWindowStartMs
-                _renderedFps.value = if (fpsWindowCount == 0) {
-                    0.0
+                if (fpsWindowCount == 0) {
+                    _renderedFps.value = 0.0
+                    fpsWindowStartMs = NO_TIMESTAMP_YET
                 } else {
-                    (fpsWindowCount * 1_000.0) / elapsed.toDouble()
+                    _renderedFps.value = (fpsWindowCount * 1_000.0) / elapsed.toDouble()
+                    fpsWindowStartMs = nowMs
+                    fpsWindowCount = 0
                 }
-                fpsWindowStartMs = nowMs
-                fpsWindowCount = 0
+            } else if (fpsWindowStartMs == NO_TIMESTAMP_YET && _renderedFps.value > 0.0) {
+                _renderedFps.value = 0.0
             }
             val waitingForRecovery = awaitingIdrAfterReset || unrenderedInputs > 0
             _renderStalled.value = sessionConnected.get() &&
                 hasRenderedFrame &&
                 waitingForRecovery &&
-                lastRenderedMs > 0L &&
+                lastRenderedMs != NO_TIMESTAMP_YET &&
                 (nowMs - lastRenderedMs) >= RENDER_STALL_THRESHOLD_MS
         }
 
@@ -956,6 +983,12 @@ class MediaPipeline internal constructor(
             return drainedCount
         }
 
+        fun isWithinOutputDrainWindow(now: Long): Boolean =
+            unrenderedInputs > 0 &&
+                outputDrainWindowMs > 0L &&
+                lastInputQueuedMs != NO_TIMESTAMP_YET &&
+                (now - lastInputQueuedMs) < outputDrainWindowMs
+
         fun needsWatchdog(): Boolean {
             if (!sessionConnected.get() || activeSurface == null) return false
             if (!usesDefaultWatchdog && watchdogStage >= watchdogDelaysMs.size) return false
@@ -968,9 +1001,28 @@ class MediaPipeline internal constructor(
                 resetWatchdog()
                 return
             }
-            // Do not fire recovery IDRs while frames are actively sitting inside MediaCodec decoding.
-            if (unrenderedInputs > 0) return
-            if (watchdogStartMs == 0L) {
+            // MED-01: Defer watchdog ONLY while inputs are inside the active output drain window.
+            // Once outputDrainWindowMs expires with unrenderedInputs > 0 and no rendered output,
+            // treat the decoder as wedged: release it, reset counters, and request RECOVERY IDR.
+            if (unrenderedInputs > 0) {
+                if (isWithinOutputDrainWindow(now)) {
+                    return
+                }
+                Log.w(
+                    TAG,
+                    "MediaCodec wedged ($unrenderedInputs unrendered input(s) after ${outputDrainWindowMs}ms drain window); releasing codec and requesting RECOVERY IDR",
+                )
+                releaseCodec()
+                awaitingIdrAfterReset = true
+                watchdogStartMs = now
+                watchdogStage++
+                requestIdrThrottled(
+                    FfiIdrReason.RECOVERY,
+                    bypassCooldown = !usesDefaultWatchdog || !hasRenderedFrame,
+                )
+                return
+            }
+            if (watchdogStartMs == NO_TIMESTAMP_YET) {
                 watchdogStartMs = now
                 return
             }
@@ -990,20 +1042,32 @@ class MediaPipeline internal constructor(
             val c = codec
             val needOutputDrain = c != null &&
                 activeSurface != null &&
-                unrenderedInputs > 0 &&
-                outputDrainWindowMs > 0L &&
-                (now - lastInputQueuedMs) < outputDrainWindowMs
+                isWithinOutputDrainWindow(now)
+            val needsIdleFpsDecay = fpsWindowStartMs != NO_TIMESTAMP_YET || _renderedFps.value > 0.0
+            val sessionActive = sessionConnected.get() || (c != null && activeSurface != null)
 
             val polled = if (needOutputDrain) {
                 val remaining = (outputDrainWindowMs - (now - lastInputQueuedMs)).coerceAtLeast(1L)
                 queue.poll(min(OUTPUT_RETRY_POLL_MS, remaining), TimeUnit.MILLISECONDS)
             } else if (needsWatchdog()) {
-                if (watchdogStartMs == 0L) {
+                if (watchdogStartMs == NO_TIMESTAMP_YET) {
                     watchdogStartMs = now
                 }
                 val targetDelay = effectiveWatchdogDelayMs(watchdogStage)
                 val remaining = (targetDelay - (now - watchdogStartMs)).coerceAtLeast(1L)
                 queue.poll(min(WATCHDOG_MAX_POLL_MS, remaining), TimeUnit.MILLISECONDS)
+            } else if (sessionActive && unrenderedInputs > 0) {
+                // MED-07: Continue polling for slow post-drain-window outputs and 1500ms stall detection.
+                queue.poll(IDLE_STALL_POLL_MS, TimeUnit.MILLISECONDS)
+            } else if (sessionActive && needsIdleFpsDecay) {
+                // MED-07: Allow static-screen FPS to decay smoothly to 0.0 instead of blocking in take().
+                val pollMs = if (fpsWindowStartMs != NO_TIMESTAMP_YET) {
+                    val remaining = (1_000L - (now - fpsWindowStartMs)).coerceAtLeast(1L)
+                    min(IDLE_FPS_POLL_MS, remaining)
+                } else {
+                    IDLE_FPS_POLL_MS
+                }
+                queue.poll(pollMs, TimeUnit.MILLISECONDS)
             } else {
                 queue.take()
             }
@@ -1061,9 +1125,9 @@ class MediaPipeline internal constructor(
                         updateCachedParameterSets(null)
                         awaitingIdrAfterReset = true
                         hasRenderedFrame = false
-                        lastInputQueuedMs = 0L
-                        lastRenderedMs = 0L
-                        fpsWindowStartMs = 0L
+                        lastInputQueuedMs = NO_TIMESTAMP_YET
+                        lastRenderedMs = NO_TIMESTAMP_YET
+                        fpsWindowStartMs = NO_TIMESTAMP_YET
                         fpsWindowCount = 0
                         _firstFrameRendered.value = false
                         _renderedFps.value = 0.0
@@ -1190,14 +1254,20 @@ class MediaPipeline internal constructor(
                                 }
                             }
 
-                            drainOutputBuffers(c, immediate = queuedFrameCount.get() > 0)
-
                             if (queued) {
+                                drainOutputBuffers(c, immediate = queuedFrameCount.get() > 0)
                                 val elapsedDecodeMs = ((System.nanoTime() - startNs) / 1_000_000L)
                                     .coerceIn(0L, 65535L)
                                     .toInt()
                                 lastDecodeDurationMs.set(elapsedDecodeMs)
                             } else {
+                                // MED-01: Release wedged codec when input acquisition fails or returns
+                                // a null ByteBuffer so we neither leak buffer indices nor deadlock recovery.
+                                Log.w(
+                                    TAG,
+                                    "MediaCodec input buffer unavailable (inIdx=$inIdx, retries=$retryAttempts); releasing codec",
+                                )
+                                releaseCodec()
                                 awaitingIdrAfterReset = true
                                 requestIdrThrottled(FfiIdrReason.DECODE_ERROR)
                             }

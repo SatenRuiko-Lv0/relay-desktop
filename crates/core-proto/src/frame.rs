@@ -118,6 +118,137 @@ pub mod serde_sig64 {
     }
 }
 
+/// Bounded custom serde deserializers preventing pre-validation heap amplification attacks
+/// (e.g. millions of 1-byte empty Postcard strings expanding 24x-36x in Rust `Vec<String>`).
+mod serde_bounded {
+    use std::marker::PhantomData;
+
+    use serde::de::{SeqAccess, Visitor};
+    use serde::{Deserialize, Deserializer};
+
+    struct BoundedStringVisitor<const MAX: usize>;
+
+    impl<'de, const MAX: usize> Visitor<'de> for BoundedStringVisitor<MAX> {
+        type Value = String;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(formatter, "a UTF-8 string of at most {MAX} bytes")
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            if v.len() > MAX {
+                return Err(E::custom(format!(
+                    "string length {} exceeds maximum {MAX}",
+                    v.len()
+                )));
+            }
+            Ok(v.to_owned())
+        }
+
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            if v.len() > MAX {
+                return Err(E::custom(format!(
+                    "string length {} exceeds maximum {MAX}",
+                    v.len()
+                )));
+            }
+            Ok(v)
+        }
+    }
+
+    struct BoundedString<const MAX: usize>(String);
+
+    impl<'de, const MAX: usize> Deserialize<'de> for BoundedString<MAX> {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            deserializer
+                .deserialize_str(BoundedStringVisitor::<MAX>)
+                .map(BoundedString)
+        }
+    }
+
+    pub fn deserialize_string<'de, const MAX: usize, D>(deserializer: D) -> Result<String, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_str(BoundedStringVisitor::<MAX>)
+    }
+
+    pub fn deserialize_opt_string<'de, const MAX: usize, D>(
+        deserializer: D,
+    ) -> Result<Option<String>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Option::<BoundedString<MAX>>::deserialize(deserializer).map(|o| o.map(|b| b.0))
+    }
+
+    pub fn deserialize_vec<'de, T, const MAX: usize, D>(deserializer: D) -> Result<Vec<T>, D::Error>
+    where
+        T: Deserialize<'de>,
+        D: Deserializer<'de>,
+    {
+        struct BoundedVecVisitor<T, const MAX: usize>(PhantomData<T>);
+
+        impl<'de, T, const MAX: usize> Visitor<'de> for BoundedVecVisitor<T, MAX>
+        where
+            T: Deserialize<'de>,
+        {
+            type Value = Vec<T>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(formatter, "a sequence of at most {MAX} elements")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                if let Some(hint) = seq.size_hint() {
+                    if hint > MAX {
+                        return Err(serde::de::Error::custom(format!(
+                            "sequence length {hint} exceeds maximum {MAX}"
+                        )));
+                    }
+                }
+                let init_cap = seq.size_hint().unwrap_or(0).min(MAX).min(4096);
+                let mut out = Vec::with_capacity(init_cap);
+                while let Some(elem) = seq.next_element()? {
+                    if out.len() >= MAX {
+                        return Err(serde::de::Error::custom(format!(
+                            "sequence length exceeds maximum {MAX}"
+                        )));
+                    }
+                    out.push(elem);
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_seq(BoundedVecVisitor::<T, MAX>(PhantomData))
+    }
+
+    pub fn deserialize_string_vec<'de, const MAX_ITEMS: usize, const MAX_STR: usize, D>(
+        deserializer: D,
+    ) -> Result<Vec<String>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let items = deserialize_vec::<BoundedString<MAX_STR>, MAX_ITEMS, D>(deserializer)?;
+        Ok(items.into_iter().map(|b| b.0).collect())
+    }
+}
+
+const MAX_CURSOR_RGBA_LEN: usize = (MAX_CURSOR_DIM as usize) * (MAX_CURSOR_DIM as usize) * 4;
+
 /// Canonical wire `FrameType` registry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -204,6 +335,41 @@ impl FrameType {
             _ => Some(Channel::Control),
         }
     }
+
+    /// Returns the strict maximum wire payload byte length permitted for this `FrameType`
+    /// BEFORE allocating or invoking Postcard deserialization.
+    pub const fn max_payload_len(self) -> usize {
+        match self {
+            Self::VideoFrame => MAX_FRAME_PAYLOAD_LEN,
+            Self::VideoConfig => MAX_EXTRADATA_LEN + 64,
+            Self::AudioConfig => 64,
+            Self::AudioFrame => MAX_AUDIO_FRAME_LEN,
+            Self::AuthHello => 1024,
+            Self::AuthChallenge => 512,
+            Self::AuthConfirm => 128,
+            Self::AuthReject => MAX_REASON_LEN + 64,
+            Self::PairRequest => 1024,
+            Self::PairResponse => MAX_REASON_LEN + 512,
+            Self::PingPong | Self::MediaAck | Self::RequestIdr => 64,
+            Self::LanCandidates => 2048,
+            Self::LanProbe | Self::LanProbeAck => 64,
+            Self::MouseMoveRel
+            | Self::MouseMoveAbs
+            | Self::MouseButton
+            | Self::MouseWheel
+            | Self::KeyEvent
+            | Self::CursorState => 64,
+            Self::TouchEvent => 256,
+            Self::UnicodeText => MAX_UNICODE_TEXT_LEN + 64,
+            Self::CursorImage => MAX_CURSOR_RGBA_LEN + 64,
+            Self::ClipboardSync => MAX_CLIPBOARD_LEN + 64,
+            Self::DisplayConfig
+            | Self::QualityConfig
+            | Self::SwitchMonitor
+            | Self::RequestMonitors => 64,
+            Self::MonitorList => 4096,
+        }
+    }
 }
 
 impl TryFrom<u8> for FrameType {
@@ -287,10 +453,11 @@ impl FrameHeader {
             buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
         ]);
         let payload_length = u32::from_be_bytes([buf[16], buf[17], buf[18], buf[19]]);
-        if payload_length as usize > MAX_FRAME_PAYLOAD_LEN {
+        let max_len = frame_type.max_payload_len();
+        if payload_length as usize > max_len {
             return Err(ProtoError::OversizedPayload {
                 len: payload_length as usize,
-                max: MAX_FRAME_PAYLOAD_LEN,
+                max: max_len,
             });
         }
         Ok(Self {
@@ -351,6 +518,7 @@ pub struct VideoConfig {
     pub width: u16,
     pub height: u16,
     pub fps: u8,
+    #[serde(deserialize_with = "serde_bounded::deserialize_vec::<u8, MAX_EXTRADATA_LEN, _>")]
     pub extradata: Vec<u8>,
 }
 
@@ -454,6 +622,9 @@ impl AudioFrame {
 /// Client display & decoder capabilities advertised in `AUTH_HELLO`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientCapabilities {
+    #[serde(
+        deserialize_with = "serde_bounded::deserialize_vec::<VideoCodec, MAX_SUPPORTED_CODECS, _>"
+    )]
     pub supported_codecs: Vec<VideoCodec>,
     pub screen_width: u16,
     pub screen_height: u16,
@@ -476,6 +647,7 @@ impl ClientCapabilities {
 /// `AUTH_HELLO` (`0x08`) payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthHello {
+    #[serde(deserialize_with = "serde_bounded::deserialize_string::<MAX_DEVICE_ID_LEN, _>")]
     pub client_device_id: String,
     pub client_id_pub: [u8; 32],
     pub e_c_pub: [u8; 32],
@@ -504,6 +676,8 @@ pub struct AuthChallenge {
     pub nonce_h: [u8; 32],
     pub host_id_pub: [u8; 32],
     pub mac_h: [u8; 32],
+    #[serde(with = "serde_sig64")]
+    pub sig_h: [u8; 64],
 }
 
 /// `AUTH_CONFIRM` (`0x0A`) payload.
@@ -516,6 +690,7 @@ pub struct AuthConfirm {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthReject {
     pub code: AuthRejectCode,
+    #[serde(deserialize_with = "serde_bounded::deserialize_string::<MAX_REASON_LEN, _>")]
     pub reason: String,
 }
 
@@ -534,12 +709,16 @@ impl AuthReject {
 /// `PAIR_REQUEST` (`0x0C`) payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairRequest {
+    #[serde(deserialize_with = "serde_bounded::deserialize_string::<MAX_DEVICE_ID_LEN, _>")]
     pub client_device_id: String,
     pub client_id_pub: [u8; 32],
+    #[serde(deserialize_with = "serde_bounded::deserialize_string::<MAX_DEVICE_NAME_LEN, _>")]
     pub device_name: String,
     pub e_c_pub: [u8; 32],
     pub nonce_c: [u8; 32],
     pub proof_c: [u8; 32],
+    #[serde(with = "serde_sig64")]
+    pub sig_c: [u8; 64],
 }
 
 impl PairRequest {
@@ -568,6 +747,9 @@ pub struct PairResponse {
     pub e_h_pub: [u8; 32],
     pub nonce_h: [u8; 32],
     pub proof_h: [u8; 32],
+    #[serde(with = "serde_sig64")]
+    pub sig_h: [u8; 64],
+    #[serde(deserialize_with = "serde_bounded::deserialize_opt_string::<MAX_REASON_LEN, _>")]
     pub reject_reason: Option<String>,
 }
 
@@ -640,6 +822,9 @@ pub struct RequestIdr {
 /// `LAN_CANDIDATES` (`0x13`) payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LanCandidates {
+    #[serde(
+        deserialize_with = "serde_bounded::deserialize_string_vec::<MAX_LAN_ADDRS, MAX_LAN_ADDR_LEN, _>"
+    )]
     pub addrs: Vec<String>,
     pub probe_token: [u8; 16],
 }
@@ -768,6 +953,9 @@ pub struct TouchPoint {
 /// `TOUCH_EVENT` (`0x24`) payload (`1..=10` points).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TouchEvent {
+    #[serde(
+        deserialize_with = "serde_bounded::deserialize_vec::<TouchPoint, MAX_TOUCH_POINTS, _>"
+    )]
     pub points: Vec<TouchPoint>,
 }
 
@@ -795,6 +983,7 @@ pub struct KeyEvent {
 /// `UNICODE_TEXT` (`0x26`) payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnicodeText {
+    #[serde(deserialize_with = "serde_bounded::deserialize_string::<MAX_UNICODE_TEXT_LEN, _>")]
     pub text: String,
 }
 
@@ -827,6 +1016,7 @@ pub struct CursorImage {
     pub height: u16,
     pub hotspot_x: u16,
     pub hotspot_y: u16,
+    #[serde(deserialize_with = "serde_bounded::deserialize_vec::<u8, MAX_CURSOR_RGBA_LEN, _>")]
     pub rgba: Vec<u8>,
 }
 
@@ -864,6 +1054,7 @@ impl CursorImage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipboardSync {
     pub seq_hash: u64,
+    #[serde(deserialize_with = "serde_bounded::deserialize_string::<MAX_CLIPBOARD_LEN, _>")]
     pub text: String,
 }
 
@@ -937,6 +1128,7 @@ impl QualityConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MonitorInfo {
     pub index: u32,
+    #[serde(deserialize_with = "serde_bounded::deserialize_string::<MAX_MONITOR_NAME_LEN, _>")]
     pub name: String,
     pub left: i32,
     pub top: i32,
@@ -968,6 +1160,7 @@ impl MonitorInfo {
 /// `MONITOR_LIST` (`0x42`) payload (Host -> Client).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct MonitorList {
+    #[serde(deserialize_with = "serde_bounded::deserialize_vec::<MonitorInfo, MAX_MONITORS, _>")]
     pub monitors: Vec<MonitorInfo>,
     pub active_index: u32,
 }
@@ -1166,10 +1359,11 @@ impl FramePayload {
             Self::SwitchMonitor(v) => postcard::to_allocvec(v)?,
             Self::RequestMonitors(v) => postcard::to_allocvec(v)?,
         };
-        if bytes.len() > MAX_FRAME_PAYLOAD_LEN {
+        let max_len = self.frame_type().max_payload_len();
+        if bytes.len() > max_len {
             return Err(ProtoError::OversizedPayload {
                 len: bytes.len(),
-                max: MAX_FRAME_PAYLOAD_LEN,
+                max: max_len,
             });
         }
         Ok(bytes)
@@ -1177,6 +1371,13 @@ impl FramePayload {
 
     /// Decodes a payload given a parsed `FrameHeader` and exact payload slice.
     pub fn decode_bytes(header: &FrameHeader, payload: &[u8]) -> Result<Self, ProtoError> {
+        let max_len = header.frame_type.max_payload_len();
+        if payload.len() > max_len {
+            return Err(ProtoError::OversizedPayload {
+                len: payload.len(),
+                max: max_len,
+            });
+        }
         let decoded = match header.frame_type {
             FrameType::VideoConfig => Self::VideoConfig(decode_exact_postcard(payload)?),
             FrameType::VideoFrame => Self::VideoFrame(VideoFrame {

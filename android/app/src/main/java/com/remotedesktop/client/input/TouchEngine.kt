@@ -58,6 +58,7 @@ enum class TouchActionType {
     POINTER_DOWN,
     MOVE,
     POINTER_UP,
+    POINTER_CANCEL,
     UP,
     CANCEL,
 }
@@ -117,19 +118,21 @@ class TouchEngine(
     initialTransform: ViewportTransform = ViewportTransform(),
     initialSettings: TouchSettings = TouchSettings(),
     touchSlopPx: Float = DEFAULT_TOUCH_SLOP_PX,
+    density: Float = DEFAULT_DENSITY,
 ) {
     companion object {
         const val MAX_TOUCH_POINTERS = 10
         const val DEFAULT_TOUCH_SLOP_PX = 20f
+        const val DEFAULT_DENSITY = 1f
         private const val TWO_FINGER_TAP_TIMEOUT_MS = 300L
         private const val THREE_FINGER_TAP_TIMEOUT_MS = 320L
         private const val DOUBLE_TAP_WINDOW_MS = 260L
         private const val DOUBLE_TAP_HOLD_DRAG_MS = 180L
         private const val DOUBLE_TAP_DRAG_SLOP_RATIO = 0.35f
-        private const val PINCH_ACTIVATION_PX = 28f
+        private const val PINCH_ACTIVATION_DP = 16f
         private const val PINCH_ACTIVATION_RATIO = 0.14f
-        private const val INERTIA_FRICTION = 0.88f
-        private const val INERTIA_MIN_VEL_PX_PER_SEC = 45f
+        private const val SCROLL_AXIS_LOCK_RATIO = 1.5f
+        private const val SCROLL_STOP_VEL_DP_PER_SEC = 22f
         private const val TRACKPAD_REF_SPEED = 2200f
         private const val TRACKPAD_MIN_GAIN = 0.72f
         private const val TRACKPAD_MAX_GAIN = 3.0f
@@ -155,6 +158,7 @@ class TouchEngine(
     }
 
     private val touchSlopPx: Float = if (touchSlopPx.isFinite()) touchSlopPx.coerceIn(10f, 96f) else DEFAULT_TOUCH_SLOP_PX
+    private val density: Float = if (density.isFinite() && density > 0f) density else DEFAULT_DENSITY
 
     var mode: InputMode = InputMode.TRACKPAD
         private set
@@ -180,7 +184,14 @@ class TouchEngine(
         WAIT_ALL_UP,
     }
 
+    private enum class ScrollAxisLock {
+        NONE,
+        VERTICAL,
+        HORIZONTAL,
+    }
+
     private var gesture = PointerGesture.IDLE
+    private var scrollAxisLock = ScrollAxisLock.NONE
     private var activeSinglePointerId = MotionEvent.INVALID_POINTER_ID
     private var lastDirectTouchNorm: Pair<Float, Float>? = null
     private var gestureStartTimeMs = 0L
@@ -332,6 +343,7 @@ class TouchEngine(
             }
         }
         gesture = PointerGesture.IDLE
+        scrollAxisLock = ScrollAxisLock.NONE
         activeSinglePointerId = MotionEvent.INVALID_POINTER_ID
         accumScrollX = 0f
         accumScrollY = 0f
@@ -394,7 +406,7 @@ class TouchEngine(
             event.actionMasked == MotionEvent.ACTION_POINTER_UP &&
             (event.flags and MotionEvent.FLAG_CANCELED) != 0
         val action = when {
-            canceledPointerUp -> TouchActionType.CANCEL
+            canceledPointerUp -> TouchActionType.POINTER_CANCEL
             event.actionMasked == MotionEvent.ACTION_DOWN -> TouchActionType.DOWN
             event.actionMasked == MotionEvent.ACTION_POINTER_DOWN -> TouchActionType.POINTER_DOWN
             event.actionMasked == MotionEvent.ACTION_MOVE -> TouchActionType.MOVE
@@ -458,11 +470,11 @@ class TouchEngine(
             rawDy = inertiaVelY * safeDtSec,
         )
 
-        val decay = INERTIA_FRICTION.pow(dtMs.coerceIn(1L, 50L) / 16f)
-        inertiaVelX *= decay
-        inertiaVelY *= decay
+        inertiaVelX = WheelScrollIntegrator.decayVelocity(inertiaVelX, safeDtSec)
+        inertiaVelY = WheelScrollIntegrator.decayVelocity(inertiaVelY, safeDtSec)
 
-        if (hypot(inertiaVelX, inertiaVelY) < INERTIA_MIN_VEL_PX_PER_SEC) {
+        val minStopVel = SCROLL_STOP_VEL_DP_PER_SEC * density
+        if (!inertiaVelX.isFinite() || !inertiaVelY.isFinite() || hypot(inertiaVelX, inertiaVelY) < minStopVel) {
             stopInertialScroll()
             return false
         }
@@ -475,6 +487,7 @@ class TouchEngine(
         inertiaActive = false
         inertiaVelX = 0f
         inertiaVelY = 0f
+        scrollAxisLock = ScrollAxisLock.NONE
     }
 
     fun currentCursorNormalized(): Pair<Float, Float> {
@@ -586,19 +599,44 @@ class TouchEngine(
     }
 
     private fun emitWheelDelta(rawDx: Float, rawDy: Float) {
-        val signY = if (settings.naturalScroll) 1f else -1f
-        val signX = if (settings.naturalScroll) -1f else 1f
-        accumScrollX += rawDx * settings.scrollSpeed * signX
-        accumScrollY += rawDy * settings.scrollSpeed * signY
-        val emitX = accumScrollX.roundToInt()
-        val emitY = accumScrollY.roundToInt()
-        if (emitX != 0 || emitY != 0) {
-            accumScrollX -= emitX
-            accumScrollY -= emitY
-            dispatcher.sendMouseWheel(
-                emitX.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort(),
-                emitY.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort(),
+        if (!rawDx.isFinite() || !rawDy.isFinite()) return
+        val effDx = when (scrollAxisLock) {
+            ScrollAxisLock.VERTICAL -> 0f
+            ScrollAxisLock.HORIZONTAL -> rawDx
+            ScrollAxisLock.NONE -> if (abs(rawDx) < abs(rawDy) * 0.35f) 0f else rawDx
+        }
+        val effDy = when (scrollAxisLock) {
+            ScrollAxisLock.HORIZONTAL -> 0f
+            ScrollAxisLock.VERTICAL -> rawDy
+            ScrollAxisLock.NONE -> if (abs(rawDy) < abs(rawDx) * 0.35f) 0f else rawDy
+        }
+        val stepPx = WheelScrollIntegrator.stepPxForDensity(density)
+        val (wheelX, nextAccumX) = if (effDx != 0f) {
+            WheelScrollIntegrator.accumulate(
+                prevAccumPx = accumScrollX,
+                dyPx = effDx,
+                stepPx = stepPx,
+                naturalScroll = !settings.naturalScroll,
+                scrollSpeed = settings.scrollSpeed,
             )
+        } else {
+            0.toShort() to accumScrollX
+        }
+        val (wheelY, nextAccumY) = if (effDy != 0f) {
+            WheelScrollIntegrator.accumulate(
+                prevAccumPx = accumScrollY,
+                dyPx = effDy,
+                stepPx = stepPx,
+                naturalScroll = settings.naturalScroll,
+                scrollSpeed = settings.scrollSpeed,
+            )
+        } else {
+            0.toShort() to accumScrollY
+        }
+        accumScrollX = nextAccumX
+        accumScrollY = nextAccumY
+        if (wheelX.toInt() != 0 || wheelY.toInt() != 0) {
+            dispatcher.sendMouseWheel(wheelX, wheelY)
         }
     }
 
@@ -627,6 +665,7 @@ class TouchEngine(
         accumScrollY = 0f
         inertiaVelX = 0f
         inertiaVelY = 0f
+        scrollAxisLock = ScrollAxisLock.NONE
         lastScrollMoveTimeMs = t
         gesture = PointerGesture.TWO_FINGER_MAYBE_TAP_OR_SCROLL
     }
@@ -645,6 +684,7 @@ class TouchEngine(
 
     private fun handleTwoFingerMove(ptrs: List<PointerSample>, dt: Long) {
         val (mx, my, span) = midpointAndSpan(ptrs[0], ptrs[1])
+        if (!mx.isFinite() || !my.isFinite() || !span.isFinite()) return
         val dMidX = mx - prevMidX
         val dMidY = my - prevMidY
         val spanDeltaFromInit = abs(span - initialPinchSpan)
@@ -654,14 +694,22 @@ class TouchEngine(
             0f
         }
 
-        if (gesture != PointerGesture.PINCH_ZOOM &&
-            (spanDeltaFromInit > PINCH_ACTIVATION_PX && spanRatioFromInit > PINCH_ACTIVATION_RATIO)
-        ) {
-            gesture = PointerGesture.PINCH_ZOOM
-        } else if (gesture == PointerGesture.TWO_FINGER_MAYBE_TAP_OR_SCROLL &&
-            hypot(mx - twoFingerStartMidX, my - twoFingerStartMidY) > touchSlopPx * 0.75f
-        ) {
-            gesture = PointerGesture.TWO_FINGER_SCROLL
+        if (gesture == PointerGesture.TWO_FINGER_MAYBE_TAP_OR_SCROLL) {
+            val pinchActivationPx = PINCH_ACTIVATION_DP * density
+            if (spanDeltaFromInit > pinchActivationPx && spanRatioFromInit > PINCH_ACTIVATION_RATIO) {
+                gesture = PointerGesture.PINCH_ZOOM
+            } else {
+                val totalDx = mx - twoFingerStartMidX
+                val totalDy = my - twoFingerStartMidY
+                if (hypot(totalDx, totalDy) > touchSlopPx * 0.75f) {
+                    scrollAxisLock = when {
+                        abs(totalDy) >= abs(totalDx) * SCROLL_AXIS_LOCK_RATIO -> ScrollAxisLock.VERTICAL
+                        abs(totalDx) >= abs(totalDy) * SCROLL_AXIS_LOCK_RATIO -> ScrollAxisLock.HORIZONTAL
+                        else -> ScrollAxisLock.NONE
+                    }
+                    gesture = PointerGesture.TWO_FINGER_SCROLL
+                }
+            }
         }
 
         if (gesture == PointerGesture.PINCH_ZOOM) {
@@ -676,13 +724,16 @@ class TouchEngine(
             dispatcher.onViewportTransformChanged(viewportTransform)
         } else if (gesture == PointerGesture.TWO_FINGER_SCROLL) {
             emitWheelDelta(dMidX, dMidY)
-            if (hypot(dMidX, dMidY) > 0.5f) {
+            val activeDx = if (scrollAxisLock == ScrollAxisLock.VERTICAL) 0f else dMidX
+            val activeDy = if (scrollAxisLock == ScrollAxisLock.HORIZONTAL) 0f else dMidY
+            if (activeDx.isFinite() && activeDy.isFinite() && hypot(activeDx, activeDy) > 0.5f) {
                 lastScrollMoveTimeMs = lastEventTimeMs
-                val dtSec = dt / 1000f
-                val instVx = dMidX / dtSec
-                val instVy = dMidY / dtSec
-                inertiaVelX = inertiaVelX * 0.4f + instVx * 0.6f
-                inertiaVelY = inertiaVelY * 0.4f + instVy * 0.6f
+                val maxVel = WheelScrollIntegrator.MAX_INERTIA_VEL_DP_PER_SEC * density
+                val velDtSec = dt.coerceIn(4L, 100L) / 1000f
+                val instVx = (activeDx / velDtSec).coerceIn(-maxVel, maxVel)
+                val instVy = (activeDy / velDtSec).coerceIn(-maxVel, maxVel)
+                inertiaVelX = (inertiaVelX * 0.4f + instVx * 0.6f).coerceIn(-maxVel, maxVel)
+                inertiaVelY = (inertiaVelY * 0.4f + instVy * 0.6f).coerceIn(-maxVel, maxVel)
             }
         }
 
@@ -725,9 +776,11 @@ class TouchEngine(
 
             PointerGesture.TWO_FINGER_SCROLL -> {
                 val pauseMs = (t - lastScrollMoveTimeMs).coerceAtLeast(0L)
-                if (pauseMs < WheelScrollIntegrator.PAUSE_CANCEL_MS &&
-                    hypot(inertiaVelX, inertiaVelY) >= INERTIA_MIN_VEL_PX_PER_SEC
-                ) {
+                val speed = hypot(inertiaVelX, inertiaVelY)
+                if (WheelScrollIntegrator.shouldLaunchInertia(speed, pauseMs, density)) {
+                    val maxVel = WheelScrollIntegrator.MAX_INERTIA_VEL_DP_PER_SEC * density
+                    inertiaVelX = inertiaVelX.coerceIn(-maxVel, maxVel)
+                    inertiaVelY = inertiaVelY.coerceIn(-maxVel, maxVel)
                     inertiaActive = true
                 }
                 gesture = PointerGesture.WAIT_ALL_UP
@@ -883,6 +936,46 @@ class TouchEngine(
                 handleMultiFingerPointerUp(t)
             }
 
+            TouchActionType.POINTER_CANCEL -> {
+                val canceledPtr = ptrs.getOrNull(frame.actionIndex)
+                val remaining = if (canceledPtr != null) {
+                    ptrs.filter { it.id != canceledPtr.id }
+                } else {
+                    emptyList()
+                }
+                stopInertialScroll()
+                when {
+                    remaining.isEmpty() -> {
+                        releaseAllMouseButtons()
+                        gesture = PointerGesture.IDLE
+                        activeSinglePointerId = MotionEvent.INVALID_POINTER_ID
+                    }
+
+                    remaining.size == 1 -> {
+                        val p = remaining[0]
+                        val keepDrag = gesture == PointerGesture.ONE_FINGER_DRAG && p.id == activeSinglePointerId
+                        if (!keepDrag) {
+                            releaseAllMouseButtons()
+                            gesture = PointerGesture.ONE_FINGER_MOVE
+                        }
+                        activeSinglePointerId = p.id
+                        prevSingleX = p.x
+                        prevSingleY = p.y
+                        downStartX = p.x
+                        downStartY = p.y
+                        lastEventTimeMs = t
+                    }
+
+                    remaining.size == 2 -> {
+                        enterTwoFingerGesture(remaining, t)
+                    }
+
+                    else -> {
+                        enterThreeFingerGesture(remaining, t)
+                    }
+                }
+            }
+
             TouchActionType.UP -> {
                 when (gesture) {
                     PointerGesture.ONE_FINGER_MAYBE_TAP -> {
@@ -930,9 +1023,11 @@ class TouchEngine(
 
                     PointerGesture.TWO_FINGER_SCROLL -> {
                         val pauseMs = (t - lastScrollMoveTimeMs).coerceAtLeast(0L)
-                        if (pauseMs < WheelScrollIntegrator.PAUSE_CANCEL_MS &&
-                            hypot(inertiaVelX, inertiaVelY) >= INERTIA_MIN_VEL_PX_PER_SEC
-                        ) {
+                        val speed = hypot(inertiaVelX, inertiaVelY)
+                        if (WheelScrollIntegrator.shouldLaunchInertia(speed, pauseMs, density)) {
+                            val maxVel = WheelScrollIntegrator.MAX_INERTIA_VEL_DP_PER_SEC * density
+                            inertiaVelX = inertiaVelX.coerceIn(-maxVel, maxVel)
+                            inertiaVelY = inertiaVelY.coerceIn(-maxVel, maxVel)
                             inertiaActive = true
                         }
                     }
@@ -1067,6 +1162,28 @@ class TouchEngine(
                     } else if (activeTouchPointers.containsKey(p.id)) {
                         activeTouchPointers[p.id] = norm
                         batch.add(FfiTouchPoint(p.id.toUInt(), FfiTouchPhase.MOVE, norm.u16X, norm.u16Y))
+                    }
+                }
+            }
+
+            TouchActionType.POINTER_CANCEL -> {
+                val canceledPtr = ptrs.getOrNull(frame.actionIndex)
+                if (canceledPtr == null) {
+                    for (p in cappedPtrs) {
+                        val norm = viewportTransform.screenToNormalized(p.x, p.y)
+                        batch.add(FfiTouchPoint(p.id.toUInt(), FfiTouchPhase.CANCEL, norm.u16X, norm.u16Y))
+                    }
+                    activeTouchPointers.clear()
+                } else {
+                    for (p in cappedPtrs) {
+                        val norm = viewportTransform.screenToNormalized(p.x, p.y)
+                        if (p.id == canceledPtr.id) {
+                            activeTouchPointers.remove(p.id)
+                            batch.add(FfiTouchPoint(p.id.toUInt(), FfiTouchPhase.CANCEL, norm.u16X, norm.u16Y))
+                        } else if (activeTouchPointers.containsKey(p.id)) {
+                            activeTouchPointers[p.id] = norm
+                            batch.add(FfiTouchPoint(p.id.toUInt(), FfiTouchPhase.MOVE, norm.u16X, norm.u16Y))
+                        }
                     }
                 }
             }

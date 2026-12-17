@@ -18,8 +18,8 @@ use crate::error::HostError;
 pub use audio::{AudioCapturer, NullAudioCapturer};
 pub use clipboard::ClipboardHandler;
 pub use cursor::{
-    query_os_cursor_normalized, query_os_cursor_normalized_in_bounds, CapturedCursor,
-    CursorShapeWatcher,
+    query_os_cursor_info_in_bounds, query_os_cursor_normalized,
+    query_os_cursor_normalized_in_bounds, CapturedCursor, CursorSample, CursorShapeWatcher,
 };
 pub use mouse_key::{is_process_elevated, MouseKeyHandler};
 pub use touch::TouchHandler;
@@ -65,6 +65,13 @@ pub enum InputRecord {
     },
 }
 
+struct VirtualCursorState {
+    x: u16,
+    y: u16,
+    cursor_hash: u64,
+    visible: bool,
+}
+
 /// Dispatches decoded remote input & clipboard events to Windows OS injectors
 /// (or safe dry-run mode) and maintains the bounded `received_inputs` ring buffer
 /// plus virtual cursor coordinates for `CURSOR_STATE` feedback.
@@ -76,7 +83,7 @@ pub struct ControlDispatcher {
     unicode: UnicodeImeHandler,
     clipboard: Mutex<ClipboardHandler>,
     cursor: Mutex<CursorShapeWatcher>,
-    virtual_cursor: Mutex<(u16, u16, u64)>,
+    virtual_cursor: Mutex<VirtualCursorState>,
     recorded_inputs: Mutex<VecDeque<InputRecord>>,
 }
 
@@ -97,7 +104,12 @@ impl ControlDispatcher {
                 Arc::clone(&capture_bounds),
             )),
             capture_bounds,
-            virtual_cursor: Mutex::new((32768, 32768, 1)),
+            virtual_cursor: Mutex::new(VirtualCursorState {
+                x: 32768,
+                y: 32768,
+                cursor_hash: 1,
+                visible: true,
+            }),
             recorded_inputs: Mutex::new(VecDeque::with_capacity(MAX_RECORDED_INPUTS)),
         }
     }
@@ -153,19 +165,20 @@ impl ControlDispatcher {
                 let bounds = *self.capture_bounds.read().unwrap();
                 let mut cur = self.virtual_cursor.lock().unwrap();
                 if !self.dry_run {
-                    if let Some((nx, ny)) = query_os_cursor_normalized_in_bounds(bounds) {
-                        cur.0 = nx;
-                        cur.1 = ny;
+                    if let Some((nx, ny, visible)) = query_os_cursor_info_in_bounds(bounds) {
+                        cur.x = nx;
+                        cur.y = ny;
+                        cur.visible = visible;
                     }
                 } else {
-                    cur.0 = (cur.0 as i32).saturating_add(m.dx).clamp(0, 65535) as u16;
-                    cur.1 = (cur.1 as i32).saturating_add(m.dy).clamp(0, 65535) as u16;
+                    cur.x = (cur.x as i32).saturating_add(m.dx).clamp(0, 65535) as u16;
+                    cur.y = (cur.y as i32).saturating_add(m.dy).clamp(0, 65535) as u16;
                 }
                 Ok(Some(CursorState {
-                    visible: true,
-                    x: cur.0,
-                    y: cur.1,
-                    cursor_hash: cur.2,
+                    visible: cur.visible,
+                    x: cur.x,
+                    y: cur.y,
+                    cursor_hash: cur.cursor_hash,
                 }))
             }
             InputEvent::MouseMoveAbs(m) => {
@@ -174,22 +187,23 @@ impl ControlDispatcher {
                 let bounds = *self.capture_bounds.read().unwrap();
                 let mut cur = self.virtual_cursor.lock().unwrap();
                 if !self.dry_run {
-                    if let Some((nx, ny)) = query_os_cursor_normalized_in_bounds(bounds) {
-                        cur.0 = nx;
-                        cur.1 = ny;
+                    if let Some((nx, ny, visible)) = query_os_cursor_info_in_bounds(bounds) {
+                        cur.x = nx;
+                        cur.y = ny;
+                        cur.visible = visible;
                     } else {
-                        cur.0 = m.x;
-                        cur.1 = m.y;
+                        cur.x = m.x;
+                        cur.y = m.y;
                     }
                 } else {
-                    cur.0 = m.x;
-                    cur.1 = m.y;
+                    cur.x = m.x;
+                    cur.y = m.y;
                 }
                 Ok(Some(CursorState {
-                    visible: true,
-                    x: cur.0,
-                    y: cur.1,
-                    cursor_hash: cur.2,
+                    visible: cur.visible,
+                    x: cur.x,
+                    y: cur.y,
+                    cursor_hash: cur.cursor_hash,
                 }))
             }
             InputEvent::MouseButton(b) => {
@@ -252,18 +266,41 @@ impl ControlDispatcher {
     pub fn poll_cursor_shape(&self) -> Option<CapturedCursor> {
         let res = self.cursor.lock().unwrap().poll_if_changed();
         if let Some(ref c) = res {
-            self.virtual_cursor.lock().unwrap().2 = c.image.cursor_hash;
+            let mut cur = self.virtual_cursor.lock().unwrap();
+            cur.visible = c.state.visible;
+            cur.x = c.state.x;
+            cur.y = c.state.y;
+            if let Some(ref img) = c.image {
+                cur.cursor_hash = img.cursor_hash;
+            }
+        }
+        res
+    }
+
+    /// Processes a synthetic cursor sample (used by tests to verify hidden/visible state propagation).
+    pub fn apply_cursor_sample(&self, sample: CursorSample) -> Option<CapturedCursor> {
+        let res = self.cursor.lock().unwrap().process_sample(sample);
+        if let Some(ref c) = res {
+            let mut cur = self.virtual_cursor.lock().unwrap();
+            cur.visible = c.state.visible;
+            cur.x = c.state.x;
+            cur.y = c.state.y;
+            if let Some(ref img) = c.image {
+                cur.cursor_hash = img.cursor_hash;
+            }
         }
         res
     }
 
     pub fn reset_session_caches(&self) {
         self.mouse_key.release_all_buttons();
+        let _ = self.mouse_key.release_all_keys();
         self.touch.lock().unwrap().reset_contacts();
         self.cursor.lock().unwrap().reset_session_cache();
         let mut cur = self.virtual_cursor.lock().unwrap();
-        cur.0 = 32768;
-        cur.1 = 32768;
+        cur.x = 32768;
+        cur.y = 32768;
+        cur.visible = true;
     }
 
     pub fn active_touch_count(&self) -> usize {
@@ -272,6 +309,14 @@ impl ControlDispatcher {
 
     pub fn pressed_mouse_buttons_mask(&self) -> u8 {
         self.mouse_key.pressed_buttons_mask()
+    }
+
+    pub fn pressed_keys(&self) -> Vec<(u16, u16)> {
+        self.mouse_key.pressed_keys()
+    }
+
+    pub fn pressed_keys_count(&self) -> usize {
+        self.mouse_key.pressed_keys_count()
     }
 }
 

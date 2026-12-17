@@ -1019,6 +1019,7 @@ async fn mode_a_smuggling_rejection_post_auth() {
                 e_c_pub: [2; 32],
                 nonce_c: [3; 32],
                 proof_c: [4; 32],
+                sig_c: [5; 64],
             }),
         )
         .unwrap(),
@@ -5736,4 +5737,737 @@ fn session_config_and_transport_config_align_p2p_defaults_and_ewma_alpha() {
     assert_eq!(sc.lan_rtt_threshold_ms, DEFAULT_P2P_RTT_THRESHOLD_MS);
     assert_eq!(sc.lan_probe_timeout_ms, tc.lan_probe_timeout_ms);
     assert_eq!(sc.lan_rtt_threshold_ms, tc.lan_rtt_threshold_ms);
+}
+
+#[tokio::test]
+async fn sec01_host_rejects_public_vpskey_string_without_relay_token() {
+    use core_proto::{ClientPairingHandshake, PairingBundle, VPS_KEY_AUTO_PAIR_CODE};
+    use core_transport::{TransportConnectConfig, TransportConnector, TransportMessage};
+
+    let (endpoint, _) = make_endpoint_with_cert("real-vps-secret-token");
+    let host_id = IdentityKeypair::generate();
+    let attacker_id = IdentityKeypair::generate();
+    let legit_id = IdentityKeypair::generate();
+    let sb = MockSwitchboard::new();
+
+    let mut host_cfg = fast_session_config();
+    host_cfg.allow_vps_key_auto_enroll = true;
+    host_cfg.vps_enroll_relay_token = Some(endpoint.relay_token.clone());
+
+    let (host_handle, mut host_events, _ht) = HostSessionManager::start(
+        "room-sec01-e2e",
+        host_id.clone(),
+        Arc::new(InMemoryTrustStoreRepo::new()),
+        sb.host_acceptor(),
+        host_cfg,
+    )
+    .unwrap();
+
+    // 1. Attacker sends PairRequest derived from public "VPSKEY" string (without relay_token) -> REJECTED!
+    let attacker_conn = sb
+        .client_connector("real-vps-secret-token")
+        .connect_control(TransportConnectConfig::new(
+            core_proto::Role::Client,
+            "room-sec01-e2e",
+            1,
+            endpoint.clone(),
+        ))
+        .await
+        .unwrap();
+    let (_hs_att, req_att) = ClientPairingHandshake::start(
+        &attacker_id,
+        "room-sec01-e2e".into(),
+        "Attacker".into(),
+        VPS_KEY_AUTO_PAIR_CODE,
+        Some(host_id.public_bytes()),
+    )
+    .unwrap();
+    let att_wire = encode_cleartext(&Frame::new(1, 0, FramePayload::PairRequest(req_att)).unwrap())
+        .unwrap();
+    attacker_conn
+        .send(Channel::Control, &att_wire)
+        .await
+        .unwrap();
+    let att_resp = loop {
+        match attacker_conn.recv(Channel::Control).await.unwrap() {
+            TransportMessage::WireRecord(b) => {
+                break core_client::decode_pre_auth_control(&b).unwrap();
+            }
+            TransportMessage::RelayNotice(_) => continue,
+        }
+    };
+    let FramePayload::PairResponse(resp) = att_resp.payload else {
+        panic!("expected PairResponse");
+    };
+    assert!(
+        !resp.accepted,
+        "Host MUST reject public 'VPSKEY' literal PairRequest without relay_token HKDF proof"
+    );
+    attacker_conn.close().await.unwrap();
+    assert!(host_handle.list_trusted_devices().is_empty());
+
+    // 2. Legitimate client using enroll_with_vps_key (derives HKDF from relay_token) -> ACCEPTED!
+    let legit_store = InMemoryCredentialStore::new();
+    let bundle = PairingBundle {
+        room_id: "room-sec01-e2e".into(),
+        pairing_code: VPS_KEY_AUTO_PAIR_CODE.into(),
+        host_id_pub: host_id.public_bytes(),
+        relay_config: endpoint.clone(),
+    };
+    let cred = core_client::pair_with_bundle(
+        &bundle,
+        &legit_id,
+        "LegitAndroid",
+        sb.client_connector("real-vps-secret-token"),
+        &legit_store,
+        &fast_session_config(),
+    )
+    .await
+    .expect("legitimate HKDF VPS-Key auto-enroll must succeed");
+    assert_eq!(cred.host_id_pub, host_id.public_bytes());
+    wait_for_event(&mut host_events, Duration::from_secs(2), |e| {
+        matches!(e, SessionEvent::DevicePaired(d) if d.device_id == legit_id.device_id())
+    })
+    .await;
+
+    host_handle.shutdown().await;
+    sb.close_acceptor();
+}
+
+#[tokio::test]
+async fn net03_host_stalled_control_does_not_hang_heartbeat_revoke_or_router_fence() {
+    use core_transport::{Transport, TransportError, TransportKind, TransportMessage};
+    use tokio::sync::Notify;
+
+    struct ControlStallTransport {
+        inner: Box<dyn Transport>,
+        stall_ctrl_send: Arc<std::sync::atomic::AtomicBool>,
+        drop_ctrl_rx: Arc<std::sync::atomic::AtomicBool>,
+        unblock_notify: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl Transport for ControlStallTransport {
+        fn kind(&self) -> TransportKind {
+            self.inner.kind()
+        }
+        fn conn_id(&self) -> u64 {
+            self.inner.conn_id()
+        }
+        fn initial_control_status(&self) -> core_proto::RelayStatus {
+            self.inner.initial_control_status()
+        }
+        fn is_media_open(&self) -> bool {
+            self.inner.is_media_open()
+        }
+        async fn send(
+            &self,
+            channel: Channel,
+            record: &[u8],
+        ) -> Result<core_transport::SendMetrics, TransportError> {
+            if channel == Channel::Control
+                && self.stall_ctrl_send.load(std::sync::atomic::Ordering::Acquire)
+            {
+                self.unblock_notify.notified().await;
+                return Err(TransportError::Closed);
+            }
+            self.inner.send(channel, record).await
+        }
+        async fn recv(&self, channel: Channel) -> Result<TransportMessage, TransportError> {
+            if channel == Channel::Control
+                && self.drop_ctrl_rx.load(std::sync::atomic::Ordering::Acquire)
+            {
+                self.unblock_notify.notified().await;
+                return Err(TransportError::Closed);
+            }
+            self.inner.recv(channel).await
+        }
+        async fn open_media(&self) -> Result<(), TransportError> {
+            self.inner.open_media().await
+        }
+        async fn close_media(&self) -> Result<(), TransportError> {
+            self.inner.close_media().await
+        }
+        fn stall_metrics(&self, channel: Channel) -> core_transport::StallMetrics {
+            self.inner.stall_metrics(channel)
+        }
+        fn take_media_peak_stall_ms(&self) -> u64 {
+            self.inner.take_media_peak_stall_ms()
+        }
+        async fn close(&self) -> Result<(), TransportError> {
+            self.unblock_notify.notify_waiters();
+            self.inner.close().await
+        }
+    }
+
+    struct CtrlStallAcceptor {
+        inner: Arc<dyn core_client::HostTransportAcceptor>,
+        stall_ctrl_send: Arc<std::sync::atomic::AtomicBool>,
+        drop_ctrl_rx: Arc<std::sync::atomic::AtomicBool>,
+        unblock_notify: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl core_client::HostTransportAcceptor for CtrlStallAcceptor {
+        async fn accept_control(&self) -> Result<Box<dyn Transport>, ClientError> {
+            let inner = self.inner.accept_control().await?;
+            Ok(Box::new(ControlStallTransport {
+                inner,
+                stall_ctrl_send: Arc::clone(&self.stall_ctrl_send),
+                drop_ctrl_rx: Arc::clone(&self.drop_ctrl_rx),
+                unblock_notify: Arc::clone(&self.unblock_notify),
+            }))
+        }
+    }
+
+    // --- Part A: Stalled Host Control does NOT hang revoke_device or router_task ---
+    let (endpoint, _) = make_endpoint_with_cert("tok-net03-a");
+    let host_id = IdentityKeypair::generate();
+    let client_id = IdentityKeypair::generate();
+    let (store, cred) = seed_paired_trust(&host_id, &client_id, "room-net03-a", endpoint);
+    let sb = MockSwitchboard::new();
+    let stall_ctrl = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let drop_rx = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let unblock = Arc::new(Notify::new());
+    let acceptor = Arc::new(CtrlStallAcceptor {
+        inner: sb.host_acceptor(),
+        stall_ctrl_send: Arc::clone(&stall_ctrl),
+        drop_ctrl_rx: Arc::clone(&drop_rx),
+        unblock_notify: Arc::clone(&unblock),
+    });
+
+    let (host_handle, mut host_events, _ht) = HostSessionManager::start(
+        "room-net03-a",
+        host_id.clone(),
+        Arc::new(InMemoryTrustStoreRepo::with_store(store)),
+        acceptor,
+        fast_session_config(),
+    )
+    .unwrap();
+    let (client_handle, mut client_events, client_task) = ClientSession::connect(
+        cred,
+        client_id.clone(),
+        sb.client_connector("tok-net03-a"),
+        fast_session_config(),
+    )
+    .unwrap();
+
+    wait_for_event(&mut host_events, Duration::from_secs(2), |e| {
+        matches!(e, SessionEvent::PeerAuthenticated { .. })
+    })
+    .await;
+    wait_for_event(&mut client_events, Duration::from_secs(2), |e| {
+        matches!(e, SessionEvent::Authenticated { .. })
+    })
+    .await;
+
+    // Arm Control write stall and flood 200 Control commands so queues saturate completely.
+    stall_ctrl.store(true, std::sync::atomic::Ordering::Release);
+    let mut floods = Vec::new();
+    for i in 0..200 {
+        let sess = host_handle.session().clone();
+        floods.push(tokio::spawn(async move {
+            let _ = sess
+                .send_cursor_state(CursorState {
+                    visible: true,
+                    x: i,
+                    y: i,
+                    cursor_hash: i as u64,
+                })
+                .await;
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // revoke_device MUST finish quickly (<= 1.5s) even though Host Control write is permanently stalled!
+    let t_rev = tokio::time::Instant::now();
+    let revoked = tokio::time::timeout(
+        Duration::from_secs(2),
+        host_handle.revoke_device(&client_id.device_id()),
+    )
+    .await
+    .expect("revoke_device must NOT hang when Host Control is stalled")
+    .unwrap();
+    assert!(revoked);
+    assert!(t_rev.elapsed() < Duration::from_millis(1_500));
+
+    wait_for_event(&mut host_events, Duration::from_secs(2), |e| {
+        matches!(e, SessionEvent::StateChanged(SessionState::Disconnected))
+    })
+    .await;
+
+    unblock.notify_waiters();
+    for f in floods {
+        let _ = f.await;
+    }
+    client_handle.disconnect().await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), client_task).await;
+    host_handle.shutdown().await;
+    sb.close_acceptor();
+
+    // --- Part B: Stalled Host Control does NOT hang heartbeat timeout ---
+    let (endpoint_b, _) = make_endpoint_with_cert("tok-net03-b");
+    let host_id_b = IdentityKeypair::generate();
+    let client_id_b = IdentityKeypair::generate();
+    let (store_b, cred_b) = seed_paired_trust(&host_id_b, &client_id_b, "room-net03-b", endpoint_b);
+    let sb_b = MockSwitchboard::new();
+    let stall_ctrl_b = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let drop_rx_b = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let unblock_b = Arc::new(Notify::new());
+    let acceptor_b = Arc::new(CtrlStallAcceptor {
+        inner: sb_b.host_acceptor(),
+        stall_ctrl_send: Arc::clone(&stall_ctrl_b),
+        drop_ctrl_rx: Arc::clone(&drop_rx_b),
+        unblock_notify: Arc::clone(&unblock_b),
+    });
+
+    let mut cfg_b = fast_session_config();
+    cfg_b.heartbeat_interval = Duration::from_millis(120);
+    cfg_b.heartbeat_timeout = Duration::from_millis(450);
+
+    let (host_handle_b, mut host_events_b, _ht_b) = HostSessionManager::start(
+        "room-net03-b",
+        host_id_b,
+        Arc::new(InMemoryTrustStoreRepo::with_store(store_b)),
+        acceptor_b,
+        cfg_b.clone(),
+    )
+    .unwrap();
+    let (client_handle_b, mut client_events_b, client_task_b) = ClientSession::connect(
+        cred_b,
+        client_id_b,
+        sb_b.client_connector("tok-net03-b"),
+        cfg_b,
+    )
+    .unwrap();
+
+    wait_for_event(&mut host_events_b, Duration::from_secs(2), |e| {
+        matches!(e, SessionEvent::PeerAuthenticated { .. })
+    })
+    .await;
+    wait_for_event(&mut client_events_b, Duration::from_secs(2), |e| {
+        matches!(e, SessionEvent::Authenticated { .. })
+    })
+    .await;
+
+    // Stall BOTH Control send AND Control rx -> Host heartbeat timeout MUST still fire cleanly (< 2s)!
+    stall_ctrl_b.store(true, std::sync::atomic::Ordering::Release);
+    drop_rx_b.store(true, std::sync::atomic::Ordering::Release);
+    let sess_b = host_handle_b.session().clone();
+    let stalled_ctrl_b = tokio::spawn(async move {
+        let _ = sess_b
+            .send_cursor_state(CursorState {
+                visible: true,
+                x: 1,
+                y: 1,
+                cursor_hash: 1,
+            })
+            .await;
+    });
+
+    wait_for_event(&mut host_events_b, Duration::from_secs(2), |e| {
+        matches!(e, SessionEvent::StateChanged(SessionState::Disconnected))
+    })
+    .await;
+
+    unblock_b.notify_waiters();
+    let _ = stalled_ctrl_b.await;
+    client_handle_b.disconnect().await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), client_task_b).await;
+    host_handle_b.shutdown().await;
+    sb_b.close_acceptor();
+}
+
+#[tokio::test]
+async fn net05_concurrent_lan_candidates_do_not_abort_inflight_upgrade() {
+    use core_proto::LanCandidates;
+    use core_transport::{
+        Transport, TransportConnectConfig, TransportConnector, TransportError, TransportKind,
+        TransportMessage,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct SlowUpgradeTransport {
+        inner: Box<dyn Transport>,
+        kind_upgraded: Arc<AtomicBool>,
+        calls: Arc<AtomicUsize>,
+        aborted_calls: Arc<AtomicUsize>,
+        fail_first: bool,
+    }
+
+    struct AbortGuard {
+        completed: bool,
+        aborted_calls: Arc<AtomicUsize>,
+    }
+    impl Drop for AbortGuard {
+        fn drop(&mut self) {
+            if !self.completed {
+                self.aborted_calls.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Transport for SlowUpgradeTransport {
+        fn kind(&self) -> TransportKind {
+            if self.kind_upgraded.load(Ordering::Acquire) {
+                TransportKind::QuicLanDirect
+            } else {
+                self.inner.kind()
+            }
+        }
+        fn conn_id(&self) -> u64 {
+            self.inner.conn_id()
+        }
+        fn initial_control_status(&self) -> core_proto::RelayStatus {
+            self.inner.initial_control_status()
+        }
+        fn is_media_open(&self) -> bool {
+            self.inner.is_media_open()
+        }
+        async fn send(
+            &self,
+            channel: Channel,
+            record: &[u8],
+        ) -> Result<core_transport::SendMetrics, TransportError> {
+            self.inner.send(channel, record).await
+        }
+        async fn recv(&self, channel: Channel) -> Result<TransportMessage, TransportError> {
+            self.inner.recv(channel).await
+        }
+        async fn open_media(&self) -> Result<(), TransportError> {
+            self.inner.open_media().await
+        }
+        async fn close_media(&self) -> Result<(), TransportError> {
+            self.inner.close_media().await
+        }
+        fn stall_metrics(&self, channel: Channel) -> core_transport::StallMetrics {
+            self.inner.stall_metrics(channel)
+        }
+        fn take_media_peak_stall_ms(&self) -> u64 {
+            self.inner.take_media_peak_stall_ms()
+        }
+        async fn try_lan_upgrade(
+            &self,
+            _candidates: LanCandidates,
+        ) -> Result<Option<TransportKind>, TransportError> {
+            let mut guard = AbortGuard {
+                completed: false,
+                aborted_calls: Arc::clone(&self.aborted_calls),
+            };
+            let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            guard.completed = true;
+            if self.fail_first && idx == 0 {
+                return Ok(None);
+            }
+            self.kind_upgraded.store(true, Ordering::Release);
+            Ok(Some(TransportKind::QuicLanDirect))
+        }
+        async fn close(&self) -> Result<(), TransportError> {
+            self.inner.close().await
+        }
+    }
+
+    struct SlowUpgradeConnector {
+        inner: Arc<dyn TransportConnector>,
+        kind_upgraded: Arc<AtomicBool>,
+        calls: Arc<AtomicUsize>,
+        aborted_calls: Arc<AtomicUsize>,
+        fail_first: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl TransportConnector for SlowUpgradeConnector {
+        async fn connect_control(
+            &self,
+            config: TransportConnectConfig,
+        ) -> Result<Box<dyn Transport>, TransportError> {
+            let inner = self.inner.connect_control(config).await?;
+            Ok(Box::new(SlowUpgradeTransport {
+                inner,
+                kind_upgraded: Arc::clone(&self.kind_upgraded),
+                calls: Arc::clone(&self.calls),
+                aborted_calls: Arc::clone(&self.aborted_calls),
+                fail_first: self.fail_first,
+            }))
+        }
+    }
+
+    struct TwoWaveCandHostTransport {
+        inner: Box<dyn Transport>,
+        c1: LanCandidates,
+        c2: LanCandidates,
+    }
+
+    #[async_trait::async_trait]
+    impl Transport for TwoWaveCandHostTransport {
+        fn kind(&self) -> TransportKind {
+            self.inner.kind()
+        }
+        fn conn_id(&self) -> u64 {
+            self.inner.conn_id()
+        }
+        fn initial_control_status(&self) -> core_proto::RelayStatus {
+            self.inner.initial_control_status()
+        }
+        fn is_media_open(&self) -> bool {
+            self.inner.is_media_open()
+        }
+        async fn send(
+            &self,
+            channel: Channel,
+            record: &[u8],
+        ) -> Result<core_transport::SendMetrics, TransportError> {
+            self.inner.send(channel, record).await
+        }
+        async fn recv(&self, channel: Channel) -> Result<TransportMessage, TransportError> {
+            self.inner.recv(channel).await
+        }
+        async fn open_media(&self) -> Result<(), TransportError> {
+            self.inner.open_media().await
+        }
+        async fn close_media(&self) -> Result<(), TransportError> {
+            self.inner.close_media().await
+        }
+        fn stall_metrics(&self, channel: Channel) -> core_transport::StallMetrics {
+            self.inner.stall_metrics(channel)
+        }
+        fn take_media_peak_stall_ms(&self) -> u64 {
+            self.inner.take_media_peak_stall_ms()
+        }
+        fn local_lan_candidates(&self) -> Option<LanCandidates> {
+            Some(self.c1.clone())
+        }
+        async fn discover_local_lan_candidates(&self) -> Option<LanCandidates> {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            Some(self.c2.clone())
+        }
+        async fn close(&self) -> Result<(), TransportError> {
+            self.inner.close().await
+        }
+    }
+
+    struct TwoWaveCandAcceptor {
+        inner: Arc<dyn core_client::HostTransportAcceptor>,
+        c1: LanCandidates,
+        c2: LanCandidates,
+    }
+
+    #[async_trait::async_trait]
+    impl core_client::HostTransportAcceptor for TwoWaveCandAcceptor {
+        async fn accept_control(&self) -> Result<Box<dyn Transport>, ClientError> {
+            let inner = self.inner.accept_control().await?;
+            Ok(Box::new(TwoWaveCandHostTransport {
+                inner,
+                c1: self.c1.clone(),
+                c2: self.c2.clone(),
+            }))
+        }
+    }
+
+    // Subcase 1 (fail_first=false): Attempt #1 succeeds while STUN #2 arrives -> #1 is NOT aborted and #2 is discarded!
+    // Subcase 2 (fail_first=true): Attempt #1 fails while STUN #2 arrives -> #1 is NOT aborted and #2 runs immediately!
+    for fail_first in [false, true] {
+        let (endpoint, _) = make_endpoint_with_cert("tok-net05-conc");
+        let host_id = IdentityKeypair::generate();
+        let client_id = IdentityKeypair::generate();
+        let (store, cred) = seed_paired_trust(&host_id, &client_id, "room-net05-conc", endpoint);
+        let sb = MockSwitchboard::new();
+
+        let c1 = LanCandidates {
+            addrs: vec!["127.0.0.1:4433".into()],
+            probe_token: [0x11; 16],
+        };
+        let c2 = LanCandidates {
+            addrs: vec!["127.0.0.1:4433".into(), "192.168.1.10:4433".into()],
+            probe_token: [0x11; 16],
+        };
+        let host_acceptor = Arc::new(TwoWaveCandAcceptor {
+            inner: sb.host_acceptor(),
+            c1,
+            c2,
+        });
+
+        let kind_upgraded = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let aborted_calls = Arc::new(AtomicUsize::new(0));
+        let connector = Arc::new(SlowUpgradeConnector {
+            inner: sb.client_connector("tok-net05-conc"),
+            kind_upgraded: Arc::clone(&kind_upgraded),
+            calls: Arc::clone(&calls),
+            aborted_calls: Arc::clone(&aborted_calls),
+            fail_first,
+        });
+
+        let mut cfg = fast_session_config();
+        cfg.enable_lan_probe = true;
+
+        let (host_handle, mut host_events, _ht) = HostSessionManager::start(
+            "room-net05-conc",
+            host_id,
+            Arc::new(InMemoryTrustStoreRepo::with_store(store)),
+            host_acceptor,
+            cfg.clone(),
+        )
+        .unwrap();
+        let (client_handle, mut client_events, client_task) =
+            ClientSession::connect(cred, client_id, connector, cfg).unwrap();
+
+        wait_for_event(&mut host_events, Duration::from_secs(2), |e| {
+            matches!(e, SessionEvent::PeerAuthenticated { .. })
+        })
+        .await;
+        wait_for_event(&mut client_events, Duration::from_secs(3), |e| {
+            matches!(
+                e,
+                SessionEvent::StateChanged(SessionState::Connected {
+                    transport: TransportKind::QuicLanDirect
+                })
+            )
+        })
+        .await;
+
+        assert_eq!(
+            aborted_calls.load(Ordering::SeqCst),
+            0,
+            "concurrent LanCandidates MUST NOT abort an in-flight try_lan_upgrade (fail_first={fail_first})"
+        );
+        if fail_first {
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                2,
+                "queued follow-up LanCandidates must run immediately after #1 fails"
+            );
+        } else {
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "queued follow-up LanCandidates must be discarded once #1 succeeds"
+            );
+        }
+
+        client_handle.disconnect().await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), client_task).await;
+        host_handle.shutdown().await;
+        sb.close_acceptor();
+    }
+}
+
+#[test]
+fn net06_aead_session_delivers_late_pre_upgrade_key_up_and_rejects_duplicate() {
+    use core_proto::SessionKeys;
+    let keys = SessionKeys {
+        k_h2c_ctrl: [11; 32],
+        k_c2h_ctrl: [22; 32],
+        k_h2c_media: [33; 32],
+        k_c2h_media: [44; 32],
+    };
+    let mut client = AeadSession::new(keys.clone(), Direction::ClientToHost);
+    let mut host = AeadSession::new(keys, Direction::HostToClient);
+
+    let key_down = client
+        .build_and_encrypt(
+            Channel::Control,
+            FramePayload::KeyEvent(core_proto::KeyEvent {
+                scancode: 0x1E,
+                vk: 0x41,
+                pressed: true,
+                modifiers: 0,
+            }),
+        )
+        .unwrap();
+    let key_up = client
+        .build_and_encrypt(
+            Channel::Control,
+            FramePayload::KeyEvent(core_proto::KeyEvent {
+                scancode: 0x1E,
+                vk: 0x41,
+                pressed: false,
+                modifiers: 0,
+            }),
+        )
+        .unwrap();
+    let direct_idr = client
+        .build_and_encrypt(
+            Channel::Control,
+            FramePayload::RequestIdr(core_proto::RequestIdr {
+                reason: IdrReason::Recovery,
+            }),
+        )
+        .unwrap();
+
+    // Deliver KeyEvent(DOWN) (nonce 1), then fast direct RequestIdr (nonce 3), THEN late relay KeyEvent(UP) (nonce 2)!
+    let f1 = host.decrypt_and_validate(Channel::Control, &key_down).unwrap();
+    assert!(matches!(f1.payload, FramePayload::KeyEvent(k) if k.pressed));
+    let f3 = host.decrypt_and_validate(Channel::Control, &direct_idr).unwrap();
+    assert!(matches!(f3.payload, FramePayload::RequestIdr(_)));
+    let f2 = host
+        .decrypt_and_validate(Channel::Control, &key_up)
+        .expect("late unseen pre-upgrade KeyEvent(UP) must be delivered via sliding-window ReplayGuard");
+    assert!(matches!(f2.payload, FramePayload::KeyEvent(k) if !k.pressed));
+
+    // Replaying KeyEvent(UP) a second time MUST still be rejected!
+    assert!(matches!(
+        host.decrypt_and_validate(Channel::Control, &key_up),
+        Err(ClientError::Proto(core_proto::ProtoError::ReplayNonce { .. }))
+    ));
+}
+
+#[test]
+fn sec06_file_stores_write_atomically_without_leftover_temps() {
+    use core_client::{
+        load_relay_config_uri, save_relay_config_uri, FileCredentialStore, FileTrustStoreRepo,
+    };
+
+    let root = std::env::temp_dir().join(format!(
+        "rp-sec06-client-test-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let priv_dir = root.join("client-private");
+    let cred_path = priv_dir.join("credentials.postcard");
+    let trust_path = priv_dir.join("trust.postcard");
+    let uri_path = priv_dir.join("relay.txt");
+
+    let cred_store = FileCredentialStore::new(&cred_path);
+    let id = IdentityKeypair::generate();
+    cred_store.save_identity(&id).unwrap();
+    assert_eq!(cred_store.load_identity().unwrap().unwrap().public_bytes(), id.public_bytes());
+
+    let trust_repo = FileTrustStoreRepo::new(&trust_path);
+    let mut ts = core_proto::TrustStore::new();
+    ts.upsert(core_proto::TrustedDevice {
+        device_id: id.device_id(),
+        device_name: "Pixel".into(),
+        client_id_pub: id.public_bytes(),
+        trust_secret: [0x55; 32],
+        paired_at: 123,
+        revoked: false,
+    });
+    trust_repo.save_trust_store(&ts).unwrap();
+    assert_eq!(trust_repo.load_trust_store().unwrap().list().len(), 1);
+
+    let (ep, _) = make_endpoint_with_cert("tok-sec06-client");
+    let uri = ep.to_uri().unwrap();
+    save_relay_config_uri(&uri_path, &uri).unwrap();
+    let (loaded_uri, _) = load_relay_config_uri(&uri_path).unwrap().unwrap();
+    assert_eq!(loaded_uri, uri);
+
+    for entry in std::fs::read_dir(&priv_dir).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!name.contains(".tmp."), "leftover temp file found: {name}");
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for p in [&cred_path, &trust_path, &uri_path] {
+            let mode = std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{} must be 0o600", p.display());
+        }
+        let dir_mode = std::fs::metadata(&priv_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "private client dir must be 0o700");
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }

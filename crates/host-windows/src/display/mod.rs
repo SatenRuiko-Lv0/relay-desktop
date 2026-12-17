@@ -35,4 +35,5 @@ pub trait DisplayManager: Send + Sync {
     fn current(&self) -> DisplayState;
     fn apply_config(&self, cfg: DisplayConfig) -> Result<DisplayState, HostError>;
     fn restore(&self) -> Result<(), HostError>;
+    fn set_active_monitor_device(&self, _device_name: Option<String>) {}
 }

@@ -318,7 +318,7 @@ async fn run_scenario(spec: ScenarioSpec) -> Result<()> {
         });
         let tick = Instant::now();
         // Periodically interleave VideoConfig to exercise non-video seq gaps on MediaSendCipher.
-        if tx_frames > 0 && tx_frames % 30 == 0 {
+        if tx_frames > 0 && tx_frames.is_multiple_of(30) {
             let _ = host_sess.send_video_config(vcfg.clone()).await;
         }
         let metrics = host_sess

@@ -1,18 +1,21 @@
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use core_proto::frame::MAX_LAN_ADDRS;
 use core_proto::{
     decode_cleartext_for, decrypt_record, encrypt_record, AudioConfig, AudioFrame, AuthRejectCode,
     Channel, ClientCapabilities, ClipboardSync, CursorImage, CursorState, Direction,
-    DisplayConfig, EnvelopeKind, Frame, FramePayload, IdrReason, KeyEvent, MediaAck,
-    MouseButtonEvent, MouseMoveAbs, MouseMoveRel, MouseWheel, MonitorList, NonceCounter,
+    DisplayConfig, EnvelopeKind, Frame, FramePayload, IdrReason, KeyEvent, LanCandidates, MediaAck,
+    MonitorList, MouseButtonEvent, MouseMoveAbs, MouseMoveRel, MouseWheel, NonceCounter,
     QualityConfig, RelayReply, RelayStatus, ReplayGuard, RequestIdr, RequestMonitors, SessionKeys,
     SwitchMonitor, TouchEvent, TrustedDevice, UnicodeText, VideoConfig, VideoFrame,
 };
-use core_transport::{SendMetrics, TransportKind, TransportMessage, TransportMode};
+use core_transport::{SendMetrics, Transport, TransportKind, TransportMessage, TransportMode};
 
 use crate::error::ClientError;
 
@@ -37,7 +40,7 @@ impl AeadSession {
             keys,
             local_dir,
             ctrl_tx_nonce: NonceCounter::new(),
-            ctrl_rx_guard: ReplayGuard::new(),
+            ctrl_rx_guard: ReplayGuard::with_sliding_window(),
             media_tx_nonce: NonceCounter::new(),
             media_rx_guard: ReplayGuard::new(),
             session_epoch: Instant::now(),
@@ -56,6 +59,10 @@ impl AeadSession {
 
     pub fn media_last_seen_nonce(&self) -> Option<u64> {
         self.media_rx_guard.last_seen_nonce()
+    }
+
+    pub fn control_last_seen_nonce(&self) -> Option<u64> {
+        self.ctrl_rx_guard.last_seen_nonce()
     }
 
     pub fn next_timestamp_us(&self) -> u64 {
@@ -239,6 +246,140 @@ impl MediaSendCipher {
         )?;
         Ok((seq, record))
     }
+}
+
+/// Returns `true` when `kind` is a direct LAN/P2P transport rather than a relay transport.
+pub(crate) const fn is_lan_direct_kind(kind: TransportKind) -> bool {
+    matches!(
+        kind,
+        TransportKind::WssLanDirect
+            | TransportKind::QuicLanDirect
+            | TransportKind::TcpLanDirect
+    )
+}
+
+/// Grace period after LAN-to-relay fallback during which stale pre-upgrade lower-nonce packets
+/// that were already queued on the relay pipe are silently discarded instead of tearing down
+/// the session.
+pub(crate) const LAN_FALLBACK_REPLAY_GRACE: Duration = Duration::from_secs(2);
+
+/// Periodic keepalive interval sent over the underlying relay Control channel while a direct
+/// LAN/P2P channel is active, preventing intermediate NATs/LBs from idling out the relay socket.
+pub(crate) const LAN_ACTIVE_RELAY_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
+
+/// Serializes LAN/P2P direct upgrade attempts without aborting an in-flight `try_lan_upgrade`
+/// when follow-up `LanCandidates` (e.g., STUN-enriched addresses) arrive.
+pub(crate) struct LanUpgradeCoordinator {
+    pending: Arc<Mutex<Option<LanCandidates>>>,
+    notify: Arc<Notify>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl LanUpgradeCoordinator {
+    pub(crate) fn new() -> Self {
+        Self {
+            pending: Arc::new(Mutex::new(None)),
+            notify: Arc::new(Notify::new()),
+            task: None,
+        }
+    }
+
+    pub(crate) fn submit(
+        &mut self,
+        cands: LanCandidates,
+        transport: &Arc<dyn Transport>,
+        stats: &Arc<RwLock<SessionStats>>,
+        lan_notify: &Arc<Notify>,
+    ) {
+        {
+            let mut slot = self.pending.lock().unwrap();
+            let merged = merge_lan_candidates(slot.take(), cands);
+            *slot = Some(merged);
+        }
+        if self.task.as_ref().is_none_or(|t| t.is_finished()) {
+            let pending = Arc::clone(&self.pending);
+            let notify = Arc::clone(&self.notify);
+            let tr = Arc::clone(transport);
+            let stats_clone = Arc::clone(stats);
+            let lan_notify_clone = Arc::clone(lan_notify);
+            self.task = Some(tokio::spawn(async move {
+                loop {
+                    let next = { pending.lock().unwrap().take() };
+                    let Some(cands) = next else {
+                        notify.notified().await;
+                        continue;
+                    };
+                    if is_lan_direct_kind(tr.kind()) {
+                        pending.lock().unwrap().take();
+                        continue;
+                    }
+                    if let Ok(Some(new_kind)) = tr.try_lan_upgrade(cands).await {
+                        {
+                            let mut s = stats_clone.write().unwrap();
+                            s.active_transport = Some(new_kind);
+                        }
+                        // Discard any pending follow-up candidates now that direct upgrade succeeded.
+                        pending.lock().unwrap().take();
+                        lan_notify_clone.notify_one();
+                    }
+                }
+            }));
+        }
+        self.notify.notify_one();
+    }
+
+    pub(crate) fn abort(&mut self) {
+        if let Some(t) = self.task.take() {
+            t.abort();
+        }
+        self.pending.lock().unwrap().take();
+    }
+}
+
+impl Drop for LanUpgradeCoordinator {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+fn merge_lan_candidates(
+    existing: Option<LanCandidates>,
+    mut incoming: LanCandidates,
+) -> LanCandidates {
+    if let Some(prev) = existing {
+        if prev.probe_token == incoming.probe_token {
+            for addr in prev.addrs {
+                if incoming.addrs.len() >= MAX_LAN_ADDRS {
+                    break;
+                }
+                if !incoming.addrs.contains(&addr) {
+                    incoming.addrs.push(addr);
+                }
+            }
+        }
+    }
+    incoming
+}
+
+/// Spawns a lightweight background task that periodically sends relay-level keepalives while
+/// a direct LAN/P2P link is active so the standby relay Control connection stays alive for
+/// seamless fallback.
+pub(crate) fn spawn_lan_relay_keepalive_task(transport: Arc<dyn Transport>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(LAN_ACTIVE_RELAY_KEEPALIVE_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await; // consume immediate tick
+        loop {
+            ticker.tick().await;
+            if is_lan_direct_kind(transport.kind()) {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    transport.send_keepalive(),
+                )
+                .await;
+            }
+        }
+    })
 }
 
 /// Delivers a critical lifecycle/config/IDR event without silently dropping it during transient

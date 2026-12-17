@@ -224,6 +224,7 @@ fn all_frame_types_roundtrip_and_header_layout() {
             nonce_h: [6u8; 32],
             host_id_pub: [7u8; 32],
             mac_h: [8u8; 32],
+            sig_h: [18u8; 64],
         }),
         FramePayload::AuthConfirm(AuthConfirm { mac_c: [9u8; 32] }),
         FramePayload::AuthReject(AuthReject {
@@ -237,6 +238,7 @@ fn all_frame_types_roundtrip_and_header_layout() {
             e_c_pub: [11u8; 32],
             nonce_c: [12u8; 32],
             proof_c: [13u8; 32],
+            sig_c: [19u8; 64],
         }),
         FramePayload::PairResponse(PairResponse {
             accepted: true,
@@ -244,6 +246,7 @@ fn all_frame_types_roundtrip_and_header_layout() {
             e_h_pub: [15u8; 32],
             nonce_h: [16u8; 32],
             proof_h: [17u8; 32],
+            sig_h: [20u8; 64],
             reject_reason: None,
         }),
         FramePayload::PingPong(PingPong {
@@ -1659,4 +1662,429 @@ fn flow_controller_high_rtt_bdp_preserves_t4_03_transitions() {
     assert_eq!(d_exit.tier, FlowTier::Yellow);
     assert!(d_exit.force_idr);
     assert!(!d_exit.should_skip_pframe);
+}
+
+#[test]
+fn sec01_vps_auto_enroll_requires_relay_token_and_raw_tcp_server_proof_binds_transcript() {
+    let host_id = IdentityKeypair::generate();
+    let client_id = IdentityKeypair::generate();
+    let room_id = "room-sec01-vps".to_owned();
+    let real_token = "super-secret-relay-token-v062";
+    let mut store = TrustStore::new();
+
+    // 1. Public `"VPSKEY"` literal MUST NOT pass handle_vps_key_enroll without real relay_token!
+    let (_hs_literal, req_literal) = ClientPairingHandshake::start(
+        &client_id,
+        room_id.clone(),
+        "Attacker".into(),
+        VPS_KEY_AUTO_PAIR_CODE,
+        Some(host_id.public_bytes()),
+    )
+    .unwrap();
+    let resp_literal = handle_vps_key_enroll(
+        &room_id,
+        real_token,
+        &host_id,
+        &req_literal,
+        1_700_000_000,
+        &mut store,
+    );
+    assert!(!resp_literal.accepted);
+    assert!(store.list().is_empty());
+
+    // 2. Wrong relay_token also fails.
+    let (_hs_wrong, req_wrong) = ClientPairingHandshake::start_vps_enroll(
+        &client_id,
+        room_id.clone(),
+        "Attacker2".into(),
+        "wrong-token",
+        Some(host_id.public_bytes()),
+    )
+    .unwrap();
+    let resp_wrong = handle_vps_key_enroll(
+        &room_id,
+        real_token,
+        &host_id,
+        &req_wrong,
+        1_700_000_001,
+        &mut store,
+    );
+    assert!(!resp_wrong.accepted);
+    assert!(store.list().is_empty());
+
+    // 3. Valid HKDF-derived enrollment with real relay_token succeeds and derives matching trust_secret.
+    let (hs_ok, req_ok) = ClientPairingHandshake::start_vps_enroll(
+        &client_id,
+        room_id.clone(),
+        "LegitPhone".into(),
+        real_token,
+        Some(host_id.public_bytes()),
+    )
+    .unwrap();
+    let resp_ok = handle_vps_key_enroll(
+        &room_id,
+        real_token,
+        &host_id,
+        &req_ok,
+        1_700_000_002,
+        &mut store,
+    );
+    assert!(resp_ok.accepted);
+    let client_secret = hs_ok.finish(&resp_ok).unwrap();
+    let stored = store
+        .lookup_active(&client_id.device_id(), &client_id.public_bytes())
+        .unwrap();
+    assert_eq!(stored.trust_secret, client_secret);
+
+    // 4. RawTcpServerProof (RPS1) binds server_nonce, client_nonce, role, channel, conn_id, room_id, reply.
+    let server_nonce = [0x11u8; 16];
+    let client_nonce = [0x22u8; 16];
+    let reply = RelayReply {
+        status: RelayStatus::PeerPaired,
+        reason: "peer paired;rpt-ka=1;peer_conn_id=99".into(),
+    };
+    let proof = RawTcpServerProof::new_signed(
+        real_token,
+        &server_nonce,
+        &client_nonce,
+        Role::Host,
+        Channel::Control,
+        0,
+        &room_id,
+        &reply,
+    );
+    let wire = proof.encode();
+    assert_eq!(wire.len(), RAW_TCP_SERVER_PROOF_LEN);
+    let decoded = RawTcpServerProof::decode(&wire).unwrap();
+    assert!(decoded.verify(
+        real_token,
+        &server_nonce,
+        &client_nonce,
+        Role::Host,
+        Channel::Control,
+        0,
+        &room_id,
+        &reply,
+    ));
+    assert!(!decoded.verify(
+        "wrong-token",
+        &server_nonce,
+        &client_nonce,
+        Role::Host,
+        Channel::Control,
+        0,
+        &room_id,
+        &reply,
+    ));
+    assert!(!decoded.verify(
+        real_token,
+        &server_nonce,
+        &[0x33u8; 16],
+        Role::Host,
+        Channel::Control,
+        0,
+        &room_id,
+        &reply,
+    ));
+    let mut tampered_reply = reply.clone();
+    tampered_reply.status = RelayStatus::RegisteredWaiting;
+    assert!(!decoded.verify(
+        real_token,
+        &server_nonce,
+        &client_nonce,
+        Role::Host,
+        Channel::Control,
+        0,
+        &room_id,
+        &tampered_reply,
+    ));
+}
+
+#[test]
+fn sec02_ed25519_host_and_client_signatures_and_trust_store_overwrite_protection() {
+    let host_id = IdentityKeypair::generate();
+    let imposter_host = IdentityKeypair::generate();
+    let client_id = IdentityKeypair::generate();
+    let attacker_id = IdentityKeypair::generate();
+    let room_id = "room-sec02-sig".to_owned();
+    let mut store = TrustStore::new();
+
+    // 1. Tampered PairRequest.sig_c rejected by both PairingSession and handle_vps_key_enroll.
+    let mut pair_sess = PairingSession::new_random(room_id.clone(), 1000).unwrap();
+    let (hs_pair, mut bad_req) = ClientPairingHandshake::start(
+        &client_id,
+        room_id.clone(),
+        "Phone".into(),
+        &pair_sess.pairing_code,
+        Some(host_id.public_bytes()),
+    )
+    .unwrap();
+    bad_req.sig_c[0] ^= 0xFF;
+    let rej_bad_sig_c = pair_sess.handle_request(&host_id, &bad_req, 1100, 100, &mut store);
+    assert!(!rej_bad_sig_c.accepted);
+    assert!(store.list().is_empty());
+
+    // 2. Tampered PairResponse.sig_h rejected by ClientPairingHandshake::finish even with valid proof_h.
+    let mut pair_sess2 = PairingSession::new_random(room_id.clone(), 1000).unwrap();
+    let (hs_pair2, req2) = ClientPairingHandshake::start(
+        &client_id,
+        room_id.clone(),
+        "Phone".into(),
+        &pair_sess2.pairing_code,
+        Some(host_id.public_bytes()),
+    )
+    .unwrap();
+    let mut resp2 = pair_sess2.handle_request(&host_id, &req2, 1100, 100, &mut store);
+    assert!(resp2.accepted);
+    let orig_sig = resp2.sig_h;
+    resp2.sig_h[0] ^= 0x01;
+    assert_eq!(hs_pair2.finish(&resp2), Err(ProtoError::InvalidSignature));
+    let _ = hs_pair; // keep unused binding clean
+    resp2.sig_h = orig_sig;
+
+    // 3. Complete valid pairing and verify AuthChallenge.sig_h catches tampered / wrong-host challenge.
+    let mut pair_sess3 = PairingSession::new_random(room_id.clone(), 2000).unwrap();
+    let (hs_pair3, req3) = ClientPairingHandshake::start(
+        &client_id,
+        room_id.clone(),
+        "Phone".into(),
+        &pair_sess3.pairing_code,
+        Some(host_id.public_bytes()),
+    )
+    .unwrap();
+    let resp3 = pair_sess3.handle_request(&host_id, &req3, 2100, 200, &mut store);
+    assert!(resp3.accepted);
+    let trust_secret = hs_pair3.finish(&resp3).unwrap();
+
+    let (c_auth, hello) = ClientAuthHandshake::start(
+        &client_id,
+        room_id.clone(),
+        sample_caps(),
+        Some(host_id.public_bytes()),
+    )
+    .unwrap();
+    let (_h_auth, mut chal) =
+        HostAuthHandshake::process_hello(&host_id, &room_id, &store, &hello).unwrap();
+    chal.sig_h[10] ^= 0x80;
+    assert_eq!(
+        c_auth.process_challenge(&chal, &trust_secret),
+        Err(ProtoError::InvalidSignature)
+    );
+
+    // Imposter host signing AuthChallenge with its own key fails pinned host verification.
+    let (c_auth2, hello2) = ClientAuthHandshake::start(
+        &client_id,
+        room_id.clone(),
+        sample_caps(),
+        Some(host_id.public_bytes()),
+    )
+    .unwrap();
+    let (_h_imp, mut chal_imp) =
+        HostAuthHandshake::process_hello(&imposter_host, &room_id, &store, &hello2).unwrap();
+    chal_imp.host_id_pub = host_id.public_bytes();
+    assert_eq!(
+        c_auth2.process_challenge(&chal_imp, &trust_secret),
+        Err(ProtoError::InvalidSignature)
+    );
+
+    // 4. TrustStore::enroll_verified blocks overwriting a revoked device or hijacking an existing device_id.
+    let victim_dev_id = client_id.device_id();
+    assert_eq!(
+        store.enroll_verified(TrustedDevice {
+            device_id: victim_dev_id.clone(),
+            device_name: "Hijacker".into(),
+            client_id_pub: attacker_id.public_bytes(),
+            trust_secret: [0x99; 32],
+            paired_at: 300,
+            revoked: false,
+        }),
+        Err(AuthRejectCode::InvalidSignature)
+    );
+    assert!(store.revoke(&victim_dev_id));
+    let mut pair_sess4 = PairingSession::new_random(room_id.clone(), 3000).unwrap();
+    let (_hs4, req4) = ClientPairingHandshake::start(
+        &client_id,
+        room_id.clone(),
+        "RevokedPhone".into(),
+        &pair_sess4.pairing_code,
+        Some(host_id.public_bytes()),
+    )
+    .unwrap();
+    let resp4 = pair_sess4.handle_request(&host_id, &req4, 3100, 400, &mut store);
+    assert!(!resp4.accepted, "revoked device MUST NOT silently overwrite trust store");
+}
+
+#[test]
+fn net02_per_frame_type_size_limits_and_bounded_postcard_deserializers() {
+    use core_proto::frame::MAX_LAN_ADDRS;
+
+    // 1. FrameHeader::decode rejects oversized payload length for small FrameType BEFORE allocation.
+    let mut hdr_bytes = [0u8; FRAME_HEADER_LEN];
+    hdr_bytes[0] = FrameType::LanCandidates as u8;
+    hdr_bytes[16..20].copy_from_slice(&(4096u32).to_be_bytes());
+    assert!(matches!(
+        FrameHeader::decode(&hdr_bytes),
+        Err(ProtoError::OversizedPayload { .. })
+    ));
+
+    let mut audio_hdr = [0u8; FRAME_HEADER_LEN];
+    audio_hdr[0] = FrameType::AudioFrame as u8;
+    audio_hdr[16..20].copy_from_slice(&(128_000u32).to_be_bytes());
+    assert!(matches!(
+        FrameHeader::decode(&audio_hdr),
+        Err(ProtoError::OversizedPayload { .. })
+    ));
+
+    // 2. Malicious 1-byte-per-element postcard payload declaring > MAX_LAN_ADDRS empty strings
+    //    (postcard varint 500 followed by 500 zero-length strings) is rejected cleanly without OOM!
+    let mut evil_lan = Vec::new();
+    // varint(500) = [0xF4, 0x03], followed by 500 bytes of 0x00 (empty string each) + 16-byte probe_token
+    evil_lan.extend_from_slice(&[0xF4, 0x03]);
+    evil_lan.resize(2 + 500 + 16, 0u8);
+    assert!(evil_lan.len() <= FrameType::LanCandidates.max_payload_len());
+    let lan_hdr = FrameHeader {
+        frame_type: FrameType::LanCandidates,
+        flags: 0,
+        reserved: 0,
+        seq_id: 1,
+        timestamp_us: 0,
+        payload_length: evil_lan.len() as u32,
+    };
+    assert!(
+        FramePayload::decode_bytes(&lan_hdr, &evil_lan).is_err(),
+        "postcard Vec with > MAX_LAN_ADDRS ({MAX_LAN_ADDRS}) must fail custom bounded deserializer"
+    );
+
+    // 3. Oversized string inside AuthHello rejected during deserialization.
+    let bad_hello = AuthHello {
+        client_device_id: "x".repeat(200),
+        client_id_pub: [1; 32],
+        e_c_pub: [2; 32],
+        nonce_c: [3; 32],
+        capabilities: sample_caps(),
+        sig_c: [0; 64],
+    };
+    let raw = postcard::to_allocvec(&bad_hello).unwrap();
+    let hello_hdr = FrameHeader {
+        frame_type: FrameType::AuthHello,
+        flags: 0,
+        reserved: 0,
+        seq_id: 1,
+        timestamp_us: 0,
+        payload_length: raw.len() as u32,
+    };
+    assert!(FramePayload::decode_bytes(&hello_hdr, &raw).is_err());
+}
+
+#[test]
+fn net06_sliding_window_replay_guard_accepts_late_unseen_and_rejects_duplicates() {
+    let mut guard = ReplayGuard::with_sliding_window();
+    for n in [1u64, 2, 10] {
+        guard.check(n).unwrap();
+        guard.commit(n);
+    }
+    // Late unseen pre-upgrade frames (e.g., MouseButton UP / KeyEvent UP) within 64-slot window accepted:
+    for n in [3u64, 9] {
+        guard.check(n).unwrap();
+        guard.commit(n);
+    }
+    // Duplicate replay strictly rejected:
+    assert!(matches!(
+        guard.check(3),
+        Err(ProtoError::ReplayNonce { nonce: 3, last: 10 })
+    ));
+    assert!(matches!(
+        guard.check(10),
+        Err(ProtoError::ReplayNonce { nonce: 10, last: 10 })
+    ));
+    // Advance window far ahead: stale nonce >= 64 behind highest strictly rejected, 63 behind accepted.
+    guard.check(100).unwrap();
+    guard.commit(100);
+    assert!(matches!(
+        guard.check(36),
+        Err(ProtoError::ReplayNonce { nonce: 36, last: 100 })
+    ));
+    guard.check(37).unwrap();
+    guard.commit(37);
+    assert!(matches!(
+        guard.check(37),
+        Err(ProtoError::ReplayNonce { nonce: 37, last: 100 })
+    ));
+}
+
+#[test]
+fn net07_excess_delay_qos_transport_switch_reset_and_standing_queue_anti_drift() {
+    // 1. LAN (2ms) -> WAN (160ms) handover resets baseline so QoS stays Green without 5fps collapse.
+    let mut qos = ExcessDelayQos::new(ExcessDelayQosConfig {
+        min_bitrate_kbps: 1_500,
+        max_bitrate_kbps: 20_000,
+        initial_bitrate_kbps: 10_000,
+        ceiling_fps: 60,
+        startup_fps: 60,
+        is_lan_direct: true,
+    });
+    for i in 0..10u64 {
+        let _ = qos.on_rtt_sample(2, i * 1_000);
+    }
+    assert_eq!(qos.baseline_rtt_ms(), 2);
+
+    qos.on_transport_changed(false);
+    for i in 0..15u64 {
+        let dec = qos.on_rtt_sample(160, 20_000 + i * 1_000);
+        assert_eq!(
+            dec.tier,
+            FlowTier::Green,
+            "after LAN->WAN transport switch, 160ms baseline must stay Green (step {i})"
+        );
+        assert!(
+            dec.target_fps >= 30,
+            "must never collapse to 5fps on healthy 160ms WAN after LAN->WAN switch"
+        );
+    }
+    assert_eq!(qos.baseline_rtt_ms(), 160);
+
+    // 2. Sustained 30s standing queue congestion does NOT pull baseline up or cause false Green.
+    let mut qos2 = ExcessDelayQos::new(ExcessDelayQosConfig {
+        min_bitrate_kbps: 1_500,
+        max_bitrate_kbps: 12_000,
+        initial_bitrate_kbps: 6_000,
+        ceiling_fps: 60,
+        startup_fps: 60,
+        is_lan_direct: false,
+    });
+    for i in 0..6u64 {
+        let dec = qos2.on_rtt_sample(30, i * 1_000);
+        assert_eq!(dec.tier, FlowTier::Green);
+    }
+    let baseline_before = qos2.baseline_rtt_ms();
+    assert_eq!(baseline_before, 30);
+
+    // 30 seconds (30 evals at 1s interval) of standing queue at 200ms (170ms excess):
+    let mut saw_false_green = false;
+    for i in 0..30u64 {
+        let dec = qos2.on_rtt_sample(200, 10_000 + i * 1_000);
+        if i >= 2 && dec.tier == FlowTier::Green {
+            saw_false_green = true;
+        }
+    }
+    assert!(
+        !saw_false_green,
+        "sustained standing queue must NOT drift baseline upward into false Green"
+    );
+    assert!(
+        qos2.baseline_rtt_ms() <= baseline_before + 1,
+        "baseline must remain pinned during congestion: before={baseline_before}, after={}",
+        qos2.baseline_rtt_ms()
+    );
+
+    // Recovery back to 30ms restores Green cleanly.
+    let mut recovered = false;
+    for i in 0..10u64 {
+        let dec = qos2.on_rtt_sample(30, 50_000 + i * 1_000);
+        if dec.tier == FlowTier::Green {
+            recovered = true;
+            break;
+        }
+    }
+    assert!(recovered, "QoS must recover to Green once standing queue drains");
 }

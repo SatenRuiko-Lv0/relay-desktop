@@ -31,8 +31,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -60,11 +60,15 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 
 internal const val KEYBOARD_ROW_HEIGHT_DP = 36
 
@@ -95,7 +99,7 @@ internal object DirectImeSentinel {
         val hadSentinel = previousText.contains(CHAR)
         val hasSentinel = updatedText.contains(CHAR)
         val clean = strip(updatedText)
-        if (hadSentinel && !hasSentinel && clean.isEmpty()) {
+        if (hadSentinel && !hasSentinel && clean.isEmpty() && strip(previousText).isEmpty()) {
             return DirectImeAction.Backspace
         }
         val committed = ImeCommitHelper.extractFinalizedCommit(
@@ -103,6 +107,95 @@ internal object DirectImeSentinel {
             hasComposition = false,
         )
         return if (committed != null) DirectImeAction.Commit(committed) else DirectImeAction.KeepComposing
+    }
+
+    /**
+     * Keeps the caret anchored strictly after the zero-width sentinel (`TextRange(1)`) whenever
+     * visible text is empty and there is no active IME composition, so tapping left of `\u200B`
+     * or clearing pre-edit pinyin never strands the cursor at index 0.
+     */
+    fun normalizeKeepComposing(updated: TextFieldValue): TextFieldValue {
+        return if (strip(updated.text).isEmpty() && updated.composition == null) {
+            idleValue()
+        } else {
+            updated
+        }
+    }
+}
+
+internal object StickyKeyboardCoordinator {
+    fun keyboardOptionsFor(stickyActive: Boolean): KeyboardOptions {
+        return if (stickyActive) {
+            KeyboardOptions(
+                keyboardType = KeyboardType.Ascii,
+                autoCorrectEnabled = false,
+                imeAction = ImeAction.Send,
+            )
+        } else {
+            KeyboardOptions(imeAction = ImeAction.Send)
+        }
+    }
+
+    /**
+     * Immediately consumes a single mappable ASCII letter/digit while sticky modifiers are latched,
+     * even if a soft keyboard places that single character into a composing pre-edit span.
+     */
+    fun tryHandleValueChange(
+        updatedText: String,
+        hasComposition: Boolean,
+        stickyTracker: StickyModifierTracker,
+    ): Boolean {
+        if (!stickyTracker.hasAnyActive()) return false
+        val clean = DirectImeSentinel.strip(updatedText)
+        if (clean.length == 1) {
+            return stickyTracker.tryConsumeAsciiCombo(clean)
+        }
+        if (!hasComposition && clean.isNotEmpty()) {
+            val trimmed = clean.trim()
+            if (trimmed.length == 1 && clean.all { it == trimmed[0] || it == ' ' }) {
+                return stickyTracker.tryConsumeAsciiCombo(trimmed)
+            }
+        }
+        return false
+    }
+
+    fun commitTextOrCombo(
+        text: String,
+        stickyTracker: StickyModifierTracker,
+        keySender: KeyEventSender,
+    ) {
+        val clean = DirectImeSentinel.strip(text)
+        if (clean.isEmpty()) return
+        if (stickyTracker.hasAnyActive()) {
+            if (clean.length == 1 && stickyTracker.tryConsumeAsciiCombo(clean)) {
+                return
+            }
+            val trimmed = clean.trim()
+            if (trimmed.length == 1 && clean.all { it == trimmed[0] || it == ' ' } &&
+                stickyTracker.tryConsumeAsciiCombo(trimmed)
+            ) {
+                return
+            }
+            stickyTracker.releaseAll()
+        }
+        for (chunk in ImeCommitHelper.chunkUtf8(clean)) {
+            keySender.sendUnicodeText(chunk)
+        }
+    }
+
+    fun triggerRowShortcut(
+        shortcut: ShortcutKey,
+        stickyTracker: StickyModifierTracker,
+        shortcutTracker: ShortcutPressTracker,
+    ) {
+        if (shortcut.modifiers == 0.toUByte() && stickyTracker.hasAnyActive()) {
+            stickyTracker.tapKeyAndConsume(shortcut.scancode, shortcut.vk)
+        } else {
+            if (stickyTracker.hasAnyActive()) {
+                stickyTracker.releaseAll()
+            }
+            shortcutTracker.triggerTap(shortcut)
+        }
     }
 }
 
@@ -127,16 +220,20 @@ fun FloatingKeyboardBar(
     sidebarReservedEndDp: Dp = 0.dp,
     onToggleDockPosition: () -> Unit = {},
     onClose: () -> Unit,
+    stickyModifierTracker: StickyModifierTracker? = null,
     modifier: Modifier = Modifier,
 ) {
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusRequester = remember { FocusRequester() }
-    val stickyTracker = remember(keySender) { StickyModifierTracker(keySender) }
+    val ownedStickyTracker = remember(keySender) { StickyModifierTracker(keySender) }
+    val stickyTracker = stickyModifierTracker ?: ownedStickyTracker
     val shortcutTracker = remember(keySender) { ShortcutPressTracker(keySender) }
 
-    var stickyTick by remember { mutableIntStateOf(0) }
+    val activeMask by stickyTracker.activeMaskFlow.collectAsState()
+    val stickyActive = activeMask != 0.toUByte()
     var showFnRow by remember { mutableStateOf(false) }
     var imeField by remember(directCommitEnabled) {
         mutableStateOf(if (directCommitEnabled) DirectImeSentinel.idleValue() else TextFieldValue(""))
@@ -151,7 +248,20 @@ fun FloatingKeyboardBar(
         }
     }
 
-    DisposableEffect(keySender) {
+    DisposableEffect(lifecycleOwner, stickyTracker, shortcutTracker) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                stickyTracker.releaseAll()
+                shortcutTracker.releaseAll()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    DisposableEffect(keySender, stickyTracker) {
         onDispose {
             stickyTracker.releaseAll()
             shortcutTracker.releaseAll()
@@ -162,7 +272,6 @@ fun FloatingKeyboardBar(
     fun sendTap(scancode: UShort, vk: UShort) {
         if (stickyTracker.hasAnyActive()) {
             stickyTracker.tapKeyAndConsume(scancode, vk)
-            stickyTick++
         } else {
             keySender.sendKeyEvent(scancode, vk, true, 0u)
             keySender.sendKeyEvent(scancode, vk, false, 0u)
@@ -170,15 +279,11 @@ fun FloatingKeyboardBar(
     }
 
     fun commitTextOrCombo(text: String) {
-        val clean = DirectImeSentinel.strip(text)
-        if (clean.isEmpty()) return
-        if (stickyTracker.tryConsumeAsciiCombo(clean)) {
-            stickyTick++
-            return
-        }
-        for (chunk in ImeCommitHelper.chunkUtf8(clean)) {
-            keySender.sendUnicodeText(chunk)
-        }
+        StickyKeyboardCoordinator.commitTextOrCombo(
+            text = text,
+            stickyTracker = stickyTracker,
+            keySender = keySender,
+        )
     }
 
     fun resetField() {
@@ -226,7 +331,7 @@ fun FloatingKeyboardBar(
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                val activeBits = stickyTick.let { stickyTracker.activeMask().toInt() }
+                val activeBits = activeMask.toInt()
 
                 listOf(
                     "Ctrl" to ShortcutCatalog.LCTRL,
@@ -242,7 +347,6 @@ fun FloatingKeyboardBar(
                         onClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             stickyTracker.toggle(mod)
-                            stickyTick++
                         },
                     )
                 }
@@ -260,12 +364,11 @@ fun FloatingKeyboardBar(
                         highlighted = false,
                         onClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            if (shortcut.modifiers == 0.toUByte() && stickyTracker.hasAnyActive()) {
-                                stickyTracker.tapKeyAndConsume(shortcut.scancode, shortcut.vk)
-                                stickyTick++
-                            } else {
-                                shortcutTracker.triggerTap(shortcut)
-                            }
+                            StickyKeyboardCoordinator.triggerRowShortcut(
+                                shortcut = shortcut,
+                                stickyTracker = stickyTracker,
+                                shortcutTracker = shortcutTracker,
+                            )
                         },
                     )
                 }
@@ -311,7 +414,7 @@ fun FloatingKeyboardBar(
                 ) {
                     if (visibleText.isEmpty()) {
                         Text(
-                            text = if (stickyTracker.hasAnyActive()) {
+                            text = if (stickyActive) {
                                 "组合键已激活：输入字母..."
                             } else {
                                 "输入中/英文上屏..."
@@ -325,16 +428,14 @@ fun FloatingKeyboardBar(
                     BasicTextField(
                         value = imeField,
                         onValueChange = { updated ->
-                            val clean = DirectImeSentinel.strip(updated.text)
-                            if (stickyTracker.hasAnyActive() &&
-                                updated.composition == null &&
-                                clean.length == 1
+                            if (StickyKeyboardCoordinator.tryHandleValueChange(
+                                    updatedText = updated.text,
+                                    hasComposition = updated.composition != null,
+                                    stickyTracker = stickyTracker,
+                                )
                             ) {
-                                if (stickyTracker.tryConsumeAsciiCombo(clean)) {
-                                    stickyTick++
-                                    resetField()
-                                    return@BasicTextField
-                                }
+                                resetField()
+                                return@BasicTextField
                             }
                             if (directCommitEnabled) {
                                 when (
@@ -355,11 +456,7 @@ fun FloatingKeyboardBar(
                                     }
 
                                     DirectImeAction.KeepComposing -> {
-                                        imeField = if (updated.text.isEmpty() && updated.composition == null) {
-                                            DirectImeSentinel.idleValue()
-                                        } else {
-                                            updated
-                                        }
+                                        imeField = DirectImeSentinel.normalizeKeepComposing(updated)
                                     }
                                 }
                             } else {
@@ -369,7 +466,7 @@ fun FloatingKeyboardBar(
                         singleLine = true,
                         textStyle = TextStyle(color = Color.White, fontSize = 13.sp),
                         cursorBrush = SolidColor(Color(0xFF60A5FA)),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                        keyboardOptions = StickyKeyboardCoordinator.keyboardOptionsFor(stickyActive),
                         keyboardActions = KeyboardActions(
                             onSend = {
                                 if (visibleText.isNotEmpty()) {
@@ -444,6 +541,7 @@ fun FloatingKeyboardBar(
                     contentDesc = "收起键盘",
                     onClick = {
                         stickyTracker.releaseAll()
+                        shortcutTracker.releaseAll()
                         keyboardController?.hide()
                         onClose()
                     },

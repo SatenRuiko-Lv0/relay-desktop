@@ -6,7 +6,7 @@ use rand::Rng;
 use core_proto::{
     encode_cleartext, Channel, ClientPairingHandshake, Frame, FramePayload, IdentityKeypair,
     PairRequest, PairResponse, PairingBundle, PairingSession, RelayEndpointConfig, RelayStatus,
-    Role, TrustStore,
+    Role, TrustStore, VPS_KEY_AUTO_PAIR_CODE,
 };
 use core_transport::{Transport, TransportConnectConfig, TransportConnector};
 
@@ -105,6 +105,7 @@ impl HostPairingManager {
                 e_h_pub: [0u8; 32],
                 nonce_h: [0u8; 32],
                 proof_h: [0u8; 32],
+                sig_h: [0u8; 64],
                 reject_reason: Some("no active pairing session on host".into()),
             };
         };
@@ -130,18 +131,30 @@ pub async fn pair_over_transport(
         wait_for_peer_paired(transport, timeout).await?;
     }
 
-    let (hs, req) = ClientPairingHandshake::start(
-        identity,
-        bundle.room_id.clone(),
-        device_name.to_owned(),
-        &bundle.pairing_code,
-        Some(bundle.host_id_pub),
-    )
+    let (hs, req) = if bundle.pairing_code == VPS_KEY_AUTO_PAIR_CODE {
+        ClientPairingHandshake::start_vps_enroll(
+            identity,
+            bundle.room_id.clone(),
+            device_name.to_owned(),
+            &bundle.relay_config.relay_token,
+            Some(bundle.host_id_pub),
+        )
+    } else {
+        ClientPairingHandshake::start(
+            identity,
+            bundle.room_id.clone(),
+            device_name.to_owned(),
+            &bundle.pairing_code,
+            Some(bundle.host_id_pub),
+        )
+    }
     .map_err(|e| ClientError::PairingFailed(e.to_string()))?;
 
     let frame = Frame::new(1, 0, FramePayload::PairRequest(req))?;
     let wire = encode_cleartext(&frame)?;
-    transport.send(Channel::Control, &wire).await?;
+    tokio::time::timeout(timeout, transport.send(Channel::Control, &wire))
+        .await
+        .map_err(|_| ClientError::HandshakeTimeout)??;
 
     let resp_frame = tokio::time::timeout(timeout, async {
         loop {
@@ -280,7 +293,12 @@ pub(crate) async fn wait_for_peer_paired(
         loop {
             match transport.recv(Channel::Control).await? {
                 core_transport::TransportMessage::RelayNotice(reply) => match reply.status {
-                    RelayStatus::PeerPaired => return Ok(()),
+                    RelayStatus::PeerPaired => {
+                        if let Some(cid) = reply.peer_conn_id() {
+                            transport.set_media_conn_id(cid);
+                        }
+                        return Ok(());
+                    }
                     RelayStatus::RegisteredWaiting => continue,
                     RelayStatus::AuthRejected => {
                         return Err(ClientError::RelayAuthRejected(reply.reason));

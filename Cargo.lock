@@ -1534,6 +1534,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "sim-net",
+ "subtle",
  "tao",
  "tempfile",
  "thiserror 2.0.21",

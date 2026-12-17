@@ -18,7 +18,7 @@ use url::Url;
 
 use core_proto::{
     Channel, RelayEndpointConfig, RelayRegisterPacket, RelayRegisterPayload, RelayReply,
-    RelayStatus, Role, MAX_WIRE_RECORD_LEN, RELAY_REPLY_MAGIC,
+    RelayStatus, Role, MAX_CONTROL_WIRE_RECORD_LEN, MAX_WIRE_RECORD_LEN, RELAY_REPLY_MAGIC,
 };
 
 use crate::error::TransportError;
@@ -33,6 +33,8 @@ type WsSink = SplitSink<WsStream, Message>;
 type WsSource = SplitStream<WsStream>;
 
 const WSS_TCP_ADDR_STAGGER: Duration = Duration::from_millis(120);
+const WSS_CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(8);
+const WSS_MEDIA_WRITE_TIMEOUT: Duration = Duration::from_secs(12);
 
 async fn wait_ctrl_closed(rx: &mut watch::Receiver<bool>) {
     loop {
@@ -336,7 +338,7 @@ async fn register_ws_stream(
     room_id: &str,
     conn_id: u64,
     connect_timeout: Duration,
-) -> Result<(WsSink, WsSource, RelayStatus), TransportError> {
+) -> Result<(WsSink, WsSource, RelayReply), TransportError> {
     let reg = RelayRegisterPacket {
         role,
         channel,
@@ -395,7 +397,7 @@ async fn register_ws_stream(
     }
 
     let (sink, source) = ws.split();
-    Ok((sink, source, reply.status))
+    Ok((sink, source, reply))
 }
 
 async fn connect_ws_channel(
@@ -406,7 +408,7 @@ async fn connect_ws_channel(
     room_id: &str,
     conn_id: u64,
     connect_timeout: Duration,
-) -> Result<(WsSink, WsSource, RelayStatus), TransportError> {
+) -> Result<(WsSink, WsSource, RelayReply), TransportError> {
     let ws = dial_ws_stream(url, endpoint, connect_timeout).await?;
     register_ws_stream(
         ws,
@@ -426,6 +428,8 @@ pub struct WssTransport {
     url: Url,
     config: TransportConnectConfig,
     initial_control_status: RelayStatus,
+    initial_peer_conn_id: Option<u64>,
+    media_conn_id_override: AtomicU64,
     ctrl_tx: Mutex<Option<WsSink>>,
     ctrl_rx: Mutex<Option<WsSource>>,
     media_tx: Mutex<Option<WsSink>>,
@@ -460,7 +464,7 @@ impl WssTransport {
     ) -> Result<Self, TransportError> {
         let DialedWssControl { url, config, ws } = dialed;
         let connect_timeout = Duration::from_millis(config.wss_connect_timeout_ms.max(100));
-        let (ctrl_sink, ctrl_source, status) = register_ws_stream(
+        let (ctrl_sink, ctrl_source, reply) = register_ws_stream(
             ws,
             &config.endpoint.relay_token,
             config.role,
@@ -470,6 +474,7 @@ impl WssTransport {
             connect_timeout,
         )
         .await?;
+        let initial_peer_conn_id = reply.peer_conn_id();
 
         let (ctrl_closed_tx, _ctrl_closed_rx) = watch::channel(false);
         let (media_closed_tx, _media_closed_rx) = watch::channel(true);
@@ -478,7 +483,9 @@ impl WssTransport {
         Ok(Self {
             url,
             config,
-            initial_control_status: status,
+            initial_control_status: reply.status,
+            initial_peer_conn_id,
+            media_conn_id_override: AtomicU64::new(initial_peer_conn_id.unwrap_or(0)),
             ctrl_tx: Mutex::new(Some(ctrl_sink)),
             ctrl_rx: Mutex::new(Some(ctrl_source)),
             media_tx: Mutex::new(None),
@@ -537,25 +544,41 @@ impl Transport for WssTransport {
         self.initial_control_status
     }
 
+    fn initial_peer_conn_id(&self) -> Option<u64> {
+        self.initial_peer_conn_id
+    }
+
+    fn set_media_conn_id(&self, conn_id: u64) {
+        if conn_id != 0 {
+            self.media_conn_id_override.store(conn_id, Ordering::Release);
+        }
+    }
+
     fn is_media_open(&self) -> bool {
         self.media_open.load(Ordering::Acquire)
     }
 
     async fn send(&self, channel: Channel, record: &[u8]) -> Result<SendMetrics, TransportError> {
-        if record.len() > MAX_WIRE_RECORD_LEN {
+        let max_len = match channel {
+            Channel::Control => MAX_CONTROL_WIRE_RECORD_LEN,
+            Channel::Media => MAX_WIRE_RECORD_LEN,
+        };
+        if record.len() > max_len {
             return Err(core_proto::ProtoError::OversizedPayload {
                 len: record.len(),
-                max: MAX_WIRE_RECORD_LEN,
+                max: max_len,
             }
             .into());
         }
 
-        let (tx_lock, tracker, mut closed_rx, closed_err) = match channel {
+        let (tx_lock, tracker, closed_tx, closed_err, write_timeout, stage) = match channel {
             Channel::Control => (
                 &self.ctrl_tx,
                 &self.ctrl_stall,
-                self.ctrl_closed_tx.subscribe(),
+                &self.ctrl_closed_tx,
                 TransportError::Closed,
+                WSS_CONTROL_WRITE_TIMEOUT,
+                "wss_control_write",
             ),
             Channel::Media => {
                 if !self.is_media_open() {
@@ -564,11 +587,14 @@ impl Transport for WssTransport {
                 (
                     &self.media_tx,
                     &self.media_stall,
-                    self.media_closed_tx.subscribe(),
+                    &self.media_closed_tx,
                     TransportError::MediaNotOpen,
+                    WSS_MEDIA_WRITE_TIMEOUT,
+                    "wss_media_write",
                 )
             }
         };
+        let mut closed_rx = closed_tx.subscribe();
 
         if *closed_rx.borrow() {
             return Err(closed_err);
@@ -596,18 +622,30 @@ impl Transport for WssTransport {
 
         let started = Instant::now();
         let msg = Message::Binary(Bytes::copy_from_slice(record));
-        tokio::select! {
+        let send_outcome: Result<(), TransportError> = tokio::select! {
             biased;
             res = closed_rx.changed() => {
-                if res.is_err() || *closed_rx.borrow() {
-                    return Err(closed_err);
+                let _ = res;
+                Err(closed_err)
+            }
+            timed = tokio::time::timeout(write_timeout, sink.send(msg)) => {
+                match timed {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(e)) => Err(TransportError::WebSocket(e.to_string())),
+                    Err(_) => Err(TransportError::Timeout {
+                        stage,
+                        timeout_ms: write_timeout.as_millis() as u64,
+                    }),
                 }
-                // Unlikely spurious watch notification; fall back to immediate closed check.
-                return Err(closed_err);
             }
-            send_res = sink.send(msg) => {
-                send_res.map_err(|e| TransportError::WebSocket(e.to_string()))?;
+        };
+        if let Err(err) = send_outcome {
+            *guard = None;
+            if channel == Channel::Media {
+                self.media_open.store(false, Ordering::Release);
             }
+            let _ = closed_tx.send(true);
+            return Err(err);
         }
         let elapsed_ms = started.elapsed().as_millis() as u64;
         tracker.record(elapsed_ms);
@@ -658,10 +696,14 @@ impl Transport for WssTransport {
 
             match next_msg {
                 Some(Ok(Message::Binary(b))) => {
-                    if b.len() > MAX_WIRE_RECORD_LEN {
+                    let max_len = match channel {
+                        Channel::Control => MAX_CONTROL_WIRE_RECORD_LEN,
+                        Channel::Media => MAX_WIRE_RECORD_LEN,
+                    };
+                    if b.len() > max_len {
                         return Err(core_proto::ProtoError::OversizedPayload {
                             len: b.len(),
-                            max: MAX_WIRE_RECORD_LEN,
+                            max: max_len,
                         }
                         .into());
                     }
@@ -721,7 +763,13 @@ impl Transport for WssTransport {
         }
 
         let connect_timeout = Duration::from_millis(self.config.wss_connect_timeout_ms.max(100));
-        let (mut media_sink, media_source, _status) = tokio::select! {
+        let override_cid = self.media_conn_id_override.load(Ordering::Acquire);
+        let eff_conn_id = if override_cid != 0 {
+            override_cid
+        } else {
+            self.config.conn_id
+        };
+        let (mut media_sink, media_source, _reply) = tokio::select! {
             biased;
             _ = wait_ctrl_closed(&mut ctrl_closed_rx) => return Err(TransportError::Closed),
             _ = wait_epoch_changed(&mut media_cancel_rx, start_epoch) => {
@@ -733,7 +781,7 @@ impl Transport for WssTransport {
                 self.config.role,
                 Channel::Media,
                 &self.config.room_id,
-                self.config.conn_id,
+                eff_conn_id,
                 connect_timeout,
             ) => res?,
         };
@@ -828,14 +876,14 @@ impl Transport for WssTransport {
 
     async fn close(&self) -> Result<(), TransportError> {
         let _ = self.ctrl_closed_tx.send(true);
-        let _ = self.close_media().await;
+        // Close Control first so relay-server immediately tears down the paired session before Media FIN.
         let contended = self.ctrl_tx.try_lock().is_err();
         if let Ok(mut guard) =
             tokio::time::timeout(Duration::from_millis(100), self.ctrl_tx.lock()).await
         {
             if let Some(mut sink) = guard.take() {
                 if !contended {
-                    let _ = tokio::time::timeout(Duration::from_millis(250), async {
+                    let _ = tokio::time::timeout(Duration::from_millis(150), async {
                         let _ = sink.flush().await;
                         let _ = sink.close().await;
                     })
@@ -848,6 +896,7 @@ impl Transport for WssTransport {
         {
             let _ = guard.take();
         }
+        let _ = self.close_media().await;
         Ok(())
     }
 }

@@ -62,11 +62,14 @@ import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material.icons.filled.ZoomOutMap
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -103,6 +106,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -125,6 +129,21 @@ import uniffi.core_client_ffi.FfiTransportMode
 import uniffi.core_client_ffi.FfiVideoCodec
 
 val RIGHT_SIDEBAR_WIDTH_DP = 54.dp
+val COLLAPSED_SIDEBAR_HANDLE_TOUCH_WIDTH_DP = 30.dp
+val COLLAPSED_SIDEBAR_RESERVED_END_DP = 36.dp
+
+/**
+ * Right-edge horizontal clearance reserved for overlays (such as the collapsed Virtual Mouse orb)
+ * so collapsing the sidebar never places the `VirtualMouseToggle` underneath the `FloatingOrb` handle.
+ */
+internal fun computeRightOverlayReservedEndDp(
+    sidebarVisible: Boolean,
+    safeEndDp: Dp,
+): Dp = if (sidebarVisible) {
+    RIGHT_SIDEBAR_WIDTH_DP + safeEndDp
+} else {
+    COLLAPSED_SIDEBAR_RESERVED_END_DP + safeEndDp
+}
 
 /** Pure JVM-testable helper for vertical right black-bar scrollbar thumb & wheel deltas. */
 internal object RightBarScrollHelper {
@@ -391,13 +410,33 @@ fun ZoomResetChip(
 data class ControlPanelUiState(
     val privacyScreen: Boolean = false,
     val virtualDisplay: Boolean = false,
-    val selectedWidth: Int = 1920,
-    val selectedHeight: Int = 1080,
+    val selectedWidth: Int = 0,
+    val selectedHeight: Int = 0,
     val selectedFps: Int = 60,
     val selectedMaxBitrate: UInt = 8000u,
     val selectedCodec: FfiVideoCodec = FfiVideoCodec.H264,
     val directCommitEnabled: Boolean = true,
 )
+
+internal fun buildDisplayConfig(state: ControlPanelUiState): FfiDisplayConfig = FfiDisplayConfig(
+    targetWidth = state.selectedWidth.coerceAtLeast(0).toUShort(),
+    targetHeight = state.selectedHeight.coerceAtLeast(0).toUShort(),
+    fps = state.selectedFps.coerceIn(1, 240).toUByte(),
+    privacyScreen = state.privacyScreen,
+    virtualDisplay = state.virtualDisplay,
+)
+
+internal fun formatDrawerResolutionSummary(
+    panelUiState: ControlPanelUiState,
+    streamWidth: Int,
+    streamHeight: Int,
+): String = when {
+    panelUiState.selectedWidth > 0 && panelUiState.selectedHeight > 0 ->
+        "${panelUiState.selectedWidth}×${panelUiState.selectedHeight}"
+    streamWidth > 0 && streamHeight > 0 ->
+        "跟随 (${streamWidth}×${streamHeight})"
+    else -> "跟随"
+}
 
 /**
  * Combined UU Remote (`网易 UU 远程`) & Wujie (`无界趣连`) Landscape Control System:
@@ -461,6 +500,9 @@ fun FloatingOrbAndControls(
     drawerExpandedOverride: Boolean? = null,
     excessRttMs: Long = 0L,
     renderStalled: Boolean = false,
+    videoWidth: Int = 0,
+    videoHeight: Int = 0,
+    stickyModifierTracker: StickyModifierTracker? = null,
     modifier: Modifier = Modifier,
 ) {
     val haptic = LocalHapticFeedback.current
@@ -575,6 +617,7 @@ fun FloatingOrbAndControls(
                 sidebarReservedEndDp = rightReservedEndDp,
                 onToggleDockPosition = onToggleKeyboardDock,
                 onClose = onToggleKeyboardBar,
+                stickyModifierTracker = stickyModifierTracker,
                 modifier = Modifier
                     .align(if (keyboardDockedTop) Alignment.TopCenter else Alignment.BottomCenter)
                     .padding(end = rightReservedEndDp),
@@ -646,6 +689,8 @@ fun FloatingOrbAndControls(
                     pressTracker.releaseAll()
                     setDrawerExpanded(false)
                 },
+                videoWidth = videoWidth,
+                videoHeight = videoHeight,
             )
         }
 
@@ -700,7 +745,8 @@ fun FloatingOrbAndControls(
                 modifier = Modifier.align(Alignment.CenterEnd),
             )
         } else {
-            // Minimal edge handle when user collapses the right sidebar (>= 48.dp touch target + safe insets)
+            // Minimal edge handle when user collapses the right sidebar: tight width keeps adjacent
+            // VirtualMouseToggle (reserved clear of COLLAPSED_SIDEBAR_RESERVED_END_DP) 100% unobstructed.
             val edgeVerticalBias = (sidebarVerticalBias.coerceIn(0f, 1f) * 2f - 1f)
             Box(
                 modifier = Modifier
@@ -708,9 +754,9 @@ fun FloatingOrbAndControls(
                     .padding(
                         top = safeInsets.top,
                         bottom = safeInsets.bottom,
-                        end = safeInsets.end + 2.dp,
+                        end = safeInsets.end,
                     )
-                    .defaultMinSize(minWidth = 48.dp, minHeight = 56.dp)
+                    .size(width = COLLAPSED_SIDEBAR_HANDLE_TOUCH_WIDTH_DP, height = 56.dp)
                     .semantics { contentDescription = "FloatingOrb" }
                     .clickable { onToggleSidebarVisible() },
                 contentAlignment = Alignment.CenterEnd,
@@ -1195,6 +1241,8 @@ private fun UuRightControlDrawer(
     onToggleSidebarVisible: () -> Unit,
     onDisconnect: () -> Unit,
     onClose: () -> Unit,
+    videoWidth: Int = 0,
+    videoHeight: Int = 0,
 ) {
     val haptic = LocalHapticFeedback.current
     var currentPage by remember { mutableStateOf(DrawerPage.HOME) }
@@ -1204,18 +1252,30 @@ private fun UuRightControlDrawer(
     val totalTrafficMb = formatBytesMb(stats.rxBytes + stats.txBytes)
     val displayRttMs = resolveDisplayRttMs(stats)
     val displayFps = renderedFps?.takeIf { it > 0.0 } ?: stats.rxFps
+    val drawerChipColors = FilterChipDefaults.filterChipColors(
+        containerColor = Color(0xFF232732),
+        labelColor = Color(0xFFE2E8F0),
+        iconColor = Color(0xFFCBD5E1),
+        selectedContainerColor = Color(0xFF2563EB),
+        selectedLabelColor = Color.White,
+        selectedLeadingIconColor = Color.White,
+    )
+    val drawerSwitchColors = SwitchDefaults.colors(
+        checkedThumbColor = Color.White,
+        checkedTrackColor = Color(0xFF2563EB),
+        uncheckedThumbColor = Color(0xFFCBD5E1),
+        uncheckedTrackColor = Color(0xFF334155),
+        uncheckedBorderColor = Color(0xFF475569),
+    )
+    val drawerSliderColors = SliderDefaults.colors(
+        thumbColor = Color(0xFF60A5FA),
+        activeTrackColor = Color(0xFF2563EB),
+        inactiveTrackColor = Color(0xFF334155),
+    )
 
     fun applyDisplayUpdate(updated: ControlPanelUiState) {
         onPanelUiStateChange(updated)
-        onSendDisplayConfig(
-            FfiDisplayConfig(
-                targetWidth = updated.selectedWidth.toUShort(),
-                targetHeight = updated.selectedHeight.toUShort(),
-                fps = updated.selectedFps.toUByte(),
-                privacyScreen = updated.privacyScreen,
-                virtualDisplay = updated.virtualDisplay,
-            )
-        )
+        onSendDisplayConfig(buildDisplayConfig(updated))
     }
 
     val drawerEndInset = if (sidebarVisible) 0.dp else safeInsets.end
@@ -1469,6 +1529,7 @@ private fun UuRightControlDrawer(
                             Switch(
                                 checked = showVirtualMouseWheel,
                                 onCheckedChange = onToggleVirtualMouseWheel,
+                                colors = drawerSwitchColors,
                             )
                         }
 
@@ -1496,6 +1557,7 @@ private fun UuRightControlDrawer(
                                 Switch(
                                     checked = showLeftMouseButtons,
                                     onCheckedChange = onToggleLeftMouseButtons,
+                                    colors = drawerSwitchColors,
                                 )
                             }
                         }
@@ -1562,11 +1624,7 @@ private fun UuRightControlDrawer(
                             .clip(RoundedCornerShape(14.dp))
                             .background(Color(0xFF232732)),
                     ) {
-                        val resSummary = when {
-                            panelUiState.selectedWidth == 0 -> "跟随"
-                            panelUiState.selectedHeight == 720 -> "720P"
-                            else -> "1080P"
-                        }
+                        val resSummary = formatDrawerResolutionSummary(panelUiState, videoWidth, videoHeight)
                         val brSummary = "${panelUiState.selectedMaxBitrate / 1000u}M"
                         UuDrawerNavRow(
                             icon = Icons.Default.Monitor,
@@ -1615,6 +1673,7 @@ private fun UuRightControlDrawer(
                                 selected = panelUiState.selectedFps == fps,
                                 onClick = { applyDisplayUpdate(panelUiState.copy(selectedFps = fps)) },
                                 label = { Text("${fps} 帧", fontSize = 11.5.sp) },
+                                colors = drawerChipColors,
                             )
                         }
                     }
@@ -1648,6 +1707,7 @@ private fun UuRightControlDrawer(
                                     )
                                 },
                                 label = { Text(label, fontSize = 11.5.sp) },
+                                colors = drawerChipColors,
                             )
                         }
                     }
@@ -1676,6 +1736,7 @@ private fun UuRightControlDrawer(
                                     )
                                 },
                                 label = { Text(label, fontSize = 11.5.sp) },
+                                colors = drawerChipColors,
                             )
                         }
                     }
@@ -1703,6 +1764,7 @@ private fun UuRightControlDrawer(
                                     )
                                 },
                                 label = { Text(label, fontSize = 11.5.sp) },
+                                colors = drawerChipColors,
                             )
                         }
                     }
@@ -1727,6 +1789,7 @@ private fun UuRightControlDrawer(
                             Switch(
                                 checked = panelUiState.privacyScreen,
                                 onCheckedChange = { applyDisplayUpdate(panelUiState.copy(privacyScreen = it)) },
+                                colors = drawerSwitchColors,
                             )
                         }
                         HorizontalDivider(color = Color(0xFF313746))
@@ -1742,6 +1805,7 @@ private fun UuRightControlDrawer(
                             Switch(
                                 checked = panelUiState.virtualDisplay,
                                 onCheckedChange = { applyDisplayUpdate(panelUiState.copy(virtualDisplay = it)) },
+                                colors = drawerSwitchColors,
                             )
                         }
                     }
@@ -1832,6 +1896,7 @@ private fun UuRightControlDrawer(
                             value = touchSettings.pointerSensitivity,
                             onValueChange = { onUpdateTouchSettings(touchSettings.copy(pointerSensitivity = it)) },
                             valueRange = 0.5f..2.5f,
+                            colors = drawerSliderColors,
                             modifier = Modifier.height(26.dp),
                         )
 
@@ -1851,6 +1916,7 @@ private fun UuRightControlDrawer(
                             value = touchSettings.scrollSpeed,
                             onValueChange = { onUpdateTouchSettings(touchSettings.copy(scrollSpeed = it)) },
                             valueRange = 0.5f..3.0f,
+                            colors = drawerSliderColors,
                             modifier = Modifier.height(26.dp),
                         )
 
@@ -1865,6 +1931,7 @@ private fun UuRightControlDrawer(
                             Switch(
                                 checked = touchSettings.naturalScroll,
                                 onCheckedChange = { onUpdateTouchSettings(touchSettings.copy(naturalScroll = it)) },
+                                colors = drawerSwitchColors,
                             )
                         }
                         Row(
@@ -1876,6 +1943,7 @@ private fun UuRightControlDrawer(
                             Switch(
                                 checked = touchSettings.cursorFollowOnZoom,
                                 onCheckedChange = { onUpdateTouchSettings(touchSettings.copy(cursorFollowOnZoom = it)) },
+                                colors = drawerSwitchColors,
                             )
                         }
                         Row(
@@ -1887,6 +1955,7 @@ private fun UuRightControlDrawer(
                             Switch(
                                 checked = panelUiState.directCommitEnabled,
                                 onCheckedChange = { onPanelUiStateChange(panelUiState.copy(directCommitEnabled = it)) },
+                                colors = drawerSwitchColors,
                             )
                         }
                     }
@@ -1907,6 +1976,7 @@ private fun UuRightControlDrawer(
                             FilterChip(
                                 selected = transportMode == mode,
                                 onClick = { onSetTransportMode(mode) },
+                                colors = drawerChipColors,
                                 label = {
                                     Text(
                                         when (mode) {

@@ -11,6 +11,8 @@ import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -20,12 +22,14 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import uniffi.core_client_ffi.FfiAuthRejectCode
 import uniffi.core_client_ffi.FfiDisplayConfig
 import uniffi.core_client_ffi.FfiException
 import uniffi.core_client_ffi.FfiIdrReason
 import uniffi.core_client_ffi.FfiMonitorInfo
 import uniffi.core_client_ffi.FfiMonitorList
 import uniffi.core_client_ffi.FfiMouseButton
+import uniffi.core_client_ffi.FfiOnlineHost
 import uniffi.core_client_ffi.FfiPairedHost
 import uniffi.core_client_ffi.FfiPairingBundle
 import uniffi.core_client_ffi.FfiRelayConfig
@@ -872,6 +876,340 @@ class RustBridgeTest {
             ),
             events.toList(),
         )
+
+        bridge.close()
+    }
+
+    @Test
+    fun `MED-05 AuthRejected UNKNOWN_DEVICE never silently reconnects stale lastAutoEnrollHost on another room`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val controller = mockk<CloseableController>(relaxed = true)
+        val relayCfg = FfiRelayConfig("wss://relay.example:9443/v1/connect", null, "tok", null, false)
+        val hostA = FfiOnlineHost(
+            roomId = "room-a",
+            hostName = "Office-PC",
+            hostIdPubHex = "aa".repeat(32),
+            width = 1920u,
+            height = 1080u,
+            fps = 60u,
+            inSession = false,
+            activeClientName = null,
+            onlineSinceMs = 1000uL,
+        )
+        val pairedHostA = FfiPairedHost("room-a", ByteArray(32), relayCfg, 1000uL)
+
+        every { controller.deviceId() } returns "dev-med05"
+        every { controller.listPairedHosts() } returns emptyList()
+        every { controller.transportMode() } returns FfiTransportMode.AUTO
+        every { controller.state() } returns FfiSessionState.Disconnected
+        every { controller.saveRelayConfigUri("rp-cfg://v1/relay") } returns relayCfg
+        every { controller.discoverOnlineHosts(relayCfg) } returns listOf(hostA)
+        every { controller.connectOnlineHost(any(), any(), any(), any(), any()) } returns pairedHostA
+
+        val parser = object : UriParser {
+            override fun parseRelayConfig(uri: String): FfiRelayConfig = relayCfg
+            override fun parsePairingBundle(uri: String): FfiPairingBundle =
+                throw FfiException.InvalidUri("unused")
+            override fun parseTransportMode(raw: Int): FfiTransportMode = FfiTransportMode.AUTO
+        }
+
+        val bridge = RustBridge(
+            controllerFactory = SessionControllerFactory { _, _ -> controller },
+            uriParser = parser,
+            ioDispatcher = dispatcher,
+        )
+        bridge.initialize("/tmp/test-med05")
+        advanceUntilIdle()
+
+        // 1. Connect to online host A (sets lastAutoEnrollHost = hostA)
+        bridge.saveRelayConfigUri("rp-cfg://v1/relay")
+        advanceUntilIdle()
+        bridge.connectOnlineHost(hostA)
+        advanceUntilIdle()
+        bridge.listener.onStateChanged(FfiSessionState.Connected(FfiTransportKind.WSS))
+        verify(exactly = 1) {
+            controller.connectOnlineHost(relayCfg, "room-a", hostA.hostIdPubHex, any(), false)
+        }
+
+        // 2. Same-host AuthRejected(UNKNOWN_DEVICE) while activeRoomId == room-a MUST auto-re-enroll once.
+        bridge.listener.onStateChanged(FfiSessionState.AuthRejected(FfiAuthRejectCode.UNKNOWN_DEVICE, "unknown"))
+        advanceUntilIdle()
+        verify(exactly = 1) {
+            controller.connectOnlineHost(relayCfg, "room-a", hostA.hostIdPubHex, any(), true)
+        }
+        bridge.listener.onStateChanged(FfiSessionState.Connected(FfiTransportKind.WSS))
+
+        // 3. Disconnect and manually connect to room-b -> lastAutoEnrollHost must be cleared!
+        bridge.disconnect()
+        bridge.connect("room-b")
+        advanceUntilIdle()
+
+        // 4. room-b rejects with UNKNOWN_DEVICE -> must surface error and NEVER reconnect to hostA!
+        bridge.listener.onStateChanged(FfiSessionState.AuthRejected(FfiAuthRejectCode.UNKNOWN_DEVICE, "revoked on B"))
+        advanceUntilIdle()
+        verify(exactly = 1) {
+            controller.connectOnlineHost(relayCfg, "room-a", hostA.hostIdPubHex, any(), true)
+        }
+        assertTrue(bridge.lastError.value?.contains("认证被拒绝") == true)
+
+        // 5. Also verify clearSavedRelayConfig clears lastAutoEnrollHost
+        bridge.connectOnlineHost(hostA)
+        advanceUntilIdle()
+        bridge.listener.onStateChanged(FfiSessionState.Connected(FfiTransportKind.WSS))
+        bridge.clearSavedRelayConfig()
+        advanceUntilIdle()
+        bridge.listener.onStateChanged(FfiSessionState.AuthRejected(FfiAuthRejectCode.UNKNOWN_DEVICE, "cleared"))
+        advanceUntilIdle()
+        verify(exactly = 1) {
+            controller.connectOnlineHost(relayCfg, "room-a", hostA.hostIdPubHex, any(), true)
+        }
+        assertTrue(bridge.lastError.value?.contains("认证被拒绝") == true)
+
+        bridge.close()
+    }
+
+    @Test
+    fun `MED-06 superseded connect error is excluded from transient retries and ignored across deep link, importUri, and pairWithCode`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val controller = mockk<CloseableController>(relaxed = true)
+        val relayCfg = FfiRelayConfig("wss://10.0.2.2:9443/v1/connect", null, "tok", null, false)
+        val dlHost = FfiPairedHost("room-dl", ByteArray(32), relayCfg, 1000uL)
+        val impHost = FfiPairedHost("room-imp", ByteArray(32), relayCfg, 1000uL)
+        val codeHost = FfiPairedHost("room-code", ByteArray(32), relayCfg, 1000uL)
+
+        every { controller.deviceId() } returns "dev-med06"
+        every { controller.listPairedHosts() } returns emptyList()
+        every { controller.transportMode() } returns FfiTransportMode.AUTO
+        every { controller.state() } returns FfiSessionState.Disconnected
+        every { controller.pairWithBundle("rp-pair://v1/dl", any()) } returns dlHost
+        every { controller.pairWithBundle("rp-pair://v1/imp", any()) } returns impHost
+        every { controller.pairWithCode(relayCfg, "room-code", "123456", null, any()) } returns codeHost
+        every { controller.connect("room-dl") } throws FfiException.Transport("connect superseded by disconnect")
+        every { controller.connect("room-imp") } throws FfiException.Transport("connect superseded by newer request")
+        every { controller.connect("room-code") } throws FfiException.Transport("Connect Superseded")
+
+        val parser = object : UriParser {
+            override fun parseRelayConfig(uri: String): FfiRelayConfig = relayCfg
+            override fun parsePairingBundle(uri: String): FfiPairingBundle =
+                FfiPairingBundle("room-dl", "CODE1", ByteArray(32), relayCfg)
+            override fun parseTransportMode(raw: Int): FfiTransportMode = FfiTransportMode.AUTO
+        }
+
+        val bridge = RustBridge(
+            controllerFactory = SessionControllerFactory { _, _ -> controller },
+            uriParser = parser,
+            ioDispatcher = dispatcher,
+        )
+        bridge.initialize("/tmp/test-med06")
+        advanceUntilIdle()
+
+        assertFalse(bridge.isTransientDeepLinkError(FfiException.Transport("connect superseded by newer request")))
+        assertTrue(bridge.isTransientDeepLinkError(FfiException.Transport("connection reset by peer")))
+
+        bridge.confirmAndProcessDeepLink("rp-pair://v1/dl")
+        advanceUntilIdle()
+        verify(exactly = 1) { controller.connect("room-dl") }
+        assertNull("Superseded deep-link connect must not set lastError", bridge.lastError.value)
+
+        bridge.importUri("rp-pair://v1/imp")
+        advanceUntilIdle()
+        verify(exactly = 1) { controller.connect("room-imp") }
+        assertNull("Superseded importUri connect must not set lastError", bridge.lastError.value)
+
+        bridge.pairWithCodeAndConnect(relayCfg, "room-code", "123456")
+        advanceUntilIdle()
+        verify(exactly = 1) { controller.connect("room-code") }
+        assertNull("Superseded pairWithCodeAndConnect must not set lastError", bridge.lastError.value)
+
+        bridge.close()
+    }
+
+    @Test
+    fun `MED-06 confirmAndProcessDeepLink serializes connect under sessionOpMutex and aborts if user disconnects during pairing`() {
+        val controller = mockk<CloseableController>(relaxed = true)
+        val relayCfg = FfiRelayConfig("wss://10.0.2.2:9443/v1/connect", null, "tok", null, false)
+        val bundleA = FfiPairingBundle("room-dl-serial", "CODE", ByteArray(32), relayCfg)
+        val hostSerial = FfiPairedHost("room-dl-serial", ByteArray(32), relayCfg, 1000uL)
+        val hostAborted = FfiPairedHost("room-dl-aborted", ByteArray(32), relayCfg, 1000uL)
+
+        val initDone = CountDownLatch(1)
+        val connectAEntered = CountDownLatch(1)
+        val releaseConnectA = CountDownLatch(1)
+        val pairSerialDone = CountDownLatch(1)
+        val connectSerialDone = CountDownLatch(1)
+        val activeConnects = AtomicInteger(0)
+        val maxConcurrentConnects = AtomicInteger(0)
+
+        val pairAbortedEntered = CountDownLatch(1)
+        val releasePairAborted = CountDownLatch(1)
+        val disconnectDone = CountDownLatch(1)
+
+        every { controller.deviceId() } returns "dev-med06-serial"
+        every { controller.listPairedHosts() } returns emptyList()
+        every { controller.transportMode() } returns FfiTransportMode.AUTO
+        every { controller.state() } answers {
+            initDone.countDown()
+            FfiSessionState.Disconnected
+        }
+        every { controller.connect("room-manual") } answers {
+            val cur = activeConnects.incrementAndGet()
+            maxConcurrentConnects.accumulateAndGet(cur, Math::max)
+            connectAEntered.countDown()
+            releaseConnectA.await(2, TimeUnit.SECONDS)
+            activeConnects.decrementAndGet()
+        }
+        every { controller.pairWithBundle("rp-pair://v1/serial", any()) } answers {
+            pairSerialDone.countDown()
+            hostSerial
+        }
+        every { controller.connect("room-dl-serial") } answers {
+            val cur = activeConnects.incrementAndGet()
+            maxConcurrentConnects.accumulateAndGet(cur, Math::max)
+            activeConnects.decrementAndGet()
+            connectSerialDone.countDown()
+        }
+        every { controller.pairWithBundle("rp-pair://v1/aborted", any()) } answers {
+            pairAbortedEntered.countDown()
+            releasePairAborted.await(2, TimeUnit.SECONDS)
+            hostAborted
+        }
+        every { controller.disconnect() } answers {
+            disconnectDone.countDown()
+        }
+
+        val parser = object : UriParser {
+            override fun parseRelayConfig(uri: String): FfiRelayConfig = relayCfg
+            override fun parsePairingBundle(uri: String): FfiPairingBundle = bundleA
+            override fun parseTransportMode(raw: Int): FfiTransportMode = FfiTransportMode.AUTO
+        }
+
+        val bridge = RustBridge(
+            controllerFactory = SessionControllerFactory { _, _ -> controller },
+            uriParser = parser,
+            ioDispatcher = kotlinx.coroutines.Dispatchers.IO,
+        )
+
+        try {
+            bridge.initialize("/tmp/test-med06-serial")
+            assertTrue(initDone.await(2, TimeUnit.SECONDS))
+
+            // 1. Deep-link connect MUST wait behind in-flight connect("room-manual") via sessionOpMutex.
+            bridge.connect("room-manual")
+            assertTrue(connectAEntered.await(2, TimeUnit.SECONDS))
+
+            bridge.confirmAndProcessDeepLink("rp-pair://v1/serial")
+            assertTrue(pairSerialDone.await(2, TimeUnit.SECONDS))
+            Thread.sleep(50)
+            assertEquals("Deep-link connect must not run concurrently with connect()", 1, activeConnects.get())
+
+            releaseConnectA.countDown()
+            assertTrue(connectSerialDone.await(2, TimeUnit.SECONDS))
+            assertEquals(1, maxConcurrentConnects.get())
+
+            // 2. If user disconnects while deep-link pairing is in flight, stale deep-link must NOT hijack session.
+            bridge.confirmAndProcessDeepLink("rp-pair://v1/aborted")
+            assertTrue(pairAbortedEntered.await(2, TimeUnit.SECONDS))
+            bridge.disconnect()
+            assertTrue(disconnectDone.await(2, TimeUnit.SECONDS))
+            releasePairAborted.countDown()
+            Thread.sleep(100)
+
+            verify(exactly = 0) { controller.connect("room-dl-aborted") }
+            assertNull(bridge.lastError.value)
+        } finally {
+            releaseConnectA.countDown()
+            releasePairAborted.countDown()
+            bridge.close()
+        }
+    }
+
+    @Test
+    fun `UI-01 previewDeepLinkUri parses rp-cfg and rp-pair without side effects or leaking secrets`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val controller = mockk<CloseableController>(relaxed = true)
+        val relayCfg = FfiRelayConfig(
+            wssUrl = "wss://user:secretpass@relay.example.com:9443/v1/connect?token=LEAK_QUERY_TOKEN",
+            quicAddr = "relay.example.com:9444",
+            relayToken = "SUPER_SECRET_RELAY_TOKEN",
+            tlsSha256 = null,
+            allowInsecureLocal = false,
+        )
+        val bundle = FfiPairingBundle(
+            roomId = "room-42",
+            pairingCode = "SECRET_ONE_TIME_CODE",
+            hostIdPub = ByteArray(32),
+            relayConfig = relayCfg,
+        )
+
+        every { controller.deviceId() } returns "dev-preview"
+        every { controller.listPairedHosts() } returns emptyList()
+        every { controller.transportMode() } returns FfiTransportMode.AUTO
+        every { controller.state() } returns FfiSessionState.Disconnected
+
+        val parser = object : UriParser {
+            override fun parseRelayConfig(uri: String): FfiRelayConfig {
+                if (uri == "rp-cfg://v1/valid") return relayCfg
+                throw FfiException.InvalidUri("bad cfg")
+            }
+
+            override fun parsePairingBundle(uri: String): FfiPairingBundle {
+                if (uri == "rp-pair://v1/valid") return bundle
+                throw FfiException.InvalidUri("bad pair")
+            }
+
+            override fun parseTransportMode(raw: Int): FfiTransportMode = FfiTransportMode.AUTO
+        }
+
+        val bridge = RustBridge(
+            controllerFactory = SessionControllerFactory { _, _ -> controller },
+            uriParser = parser,
+            ioDispatcher = dispatcher,
+        )
+        bridge.initialize("/tmp/test-preview")
+        advanceUntilIdle()
+
+        val cfgPreview = bridge.previewDeepLinkUri("rp-cfg://v1/valid")
+        assertNotNull(cfgPreview)
+        assertEquals("relay_cfg", cfgPreview!!.kind)
+        assertEquals("导入 VPS 中继配置", cfgPreview.title)
+        assertTrue(cfgPreview.summary.contains("wss://relay.example.com:9443"))
+        assertTrue(cfgPreview.summary.contains("relay.example.com:9444"))
+        assertFalse(cfgPreview.summary.contains("SUPER_SECRET_RELAY_TOKEN"))
+        assertFalse(cfgPreview.summary.contains("LEAK_QUERY_TOKEN"))
+        assertFalse(cfgPreview.summary.contains("secretpass"))
+
+        val pairPreview = bridge.previewDeepLinkUri("rp-pair://v1/valid")
+        assertNotNull(pairPreview)
+        assertEquals("pairing", pairPreview!!.kind)
+        assertEquals("接受一次性配对连接", pairPreview.title)
+        assertTrue(pairPreview.summary.contains("room-42"))
+        assertTrue(pairPreview.summary.contains("wss://relay.example.com:9443"))
+        assertFalse(pairPreview.summary.contains("SECRET_ONE_TIME_CODE"))
+        assertFalse(pairPreview.summary.contains("SUPER_SECRET_RELAY_TOKEN"))
+
+        // Invalid or unsupported URIs return null safely without mutating error state.
+        assertNull(bridge.previewDeepLinkUri(""))
+        assertNull(bridge.previewDeepLinkUri("https://evil.example/phish"))
+        assertNull(bridge.previewDeepLinkUri("rp-cfg://v1/invalid"))
+        assertNull(bridge.previewDeepLinkUri("rp-pair://v1/invalid"))
+
+        // Preview MUST NOT persist config, pair, connect, or mutate bridge state!
+        verify(exactly = 0) { controller.saveRelayConfigUri(any()) }
+        verify(exactly = 0) { controller.pairWithBundle(any(), any()) }
+        verify(exactly = 0) { controller.connect(any()) }
+        verify(exactly = 0) { controller.discoverOnlineHosts(any()) }
+        assertNull(bridge.importedRelayConfig.value)
+        assertNull(bridge.savedRelayUri.value)
+        assertNull(bridge.activeRoomId.value)
+        assertNull(bridge.lastError.value)
+
+        // Confirming afterwards persists config and discovers hosts cleanly.
+        bridge.confirmAndProcessDeepLink("rp-cfg://v1/valid")
+        advanceUntilIdle()
+        verify(exactly = 1) { controller.saveRelayConfigUri("rp-cfg://v1/valid") }
+        verify(exactly = 1) { controller.discoverOnlineHosts(relayCfg) }
+        assertEquals(relayCfg, bridge.importedRelayConfig.value)
+        assertEquals("rp-cfg://v1/valid", bridge.savedRelayUri.value)
 
         bridge.close()
     }

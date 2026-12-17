@@ -14,7 +14,8 @@ pub use aead::{
     decode_cleartext, decode_cleartext_for, decode_quic_record_prefix, decrypt_record,
     encode_cleartext, encode_quic_record, encrypt_record, encrypt_record_with_nonce, make_aad,
     make_nonce96, Direction, EnvelopeKind, NonceCounter, ReplayGuard, SessionKeys,
-    AEAD_MIN_RECORD_LEN, AEAD_TAG_LEN, CLEARTEXT_MIN_RECORD_LEN, MAX_WIRE_RECORD_LEN,
+    AEAD_MIN_RECORD_LEN, AEAD_TAG_LEN, CLEARTEXT_MIN_RECORD_LEN, MAX_CONTROL_WIRE_RECORD_LEN,
+    MAX_WIRE_RECORD_LEN,
 };
 pub use crypto::{derive_device_id, verify_ed25519, ClientAuthHandshake, HostAuthHandshake, IdentityKeypair};
 pub use error::{AuthRejectCode, ProtoError};
@@ -32,16 +33,18 @@ pub use frame::{
     VideoFrame, FLAG_PING_PONG_IS_PONG, FLAG_VIDEO_IDR, FRAME_HEADER_LEN, MAX_FRAME_PAYLOAD_LEN,
 };
 pub use pairing::{
-    generate_pairing_code, handle_vps_key_enroll, validate_pairing_code, ClientPairingHandshake,
-    PairingBundle, PairingSession, RelayEndpointConfig, DEFAULT_PAIRING_TTL_MS,
-    MAX_PAIRING_FAILED_ATTEMPTS, PAIRING_BUNDLE_URI_PREFIX, RELAY_CONFIG_URI_PREFIX,
-    VPS_KEY_AUTO_PAIR_CODE,
+    derive_vps_enroll_secret, generate_pairing_code, handle_vps_key_enroll, validate_pairing_code,
+    ClientPairingHandshake, PairingBundle, PairingSession, RelayEndpointConfig,
+    DEFAULT_PAIRING_TTL_MS, MAX_PAIRING_FAILED_ATTEMPTS, PAIRING_BUNDLE_URI_PREFIX,
+    RELAY_CONFIG_URI_PREFIX, VPS_AUTO_ENROLL_HKDF_INFO, VPS_KEY_AUTO_PAIR_CODE,
 };
 pub use relay::{
-    compute_raw_tcp_mac, Channel, RawTcpChallenge, RawTcpRegisterPacket, RelayRegisterPacket,
-    RelayRegisterPayload, RelayReply, RelayReplyStatus, RelayStatus, Role, MAX_RELAY_REGISTER_LEN,
-    MAX_RELAY_REPLY_MSG_LEN, MAX_RELAY_TOKEN_LEN, MAX_ROOM_ID_LEN, RAW_TCP_CHALLENGE_MAGIC,
-    RAW_TCP_KEEPALIVE_CAP_TAG, RAW_TCP_MAGIC, RAW_TCP_REGISTER_HEADER_LEN, RAW_TCP_REGISTER_MAGIC,
+    compute_raw_tcp_mac, compute_raw_tcp_server_mac, Channel, RawTcpChallenge,
+    RawTcpRegisterPacket, RawTcpServerProof, RelayRegisterPacket, RelayRegisterPayload, RelayReply,
+    RelayReplyStatus, RelayStatus, Role, MAX_RELAY_REGISTER_LEN, MAX_RELAY_REPLY_MSG_LEN,
+    MAX_RELAY_TOKEN_LEN, MAX_ROOM_ID_LEN, RAW_TCP_CHALLENGE_MAGIC, RAW_TCP_KEEPALIVE_CAP_TAG,
+    RAW_TCP_MAGIC, RAW_TCP_REGISTER_HEADER_LEN, RAW_TCP_REGISTER_MAGIC,
+    RAW_TCP_SERVER_PROOF_LEN, RAW_TCP_SERVER_PROOF_MAGIC, RELAY_PEER_CONN_ID_TAG_PREFIX,
     RELAY_REGISTER_HEADER_LEN, RELAY_REGISTER_MAGIC, RELAY_REPLY_HEADER_LEN, RELAY_REPLY_MAGIC,
     RELAY_VERSION,
 };

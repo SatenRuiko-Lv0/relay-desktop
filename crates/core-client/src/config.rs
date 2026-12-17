@@ -1,11 +1,13 @@
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::time::Duration;
 
+use rand::rngs::OsRng;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -281,36 +283,73 @@ impl TrustStoreRepository for FileTrustStoreRepo {
     }
 }
 
+fn create_private_dir_all(dir: &Path) -> Result<(), ClientError> {
+    if dir.as_os_str().is_empty() || dir.exists() {
+        return Ok(());
+    }
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir).map_err(|e| {
+        ClientError::Storage(format!(
+            "failed to create directory {}: {e}",
+            dir.display()
+        ))
+    })
+}
+
 fn atomic_write_file(path: &Path, data: &[u8]) -> Result<(), ClientError> {
     if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| {
-                ClientError::Storage(format!(
-                    "failed to create directory {}: {e}",
-                    parent.display()
-                ))
-            })?;
-        }
+        create_private_dir_all(parent)?;
     }
+    let mut rnd = [0u8; 16];
+    OsRng.fill_bytes(&mut rnd);
     let tmp_name = format!(
-        "{}.tmp.{}.{}",
+        ".{}.tmp.{}.{}",
         path.file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("store"),
         std::process::id(),
-        rand::random::<u32>()
+        hex::encode(rnd)
     );
     let tmp_path = path.with_file_name(tmp_name);
-    {
-        let mut file = fs::File::create(&tmp_path).map_err(|e| {
+    let write_res: Result<(), ClientError> = (|| {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path).map_err(|e| {
             ClientError::Storage(format!("failed to create {}: {e}", tmp_path.display()))
         })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| {
+                    ClientError::Storage(format!(
+                        "failed to set 0600 permissions on {}: {e}",
+                        tmp_path.display()
+                    ))
+                })?;
+        }
         file.write_all(data).map_err(|e| {
             ClientError::Storage(format!("failed to write {}: {e}", tmp_path.display()))
         })?;
         file.sync_all().map_err(|e| {
             ClientError::Storage(format!("failed to sync {}: {e}", tmp_path.display()))
         })?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
     fs::rename(&tmp_path, path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
@@ -391,10 +430,13 @@ pub struct SessionConfig {
     pub lan_allow_private_self_signed: bool,
     pub lan_upgrade_control: bool,
     pub allow_empty_token_for_test: bool,
-    /// When `true` on Host, clients that have already proven possession of the personal VPS
-    /// `relay_token` (by reaching this room) may enroll via `VPSKEY` without a 5-minute code,
+    /// When `true` on Host, clients that possess the personal VPS `relay_token` (proven via
+    /// HKDF-SHA256 derived enrollment secret) may enroll via `VPSKEY` without a 5-minute code,
     /// unless their `device_id` has been explicitly blocked/revoked in the Host `TrustStore`.
     pub allow_vps_key_auto_enroll: bool,
+    /// Optional explicit `relay_token` used to derive the VPS-Key auto-enrollment secret on Host.
+    /// When `None`, `HostSessionManager` automatically inherits the token from `HostTransportAcceptor::relay_token()`.
+    pub vps_enroll_relay_token: Option<String>,
 }
 
 impl Default for SessionConfig {
@@ -424,6 +466,7 @@ impl Default for SessionConfig {
             lan_upgrade_control: true,
             allow_empty_token_for_test: false,
             allow_vps_key_auto_enroll: false,
+            vps_enroll_relay_token: None,
         }
     }
 }

@@ -3,7 +3,9 @@ use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::ProtoError;
-use crate::frame::{Frame, FrameHeader, FRAME_HEADER_LEN, MAX_FRAME_PAYLOAD_LEN};
+use crate::frame::{
+    Frame, FrameHeader, FRAME_HEADER_LEN, MAX_CLIPBOARD_LEN, MAX_FRAME_PAYLOAD_LEN,
+};
 use crate::relay::Channel;
 
 /// Minimum length of a Mode A cleartext record: `[0x00 || 20B Header]`.
@@ -15,8 +17,12 @@ pub const AEAD_TAG_LEN: usize = 16;
 /// Minimum length of a Mode B AEAD record: `[0x01 || 8B Nonce || 20B Header || 16B Tag]`.
 pub const AEAD_MIN_RECORD_LEN: usize = 1 + 8 + FRAME_HEADER_LEN + AEAD_TAG_LEN;
 
-/// Maximum permitted QUIC length-prefixed wire record size.
+/// Maximum permitted QUIC/Raw-TCP/WSS wire record size (Media channel, `VideoFrame` cap).
 pub const MAX_WIRE_RECORD_LEN: usize = MAX_FRAME_PAYLOAD_LEN + 256;
+
+/// Maximum permitted wire record size on `Channel::Control` (caps `ClipboardSync`/`CursorImage`
+/// at ~1 MiB so Control streams can never pre-allocate or transfer 16 MiB video-sized records).
+pub const MAX_CONTROL_WIRE_RECORD_LEN: usize = MAX_CLIPBOARD_LEN + 4096;
 
 /// Outer wire record envelope mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -124,17 +130,38 @@ impl NonceCounter {
     }
 }
 
-/// Receiver-side strict monotonic replay guard for a `(Channel, Direction)` stream.
+/// Receiver-side anti-replay guard for a `(Channel, Direction)` stream.
+///
+/// Defaults to strict monotonic mode (`ReplayGuard::new()`); `ReplayGuard::with_sliding_window()`
+/// enables a 64-slot RFC 6479 bitmap so late-arriving unseen frames (e.g. `MouseButton(UP)` /
+/// `KeyEvent(UP)` arriving via high-latency WAN relay just after LAN Direct Control commits)
+/// are accepted once while duplicates and stale nonces beyond 64 slots remain strictly rejected.
 #[derive(Debug, Clone, Default)]
 pub struct ReplayGuard {
     last_seen_nonce: Option<u64>,
+    sliding_window: bool,
+    window_bitmap: u64,
 }
 
 impl ReplayGuard {
-    /// Creates a fresh replay guard (`last_seen_nonce = None`).
+    /// Width of the sliding-window anti-replay bitmap in nonces.
+    pub const SLIDING_WINDOW_SIZE: u64 = 64;
+
+    /// Creates a fresh strict monotonic replay guard (`last_seen_nonce = None`).
     pub const fn new() -> Self {
         Self {
             last_seen_nonce: None,
+            sliding_window: false,
+            window_bitmap: 0,
+        }
+    }
+
+    /// Creates a fresh 64-slot sliding-window anti-replay guard.
+    pub const fn with_sliding_window() -> Self {
+        Self {
+            last_seen_nonce: None,
+            sliding_window: true,
+            window_bitmap: 0,
         }
     }
 
@@ -143,12 +170,19 @@ impl ReplayGuard {
         self.last_seen_nonce
     }
 
-    /// Checks whether `nonce` is strictly greater than `last_seen_nonce`.
+    /// Checks whether `nonce` is permitted (never seen before and within window).
     /// Does NOT mutate state; call [`commit`] only after AEAD tag verification succeeds.
     pub fn check(&self, nonce: u64) -> Result<(), ProtoError> {
         if let Some(last) = self.last_seen_nonce {
             if nonce <= last {
-                return Err(ProtoError::ReplayNonce { nonce, last });
+                if !self.sliding_window {
+                    return Err(ProtoError::ReplayNonce { nonce, last });
+                }
+                let diff = last - nonce;
+                if diff >= Self::SLIDING_WINDOW_SIZE || (self.window_bitmap & (1u64 << diff)) != 0
+                {
+                    return Err(ProtoError::ReplayNonce { nonce, last });
+                }
             }
         }
         Ok(())
@@ -156,8 +190,33 @@ impl ReplayGuard {
 
     /// Records `nonce` after AEAD tag and inner frame validation have succeeded.
     pub fn commit(&mut self, nonce: u64) {
-        debug_assert!(self.last_seen_nonce.is_none_or(|last| nonce > last));
-        self.last_seen_nonce = Some(nonce);
+        if !self.sliding_window {
+            debug_assert!(self.last_seen_nonce.is_none_or(|last| nonce > last));
+            self.last_seen_nonce = Some(nonce);
+            self.window_bitmap = 1;
+            return;
+        }
+        match self.last_seen_nonce {
+            None => {
+                self.last_seen_nonce = Some(nonce);
+                self.window_bitmap = 1;
+            }
+            Some(last) if nonce > last => {
+                let shift = nonce - last;
+                if shift >= Self::SLIDING_WINDOW_SIZE {
+                    self.window_bitmap = 1;
+                } else {
+                    self.window_bitmap = (self.window_bitmap << shift) | 1;
+                }
+                self.last_seen_nonce = Some(nonce);
+            }
+            Some(last) => {
+                let diff = last - nonce;
+                if diff < Self::SLIDING_WINDOW_SIZE {
+                    self.window_bitmap |= 1u64 << diff;
+                }
+            }
+        }
     }
 }
 

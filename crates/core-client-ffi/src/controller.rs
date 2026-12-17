@@ -133,27 +133,70 @@ impl SessionController {
         }))
     }
 
+    fn set_state_and_emit_for_gen(
+        &self,
+        my_gen: u64,
+        next_state: FfiSessionState,
+        force_emit: bool,
+    ) -> bool {
+        let mut state_guard = self.last_state.write().unwrap();
+        if self.lifecycle_gen.load(Ordering::SeqCst) != my_gen {
+            return false;
+        }
+        if !force_emit && *state_guard == next_state {
+            return false;
+        }
+        *state_guard = next_state.clone();
+        self.dispatcher
+            .push_for_gen(my_gen, CallbackItem::StateChanged(next_state));
+        true
+    }
+
     fn connect_with_credential(
         &self,
         cred: ClientCredential,
         identity: core_proto::IdentityKeypair,
     ) -> Result<(), FfiError> {
         let my_gen = self.lifecycle_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        self.dispatcher.purge_before_gen(my_gen);
+        let mut purged_state = self.dispatcher.purge_before_gen(my_gen);
         if let Some(prev_active) = self.active.lock().unwrap().take() {
             shutdown_active_session(prev_active);
         }
-        self.dispatcher.purge_before_gen(my_gen);
 
         if self.lifecycle_gen.load(Ordering::SeqCst) != my_gen {
             return Err(FfiError::Transport {
                 reason: "connect superseded by concurrent lifecycle operation".into(),
             });
         }
+        purged_state |= self.dispatcher.purge_before_gen(my_gen);
 
-        *self.last_room_id.write().unwrap() = Some(cred.room_id.clone());
-        *self.last_monitors.write().unwrap() = FfiMonitorList::default();
-        self.rate_tracker.lock().unwrap().reset();
+        {
+            let mut room_guard = self.last_room_id.write().unwrap();
+            if self.lifecycle_gen.load(Ordering::SeqCst) != my_gen {
+                return Err(FfiError::Transport {
+                    reason: "connect superseded by concurrent lifecycle operation".into(),
+                });
+            }
+            *room_guard = Some(cred.room_id.clone());
+        }
+        {
+            let mut monitors_guard = self.last_monitors.write().unwrap();
+            if self.lifecycle_gen.load(Ordering::SeqCst) != my_gen {
+                return Err(FfiError::Transport {
+                    reason: "connect superseded by concurrent lifecycle operation".into(),
+                });
+            }
+            *monitors_guard = FfiMonitorList::default();
+        }
+        {
+            let mut rt_guard = self.rate_tracker.lock().unwrap();
+            if self.lifecycle_gen.load(Ordering::SeqCst) != my_gen {
+                return Err(FfiError::Transport {
+                    reason: "connect superseded by concurrent lifecycle operation".into(),
+                });
+            }
+            rt_guard.reset();
+        }
 
         let cfg = self.config.read().unwrap().clone();
         let rt = bridge::runtime()?;
@@ -165,21 +208,7 @@ impl SessionController {
         let (handle, event_rx, session_task) = match connect_res {
             Ok(parts) => parts,
             Err(e) => {
-                let should_emit = {
-                    let mut state_guard = self.last_state.write().unwrap();
-                    if self.lifecycle_gen.load(Ordering::SeqCst) == my_gen
-                        && *state_guard != FfiSessionState::Disconnected
-                    {
-                        *state_guard = FfiSessionState::Disconnected;
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if should_emit {
-                    self.dispatcher
-                        .push(CallbackItem::StateChanged(FfiSessionState::Disconnected));
-                }
+                self.set_state_and_emit_for_gen(my_gen, FfiSessionState::Disconnected, purged_state);
                 return Err(e.into());
             }
         };
@@ -242,22 +271,10 @@ impl SessionController {
             return None;
         }
         let gen = self.lifecycle_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let purged_state = self.dispatcher.purge_before_gen(gen);
         drop(active_guard);
 
-        let should_emit = {
-            let mut state_guard = self.last_state.write().unwrap();
-            if self.lifecycle_gen.load(Ordering::SeqCst) == gen {
-                let changed = *state_guard != FfiSessionState::Pairing;
-                *state_guard = FfiSessionState::Pairing;
-                changed
-            } else {
-                false
-            }
-        };
-        if should_emit {
-            self.dispatcher
-                .push(CallbackItem::StateChanged(FfiSessionState::Pairing));
-        }
+        self.set_state_and_emit_for_gen(gen, FfiSessionState::Pairing, purged_state);
         Some(gen)
     }
 
@@ -268,26 +285,13 @@ impl SessionController {
         if self.active.lock().unwrap().is_some() {
             return;
         }
-        let should_emit = {
-            let mut state_guard = self.last_state.write().unwrap();
-            if self.lifecycle_gen.load(Ordering::SeqCst) == gen
-                && *state_guard != FfiSessionState::Disconnected
-            {
-                *state_guard = FfiSessionState::Disconnected;
-                true
-            } else {
-                false
-            }
-        };
-        if should_emit {
-            self.dispatcher
-                .push(CallbackItem::StateChanged(FfiSessionState::Disconnected));
-        }
+        self.set_state_and_emit_for_gen(gen, FfiSessionState::Disconnected, false);
     }
 }
 
 impl Drop for SessionController {
     fn drop(&mut self) {
+        self.dispatcher.close_and_clear();
         if let Some(active) = self.active.lock().unwrap().take() {
             active.session_task.abort();
             active.forwarder_task.abort();
@@ -310,9 +314,18 @@ impl SessionController {
             });
         }
         let dir = PathBuf::from(&storage_dir);
-        std::fs::create_dir_all(&dir).map_err(|e| FfiError::Storage {
-            reason: format!("failed to create storage_dir '{}': {e}", dir.display()),
-        })?;
+        if !dir.exists() {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(&dir).map_err(|e| FfiError::Storage {
+                reason: format!("failed to create storage_dir '{}': {e}", dir.display()),
+            })?;
+        }
         let store: Arc<dyn CredentialStore> =
             Arc::new(FileCredentialStore::new(dir.join("credentials.postcard")));
         let connector: Arc<dyn TransportConnector> =
@@ -479,8 +492,17 @@ impl SessionController {
                 )
                 .await
             });
-            self.finish_pairing_state(pair_gen);
-            res??
+            match res {
+                Ok(Ok(cred)) => cred,
+                Ok(Err(e)) => {
+                    self.finish_pairing_state(pair_gen);
+                    return Err(e.into());
+                }
+                Err(e) => {
+                    self.finish_pairing_state(pair_gen);
+                    return Err(e);
+                }
+            }
         };
 
         let paired = FfiPairedHost::from(cred.clone());
@@ -665,28 +687,23 @@ impl SessionController {
     /// Disconnects any active session cleanly without deadlocking if invoked from a callback.
     pub fn disconnect(&self) {
         let my_gen = self.lifecycle_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        self.dispatcher.purge_before_gen(my_gen);
+        let mut purged_state = self.dispatcher.purge_before_gen(my_gen);
         let taken = self.active.lock().unwrap().take();
         if let Some(active) = taken {
             shutdown_active_session(active);
         }
-        self.dispatcher.purge_before_gen(my_gen);
-        *self.last_monitors.write().unwrap() = FfiMonitorList::default();
-
-        let needs_emit = {
-            let mut state_guard = self.last_state.write().unwrap();
-            if self.lifecycle_gen.load(Ordering::SeqCst) == my_gen {
-                let changed = *state_guard != FfiSessionState::Disconnected;
-                *state_guard = FfiSessionState::Disconnected;
-                changed
-            } else {
-                false
-            }
-        };
-        if needs_emit {
-            self.dispatcher
-                .push(CallbackItem::StateChanged(FfiSessionState::Disconnected));
+        if self.lifecycle_gen.load(Ordering::SeqCst) != my_gen {
+            return;
         }
+        purged_state |= self.dispatcher.purge_before_gen(my_gen);
+        {
+            let mut monitors_guard = self.last_monitors.write().unwrap();
+            if self.lifecycle_gen.load(Ordering::SeqCst) != my_gen {
+                return;
+            }
+            *monitors_guard = FfiMonitorList::default();
+        }
+        self.set_state_and_emit_for_gen(my_gen, FfiSessionState::Disconnected, purged_state);
     }
 
     /// Returns the current session state.

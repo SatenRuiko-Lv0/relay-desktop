@@ -113,7 +113,10 @@ pub fn build_quinn_server_config(
             .try_into()
             .expect("30s fits VarInt"),
     ));
-    transport.keep_alive_interval(Some(Duration::from_secs(10)));
+    // Server intentionally disables keep-alive so unauthenticated idle QUIC connections
+    // expire naturally on max_idle_timeout instead of being kept alive indefinitely by the server.
+    // Authenticated clients drive liveness with their own 5s client keep-alive interval.
+    transport.keep_alive_interval(None);
     server_cfg.transport_config(Arc::new(transport));
     Ok(server_cfg)
 }

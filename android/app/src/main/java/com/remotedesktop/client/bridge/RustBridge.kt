@@ -55,11 +55,13 @@ import uniffi.core_client_ffi.SessionListener
 import uniffi.core_client_ffi.parsePairingBundle as ffiParsePairingBundle
 import uniffi.core_client_ffi.parseRelayConfig as ffiParseRelayConfig
 import uniffi.core_client_ffi.parseTransportMode as ffiParseTransportMode
+import java.net.URI
 import java.util.EnumMap
 import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 fun interface SessionControllerFactory {
@@ -102,6 +104,12 @@ data class ClipboardEvent(
     val text: String,
 )
 
+data class DeepLinkPreview(
+    val kind: String,
+    val title: String,
+    val summary: String,
+)
+
 /**
  * Single bridge between Android UI/Media/Input components and the Rust core (`uniffi.core_client_ffi`).
  *
@@ -140,6 +148,24 @@ class RustBridge internal constructor(
         internal fun isSupersededConnectError(t: Throwable): Boolean =
             t.message?.contains("connect superseded", ignoreCase = true) == true
 
+        private fun sanitizeEndpointForPreview(wssUrl: String): String {
+            val trimmed = wssUrl.trim()
+            if (trimmed.isEmpty()) return "未知中继地址"
+            return runCatching {
+                val parsed = URI(trimmed)
+                val host = parsed.host
+                if (!host.isNullOrBlank()) {
+                    val scheme = parsed.scheme?.takeIf { it.isNotBlank() }?.let { "$it://" } ?: ""
+                    val port = if (parsed.port > 0) ":${parsed.port}" else ""
+                    "$scheme$host$port"
+                } else {
+                    trimmed.substringBefore('?').substringBefore('#')
+                }
+            }.getOrElse {
+                trimmed.substringBefore('?').substringBefore('#')
+            }
+        }
+
         private fun emptySessionStats(): FfiSessionStats = FfiSessionStats(
             ewmaRttMs = 0.0,
             lastRttMs = 0u,
@@ -169,6 +195,9 @@ class RustBridge internal constructor(
     private val lifecycleMutex = Mutex()
     private val sessionOpMutex = Mutex()
     private val deepLinkMutex = Mutex()
+    private val sessionOpGen = AtomicLong(0L)
+
+    private class SupersededDeepLinkException : Exception("connect superseded")
 
     private val controllerRef = AtomicReference<SessionControllerInterface?>(null)
     private val controller: SessionControllerInterface?
@@ -288,6 +317,7 @@ class RustBridge internal constructor(
 
     private var pendingDeepLinkUri: String? = null
     private var pendingDeepLinkDeviceName: String? = null
+    private var pendingDeepLinkSessionGen: Long = 0L
     private var defaultDeviceName: String = "Android-${Build.MODEL ?: "Client"}"
 
     val listener: SessionListener = object : SessionListener {
@@ -319,8 +349,11 @@ class RustBridge internal constructor(
                     }
                 } else if (state is FfiSessionState.AuthRejected) {
                     val hostToRetry = lastAutoEnrollHost
+                    val activeRoom = _activeRoomId.value
                     if (state.code == FfiAuthRejectCode.UNKNOWN_DEVICE &&
                         hostToRetry != null &&
+                        activeRoom != null &&
+                        hostToRetry.roomId == activeRoom &&
                         autoReEnrollAttemptedForRoom != hostToRetry.roomId
                     ) {
                         autoReEnrollAttemptedForRoom = hostToRetry.roomId
@@ -550,6 +583,7 @@ class RustBridge internal constructor(
         if (closed.get()) return
         scope.launch {
             var pendingDeviceName: String? = null
+            var pendingSessionGen = 0L
             val deepLinkToRun: String? = lifecycleMutex.withLock {
                 if (closed.get()) return@withLock null
                 if (controllerRef.get() == null) {
@@ -587,46 +621,110 @@ class RustBridge internal constructor(
                 if (closed.get()) return@withLock null
                 val uri = pendingDeepLinkUri
                 pendingDeviceName = pendingDeepLinkDeviceName
+                pendingSessionGen = pendingDeepLinkSessionGen
                 pendingDeepLinkUri = null
                 pendingDeepLinkDeviceName = null
+                pendingDeepLinkSessionGen = 0L
                 uri
             }
             if (!deepLinkToRun.isNullOrBlank() && !closed.get()) {
-                processDeepLinkOnIo(deepLinkToRun, pendingDeviceName ?: deviceName)
+                processDeepLinkOnIo(deepLinkToRun, pendingDeviceName ?: deviceName, pendingSessionGen)
             } else if (_importedRelayConfig.value != null && !closed.get()) {
                 refreshOnlineHosts()
             }
         }
     }
 
+    /**
+     * Parses a `rp-cfg://` or `rp-pair://` URI into a secret-free user-facing preview without
+     * persisting configuration, modifying state, or initiating any network connection.
+     */
+    fun previewDeepLinkUri(uri: String): DeepLinkPreview? {
+        val trimmed = uri.trim()
+        if (trimmed.isEmpty()) return null
+        return try {
+            when {
+                trimmed.startsWith("rp-cfg://") -> {
+                    val cfg = uriParser.parseRelayConfig(trimmed)
+                    val parts = buildList {
+                        add("中继地址: ${sanitizeEndpointForPreview(cfg.wssUrl)}")
+                        cfg.quicAddr?.trim()?.takeIf { it.isNotEmpty() }?.let { add("QUIC: $it") }
+                        if (cfg.allowInsecureLocal) add("注意: 允许本地非加密连接")
+                    }
+                    DeepLinkPreview(
+                        kind = "relay_cfg",
+                        title = "导入 VPS 中继配置",
+                        summary = parts.joinToString("\n"),
+                    )
+                }
+
+                trimmed.startsWith("rp-pair://") -> {
+                    val bundle = uriParser.parsePairingBundle(trimmed)
+                    val parts = buildList {
+                        add("目标房间: ${bundle.roomId}")
+                        add("中继地址: ${sanitizeEndpointForPreview(bundle.relayConfig.wssUrl)}")
+                        bundle.relayConfig.quicAddr?.trim()?.takeIf { it.isNotEmpty() }?.let { add("QUIC: $it") }
+                        if (bundle.relayConfig.allowInsecureLocal) add("注意: 允许本地非加密连接")
+                    }
+                    DeepLinkPreview(
+                        kind = "pairing",
+                        title = "接受一次性配对连接",
+                        summary = parts.joinToString("\n"),
+                    )
+                }
+
+                else -> null
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** Executes an explicitly user-confirmed deep link serialized through [sessionOpMutex]. */
+    fun confirmAndProcessDeepLink(uri: String) {
+        enqueueDeepLink(uri, defaultDeviceName)
+    }
+
+    /**
+     * Enqueues a deep link for processing. Callers handling external BROWSABLE intents should
+     * preview via [previewDeepLinkUri] and confirm via [confirmAndProcessDeepLink] first.
+     */
     fun handleDeepLink(uriString: String?, deviceName: String = defaultDeviceName) {
+        enqueueDeepLink(uriString, deviceName)
+    }
+
+    private fun enqueueDeepLink(uriString: String?, deviceName: String) {
         val trimmed = uriString?.trim().orEmpty()
         if (trimmed.isEmpty() || closed.get()) return
+        val startSessionGen = sessionOpGen.get()
         scope.launch {
             val ready = lifecycleMutex.withLock {
                 if (closed.get()) return@withLock false
                 if (controllerRef.get() == null) {
                     pendingDeepLinkUri = trimmed
                     pendingDeepLinkDeviceName = deviceName
+                    pendingDeepLinkSessionGen = startSessionGen
                     false
                 } else {
                     true
                 }
             }
             if (ready && !closed.get()) {
-                processDeepLinkOnIo(trimmed, deviceName)
+                processDeepLinkOnIo(trimmed, deviceName, startSessionGen)
             }
         }
     }
 
-    private fun isTransientDeepLinkError(t: Throwable): Boolean =
-        t is FfiException.Timeout ||
+    internal fun isTransientDeepLinkError(t: Throwable): Boolean {
+        if (isSupersededConnectError(t)) return false
+        return t is FfiException.Timeout ||
             t is FfiException.PeerDisconnected ||
             t is FfiException.Transport
+    }
 
     private suspend fun <T> runWithTransientRetry(
         actionLabel: String,
-        block: () -> T,
+        block: suspend () -> T,
     ): T {
         var attempt = 1
         while (true) {
@@ -649,7 +747,11 @@ class RustBridge internal constructor(
         }
     }
 
-    private suspend fun processDeepLinkOnIo(uri: String, deviceName: String) {
+    private suspend fun processDeepLinkOnIo(
+        uri: String,
+        deviceName: String,
+        startSessionGen: Long,
+    ) {
         deepLinkMutex.withLock {
             if (closed.get()) return
             val ctrl = controller ?: return
@@ -661,24 +763,39 @@ class RustBridge internal constructor(
                         // Validate bundle via Rust core first
                         uriParser.parsePairingBundle(uri)
                         val host = runWithTransientRetry("pairing") {
+                            if (sessionOpGen.get() != startSessionGen) {
+                                throw SupersededDeepLinkException()
+                            }
                             ctrl.pairWithBundle(uri, deviceName)
                         }
-                        _importedRelayConfig.value = host.relayConfig
                         _pairedHosts.value = ctrl.listPairedHosts()
-                        _activeRoomId.value = host.roomId
-                        _statusMessage.value = "Paired ${host.roomId}, connecting..."
                         runWithTransientRetry("connect") {
-                            ctrl.connect(host.roomId)
+                            sessionOpMutex.withLock {
+                                if (closed.get() || sessionOpGen.get() != startSessionGen) {
+                                    throw SupersededDeepLinkException()
+                                }
+                                lastAutoEnrollHost = null
+                                autoReEnrollAttemptedForRoom = null
+                                _importedRelayConfig.value = host.relayConfig
+                                _activeRoomId.value = host.roomId
+                                _statusMessage.value = "Paired ${host.roomId}, connecting..."
+                                ctrl.connect(host.roomId)
+                            }
                         }
                     }
 
                     uri.startsWith("rp-cfg://") -> {
                         val relayCfg = uriParser.parseRelayConfig(uri)
-                        runCatching { ctrl.saveRelayConfigUri(uri) }
-                        _savedRelayUri.value = uri
-                        _importedRelayConfig.value = relayCfg
-                        _statusMessage.value = "已保存个人 VPS 接入码"
-                        _lastError.value = null
+                        sessionOpMutex.withLock {
+                            if (closed.get()) return@withLock
+                            lastAutoEnrollHost = null
+                            autoReEnrollAttemptedForRoom = null
+                            runCatching { ctrl.saveRelayConfigUri(uri) }
+                            _savedRelayUri.value = uri
+                            _importedRelayConfig.value = relayCfg
+                            _statusMessage.value = "已保存个人 VPS 接入码"
+                            _lastError.value = null
+                        }
                         discoverOnlineHostsInternal(ctrl, relayCfg)
                     }
 
@@ -686,11 +803,17 @@ class RustBridge internal constructor(
                         _lastError.value = "Unsupported URI scheme: $uri"
                     }
                 }
+            } catch (_: SupersededDeepLinkException) {
+                Log.d(TAG, "Deep link operation superseded by newer session action")
             } catch (t: CancellationException) {
                 throw t
             } catch (t: Throwable) {
-                Log.e(TAG, "Deep link handling failed", t)
-                _lastError.value = t.message ?: "Deep link failed"
+                if (isSupersededConnectError(t)) {
+                    Log.d(TAG, "Deep link connect superseded: ${t.message}")
+                } else {
+                    Log.e(TAG, "Deep link handling failed", t)
+                    _lastError.value = t.message ?: "Deep link failed"
+                }
             }
         }
     }
@@ -701,7 +824,9 @@ class RustBridge internal constructor(
             _lastError.value = "URI cannot be empty"
             return
         }
+        val startSessionGen = sessionOpGen.get()
         scope.launch {
+            if (closed.get()) return@launch
             val ctrl = controller
             if (ctrl == null) {
                 _lastError.value = "Controller not initialized"
@@ -717,18 +842,34 @@ class RustBridge internal constructor(
                         _statusMessage.value = "Paired host ${host.roomId}"
                         _lastError.value = null
                         if (autoConnectOnPair) {
-                            _activeRoomId.value = host.roomId
-                            ctrl.connect(host.roomId)
+                            sessionOpMutex.withLock {
+                                if (closed.get() || sessionOpGen.get() != startSessionGen) return@withLock
+                                lastAutoEnrollHost = null
+                                autoReEnrollAttemptedForRoom = null
+                                _activeRoomId.value = host.roomId
+                                ctrl.connect(host.roomId)
+                            }
+                        } else {
+                            sessionOpMutex.withLock {
+                                if (closed.get() || sessionOpGen.get() != startSessionGen) return@withLock
+                                lastAutoEnrollHost = null
+                                autoReEnrollAttemptedForRoom = null
+                            }
                         }
                     }
 
                     trimmed.startsWith("rp-cfg://") -> {
                         val relayCfg = uriParser.parseRelayConfig(trimmed)
-                        ctrl.saveRelayConfigUri(trimmed)
-                        _savedRelayUri.value = trimmed
-                        _importedRelayConfig.value = relayCfg
-                        _statusMessage.value = "已保存个人 VPS 接入码，正在发现主机..."
-                        _lastError.value = null
+                        sessionOpMutex.withLock {
+                            if (closed.get()) return@withLock
+                            lastAutoEnrollHost = null
+                            autoReEnrollAttemptedForRoom = null
+                            ctrl.saveRelayConfigUri(trimmed)
+                            _savedRelayUri.value = trimmed
+                            _importedRelayConfig.value = relayCfg
+                            _statusMessage.value = "已保存个人 VPS 接入码，正在发现主机..."
+                            _lastError.value = null
+                        }
                         discoverOnlineHostsInternal(ctrl, relayCfg)
                     }
 
@@ -736,8 +877,12 @@ class RustBridge internal constructor(
                         _lastError.value = "Expected rp-cfg:// or rp-pair:// URI"
                     }
                 }
+            } catch (t: CancellationException) {
+                throw t
             } catch (t: Throwable) {
-                _lastError.value = t.message ?: "Failed to import URI"
+                if (!isSupersededConnectError(t)) {
+                    _lastError.value = t.message ?: "Failed to import URI"
+                }
             }
         }
     }
@@ -755,12 +900,20 @@ class RustBridge internal constructor(
                 return@launch
             }
             try {
-                val cfg = ctrl.saveRelayConfigUri(trimmed)
-                _savedRelayUri.value = trimmed
-                _importedRelayConfig.value = cfg
-                _lastError.value = null
-                _statusMessage.value = "已绑定 VPS 节点，正在扫描在线主机..."
+                val cfg = sessionOpMutex.withLock {
+                    if (closed.get()) return@withLock null
+                    lastAutoEnrollHost = null
+                    autoReEnrollAttemptedForRoom = null
+                    val savedCfg = ctrl.saveRelayConfigUri(trimmed)
+                    _savedRelayUri.value = trimmed
+                    _importedRelayConfig.value = savedCfg
+                    _lastError.value = null
+                    _statusMessage.value = "已绑定 VPS 节点，正在扫描在线主机..."
+                    savedCfg
+                } ?: return@launch
                 discoverOnlineHostsInternal(ctrl, cfg)
+            } catch (t: CancellationException) {
+                throw t
             } catch (t: Throwable) {
                 _lastError.value = t.message ?: "无效的 VPS 接入码"
             }
@@ -769,16 +922,23 @@ class RustBridge internal constructor(
 
     fun clearSavedRelayConfig() {
         scope.launch {
-            val ctrl = controller ?: return@launch
-            try {
-                ctrl.clearSavedRelayConfig()
-                _savedRelayUri.value = null
-                _importedRelayConfig.value = null
-                _onlineHosts.value = emptyList()
-                _statusMessage.value = "已清除 VPS 接入码"
-                _lastError.value = null
-            } catch (t: Throwable) {
-                _lastError.value = t.message ?: "清除失败"
+            sessionOpMutex.withLock {
+                if (closed.get()) return@withLock
+                val ctrl = controller ?: return@withLock
+                try {
+                    lastAutoEnrollHost = null
+                    autoReEnrollAttemptedForRoom = null
+                    ctrl.clearSavedRelayConfig()
+                    _savedRelayUri.value = null
+                    _importedRelayConfig.value = null
+                    _onlineHosts.value = emptyList()
+                    _statusMessage.value = "已清除 VPS 接入码"
+                    _lastError.value = null
+                } catch (t: CancellationException) {
+                    throw t
+                } catch (t: Throwable) {
+                    _lastError.value = t.message ?: "清除失败"
+                }
             }
         }
     }
@@ -818,6 +978,7 @@ class RustBridge internal constructor(
         deviceName: String = defaultDeviceName,
         forceEnroll: Boolean = false,
     ) {
+        sessionOpGen.incrementAndGet()
         scope.launch {
             sessionOpMutex.withLock {
                 if (closed.get()) return@withLock
@@ -862,7 +1023,9 @@ class RustBridge internal constructor(
         deviceName: String = defaultDeviceName,
         hostIdPub: ByteArray? = null,
     ) {
+        val startSessionGen = sessionOpGen.get()
         scope.launch {
+            if (closed.get()) return@launch
             val ctrl = controller
             if (ctrl == null) {
                 _lastError.value = "Controller not initialized"
@@ -879,16 +1042,26 @@ class RustBridge internal constructor(
                     deviceName = deviceName,
                 )
                 _pairedHosts.value = ctrl.listPairedHosts()
-                _activeRoomId.value = host.roomId
-                _statusMessage.value = "Paired ${host.roomId}, connecting..."
-                ctrl.connect(host.roomId)
+                sessionOpMutex.withLock {
+                    if (closed.get() || sessionOpGen.get() != startSessionGen) return@withLock
+                    lastAutoEnrollHost = null
+                    autoReEnrollAttemptedForRoom = null
+                    _activeRoomId.value = host.roomId
+                    _statusMessage.value = "Paired ${host.roomId}, connecting..."
+                    ctrl.connect(host.roomId)
+                }
+            } catch (t: CancellationException) {
+                throw t
             } catch (t: Throwable) {
-                _lastError.value = t.message ?: "Pairing failed"
+                if (!isSupersededConnectError(t)) {
+                    _lastError.value = t.message ?: "Pairing failed"
+                }
             }
         }
     }
 
     fun connect(roomId: String, overrideRelayConfig: FfiRelayConfig? = null) {
+        sessionOpGen.incrementAndGet()
         scope.launch {
             sessionOpMutex.withLock {
                 if (closed.get()) return@withLock
@@ -898,6 +1071,8 @@ class RustBridge internal constructor(
                     return@withLock
                 }
                 try {
+                    lastAutoEnrollHost = null
+                    autoReEnrollAttemptedForRoom = null
                     _lastError.value = null
                     _activeRoomId.value = roomId
                     _statusMessage.value = "Connecting to $roomId..."
@@ -919,6 +1094,7 @@ class RustBridge internal constructor(
     }
 
     fun reconnect() {
+        sessionOpGen.incrementAndGet()
         scope.launch {
             sessionOpMutex.withLock {
                 if (closed.get()) return@withLock
@@ -939,10 +1115,13 @@ class RustBridge internal constructor(
     }
 
     fun disconnect() {
+        sessionOpGen.incrementAndGet()
         scope.launch {
             sessionOpMutex.withLock {
                 if (closed.get()) return@withLock
                 try {
+                    lastAutoEnrollHost = null
+                    autoReEnrollAttemptedForRoom = null
                     _videoConfig.value = null
                     _monitors.value = emptyList()
                     _activeMonitorIndex.value = 0

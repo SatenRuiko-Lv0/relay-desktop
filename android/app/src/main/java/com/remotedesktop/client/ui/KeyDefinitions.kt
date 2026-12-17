@@ -2,6 +2,9 @@ package com.remotedesktop.client.ui
 
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 data class ModifierKey(
     val bit: UByte,
@@ -178,16 +181,22 @@ class StickyModifierTracker(
     private val sender: KeyEventSender,
 ) {
     private val latched = LinkedHashMap<UByte, ModifierKey>()
+    private val _activeMaskFlow = MutableStateFlow<UByte>(0u)
+    val activeMaskFlow: StateFlow<UByte> = _activeMaskFlow.asStateFlow()
 
     @Synchronized
     fun toggle(mod: ModifierKey): Boolean {
         return if (latched.containsKey(mod.bit)) {
             latched.remove(mod.bit)
-            sender.sendKeyEvent(mod.scancode, mod.vk, pressed = false, modifiers = activeMaskInternal())
+            val mask = activeMaskInternal()
+            _activeMaskFlow.value = mask
+            sender.sendKeyEvent(mod.scancode, mod.vk, pressed = false, modifiers = mask)
             false
         } else {
             latched[mod.bit] = mod
-            sender.sendKeyEvent(mod.scancode, mod.vk, pressed = true, modifiers = activeMaskInternal())
+            val mask = activeMaskInternal()
+            _activeMaskFlow.value = mask
+            sender.sendKeyEvent(mod.scancode, mod.vk, pressed = true, modifiers = mask)
             true
         }
     }
@@ -235,9 +244,13 @@ class StickyModifierTracker(
     }
 
     private fun releaseAllInternal() {
-        if (latched.isEmpty()) return
+        if (latched.isEmpty()) {
+            _activeMaskFlow.value = 0u
+            return
+        }
         val mods = latched.values.toList().asReversed()
         latched.clear()
+        _activeMaskFlow.value = 0u
         for (mod in mods) {
             sender.sendKeyEvent(mod.scancode, mod.vk, pressed = false, modifiers = 0u)
         }

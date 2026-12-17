@@ -1,13 +1,15 @@
 use std::collections::{HashMap, VecDeque};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use core_proto::{Channel, RelayRegisterPacket, RelayReply, RelayStatus, Role, RELAY_REPLY_MAGIC};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 
 const CONTROL_OUTBOUND_CAP: usize = 128;
 /// Tight anti-bufferbloat media queue cap (20 frames ≈ 330ms @ 60fps):
@@ -16,6 +18,13 @@ const MEDIA_OUTBOUND_CAP: usize = 20;
 const MAX_PENDING_CLIENTS_PER_ROOM: usize = 16;
 const MAX_EARLY_HOST_MEDIA_FRAMES: usize = 32;
 const MAX_EARLY_HOST_MEDIA_BYTES: usize = 1024 * 1024;
+pub const MAX_ACTIVE_ROOMS: usize = 1024;
+pub const MAX_ONLINE_HOSTS: usize = 256;
+pub const DEFAULT_MAX_CONCURRENT_CONNS: usize = 1024;
+pub const DEFAULT_MAX_CONNS_PER_IP: usize = 64;
+const AUTH_FAIL_WINDOW: Duration = Duration::from_secs(10);
+pub const DEFAULT_MAX_AUTH_FAILURES_PER_IP: usize = 40;
+const MAX_TRACKED_AUTH_IPS: usize = 4096;
 
 #[derive(Debug)]
 pub enum RouteTarget {
@@ -87,6 +96,20 @@ impl PeerHandle {
         }
     }
 
+    fn send_peer_paired_notice(&self, peer_conn_id: u64) {
+        if self.channel == Channel::Control {
+            let reply = if self.role == Role::Host {
+                RelayReply::with_peer_conn_id(RelayStatus::PeerPaired, "peer paired", peer_conn_id)
+            } else {
+                RelayReply {
+                    status: RelayStatus::PeerPaired,
+                    reason: "peer paired".to_string(),
+                }
+            };
+            let _ = self.tx.try_send(RelayOutbound::NoticeReply(reply));
+        }
+    }
+
     fn send_close(&self, final_reply: Option<(RelayStatus, &str)>) {
         self.unlink();
         let reply = if self.channel == Channel::Control {
@@ -106,6 +129,14 @@ struct ControlPair {
     client: PeerHandle,
     conn_id: u64,
     from_standby: bool,
+    media_ever_bound: bool,
+}
+
+/// Payload handed over on Raw TCP Media zero-copy pairing: the second peer's socket together with
+/// its pre-authenticated `MediaBound` `RelayReply` + `RawTcpServerProof` bytes.
+pub struct RawTcpMediaHandoff {
+    pub stream: TcpStream,
+    pub bound_reply_wire: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -118,7 +149,7 @@ struct RoomState {
     waiting_host_media: HashMap<u64, PeerHandle>,
     waiting_client_media: HashMap<u64, PeerHandle>,
     media_pairs: HashMap<u64, (PeerHandle, PeerHandle)>,
-    raw_media_waiters: HashMap<(u64, Role), oneshot::Sender<TcpStream>>,
+    raw_media_waiters: HashMap<(u64, Role), oneshot::Sender<RawTcpMediaHandoff>>,
     raw_media_cancels: HashMap<u64, watch::Sender<bool>>,
 }
 
@@ -204,22 +235,76 @@ impl RoomState {
         }
         self.extra_pairs.get(&conn_id)
     }
+
+    fn mark_media_bound(&mut self, conn_id: u64) {
+        if let Some(ref mut p) = self.active_pair {
+            if p.conn_id == conn_id {
+                p.media_ever_bound = true;
+                return;
+            }
+        }
+        if let Some(p) = self.extra_pairs.get_mut(&conn_id) {
+            p.media_ever_bound = true;
+        }
+    }
 }
 
 /// Outcome of attempting to bind a Raw TCP (`RPT1`) Media socket into a zero-copy `hbbr`-style pipe.
 pub enum RawTcpMediaBind {
-    /// Second peer arrived: the first peer's waiter received `stream` and will run `copy_bidirectional`.
+    /// Second peer arrived: the first peer's waiter received `stream` + `bound_reply_wire` and will run `copy_bidirectional`.
     HandedOff,
-    /// First peer arrived: wait on `peer_rx` for the matching peer's `TcpStream`, then run `copy_bidirectional`.
+    /// First peer arrived: wait on `peer_rx` for the matching peer's [`RawTcpMediaHandoff`], then run `copy_bidirectional`.
     Waiting {
         eff_conn_id: u64,
-        peer_rx: oneshot::Receiver<TcpStream>,
+        peer_rx: oneshot::Receiver<RawTcpMediaHandoff>,
         cancel_rx: watch::Receiver<bool>,
     },
     /// At least one peer is on legacy WSS/QUIC; fall back to framed `RelayHub` forwarding for cross-stack interop.
     FallbackFramed,
     /// Rejected (unpaired `conn_id` or duplicate media bind).
     Rejected(RelayReply),
+}
+
+/// RAII guard unregistering a registered `peer_id` from [`RelayHub`] on any early `?` return,
+/// panic, or task cancellation.
+pub struct PeerRegistrationGuard {
+    hub: Arc<RelayHub>,
+    peer_id: u64,
+}
+
+impl PeerRegistrationGuard {
+    pub fn new(hub: Arc<RelayHub>, peer_id: u64) -> Self {
+        Self { hub, peer_id }
+    }
+}
+
+impl Drop for PeerRegistrationGuard {
+    fn drop(&mut self) {
+        self.hub.unregister(self.peer_id);
+    }
+}
+
+/// RAII guard holding global + per-IP connection permits on [`RelayHub`].
+pub struct ConnectionPermit {
+    _global: OwnedSemaphorePermit,
+    _per_ip: OwnedSemaphorePermit,
+    ip: IpAddr,
+    hub: Arc<RelayHub>,
+}
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        // Release per-IP semaphore permit before checking whether the map entry can be pruned.
+        // Note: `_per_ip` drops AFTER `Drop::drop`, so prune lazily when available == max - 1.
+        let mut map = self.hub.per_ip_sems.lock().unwrap();
+        if let Some(sem) = map.get(&self.ip) {
+            if Arc::strong_count(sem) == 1
+                && sem.available_permits() + 1 >= self.hub.max_conns_per_ip
+            {
+                map.remove(&self.ip);
+            }
+        }
+    }
 }
 
 pub struct RegisteredPeer {
@@ -267,6 +352,11 @@ pub struct RelayHub {
     token_epoch_tx: watch::Sender<u64>,
     inner: Mutex<HubInner>,
     quic_conns: Mutex<HashMap<u64, quinn::Connection>>,
+    global_conn_sem: Arc<Semaphore>,
+    per_ip_sems: Mutex<HashMap<IpAddr, Arc<Semaphore>>>,
+    max_conns_per_ip: usize,
+    auth_fail_windows: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
+    max_auth_failures_per_ip: usize,
     next_peer_id: AtomicU64,
     next_quic_id: AtomicU64,
     next_dir_id: AtomicU64,
@@ -277,12 +367,31 @@ pub struct RelayHub {
 
 impl RelayHub {
     pub fn new(initial_token: String) -> Arc<Self> {
+        Self::with_connection_limits(
+            initial_token,
+            DEFAULT_MAX_CONCURRENT_CONNS,
+            DEFAULT_MAX_CONNS_PER_IP,
+            DEFAULT_MAX_AUTH_FAILURES_PER_IP,
+        )
+    }
+
+    pub fn with_connection_limits(
+        initial_token: String,
+        max_global_conns: usize,
+        max_conns_per_ip: usize,
+        max_auth_failures_per_ip: usize,
+    ) -> Arc<Self> {
         let (token_epoch_tx, _) = watch::channel(0u64);
         Arc::new(Self {
             active_token: RwLock::new(initial_token),
             token_epoch_tx,
             inner: Mutex::new(HubInner::default()),
             quic_conns: Mutex::new(HashMap::new()),
+            global_conn_sem: Arc::new(Semaphore::new(max_global_conns.max(1))),
+            per_ip_sems: Mutex::new(HashMap::new()),
+            max_conns_per_ip: max_conns_per_ip.max(1),
+            auth_fail_windows: Mutex::new(HashMap::new()),
+            max_auth_failures_per_ip: max_auth_failures_per_ip.max(1),
             next_peer_id: AtomicU64::new(1),
             next_quic_id: AtomicU64::new(1),
             next_dir_id: AtomicU64::new(1),
@@ -290,6 +399,79 @@ impl RelayHub {
             rejected_auth: AtomicU64::new(0),
             bytes_relayed: AtomicU64::new(0),
         })
+    }
+
+    /// Attempts to acquire global + per-IP concurrency permits for `ip`, rejecting immediately if
+    /// concurrency limits or per-IP auth-failure rate limits are currently exceeded.
+    pub fn try_acquire_connection(self: &Arc<Self>, ip: IpAddr) -> Option<ConnectionPermit> {
+        if self.is_ip_auth_rate_limited(ip) {
+            return None;
+        }
+        let global = Arc::clone(&self.global_conn_sem).try_acquire_owned().ok()?;
+        let ip_sem = {
+            let mut map = self.per_ip_sems.lock().unwrap();
+            Arc::clone(
+                map.entry(ip)
+                    .or_insert_with(|| Arc::new(Semaphore::new(self.max_conns_per_ip))),
+            )
+        };
+        let Ok(per_ip) = ip_sem.try_acquire_owned() else {
+            return None;
+        };
+        Some(ConnectionPermit {
+            _global: global,
+            _per_ip: per_ip,
+            ip,
+            hub: Arc::clone(self),
+        })
+    }
+
+    pub fn is_ip_auth_rate_limited(&self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        let mut map = self.auth_fail_windows.lock().unwrap();
+        let Some(entries) = map.get_mut(&ip) else {
+            return false;
+        };
+        while entries
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) > AUTH_FAIL_WINDOW)
+        {
+            entries.pop_front();
+        }
+        let limited = entries.len() >= self.max_auth_failures_per_ip;
+        if entries.is_empty() {
+            map.remove(&ip);
+        }
+        limited
+    }
+
+    pub fn record_rejected_auth_for_ip(&self, ip: IpAddr) {
+        self.record_rejected_auth();
+        self.record_ip_auth_failure(ip);
+    }
+
+    /// Records an auth failure against `ip`'s rate-limit window without double-incrementing
+    /// `rejected_auth` (used after `hub.register*` already counted the rejection).
+    pub fn record_ip_auth_failure(&self, ip: IpAddr) {
+        let now = Instant::now();
+        let mut map = self.auth_fail_windows.lock().unwrap();
+        if map.len() >= MAX_TRACKED_AUTH_IPS && !map.contains_key(&ip) {
+            map.retain(|_, q| {
+                q.back()
+                    .is_some_and(|t| now.saturating_duration_since(*t) <= AUTH_FAIL_WINDOW)
+            });
+            if map.len() >= MAX_TRACKED_AUTH_IPS {
+                return;
+            }
+        }
+        let entries = map.entry(ip).or_default();
+        while entries
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) > AUTH_FAIL_WINDOW)
+        {
+            entries.pop_front();
+        }
+        entries.push_back(now);
     }
 
     pub fn next_directory_id(&self) -> u64 {
@@ -300,9 +482,17 @@ impl RelayHub {
         self.token_epoch_tx.subscribe()
     }
 
-    pub fn announce_host(&self, dir_id: u64, info: OnlineHostInfo) {
+    pub fn announce_host(&self, dir_id: u64, info: OnlineHostInfo) -> bool {
         let mut inner = self.inner.lock().unwrap();
-        inner.online_hosts.insert(info.room_id.clone(), (dir_id, info));
+        if !inner.online_hosts.contains_key(&info.room_id)
+            && inner.online_hosts.len() >= MAX_ONLINE_HOSTS
+        {
+            return false;
+        }
+        inner
+            .online_hosts
+            .insert(info.room_id.clone(), (dir_id, info));
+        true
     }
 
     pub fn remove_announced_host(&self, room_id: &str, dir_id: u64) {
@@ -534,6 +724,19 @@ impl RelayHub {
         };
 
         let mut inner = self.inner.lock().unwrap();
+        if !inner.rooms.contains_key(room_id) && inner.rooms.len() >= MAX_ACTIVE_ROOMS {
+            self.rejected_auth.fetch_add(1, Ordering::Relaxed);
+            return RegisteredPeer {
+                peer_id: 0,
+                initial_reply: RelayReply {
+                    status: RelayStatus::AuthRejected,
+                    reason: "relay active room capacity reached".to_string(),
+                },
+                rx,
+                target_slot,
+                accepted: false,
+            };
+        }
         let initial_reply = {
             let room = inner.rooms.entry(room_id.to_owned()).or_default();
             match channel {
@@ -582,6 +785,7 @@ impl RelayHub {
         role: Role,
         conn_id: u64,
         stream: TcpStream,
+        bound_reply_wire: Vec<u8>,
     ) -> (Option<TcpStream>, RawTcpMediaBind) {
         let mut inner = self.inner.lock().unwrap();
         let Some(room) = inner.rooms.get_mut(room_id) else {
@@ -611,31 +815,31 @@ impl RelayHub {
                 if conn_id != 0 {
                     conn_id
                 } else {
-                    let mut candidates: Vec<u64> = Vec::new();
+                    // Legacy fallback when a Host still sends `conn_id = 0`: exclude pairs that
+                    // already had media bound previously (`media_ever_bound`) and prefer newer
+                    // pairs (descending `host.peer_id`) so a replacement session's media never
+                    // mis-binds onto a closing old `active_pair`.
                     let eligible = |room: &RoomState, p: &ControlPair| -> bool {
                         p.from_standby
                             && p.host.is_raw_tcp
+                            && !p.media_ever_bound
                             && !room.media_pairs.contains_key(&p.conn_id)
                             && (!room.raw_media_cancels.contains_key(&p.conn_id)
                                 || room.raw_media_waiters.contains_key(&(p.conn_id, Role::Client)))
                     };
+                    let mut scored: Vec<(u64, u64)> = Vec::new();
                     if let Some(p) = room.active_pair.as_ref() {
                         if eligible(room, p) {
-                            candidates.push(p.conn_id);
+                            scored.push((p.host.peer_id, p.conn_id));
                         }
                     }
-                    let mut extra: Vec<(u64, u64)> = room
-                        .extra_pairs
-                        .values()
-                        .filter(|p| eligible(room, p))
-                        .map(|p| (p.host.peer_id, p.conn_id))
-                        .collect();
-                    extra.sort_by_key(|(pid, _)| *pid);
-                    for (_, cid) in extra {
-                        if !candidates.contains(&cid) {
-                            candidates.push(cid);
+                    for p in room.extra_pairs.values() {
+                        if eligible(room, p) {
+                            scored.push((p.host.peer_id, p.conn_id));
                         }
                     }
+                    scored.sort_by_key(|b| std::cmp::Reverse(b.0));
+                    let candidates: Vec<u64> = scored.into_iter().map(|(_, cid)| cid).collect();
                     // Prefer a pair whose client is already waiting on Raw TCP Media.
                     let resolved = candidates
                         .iter()
@@ -664,9 +868,13 @@ impl RelayHub {
 
         if let Some(waiter_tx) = room.raw_media_waiters.remove(&(eff_conn_id, other_role)) {
             self.total_registrations.fetch_add(1, Ordering::Relaxed);
-            match waiter_tx.send(stream) {
+            room.mark_media_bound(eff_conn_id);
+            match waiter_tx.send(RawTcpMediaHandoff {
+                stream,
+                bound_reply_wire,
+            }) {
                 Ok(()) => return (None, RawTcpMediaBind::HandedOff),
-                Err(returned_stream) => {
+                Err(returned) => {
                     // Waiter vanished concurrently; fall through and wait cleanly.
                     room.raw_media_cancels.remove(&eff_conn_id);
                     let (tx, peer_rx) = oneshot::channel();
@@ -674,7 +882,7 @@ impl RelayHub {
                     room.raw_media_waiters.insert((eff_conn_id, role), tx);
                     room.raw_media_cancels.insert(eff_conn_id, cancel_tx);
                     return (
-                        Some(returned_stream),
+                        Some(returned.stream),
                         RawTcpMediaBind::Waiting {
                             eff_conn_id,
                             peer_rx,
@@ -699,6 +907,9 @@ impl RelayHub {
         }
 
         self.total_registrations.fetch_add(1, Ordering::Relaxed);
+        if role == Role::Host {
+            room.mark_media_bound(eff_conn_id);
+        }
         let (tx, peer_rx) = oneshot::channel();
         let (cancel_tx, cancel_rx) = watch::channel(false);
         room.raw_media_waiters.insert((eff_conn_id, role), tx);
@@ -736,23 +947,25 @@ impl RelayHub {
                 if handle.conn_id == 0 {
                     if let Some(client) = room.pop_non_colliding_pending_client() {
                         handle.link_with(&client, bytes_relayed);
-                        client.send_notice(RelayStatus::PeerPaired, "peer paired");
                         let conn_id = client.conn_id;
+                        client.send_peer_paired_notice(conn_id);
                         let pair = ControlPair {
                             host: handle,
                             client,
                             conn_id,
                             from_standby: true,
+                            media_ever_bound: false,
                         };
                         if room.active_pair.is_none() {
                             room.active_pair = Some(pair);
                         } else {
                             room.extra_pairs.insert(conn_id, pair);
                         }
-                        return RelayReply {
-                            status: RelayStatus::PeerPaired,
-                            reason: "peer paired".to_string(),
-                        };
+                        return RelayReply::with_peer_conn_id(
+                            RelayStatus::PeerPaired,
+                            "peer paired",
+                            conn_id,
+                        );
                     }
                     if let Some(old) = room.host_standby.replace(handle) {
                         old.send_close(Some((
@@ -777,13 +990,14 @@ impl RelayHub {
                         {
                             let client = room.pending_clients.remove(pos).expect("position valid");
                             handle.link_with(&client, bytes_relayed);
-                            client.send_notice(RelayStatus::PeerPaired, "peer paired");
                             let conn_id = handle.conn_id;
+                            client.send_peer_paired_notice(conn_id);
                             let pair = ControlPair {
                                 host: handle,
                                 client,
                                 conn_id,
                                 from_standby: false,
+                                media_ever_bound: false,
                             };
                             if room.active_pair.is_none() {
                                 room.active_pair = Some(pair);
@@ -800,10 +1014,11 @@ impl RelayHub {
                                 }
                                 room.extra_pairs.insert(conn_id, pair);
                             }
-                            return RelayReply {
-                                status: RelayStatus::PeerPaired,
-                                reason: "peer paired".to_string(),
-                            };
+                            return RelayReply::with_peer_conn_id(
+                                RelayStatus::PeerPaired,
+                                "peer paired",
+                                conn_id,
+                            );
                         }
                     }
                     if let Some(old) = room.host_by_conn.insert(handle.conn_id, handle) {
@@ -826,13 +1041,14 @@ impl RelayHub {
                 {
                     if let Some(host) = room.host_by_conn.remove(&handle.conn_id) {
                         handle.link_with(&host, bytes_relayed);
-                        host.send_notice(RelayStatus::PeerPaired, "peer paired");
                         let conn_id = handle.conn_id;
+                        host.send_peer_paired_notice(conn_id);
                         let pair = ControlPair {
                             host,
                             client: handle,
                             conn_id,
                             from_standby: false,
+                            media_ever_bound: false,
                         };
                         if room.active_pair.is_none() {
                             room.active_pair = Some(pair);
@@ -862,13 +1078,14 @@ impl RelayHub {
                 if !room.owns_paired_conn(handle.conn_id) {
                     if let Some(host) = room.host_standby.take() {
                         handle.link_with(&host, bytes_relayed);
-                        host.send_notice(RelayStatus::PeerPaired, "peer paired");
                         let conn_id = handle.conn_id;
+                        host.send_peer_paired_notice(conn_id);
                         let pair = ControlPair {
                             host,
                             client: handle,
                             conn_id,
                             from_standby: true,
+                            media_ever_bound: false,
                         };
                         if room.active_pair.is_none() {
                             room.active_pair = Some(pair);
@@ -952,14 +1169,17 @@ impl RelayHub {
                     };
                 }
                 if let Some(host_m) = room.waiting_host_media.remove(&handle.conn_id) {
+                    let cid = handle.conn_id;
                     handle.link_with(&host_m, bytes_relayed);
-                    room.media_pairs.insert(handle.conn_id, (host_m, handle));
+                    room.media_pairs.insert(cid, (host_m, handle));
+                    room.mark_media_bound(cid);
                     RelayReply {
                         status: RelayStatus::MediaBound,
                         reason: "media bound".to_string(),
                     }
                 } else {
-                    room.waiting_client_media.insert(handle.conn_id, handle);
+                    let cid = handle.conn_id;
+                    room.waiting_client_media.insert(cid, handle);
                     RelayReply {
                         status: RelayStatus::RegisteredWaiting,
                         reason: "media registered waiting".to_string(),
@@ -978,37 +1198,30 @@ impl RelayHub {
                     }
                     handle.conn_id
                 } else {
-                    // Bind standby Host Media (`conn_id == 0`) to a specific unbound
-                    // `from_standby` `ControlPair` (matching `quic_conn_id`) and store it under
-                    // that pair's `conn_id` so pair teardown evicts it cleanly and concurrent or
-                    // sequential `from_standby` sessions never alias on key `0`.
-                    let mut candidates: Vec<u64> = Vec::new();
-                    if let Some(p) = room.active_pair.as_ref() {
-                        if p.from_standby
+                    // Legacy fallback when standby Host sends `conn_id == 0`: exclude pairs that
+                    // previously had media bound (`media_ever_bound`) and prefer newer pairs
+                    // (descending `host.peer_id`) so replacement media never mis-binds onto a
+                    // closing old session.
+                    let eligible = |room: &RoomState, p: &ControlPair| -> bool {
+                        p.from_standby
+                            && !p.media_ever_bound
                             && p.host.quic_conn_id == handle.quic_conn_id
                             && !room.media_pairs.contains_key(&p.conn_id)
                             && !room.waiting_host_media.contains_key(&p.conn_id)
-                        {
-                            candidates.push(p.conn_id);
+                    };
+                    let mut scored: Vec<(u64, u64)> = Vec::new();
+                    if let Some(p) = room.active_pair.as_ref() {
+                        if eligible(room, p) {
+                            scored.push((p.host.peer_id, p.conn_id));
                         }
                     }
-                    let mut extra_cids: Vec<(u64, u64)> = room
-                        .extra_pairs
-                        .values()
-                        .filter(|p| {
-                            p.from_standby
-                                && p.host.quic_conn_id == handle.quic_conn_id
-                                && !room.media_pairs.contains_key(&p.conn_id)
-                                && !room.waiting_host_media.contains_key(&p.conn_id)
-                        })
-                        .map(|p| (p.host.peer_id, p.conn_id))
-                        .collect();
-                    extra_cids.sort_by_key(|(peer_id, _)| *peer_id);
-                    for (_, cid) in extra_cids {
-                        if !candidates.contains(&cid) {
-                            candidates.push(cid);
+                    for p in room.extra_pairs.values() {
+                        if eligible(room, p) {
+                            scored.push((p.host.peer_id, p.conn_id));
                         }
                     }
+                    scored.sort_by_key(|b| std::cmp::Reverse(b.0));
+                    let candidates: Vec<u64> = scored.into_iter().map(|(_, cid)| cid).collect();
 
                     let resolved = candidates
                         .iter()
@@ -1028,12 +1241,14 @@ impl RelayHub {
                 if let Some(client_m) = room.waiting_client_media.remove(&eff_conn_id) {
                     handle.link_with(&client_m, bytes_relayed);
                     room.media_pairs.insert(eff_conn_id, (handle, client_m));
+                    room.mark_media_bound(eff_conn_id);
                     RelayReply {
                         status: RelayStatus::MediaBound,
                         reason: "media bound".to_string(),
                     }
                 } else {
                     room.waiting_host_media.insert(eff_conn_id, handle);
+                    room.mark_media_bound(eff_conn_id);
                     RelayReply {
                         status: RelayStatus::RegisteredWaiting,
                         reason: "media registered waiting".to_string(),
@@ -1055,15 +1270,14 @@ impl RelayHub {
                     .send_notice(RelayStatus::PeerDisconnected, "client disconnected");
                 let next_conn_id = next_client.conn_id;
                 pair.host.link_with(&next_client, bytes_relayed);
-                pair.host
-                    .send_notice(RelayStatus::PeerPaired, "peer paired");
-                next_client
-                    .send_notice(RelayStatus::PeerPaired, "peer paired");
+                pair.host.send_peer_paired_notice(next_conn_id);
+                next_client.send_peer_paired_notice(next_conn_id);
                 let new_pair = ControlPair {
                     host: pair.host,
                     client: next_client,
                     conn_id: next_conn_id,
                     from_standby: true,
+                    media_ever_bound: false,
                 };
                 if room.active_pair.is_none() {
                     room.active_pair = Some(new_pair);
@@ -1091,15 +1305,14 @@ impl RelayHub {
             {
                 let next_client = room.pending_clients.remove(pos).unwrap();
                 pair.host.link_with(&next_client, bytes_relayed);
-                pair.host
-                    .send_notice(RelayStatus::PeerPaired, "peer paired");
-                next_client
-                    .send_notice(RelayStatus::PeerPaired, "peer paired");
+                pair.host.send_peer_paired_notice(pair.conn_id);
+                next_client.send_peer_paired_notice(pair.conn_id);
                 let new_pair = ControlPair {
                     host: pair.host,
                     client: next_client,
                     conn_id: pair.conn_id,
                     from_standby: false,
+                    media_ever_bound: false,
                 };
                 if room.active_pair.is_none() {
                     room.active_pair = Some(new_pair);

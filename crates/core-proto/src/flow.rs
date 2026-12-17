@@ -314,7 +314,9 @@ impl RttBaselineTracker {
         let next = match self.baseline_ms {
             None => window_min,
             Some(prev) if window_min < prev => window_min,
-            Some(prev) if window_min > prev && self.samples.len() >= Self::WINDOW_LEN / 2 => {
+            Some(prev)
+                if !is_stalled && window_min > prev && self.samples.len() >= Self::WINDOW_LEN / 2 =>
+            {
                 let mid = self.samples.len() / 2;
                 let older_min = self.samples.iter().take(mid).copied().min().unwrap_or(prev);
                 let recent_min = self.samples.iter().skip(mid).copied().min().unwrap_or(prev);
@@ -532,6 +534,42 @@ impl ExcessDelayQos {
         self.dynamic_frames_since_adjust = self.dynamic_frames_since_adjust.saturating_add(1);
     }
 
+    /// Clears the RTT baseline tracker, intra-window minimum RTT, and transient congestion/stall
+    /// streaks so a transport path switch (e.g. 2ms LAN Direct -> 160ms WAN Relay) immediately
+    /// seeds its new baseline instead of misclassifying healthy WAN RTT as standing congestion.
+    pub fn reset_baseline(&mut self) {
+        self.baseline.reset();
+        self.eval_window_min_rtt_ms = None;
+        self.last_rtt_ms = 0;
+        self.last_excess_ms = 0;
+        self.last_eval_ms = None;
+        self.consecutive_bad = 0;
+        self.fps_bad_streak = 0;
+        self.cut_bitrate_this_episode = false;
+        self.stall_ticks = 0;
+        self.stall_reference_fps = None;
+        self.last_stall_check_ms = None;
+        self.fps_before_congestion = None;
+        self.good_restore_streak = 0;
+        self.restore_guard_remaining = 0;
+        self.excess_sum_window = 0;
+        self.excess_count_window = 0;
+        self.tier = FlowTier::Green;
+    }
+
+    /// Resets RTT baseline & congestion state upon switching between LAN Direct and WAN Relay.
+    pub fn on_transport_changed(&mut self, is_lan_direct: bool) {
+        self.reset_baseline();
+        self.startup_clean_streak = 0;
+        if is_lan_direct {
+            self.startup_ramping = false;
+            self.network_fps = self.ceiling_fps;
+        } else {
+            self.network_fps = self.network_fps.min(self.ceiling_fps);
+            self.startup_ramping = self.network_fps < self.ceiling_fps;
+        }
+    }
+
     pub const fn tier(&self) -> FlowTier {
         self.tier
     }
@@ -706,7 +744,19 @@ impl ExcessDelayQos {
         self.stall_reference_fps = None;
         self.last_stall_check_ms = None;
 
-        let baseline_ms = self.baseline.record(sample_rtt_ms, was_stalled);
+        // Suppress baseline upward drift whenever the link is congested (excess >= 150ms or
+        // currently inside a congestion streak above baseline) so standing bufferbloat queues can
+        // never be absorbed into the RTT baseline after 20s and cause sawtooth oscillation.
+        let prev_baseline = self.baseline.baseline_ms();
+        let prev_excess = prev_baseline
+            .map(|base| sample_rtt_ms.saturating_sub(base))
+            .unwrap_or(0);
+        let suppress_baseline_rise = was_stalled
+            || prev_excess >= Self::EXCESS_CONGESTION_MS
+            || (self.consecutive_bad > 0
+                && prev_baseline.is_some_and(|base| sample_rtt_ms > base));
+
+        let baseline_ms = self.baseline.record(sample_rtt_ms, suppress_baseline_rise);
         let excess_ms = sample_rtt_ms.saturating_sub(baseline_ms);
         self.last_excess_ms = excess_ms;
         let prev_br = self.target_bitrate_kbps;

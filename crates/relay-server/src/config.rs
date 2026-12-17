@@ -1,4 +1,5 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -157,29 +158,97 @@ impl RelayConfig {
 
 pub fn write_file_atomic(path: &Path, bytes: &[u8], restrict_perms: bool) -> Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    if !parent.as_os_str().is_empty() {
-        fs::create_dir_all(parent)?;
+    if !parent.as_os_str().is_empty() && !parent.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            if restrict_perms {
+                builder.mode(0o700);
+            }
+            builder.create(parent).with_context(|| {
+                format!("failed to create directory {}", parent.display())
+            })?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create directory {}", parent.display())
+            })?;
+        }
     }
     let file_name = path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("relay.tmp");
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
-    fs::write(&tmp_path, bytes)
-        .with_context(|| format!("failed to write temporary file {}", tmp_path.display()))?;
-    #[cfg(unix)]
-    if restrict_perms {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+
+    let mut tmp_path = None;
+    let mut tmp_file = None;
+    for _ in 0..8 {
+        let mut rnd = [0u8; 8];
+        OsRng.fill_bytes(&mut rnd);
+        let candidate = parent.join(format!(".{file_name}.tmp.{}", hex::encode(rnd)));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(if restrict_perms { 0o600 } else { 0o644 });
+        }
+        match opts.open(&candidate) {
+            Ok(f) => {
+                tmp_path = Some(candidate);
+                tmp_file = Some(f);
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("failed to create temporary file {}", candidate.display())
+                });
+            }
+        }
     }
-    #[cfg(not(unix))]
-    let _ = restrict_perms;
-    fs::rename(&tmp_path, path).with_context(|| {
-        format!(
-            "failed to rename {} -> {}",
-            tmp_path.display(),
-            path.display()
-        )
-    })?;
+    let tmp_path = tmp_path.context("failed to allocate unique temporary filename")?;
+    let mut file = tmp_file.context("failed to open temporary file")?;
+
+    let write_res: Result<()> = (|| {
+        #[cfg(unix)]
+        if restrict_perms {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .with_context(|| {
+                    format!(
+                        "failed to enforce 0600 permissions on {}",
+                        tmp_path.display()
+                    )
+                })?;
+        }
+        #[cfg(not(unix))]
+        let _ = restrict_perms;
+        file.write_all(bytes)
+            .with_context(|| format!("failed to write temporary file {}", tmp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("failed to sync temporary file {}", tmp_path.display()))?;
+        Ok(())
+    })();
+    drop(file);
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| {
+            format!(
+                "failed to rename {} -> {}",
+                tmp_path.display(),
+                path.display()
+            )
+        });
+    }
     Ok(())
 }

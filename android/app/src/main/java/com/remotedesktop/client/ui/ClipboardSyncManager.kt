@@ -26,21 +26,25 @@ class ClipboardAntiLoopGuard {
         }
     }
 
-    private var lastInboundSeqHash: ULong? = null
-    private var lastInboundContentHash: ULong? = null
-    private var lastOutboundContentHash: ULong? = null
+    private var lastSyncedContentHash: ULong? = null
+
+    @Synchronized
+    fun shouldAcceptInbound(seqHash: ULong, text: String): Boolean {
+        val contentHash = computeContentHash(text)
+        return lastSyncedContentHash != contentHash
+    }
+
+    @Synchronized
+    fun markInboundApplied(seqHash: ULong, text: String) {
+        lastSyncedContentHash = computeContentHash(text)
+    }
 
     @Synchronized
     fun onInboundClipboard(seqHash: ULong, text: String): Boolean {
-        val contentHash = computeContentHash(text)
-        if (lastInboundSeqHash == seqHash && lastInboundContentHash == contentHash) {
+        if (!shouldAcceptInbound(seqHash, text)) {
             return false
         }
-        if (lastOutboundContentHash == contentHash && lastInboundSeqHash == seqHash) {
-            return false
-        }
-        lastInboundSeqHash = seqHash
-        lastInboundContentHash = contentHash
+        markInboundApplied(seqHash, text)
         return true
     }
 
@@ -48,19 +52,26 @@ class ClipboardAntiLoopGuard {
     fun prepareOutboundClipboard(text: String): ULong? {
         if (text.isEmpty()) return null
         val contentHash = computeContentHash(text)
-        if (contentHash == lastInboundContentHash || contentHash == lastOutboundContentHash) {
+        if (contentHash == lastSyncedContentHash) {
             return null
         }
-        lastOutboundContentHash = contentHash
+        lastSyncedContentHash = contentHash
         return contentHash
+    }
+
+    @Synchronized
+    fun reset() {
+        lastSyncedContentHash = null
     }
 }
 
 class AndroidClipboardBridge(
     context: Context,
+    private val canSend: () -> Boolean = { true },
     private val onSendClipboard: (ULong, String) -> Unit,
 ) {
-    private val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+    private val appContext = context.applicationContext ?: context
+    private val manager = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
     val guard = ClipboardAntiLoopGuard()
 
     @Volatile
@@ -87,11 +98,12 @@ class AndroidClipboardBridge(
     }
 
     fun applyInboundFromHost(seqHash: ULong, text: String) {
-        if (!guard.onInboundClipboard(seqHash, text)) return
         val cm = manager ?: return
+        if (!guard.shouldAcceptInbound(seqHash, text)) return
         try {
             suppressingLocalListener = true
             cm.setPrimaryClip(ClipData.newPlainText("RemoteDesktop", text))
+            guard.markInboundApplied(seqHash, text)
         } catch (t: Throwable) {
             Log.w("ClipboardBridge", "Failed to write inbound clipboard: ${t.message}")
         } finally {
@@ -100,9 +112,10 @@ class AndroidClipboardBridge(
     }
 
     fun pushLocalClipboardIfChanged(): Boolean {
+        if (!canSend()) return false
         val cm = manager ?: return false
         val text = try {
-            cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(null)?.toString()
+            cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(appContext)?.toString()
         } catch (_: Throwable) {
             null
         } ?: return false

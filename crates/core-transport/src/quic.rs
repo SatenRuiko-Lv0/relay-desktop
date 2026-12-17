@@ -13,8 +13,8 @@ use url::Url;
 
 use core_proto::{
     encode_quic_record, Channel, RelayRegisterPacket, RelayRegisterPayload, RelayReply,
-    RelayStatus, MAX_RELAY_REPLY_MSG_LEN, MAX_WIRE_RECORD_LEN, RELAY_REPLY_HEADER_LEN,
-    RELAY_REPLY_MAGIC, RELAY_VERSION,
+    RelayStatus, MAX_CONTROL_WIRE_RECORD_LEN, MAX_RELAY_REPLY_MSG_LEN, MAX_WIRE_RECORD_LEN,
+    RELAY_REPLY_HEADER_LEN, RELAY_REPLY_MAGIC, RELAY_VERSION,
 };
 
 use crate::error::TransportError;
@@ -26,6 +26,10 @@ use crate::traits::{
 
 const QUIC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const QUIC_ADDR_STAGGER: Duration = Duration::from_millis(120);
+const QUIC_CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(8);
+const QUIC_MEDIA_WRITE_TIMEOUT: Duration = Duration::from_secs(12);
+const INITIAL_RECORD_BUF_CAP: usize = 8 * 1024;
+const RECORD_READ_CHUNK_BYTES: usize = 16 * 1024;
 
 fn extract_host_from_addr_str(addr_str: &str) -> &str {
     let trimmed = addr_str.trim();
@@ -144,26 +148,30 @@ async fn read_raw_relay_reply(recv: &mut quinn::RecvStream) -> Result<RelayReply
 /// Cancellation-safe incremental reader for `[u32 BE len][bytes]` QUIC stream records.
 ///
 /// Preserves partially received header/body bytes across `tokio::select!` cancellations so
-/// interrupting `recv()` (e.g. for heartbeat ticks or LAN upgrade notification) never corrupts
-/// stream framing.
+/// interrupting `recv()` never corrupts stream framing, and grows `body_buf` progressively as
+/// actual bytes arrive so a 4-byte oversized length header cannot pre-allocate 16 MiB upfront.
 pub(crate) struct QuicRecvState {
     stream: quinn::RecvStream,
+    max_record_len: usize,
     len_buf: [u8; 4],
     len_pos: usize,
     target_len: Option<usize>,
     body_buf: Vec<u8>,
-    body_pos: usize,
 }
 
 impl QuicRecvState {
     pub(crate) fn new(stream: quinn::RecvStream) -> Self {
+        Self::new_with_max(stream, MAX_WIRE_RECORD_LEN)
+    }
+
+    pub(crate) fn new_with_max(stream: quinn::RecvStream, max_record_len: usize) -> Self {
         Self {
             stream,
+            max_record_len,
             len_buf: [0u8; 4],
             len_pos: 0,
             target_len: None,
             body_buf: Vec::new(),
-            body_pos: 0,
         }
     }
 
@@ -177,23 +185,29 @@ impl QuicRecvState {
                 }
             }
             let len = u32::from_be_bytes(self.len_buf) as usize;
-            if len > MAX_WIRE_RECORD_LEN {
+            if len > self.max_record_len {
                 self.len_pos = 0;
                 return Err(core_proto::ProtoError::OversizedPayload {
                     len,
-                    max: MAX_WIRE_RECORD_LEN,
+                    max: self.max_record_len,
                 }
                 .into());
             }
             self.target_len = Some(len);
-            self.body_buf = if len > 0 { vec![0u8; len] } else { Vec::new() };
-            self.body_pos = 0;
+            self.body_buf = if len > 0 {
+                Vec::with_capacity(len.min(INITIAL_RECORD_BUF_CAP))
+            } else {
+                Vec::new()
+            };
         }
 
         let len = self.target_len.unwrap_or(0);
-        while self.body_pos < len {
-            match self.stream.read(&mut self.body_buf[self.body_pos..len]).await {
-                Ok(Some(n)) => self.body_pos += n,
+        let mut chunk = [0u8; RECORD_READ_CHUNK_BYTES];
+        while self.body_buf.len() < len {
+            let remaining = len - self.body_buf.len();
+            let to_read = remaining.min(chunk.len());
+            match self.stream.read(&mut chunk[..to_read]).await {
+                Ok(Some(n)) => self.body_buf.extend_from_slice(&chunk[..n]),
                 Ok(None) => return Err(TransportError::Closed),
                 Err(e) => return Err(TransportError::Quic(e.to_string())),
             }
@@ -202,7 +216,6 @@ impl QuicRecvState {
         let out = std::mem::take(&mut self.body_buf);
         self.len_pos = 0;
         self.target_len = None;
-        self.body_pos = 0;
         Ok(out)
     }
 
@@ -218,6 +231,8 @@ pub struct QuicTransport {
     connection: quinn::Connection,
     config: TransportConnectConfig,
     initial_control_status: RelayStatus,
+    initial_peer_conn_id: Option<u64>,
+    media_conn_id_override: AtomicU64,
     ctrl_tx: Mutex<Option<quinn::SendStream>>,
     ctrl_rx: Mutex<Option<QuicRecvState>>,
     media_tx: Mutex<Option<quinn::SendStream>>,
@@ -499,6 +514,7 @@ impl QuicTransport {
             }
         };
 
+        let initial_peer_conn_id = reply.peer_conn_id();
         let (ctrl_closed_tx, _ctrl_closed_rx) = watch::channel(false);
         let (media_closed_tx, _media_closed_rx) = watch::channel(true);
         let (media_cancel_tx, _media_cancel_rx) = watch::channel(0u64);
@@ -508,8 +524,13 @@ impl QuicTransport {
             connection,
             config,
             initial_control_status: reply.status,
+            initial_peer_conn_id,
+            media_conn_id_override: AtomicU64::new(initial_peer_conn_id.unwrap_or(0)),
             ctrl_tx: Mutex::new(Some(send)),
-            ctrl_rx: Mutex::new(Some(QuicRecvState::new(recv))),
+            ctrl_rx: Mutex::new(Some(QuicRecvState::new_with_max(
+                recv,
+                MAX_CONTROL_WIRE_RECORD_LEN,
+            ))),
             media_tx: Mutex::new(None),
             media_rx: Mutex::new(None),
             media_init_lock: Mutex::new(()),
@@ -568,22 +589,45 @@ impl Transport for QuicTransport {
         self.initial_control_status
     }
 
+    fn initial_peer_conn_id(&self) -> Option<u64> {
+        self.initial_peer_conn_id
+    }
+
+    fn set_media_conn_id(&self, conn_id: u64) {
+        if conn_id != 0 {
+            self.media_conn_id_override.store(conn_id, Ordering::Release);
+        }
+    }
+
     fn is_media_open(&self) -> bool {
         self.media_open.load(Ordering::Acquire)
     }
 
     async fn send(&self, channel: Channel, record: &[u8]) -> Result<SendMetrics, TransportError> {
+        let max_len = match channel {
+            Channel::Control => MAX_CONTROL_WIRE_RECORD_LEN,
+            Channel::Media => MAX_WIRE_RECORD_LEN,
+        };
+        if record.len() > max_len {
+            return Err(core_proto::ProtoError::OversizedPayload {
+                len: record.len(),
+                max: max_len,
+            }
+            .into());
+        }
         let framed = encode_quic_record(record)?;
 
         let closed_err = || match channel {
             Channel::Control => TransportError::Closed,
             Channel::Media => TransportError::MediaNotOpen,
         };
-        let (tx_lock, tracker, mut closed_rx) = match channel {
+        let (tx_lock, tracker, closed_tx, write_timeout, stage) = match channel {
             Channel::Control => (
                 &self.ctrl_tx,
                 &self.ctrl_stall,
-                self.ctrl_closed_tx.subscribe(),
+                &self.ctrl_closed_tx,
+                QUIC_CONTROL_WRITE_TIMEOUT,
+                "quic_control_write",
             ),
             Channel::Media => {
                 if !self.is_media_open() {
@@ -592,10 +636,13 @@ impl Transport for QuicTransport {
                 (
                     &self.media_tx,
                     &self.media_stall,
-                    self.media_closed_tx.subscribe(),
+                    &self.media_closed_tx,
+                    QUIC_MEDIA_WRITE_TIMEOUT,
+                    "quic_media_write",
                 )
             }
         };
+        let mut closed_rx = closed_tx.subscribe();
 
         if *closed_rx.borrow() {
             return Err(closed_err());
@@ -619,17 +666,32 @@ impl Transport for QuicTransport {
         let send = guard.as_mut().ok_or_else(closed_err)?;
 
         let started = Instant::now();
-        tokio::select! {
+        let write_outcome: Result<(), TransportError> = tokio::select! {
             biased;
             res = closed_rx.changed() => {
-                if res.is_err() || *closed_rx.borrow() {
-                    return Err(closed_err());
+                let _ = res;
+                Err(closed_err())
+            }
+            timed = tokio::time::timeout(write_timeout, send.write_all(&framed)) => {
+                match timed {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(e)) => Err(TransportError::Quic(e.to_string())),
+                    Err(_) => Err(TransportError::Timeout {
+                        stage,
+                        timeout_ms: write_timeout.as_millis() as u64,
+                    }),
                 }
-                return Err(closed_err());
             }
-            write_res = send.write_all(&framed) => {
-                write_res.map_err(|e| TransportError::Quic(e.to_string()))?;
+        };
+        if let Err(err) = write_outcome {
+            if let Some(mut s) = guard.take() {
+                let _ = s.reset(0u32.into());
             }
+            if channel == Channel::Media {
+                self.media_open.store(false, Ordering::Release);
+            }
+            let _ = closed_tx.send(true);
+            return Err(err);
         }
         let elapsed_ms = started.elapsed().as_millis() as u64;
         tracker.record(elapsed_ms);
@@ -723,13 +785,19 @@ impl Transport for QuicTransport {
             return Err(TransportError::MediaAlreadyOpen);
         }
 
+        let override_cid = self.media_conn_id_override.load(Ordering::Acquire);
+        let eff_conn_id = if override_cid != 0 {
+            override_cid
+        } else {
+            self.config.conn_id
+        };
         let reg = RelayRegisterPacket {
             role: self.config.role,
             channel: Channel::Media,
             payload: RelayRegisterPayload {
                 room_id: self.config.room_id.clone(),
                 relay_token: self.config.endpoint.relay_token.clone(),
-                conn_id: self.config.conn_id,
+                conn_id: eff_conn_id,
             },
         };
         let reg_bytes = reg.encode()?;

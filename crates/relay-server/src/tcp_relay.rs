@@ -4,9 +4,10 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use core_proto::{
-    encode_quic_record, Channel, RawTcpChallenge, RawTcpRegisterPacket, RelayReply, RelayStatus,
-    MAX_ROOM_ID_LEN, MAX_WIRE_RECORD_LEN, RAW_TCP_KEEPALIVE_CAP_TAG, RAW_TCP_MAGIC,
-    RAW_TCP_REGISTER_HEADER_LEN, RELAY_REPLY_MAGIC,
+    encode_quic_record, Channel, RawTcpChallenge, RawTcpRegisterPacket, RawTcpServerProof,
+    RelayReply, RelayStatus, Role, MAX_CONTROL_WIRE_RECORD_LEN, MAX_ROOM_ID_LEN,
+    MAX_WIRE_RECORD_LEN, RAW_TCP_KEEPALIVE_CAP_TAG, RAW_TCP_MAGIC, RAW_TCP_REGISTER_HEADER_LEN,
+    RELAY_REPLY_MAGIC,
 };
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -16,7 +17,7 @@ use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tracing::warn;
 
-use crate::hub::{RawTcpMediaBind, RelayHub, RelayOutbound};
+use crate::hub::{PeerRegistrationGuard, RawTcpMediaBind, RelayHub, RelayOutbound};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 const MEDIA_PAIR_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -25,6 +26,51 @@ const MEDIA_PAIR_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// so a completely static desktop never drops mid-session.
 const MEDIA_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const MEDIA_COPY_BUF_BYTES: usize = 64 * 1024;
+const INITIAL_RECORD_BUF_CAP: usize = 8 * 1024;
+const RECORD_READ_CHUNK_BYTES: usize = 16 * 1024;
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct RawTcpMediaGuard {
+    hub: Arc<RelayHub>,
+    room_id: String,
+    eff_conn_id: u64,
+    role: Role,
+}
+impl Drop for RawTcpMediaGuard {
+    fn drop(&mut self) {
+        self.hub
+            .cleanup_raw_tcp_media(&self.room_id, self.eff_conn_id, self.role);
+    }
+}
+
+fn encode_reply_with_server_proof(
+    reply: &RelayReply,
+    token: &str,
+    server_nonce: &[u8; 16],
+    pkt: &RawTcpRegisterPacket,
+) -> Result<Vec<u8>> {
+    let mut out = reply
+        .encode()
+        .context("failed to encode raw tcp RelayReply")?;
+    let proof = RawTcpServerProof::new_signed(
+        token,
+        server_nonce,
+        &pkt.client_nonce,
+        pkt.role,
+        pkt.channel,
+        pkt.conn_id,
+        &pkt.room_id,
+        reply,
+    );
+    out.extend_from_slice(&proof.encode());
+    Ok(out)
+}
 
 pub fn configure_raw_tcp_socket(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
@@ -78,7 +124,7 @@ async fn read_raw_register_packet(stream: &mut TcpStream) -> Result<RawTcpRegist
         .read_exact(&mut hdr)
         .await
         .context("failed to read RPR1 header")?;
-    let room_len = u16::from_be_bytes([hdr[47], hdr[48]]) as usize;
+    let room_len = u16::from_be_bytes([hdr[63], hdr[64]]) as usize;
     if room_len == 0 || room_len > MAX_ROOM_ID_LEN {
         anyhow::bail!("invalid RPR1 room_id length {room_len}");
     }
@@ -123,56 +169,81 @@ pub async fn handle_raw_tcp_connection(mut stream: TcpStream, hub: Arc<RelayHub>
         .context("raw tcp challenge write timeout")?
         .context("raw tcp challenge write failed")?;
 
+    let peer_ip = stream.peer_addr().ok().map(|sa| sa.ip());
     let pkt = match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_raw_register_packet(&mut stream))
         .await
     {
         Ok(Ok(pkt)) => pkt,
         Ok(Err(err)) => {
-            hub.record_rejected_auth();
+            if let Some(ip) = peer_ip {
+                hub.record_rejected_auth_for_ip(ip);
+            } else {
+                hub.record_rejected_auth();
+            }
             let reply = RelayReply {
                 status: RelayStatus::AuthRejected,
                 reason: format!("invalid raw tcp registration packet: {err}"),
             };
             if let Ok(encoded) = reply.encode() {
-                let _ = stream.write_all(&encoded).await;
+                let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.write_all(&encoded)).await;
             }
-            let _ = stream.shutdown().await;
+            let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.shutdown()).await;
             return Ok(());
         }
         Err(_) => {
-            hub.record_rejected_auth();
+            if let Some(ip) = peer_ip {
+                hub.record_rejected_auth_for_ip(ip);
+            } else {
+                hub.record_rejected_auth();
+            }
             let reply = RelayReply {
                 status: RelayStatus::AuthRejected,
                 reason: "raw tcp handshake timeout".to_string(),
             };
             if let Ok(encoded) = reply.encode() {
-                let _ = stream.write_all(&encoded).await;
+                let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.write_all(&encoded)).await;
             }
-            let _ = stream.shutdown().await;
+            let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.shutdown()).await;
             return Ok(());
         }
     };
 
-    if !pkt.verify_mac(&hub.current_token(), &nonce) {
-        hub.record_rejected_auth();
+    let verified_token = hub.current_token();
+    if !pkt.verify_mac(&verified_token, &nonce) {
+        if let Some(ip) = peer_ip {
+            hub.record_rejected_auth_for_ip(ip);
+        } else {
+            hub.record_rejected_auth();
+        }
         let reply = RelayReply {
             status: RelayStatus::AuthRejected,
             reason: "invalid raw tcp relay_token HMAC".to_string(),
         };
         if let Ok(encoded) = reply.encode() {
-            let _ = stream.write_all(&encoded).await;
+            let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.write_all(&encoded)).await;
         }
-        let _ = stream.shutdown().await;
+        let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.shutdown()).await;
         return Ok(());
     }
 
     if pkt.channel == Channel::Media {
-        let (stream_opt, bind) =
-            hub.try_bind_raw_tcp_media(&pkt.room_id, pkt.role, pkt.conn_id, stream);
+        let bound_reply = RelayReply {
+            status: RelayStatus::MediaBound,
+            reason: "media bound".to_string(),
+        };
+        let bound_reply_wire =
+            encode_reply_with_server_proof(&bound_reply, &verified_token, &nonce, &pkt)?;
+        let (stream_opt, bind) = hub.try_bind_raw_tcp_media(
+            &pkt.room_id,
+            pkt.role,
+            pkt.conn_id,
+            stream,
+            bound_reply_wire,
+        );
         match bind {
             RawTcpMediaBind::HandedOff => {
-                // Waiting peer's task now owns both sockets, writes our initial `MediaBound` reply,
-                // and runs zero-copy `copy_bidirectional`.
+                // Waiting peer's task now owns both sockets, writes our authenticated `MediaBound`
+                // reply + `RPS1` server proof, and runs zero-copy `copy_bidirectional`.
                 return Ok(());
             }
             RawTcpMediaBind::Waiting {
@@ -180,70 +251,85 @@ pub async fn handle_raw_tcp_connection(mut stream: TcpStream, hub: Arc<RelayHub>
                 peer_rx,
                 mut cancel_rx,
             } => {
+                let _media_guard = RawTcpMediaGuard {
+                    hub: Arc::clone(&hub),
+                    room_id: pkt.room_id.clone(),
+                    eff_conn_id,
+                    role: pkt.role,
+                };
                 let mut my_stream = stream_opt.expect("waiting bind retains stream");
                 let waiting_reply = RelayReply {
                     status: RelayStatus::RegisteredWaiting,
                     reason: "media registered waiting".to_string(),
                 };
-                if let Ok(encoded) = waiting_reply.encode() {
-                    if my_stream.write_all(&encoded).await.is_err() {
-                        hub.cleanup_raw_tcp_media(&pkt.room_id, eff_conn_id, pkt.role);
-                        return Ok(());
-                    }
+                let waiting_wire = encode_reply_with_server_proof(
+                    &waiting_reply,
+                    &verified_token,
+                    &nonce,
+                    &pkt,
+                )?;
+                if !matches!(
+                    tokio::time::timeout(HANDSHAKE_TIMEOUT, my_stream.write_all(&waiting_wire))
+                        .await,
+                    Ok(Ok(()))
+                ) {
+                    let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, my_stream.shutdown()).await;
+                    return Ok(());
                 }
 
-                let peer_stream_opt = tokio::select! {
+                let peer_handoff_opt = tokio::select! {
                     biased;
                     _ = cancel_rx.changed() => None,
                     res = tokio::time::timeout(MEDIA_PAIR_WAIT_TIMEOUT, peer_rx) => {
                         match res {
-                            Ok(Ok(ps)) => Some(ps),
+                            Ok(Ok(ph)) => Some(ph),
                             _ => None,
                         }
                     }
                 };
 
-                let Some(mut peer_stream) = peer_stream_opt else {
-                    hub.cleanup_raw_tcp_media(&pkt.room_id, eff_conn_id, pkt.role);
-                    let _ = my_stream.shutdown().await;
+                let Some(mut peer_handoff) = peer_handoff_opt else {
+                    let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, my_stream.shutdown()).await;
                     return Ok(());
                 };
 
-                // Deliver the single initial `MediaBound` reply to the second-arriving peer
-                // before entering zero-copy byte-pipe mode.
-                let bound_reply = RelayReply {
-                    status: RelayStatus::MediaBound,
-                    reason: "media bound".to_string(),
-                };
-                if let Ok(encoded) = bound_reply.encode() {
-                    if peer_stream.write_all(&encoded).await.is_err() {
-                        hub.cleanup_raw_tcp_media(&pkt.room_id, eff_conn_id, pkt.role);
-                        let _ = my_stream.shutdown().await;
-                        return Ok(());
-                    }
+                // Deliver the single initial authenticated `MediaBound` reply + `RPS1` proof
+                // to the second-arriving peer before entering zero-copy byte-pipe mode.
+                if !matches!(
+                    tokio::time::timeout(
+                        HANDSHAKE_TIMEOUT,
+                        peer_handoff
+                            .stream
+                            .write_all(&peer_handoff.bound_reply_wire),
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ) {
+                    let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, my_stream.shutdown()).await;
+                    return Ok(());
                 }
 
                 tokio::select! {
                     biased;
                     _ = cancel_rx.changed() => {}
-                    relayed = relay_bidirectional_media(&mut my_stream, &mut peer_stream) => {
+                    relayed = relay_bidirectional_media(&mut my_stream, &mut peer_handoff.stream) => {
                         if relayed > 0 {
                             hub.record_bytes_relayed(relayed as usize);
                         }
                     }
                 }
 
-                hub.cleanup_raw_tcp_media(&pkt.room_id, eff_conn_id, pkt.role);
-                let _ = my_stream.shutdown().await;
-                let _ = peer_stream.shutdown().await;
+                let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, my_stream.shutdown()).await;
+                let _ =
+                    tokio::time::timeout(HANDSHAKE_TIMEOUT, peer_handoff.stream.shutdown()).await;
                 return Ok(());
             }
             RawTcpMediaBind::Rejected(reply) => {
                 let mut s = stream_opt.expect("rejected bind retains stream");
                 if let Ok(encoded) = reply.encode() {
-                    let _ = s.write_all(&encoded).await;
+                    let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, s.write_all(&encoded)).await;
                 }
-                let _ = s.shutdown().await;
+                let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, s.shutdown()).await;
                 return Ok(());
             }
             RawTcpMediaBind::FallbackFramed => {
@@ -252,48 +338,61 @@ pub async fn handle_raw_tcp_connection(mut stream: TcpStream, hub: Arc<RelayHub>
         }
     }
 
-    handle_framed_raw_tcp(stream, hub, pkt).await
+    handle_framed_raw_tcp(stream, hub, pkt, &verified_token, &nonce, peer_ip).await
 }
 
 async fn handle_framed_raw_tcp(
     mut stream: TcpStream,
     hub: Arc<RelayHub>,
     pkt: RawTcpRegisterPacket,
+    verified_token: &str,
+    server_nonce: &[u8; 16],
+    peer_ip: Option<std::net::IpAddr>,
 ) -> Result<()> {
     let channel = pkt.channel;
     let reg = hub.register_raw_tcp(pkt.role, channel, &pkt.room_id, pkt.conn_id);
+    if !reg.accepted {
+        if let Some(ip) = peer_ip {
+            hub.record_ip_auth_failure(ip);
+        }
+        if let Ok(init_bytes) = reg.initial_reply.encode() {
+            let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.write_all(&init_bytes)).await;
+        }
+        let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.shutdown()).await;
+        return Ok(());
+    }
+
+    let peer_id = reg.peer_id;
+    let _peer_guard = PeerRegistrationGuard::new(Arc::clone(&hub), peer_id);
+
     let mut initial_reply = reg.initial_reply;
-    if reg.accepted && channel == Channel::Control && !initial_reply.supports_raw_tcp_keepalive() {
+    if channel == Channel::Control && !initial_reply.supports_raw_tcp_keepalive() {
         if !initial_reply.reason.is_empty() {
             initial_reply.reason.push(';');
         }
         initial_reply.reason.push_str(RAW_TCP_KEEPALIVE_CAP_TAG);
     }
-    let init_bytes = initial_reply
-        .encode()
-        .context("failed to encode initial raw tcp RelayReply")?;
-    stream
-        .write_all(&init_bytes)
+    let init_wire = encode_reply_with_server_proof(&initial_reply, verified_token, server_nonce, &pkt)?;
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.write_all(&init_wire))
         .await
+        .context("initial raw tcp RelayReply write timeout")?
         .context("failed to write initial raw tcp RelayReply")?;
 
-    if !reg.accepted {
-        let _ = stream.shutdown().await;
-        return Ok(());
-    }
-
-    let peer_id = reg.peer_id;
     let mut rx = reg.rx;
     let target_slot = reg.target_slot;
     let (mut read_half, mut write_half) = stream.into_split();
     let (close_tx, mut close_rx) = watch::channel(false);
 
-    let writer_task = tokio::spawn(async move {
+    let _writer_guard = AbortOnDrop(tokio::spawn(async move {
         while let Some(outbound) = rx.recv().await {
             match outbound {
                 RelayOutbound::InitialReply(rr) => {
                     if let Ok(encoded) = rr.encode() {
-                        if write_half.write_all(&encoded).await.is_err() {
+                        if !matches!(
+                            tokio::time::timeout(MEDIA_WRITE_TIMEOUT, write_half.write_all(&encoded))
+                                .await,
+                            Ok(Ok(()))
+                        ) {
                             break;
                         }
                     }
@@ -302,7 +401,14 @@ async fn handle_framed_raw_tcp(
                     if channel == Channel::Control {
                         if let Ok(encoded) = rr.encode() {
                             if let Ok(framed) = encode_quic_record(&encoded) {
-                                if write_half.write_all(&framed).await.is_err() {
+                                if !matches!(
+                                    tokio::time::timeout(
+                                        MEDIA_WRITE_TIMEOUT,
+                                        write_half.write_all(&framed),
+                                    )
+                                    .await,
+                                    Ok(Ok(()))
+                                ) {
                                     break;
                                 }
                             }
@@ -311,7 +417,14 @@ async fn handle_framed_raw_tcp(
                 }
                 RelayOutbound::Data(bytes) => {
                     if let Ok(framed) = encode_quic_record(&bytes) {
-                        if write_half.write_all(&framed).await.is_err() {
+                        if !matches!(
+                            tokio::time::timeout(
+                                MEDIA_WRITE_TIMEOUT,
+                                write_half.write_all(&framed),
+                            )
+                            .await,
+                            Ok(Ok(()))
+                        ) {
                             break;
                         }
                     }
@@ -321,19 +434,28 @@ async fn handle_framed_raw_tcp(
                         if let Some(rr) = maybe_rr {
                             if let Ok(encoded) = rr.encode() {
                                 if let Ok(framed) = encode_quic_record(&encoded) {
-                                    let _ = write_half.write_all(&framed).await;
+                                    let _ = tokio::time::timeout(
+                                        HANDSHAKE_TIMEOUT,
+                                        write_half.write_all(&framed),
+                                    )
+                                    .await;
                                 }
                             }
                         }
                     }
-                    let _ = write_half.shutdown().await;
+                    let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, write_half.shutdown()).await;
                     break;
                 }
             }
         }
         let _ = close_tx.send(true);
-    });
+    }));
 
+    let max_record_len = match channel {
+        Channel::Control => MAX_CONTROL_WIRE_RECORD_LEN,
+        Channel::Media => MAX_WIRE_RECORD_LEN,
+    };
+    let mut chunk = [0u8; RECORD_READ_CHUNK_BYTES];
     loop {
         let mut len_buf = [0u8; 4];
         let read_len_res = tokio::select! {
@@ -354,27 +476,44 @@ async fn handle_framed_raw_tcp(
             // Swallow 0-length Raw TCP Control keepalive probes before forwarding to peer / hub.
             continue;
         }
-        if record_len > MAX_WIRE_RECORD_LEN {
+        if record_len > max_record_len {
             break;
         }
-        let mut buf = vec![0u8; record_len];
-        let read_body_res = tokio::select! {
-            biased;
-            _ = close_rx.changed() => {
-                if *close_rx.borrow() {
+        let mut buf = Vec::with_capacity(record_len.min(INITIAL_RECORD_BUF_CAP));
+        let mut body_ok = true;
+        while buf.len() < record_len {
+            let remaining = record_len - buf.len();
+            let to_read = remaining.min(chunk.len());
+            let read_chunk_res = tokio::select! {
+                biased;
+                _ = close_rx.changed() => {
+                    if *close_rx.borrow() {
+                        body_ok = false;
+                        break;
+                    }
+                    continue;
+                }
+                res = read_half.read(&mut chunk[..to_read]) => res,
+            };
+            match read_chunk_res {
+                Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+                _ => {
+                    body_ok = false;
                     break;
                 }
-                continue;
             }
-            res = read_half.read_exact(&mut buf) => res,
-        };
-        if read_body_res.is_err() {
+        }
+        if !body_ok {
             break;
         }
 
         let bytes = Bytes::from(buf);
         if bytes.starts_with(&RELAY_REPLY_MAGIC) {
-            hub.record_rejected_auth();
+            if let Some(ip) = peer_ip {
+                hub.record_rejected_auth_for_ip(ip);
+            } else {
+                hub.record_rejected_auth();
+            }
             warn!(
                 peer_id,
                 "disconnecting peer attempting to forward forged RelayReply over Raw TCP"
@@ -386,15 +525,14 @@ async fn handle_framed_raw_tcp(
                 biased;
                 _ = close_rx.changed() => break,
                 res = peer_tx.send(RelayOutbound::Data(bytes)) => {
-                    if res.is_ok() {
-                        hub.record_bytes_relayed(record_len);
+                    match res {
+                        Ok(()) => hub.record_bytes_relayed(record_len),
+                        Err(_) => break,
                     }
                 }
             }
         }
     }
 
-    hub.unregister(peer_id);
-    writer_task.abort();
     Ok(())
 }

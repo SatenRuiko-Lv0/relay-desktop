@@ -1,7 +1,10 @@
+use std::path::PathBuf;
+
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use host_windows::config::DEFAULT_IPC_ADDR;
+use host_windows::config::{default_data_dir, read_ipc_token, DEFAULT_IPC_ADDR};
 use host_windows::display::Win32DisplayManager;
+use host_windows::ipc::{split_http_response, IPC_TOKEN_HEADER};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -12,6 +15,14 @@ struct Cli {
     /// Host daemon HTTP/IPC base URL (defaults to http://127.0.0.1:19850)
     #[arg(long)]
     ipc_url: Option<String>,
+
+    /// Host data directory containing ipc_token (defaults to %LOCALAPPDATA%\\RustDeskP2P\\host)
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+
+    /// Explicit local IPC session token (falls back to RELAY_IPC_TOKEN env or <data_dir>/ipc_token)
+    #[arg(long)]
+    ipc_token: Option<String>,
 
     #[command(subcommand)]
     cmd: Command,
@@ -52,6 +63,7 @@ async fn http_call(
     method: &str,
     path: &str,
     body: Option<&Value>,
+    token: Option<&str>,
 ) -> Result<(u16, Value)> {
     let trimmed = base_url.trim().trim_end_matches('/');
     let host_port = trimmed
@@ -66,13 +78,19 @@ async fn http_call(
         Some(v) => serde_json::to_vec(v)?,
         None => Vec::new(),
     };
+    let token_hdr = token
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("{IPC_TOKEN_HEADER}: {t}\r\n"))
+        .unwrap_or_default();
     let req = if body.is_some() {
         format!(
-            "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\n{token_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body_bytes.len()
         )
     } else {
-        format!("{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n")
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\n{token_hdr}Connection: close\r\n\r\n"
+        )
     };
 
     stream.write_all(req.as_bytes()).await?;
@@ -83,17 +101,9 @@ async fn http_call(
 
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).await?;
-    let hdr_end = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .context("malformed HTTP response")?
-        + 4;
-    let mut hdrs = [httparse::EMPTY_HEADER; 32];
-    let mut resp = httparse::Response::new(&mut hdrs);
-    resp.parse(&raw[..hdr_end])?;
-    let code = resp.code.context("missing HTTP status code")?;
-    let parsed: Value = serde_json::from_slice(&raw[hdr_end..])
-        .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&raw[hdr_end..])}));
+    let (code, body_slice) = split_http_response(&raw)?;
+    let parsed: Value = serde_json::from_slice(body_slice)
+        .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(body_slice)}));
     Ok((code, parsed))
 }
 
@@ -104,9 +114,15 @@ async fn main() -> Result<()> {
     let base_url = cli
         .ipc_url
         .unwrap_or_else(|| format!("http://{DEFAULT_IPC_ADDR}"));
+    let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
+    let token = cli
+        .ipc_token
+        .or_else(|| std::env::var("RELAY_IPC_TOKEN").ok())
+        .or_else(|| read_ipc_token(&data_dir));
+    let tok = token.as_deref();
 
     match cli.cmd {
-        Command::Status => match http_call(&base_url, "GET", "/host/state", None).await {
+        Command::Status => match http_call(&base_url, "GET", "/host/state", None, tok).await {
             Ok((200, state)) => {
                 println!("{}", serde_json::to_string_pretty(&state)?);
                 Ok(())
@@ -136,9 +152,14 @@ async fn main() -> Result<()> {
             Err(err) => Err(err),
         },
         Command::Pair { ttl } => {
-            let (code, body) =
-                http_call(&base_url, "POST", "/host/pairing/create", Some(&json!({ "ttl_s": ttl })))
-                    .await?;
+            let (code, body) = http_call(
+                &base_url,
+                "POST",
+                "/host/pairing/create",
+                Some(&json!({ "ttl_s": ttl })),
+                tok,
+            )
+            .await?;
             if code != 200 {
                 anyhow::bail!("pair failed (HTTP {code}): {body}");
             }
@@ -146,7 +167,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::Devices => {
-            let (code, body) = http_call(&base_url, "GET", "/host/devices", None).await?;
+            let (code, body) = http_call(&base_url, "GET", "/host/devices", None, tok).await?;
             if code != 200 {
                 anyhow::bail!("devices failed (HTTP {code}): {body}");
             }
@@ -159,6 +180,7 @@ async fn main() -> Result<()> {
                 "POST",
                 "/host/devices/revoke",
                 Some(&json!({ "device_id": device_id })),
+                tok,
             )
             .await?;
             if code != 200 {
@@ -182,7 +204,7 @@ async fn main() -> Result<()> {
                 "virtual_display": virtual_display,
             });
             let (code, body) =
-                http_call(&base_url, "POST", "/host/display", Some(&payload)).await?;
+                http_call(&base_url, "POST", "/host/display", Some(&payload), tok).await?;
             if code != 200 {
                 anyhow::bail!("display update failed (HTTP {code}): {body}");
             }
@@ -191,7 +213,7 @@ async fn main() -> Result<()> {
         }
         Command::KillUi => {
             let (code, body) =
-                http_call(&base_url, "POST", "/host/ui/kill", Some(&json!({}))).await?;
+                http_call(&base_url, "POST", "/host/ui/kill", Some(&json!({})), tok).await?;
             if code != 200 {
                 anyhow::bail!("kill-ui failed (HTTP {code}): {body}");
             }

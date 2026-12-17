@@ -269,6 +269,7 @@ pub fn normalize_and_sort_monitors(
 pub(crate) struct Win32MonitorEntry {
     pub info: MonitorInfo,
     pub hmonitor: windows::Win32::Graphics::Gdi::HMONITOR,
+    pub device_name: String,
 }
 
 #[cfg(windows)]
@@ -402,9 +403,26 @@ pub(crate) fn enumerate_win32_monitors() -> Vec<Win32MonitorEntry> {
                     is_primary: r.is_primary,
                 },
                 hmonitor: r.hmonitor,
+                device_name: r.device_name,
             }
         })
         .collect()
+}
+
+/// Resolves the Win32 GDI device name (e.g. `\\.\DISPLAY2`) for `monitor_index`, if available.
+pub fn monitor_device_name(monitor_index: u32) -> Option<String> {
+    #[cfg(windows)]
+    {
+        enumerate_win32_monitors()
+            .into_iter()
+            .find(|e| e.info.index == monitor_index)
+            .map(|e| e.device_name)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = monitor_index;
+        None
+    }
 }
 
 /// Enumerates attached OS displays ordered with the primary display at `index = 0`, followed by
@@ -432,13 +450,18 @@ pub fn enumerate_monitors() -> Vec<MonitorInfo> {
     }]
 }
 
-/// Auto-selecting capturer that prefers DXGI Desktop Duplication and falls back cleanly
-/// to Windows.Graphics.Capture on `AccessDenied` / unsupported desktop states.
+/// Auto-selecting capturer that prefers DXGI Desktop Duplication, falls back cleanly
+/// to Windows.Graphics.Capture on `AccessDenied` / unsupported desktop states, and
+/// periodically probes DXGI recovery when running in `CaptureMode::Auto` (`WIN-03`).
 pub struct AutoCapturer {
     inner: Box<dyn ScreenCapturer>,
+    mode: CaptureMode,
     monitor_index: u32,
     allow_mock_fallback: bool,
+    last_dxgi_probe: Option<std::time::Instant>,
 }
+
+const WGC_TO_DXGI_RECOVERY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl AutoCapturer {
     pub fn new(width: u16, height: u16, fps: u8, mode: CaptureMode) -> Result<Self, HostError> {
@@ -459,8 +482,10 @@ impl AutoCapturer {
         mock.set_timeout_after_first(timeout_after_first);
         Ok(Self {
             inner: Box::new(mock),
+            mode: CaptureMode::Mock,
             monitor_index,
             allow_mock_fallback: true,
+            last_dxgi_probe: None,
         })
     }
 
@@ -477,25 +502,33 @@ impl AutoCapturer {
                 mock.set_monitor_tag(monitor_index);
                 Ok(Self {
                     inner: Box::new(mock),
+                    mode,
                     monitor_index,
                     allow_mock_fallback: true,
+                    last_dxgi_probe: None,
                 })
             }
             CaptureMode::Dxgi => Ok(Self {
                 inner: Box::new(DxgiCapturer::new_for_monitor(monitor_index, fps)?),
+                mode,
                 monitor_index,
                 allow_mock_fallback: false,
+                last_dxgi_probe: None,
             }),
             CaptureMode::Wgc => Ok(Self {
                 inner: Box::new(WgcCapturer::new_for_monitor(monitor_index, fps)?),
+                mode,
                 monitor_index,
                 allow_mock_fallback: false,
+                last_dxgi_probe: None,
             }),
             CaptureMode::Auto => match DxgiCapturer::new_for_monitor(monitor_index, fps) {
                 Ok(dxgi) => Ok(Self {
                     inner: Box::new(dxgi),
+                    mode,
                     monitor_index,
                     allow_mock_fallback: false,
+                    last_dxgi_probe: None,
                 }),
                 Err(err) => {
                     tracing::warn!(
@@ -506,8 +539,10 @@ impl AutoCapturer {
                     match WgcCapturer::new_for_monitor(monitor_index, fps) {
                         Ok(wgc) => Ok(Self {
                             inner: Box::new(wgc),
+                            mode,
                             monitor_index,
                             allow_mock_fallback: false,
+                            last_dxgi_probe: Some(std::time::Instant::now()),
                         }),
                         Err(wgc_err) => Err(HostError::Capture(format!(
                             "both DXGI ({err}) and WGC ({wgc_err}) capture failed for monitor {monitor_index}"
@@ -541,12 +576,29 @@ impl ScreenCapturer for AutoCapturer {
     }
 
     fn capture_next(&mut self) -> Result<Option<CapturedFrame>, HostError> {
+        if self.mode == CaptureMode::Auto
+            && self.inner.name() == "WgcCapturer"
+            && self
+                .last_dxgi_probe
+                .is_none_or(|t| t.elapsed() >= WGC_TO_DXGI_RECOVERY_INTERVAL)
+        {
+            self.last_dxgi_probe = Some(std::time::Instant::now());
+            if let Ok(dxgi) = DxgiCapturer::new_for_monitor(self.monitor_index, self.inner.fps()) {
+                tracing::info!(
+                    monitor_index = self.monitor_index,
+                    "recovered from WGC fallback back to DxgiCapturer"
+                );
+                self.inner = Box::new(dxgi);
+            }
+        }
+
         match self.inner.capture_next() {
             Ok(v) => Ok(v),
             Err(HostError::AccessDenied(reason)) if self.inner.name() == "DxgiCapturer" => {
                 tracing::warn!(%reason, "DXGI hit E_ACCESSDENIED mid-capture, switching to WGC");
                 let fps = self.inner.fps();
                 let (w, h) = self.inner.dimensions();
+                self.last_dxgi_probe = Some(std::time::Instant::now());
                 match WgcCapturer::new_for_monitor(self.monitor_index, fps) {
                     Ok(mut wgc) => {
                         let res = wgc.capture_next();

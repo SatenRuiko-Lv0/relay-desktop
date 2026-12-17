@@ -8,14 +8,19 @@ import android.view.MotionEvent
 import android.view.SurfaceView
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -55,6 +60,7 @@ import com.remotedesktop.client.input.TouchFeedbackType
 import com.remotedesktop.client.input.TouchSettings
 import com.remotedesktop.client.media.MediaPipeline
 import com.remotedesktop.client.ui.theme.AppTheme
+import com.remotedesktop.client.ui.theme.ThemeMode
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -74,7 +80,10 @@ fun RemoteDesktopApp(
     isLandscape: Boolean,
     onToggleOrientation: () -> Unit,
     onSessionActiveChanged: (active: Boolean, autoLandscape: Boolean) -> Unit,
-    onPushClipboard: () -> Unit,
+    onPushClipboard: () -> Boolean,
+    stickyModifierTracker: StickyModifierTracker? = null,
+    pendingDeepLinkUri: String? = null,
+    onDismissPendingDeepLink: () -> Unit = {},
 ) {
     val sessionState by rustBridge.sessionState.collectAsState()
     val deviceId by rustBridge.deviceId.collectAsState()
@@ -117,8 +126,8 @@ fun RemoteDesktopApp(
     }
 
     AppTheme(
-        themeMode = uiSettings.themeMode,
-        useMonet = uiSettings.useMonet,
+        themeMode = if (showStreamView) ThemeMode.DARK else uiSettings.themeMode,
+        useMonet = if (showStreamView) false else uiSettings.useMonet,
         enableFloatingBottomBar = uiSettings.enableFloatingBottomBar,
         immersiveDarkStatus = showStreamView,
     ) {
@@ -173,6 +182,7 @@ fun RemoteDesktopApp(
                     }
                 },
                 onPushClipboard = onPushClipboard,
+                stickyModifierTracker = stickyModifierTracker,
                 onPersistTouchSettings = { mode, ts ->
                     appPreferences.updateSettings {
                         it.copy(
@@ -215,7 +225,102 @@ fun RemoteDesktopApp(
                 onDismissError = { rustBridge.clearError() },
             )
         }
+
+        if (pendingDeepLinkUri != null) {
+            val preview = remember(pendingDeepLinkUri) {
+                runCatching { rustBridge.previewDeepLinkUri(pendingDeepLinkUri) }.getOrNull()
+            }
+            DeepLinkConfirmationDialog(
+                uri = pendingDeepLinkUri,
+                previewTitle = preview?.title,
+                previewSummary = preview?.summary,
+                previewKind = preview?.kind,
+                onConfirm = {
+                    val uriToApply = pendingDeepLinkUri
+                    onDismissPendingDeepLink()
+                    rustBridge.confirmAndProcessDeepLink(uriToApply)
+                },
+                onDismiss = onDismissPendingDeepLink,
+            )
+        }
     }
+}
+
+@Composable
+internal fun DeepLinkConfirmationDialog(
+    uri: String,
+    previewTitle: String?,
+    previewSummary: String?,
+    previewKind: String?,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val isConfig = previewKind == "relay_cfg" || previewKind == "relay_config" || uri.startsWith("rp-cfg://")
+    val hasValidPreview = !previewTitle.isNullOrBlank() && !previewSummary.isNullOrBlank()
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = if (hasValidPreview) previewTitle.orEmpty() else "无法识别的外部链接",
+                fontWeight = FontWeight.Bold,
+                color = colors.onSurface,
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (hasValidPreview) {
+                    Text(
+                        text = previewSummary.orEmpty(),
+                        color = colors.onSurface,
+                        fontSize = 13.5.sp,
+                        lineHeight = 19.sp,
+                    )
+                    Text(
+                        text = if (isConfig) {
+                            "确认后将保存并覆盖当前私有 VPS 接入码，请确认该链接来自可信来源。"
+                        } else {
+                            "确认后将配对并连接至该远程主机，同时开放输入控制与双向剪贴板同步。请仅确认可信来源的链接。"
+                        },
+                        color = colors.onSurfaceVariant,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                    )
+                } else {
+                    Text(
+                        text = "该外部链接格式无效或不受支持，已拒绝自动执行。",
+                        color = colors.onSurfaceVariant,
+                        fontSize = 13.sp,
+                        lineHeight = 18.sp,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            if (hasValidPreview) {
+                TextButton(onClick = onConfirm) {
+                    Text(
+                        text = if (isConfig) "确认应用配置" else "确认配对并连接",
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            } else {
+                TextButton(onClick = onDismiss) {
+                    Text("关闭")
+                }
+            }
+        },
+        dismissButton = if (hasValidPreview) {
+            {
+                TextButton(onClick = onDismiss) {
+                    Text("取消")
+                }
+            }
+        } else {
+            null
+        },
+    )
 }
 
 @OptIn(ExperimentalComposeUiApi::class)
@@ -250,7 +355,8 @@ private fun RemoteSessionScreen(
     radialMouseNormX: Float,
     radialMouseNormY: Float,
     onUpdateRadialMouseNormPos: (Float, Float) -> Unit,
-    onPushClipboard: () -> Unit,
+    onPushClipboard: () -> Boolean,
+    stickyModifierTracker: StickyModifierTracker? = null,
     onPersistTouchSettings: (InputMode, TouchSettings) -> Unit,
 ) {
     val haptic = LocalHapticFeedback.current
@@ -315,8 +421,27 @@ private fun RemoteSessionScreen(
         }
     }
 
+    val keySender = remember(rustBridge) {
+        object : KeyEventSender {
+            override fun sendKeyEvent(scancode: UShort, vk: UShort, pressed: Boolean, modifiers: UByte) {
+                rustBridge.sendKeyEvent(scancode, vk, pressed, modifiers)
+            }
+
+            override fun sendUnicodeText(text: String) {
+                rustBridge.sendUnicodeText(text)
+            }
+        }
+    }
+    val ownedStickyTracker = remember(keySender) { StickyModifierTracker(keySender) }
+    val effectiveStickyTracker = stickyModifierTracker ?: ownedStickyTracker
+
+    LaunchedEffect(activeRoomId) {
+        panelUiState = ControlPanelUiState(directCommitEnabled = panelUiState.directCommitEnabled)
+    }
+
     LaunchedEffect(sessionState is FfiSessionState.Connected) {
         if (sessionState !is FfiSessionState.Connected) {
+            effectiveStickyTracker.releaseAll()
             drawerExpanded = false
             keyboardBarVisible = false
             touchEngine.setCanvasEdgeOffsets(0f, 0f)
@@ -324,8 +449,9 @@ private fun RemoteSessionScreen(
         }
     }
 
-    DisposableEffect(Unit) {
+    DisposableEffect(effectiveStickyTracker) {
         onDispose {
+            effectiveStickyTracker.releaseAll()
             touchEngine.setCanvasEdgeOffsets(0f, 0f)
         }
     }
@@ -404,6 +530,7 @@ private fun RemoteSessionScreen(
         virtualMouseBtnPressed = false
         touchEngine.setCanvasEdgeOffsets(0f, 0f)
         syncTransformAndCursorImmediately()
+        effectiveStickyTracker.releaseAll()
         touchEngine.cancelAllActiveInputs()
         rustBridge.disconnect()
     }
@@ -434,18 +561,6 @@ private fun RemoteSessionScreen(
         onDispose {
             mainHandler.removeCallbacks(longPressRunnable)
             mainHandler.removeCallbacks(doubleTapHoldRunnable)
-        }
-    }
-
-    val keySender = remember(rustBridge) {
-        object : KeyEventSender {
-            override fun sendKeyEvent(scancode: UShort, vk: UShort, pressed: Boolean, modifiers: UByte) {
-                rustBridge.sendKeyEvent(scancode, vk, pressed, modifiers)
-            }
-
-            override fun sendUnicodeText(text: String) {
-                rustBridge.sendUnicodeText(text)
-            }
         }
     }
 
@@ -511,7 +626,7 @@ private fun RemoteSessionScreen(
     val svHeightDp = with(density) { fitRect.height.toDp() }
     val leftStripWidthDp = with(density) { fitRect.left.toDp().value.coerceIn(52f, 64f) }.dp
     val leftStripWidthPx = with(density) { leftStripWidthDp.toPx() }
-    val rightReservedEndDp = if (sidebarVisible) RIGHT_SIDEBAR_WIDTH_DP + safeInsets.end else safeInsets.end
+    val rightReservedEndDp = computeRightOverlayReservedEndDp(sidebarVisible, safeInsets.end)
     val rightSidebarWidthPx = with(density) { rightReservedEndDp.toPx() }
     val effectiveDisplays = remember(reportedMonitors, videoWidth, videoHeight) {
         effectiveRemoteDisplays(reportedMonitors, videoWidth, videoHeight)
@@ -754,6 +869,7 @@ private fun RemoteSessionScreen(
             onCycleMonitor = {
                 if (effectiveDisplays.size > 1) {
                     val next = (activeMonitorIndex + 1) % effectiveDisplays.size
+                    effectiveStickyTracker.releaseAll()
                     touchEngine.cancelAllActiveInputs()
                     rustBridge.switchMonitor(next)
                     showBanner("已切换至显示器 ${next + 1}")
@@ -761,6 +877,7 @@ private fun RemoteSessionScreen(
             },
             onSelectMonitor = { targetIndex ->
                 if (effectiveDisplays.size > 1 && targetIndex != activeMonitorIndex) {
+                    effectiveStickyTracker.releaseAll()
                     touchEngine.cancelAllActiveInputs()
                     rustBridge.switchMonitor(targetIndex)
                     showBanner("已切换至显示器 ${targetIndex + 1}")
@@ -775,8 +892,10 @@ private fun RemoteSessionScreen(
                 keyboardBarVisible = false
                 virtualMouseExpanded = false
                 virtualMouseBtnPressed = false
+                panelUiState = ControlPanelUiState(directCommitEnabled = panelUiState.directCommitEnabled)
                 touchEngine.setCanvasEdgeOffsets(0f, 0f)
                 syncTransformAndCursorImmediately()
+                effectiveStickyTracker.releaseAll()
                 touchEngine.cancelAllActiveInputs()
                 rustBridge.connectOnlineHost(host)
             },
@@ -850,8 +969,8 @@ private fun RemoteSessionScreen(
             onSendDisplayConfig = { cfg -> rustBridge.sendDisplayConfig(cfg) },
             onSetTransportMode = { mode -> rustBridge.setTransportMode(mode) },
             onPushClipboard = {
-                onPushClipboard()
-                showBanner("已同步本机剪贴板到电脑")
+                val sent = onPushClipboard()
+                showBanner(if (sent) "已同步本机剪贴板到电脑" else "剪贴板为空或内容无变化")
             },
             onRequestIdr = {
                 mediaPipeline.requestManualRefreshIdr()
@@ -869,6 +988,9 @@ private fun RemoteSessionScreen(
             },
             excessRttMs = excessRttMs,
             renderStalled = renderStalled,
+            videoWidth = videoWidth,
+            videoHeight = videoHeight,
+            stickyModifierTracker = effectiveStickyTracker,
             modifier = Modifier
                 .fillMaxSize()
                 .zIndex(7f),

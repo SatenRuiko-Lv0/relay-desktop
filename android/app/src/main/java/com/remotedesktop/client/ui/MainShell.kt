@@ -21,6 +21,8 @@ import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -68,6 +70,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -76,6 +79,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -88,6 +92,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.remotedesktop.client.input.InputMode
 import com.remotedesktop.client.ui.theme.LocalEnableFloatingBottomBar
 import com.remotedesktop.client.ui.theme.ThemeMode
@@ -145,16 +152,21 @@ fun MainShell(
     val accent = appleAccentColor()
     val isDark = isInDarkTheme()
     val layoutDir = LocalLayoutDirection.current
+    val density = LocalDensity.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val latestOnRefreshOnlineHosts by rememberUpdatedState(onRefreshOnlineHosts)
     val tabs = remember { RootTab.entries.map { PillNavTab(it.label, it.icon) } }
 
     var showVpsDialog by remember { mutableStateOf(false) }
 
-    LaunchedEffect(importedRelayConfig, pagerState.currentPage) {
+    LaunchedEffect(lifecycleOwner, importedRelayConfig, pagerState.currentPage) {
         if (importedRelayConfig != null && pagerState.currentPage == 0) {
-            onRefreshOnlineHosts()
-            while (true) {
-                delay(12_000L)
-                onRefreshOnlineHosts()
+            lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                latestOnRefreshOnlineHosts()
+                while (true) {
+                    delay(12_000L)
+                    latestOnRefreshOnlineHosts()
+                }
             }
         }
     }
@@ -164,9 +176,12 @@ fun MainShell(
     val startInset = safePadding.calculateLeftPadding(layoutDir)
     val endInset = safePadding.calculateRightPadding(layoutDir)
     val bottomInset = safePadding.calculateBottomPadding()
+    val imeBottomDp = with(density) { WindowInsets.ime.getBottom(this).toDp() }
+    val imeVisible = imeBottomDp > 0.dp
     val floatingBottomPadding = if (bottomInset > 0.dp) bottomInset + 10.dp else 18.dp
     val bottomBarClearance =
         if (enableFloatingBar) 60.dp + floatingBottomPadding + 14.dp else 80.dp + bottomInset
+    val effectiveBottomBarClearance = if (imeVisible) 0.dp else bottomBarClearance
     val surfaceBg = MaterialTheme.colorScheme.surface
 
     Box(
@@ -177,14 +192,16 @@ fun MainShell(
         HorizontalPager(
             state = pagerState,
             beyondViewportPageCount = 1,
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .imePadding(),
         ) { page ->
             when (page) {
                 0 -> HostsTabScreen(
                     topInset = statusTopInset,
                     startInset = startInset,
                     endInset = endInset,
-                    bottomBarClearance = bottomBarClearance,
+                    bottomBarClearance = effectiveBottomBarClearance,
                     importedRelayConfig = importedRelayConfig,
                     onlineHosts = onlineHosts,
                     isDiscoveringHosts = isDiscoveringHosts,
@@ -209,7 +226,7 @@ fun MainShell(
                     topInset = statusTopInset,
                     startInset = startInset,
                     endInset = endInset,
-                    bottomBarClearance = bottomBarClearance,
+                    bottomBarClearance = effectiveBottomBarClearance,
                     onConnectRoom = onConnectPairedHost,
                     onClearHistory = onClearHistory,
                     onImportLegacyUri = onImportLegacyUri,
@@ -223,7 +240,7 @@ fun MainShell(
                     topInset = statusTopInset,
                     startInset = startInset,
                     endInset = endInset,
-                    bottomBarClearance = bottomBarClearance,
+                    bottomBarClearance = effectiveBottomBarClearance,
                     onUpdateUiSettings = onUpdateUiSettings,
                     onSetTransportMode = onSetTransportMode,
                     onOpenVpsConfig = { showVpsDialog = true },
@@ -249,57 +266,59 @@ fun MainShell(
             )
         }
 
-        if (enableFloatingBar) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .height(bottomBarClearance + 18.dp)
-                    .background(
-                        Brush.verticalGradient(
-                            0f to Color.Transparent,
-                            0.45f to surfaceBg.copy(alpha = 0.78f),
-                            1f to surfaceBg.copy(alpha = 0.96f),
-                        )
-                    ),
-            )
-            FloatingPillNavBar(
-                tabs = tabs,
-                selectedIndex = pagerState.currentPage,
-                pagePosition = pagerState.currentPage + pagerState.currentPageOffsetFraction,
-                accentColor = accent,
-                isDark = isDark,
-                onSelectTab = { idx ->
-                    scope.launch { pagerState.animateScrollToPage(idx) }
-                },
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(
-                        start = startInset + 16.dp,
-                        end = endInset + 16.dp,
-                        bottom = floatingBottomPadding,
-                    ),
-            )
-        } else {
-            NavigationBar(
-                containerColor = MaterialTheme.colorScheme.surfaceContainer,
-                tonalElevation = 2.dp,
-                modifier = Modifier.align(Alignment.BottomCenter),
-            ) {
-                RootTab.entries.forEachIndexed { idx, tab ->
-                    val selected = pagerState.currentPage == idx
-                    NavigationBarItem(
-                        selected = selected,
-                        onClick = { scope.launch { pagerState.animateScrollToPage(idx) } },
-                        icon = { Icon(imageVector = tab.icon, contentDescription = tab.label) },
-                        label = {
-                            Text(
-                                text = tab.label,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+        if (!imeVisible) {
+            if (enableFloatingBar) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(bottomBarClearance + 18.dp)
+                        .background(
+                            Brush.verticalGradient(
+                                0f to Color.Transparent,
+                                0.45f to surfaceBg.copy(alpha = 0.78f),
+                                1f to surfaceBg.copy(alpha = 0.96f),
                             )
-                        },
-                    )
+                        ),
+                )
+                FloatingPillNavBar(
+                    tabs = tabs,
+                    selectedIndex = pagerState.currentPage,
+                    pagePosition = pagerState.currentPage + pagerState.currentPageOffsetFraction,
+                    accentColor = accent,
+                    isDark = isDark,
+                    onSelectTab = { idx ->
+                        scope.launch { pagerState.animateScrollToPage(idx) }
+                    },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(
+                            start = startInset + 16.dp,
+                            end = endInset + 16.dp,
+                            bottom = floatingBottomPadding,
+                        ),
+                )
+            } else {
+                NavigationBar(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                    tonalElevation = 2.dp,
+                    modifier = Modifier.align(Alignment.BottomCenter),
+                ) {
+                    RootTab.entries.forEachIndexed { idx, tab ->
+                        val selected = pagerState.currentPage == idx
+                        NavigationBarItem(
+                            selected = selected,
+                            onClick = { scope.launch { pagerState.animateScrollToPage(idx) } },
+                            icon = { Icon(imageVector = tab.icon, contentDescription = tab.label) },
+                            label = {
+                                Text(
+                                    text = tab.label,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
+                        )
+                    }
                 }
             }
         }

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Rear rounded desktop display pane -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.6"
+        android:strokeLineJoin="round"
+        android:pathData="M31,34 h34 a5,5 0 0 1 5,5 v22 a5,5 0 0 1 -5,5 h-34 a5,5 0 0 1 -5,-5 v-22 a5,5 0 0 1 5,-5 z" />
+    <!-- Front overlapping mobile display pane -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.6"
+        android:strokeLineJoin="round"
+        android:pathData="M48,48 h29 a4.5,4.5 0 0 1 4.5,4.5 v17 a4.5,4.5 0 0 1 -4.5,4.5 h-29 a4.5,4.5 0 0 1 -4.5,-4.5 v-17 a4.5,4.5 0 0 1 4.5,-4.5 z" />
+    <!-- Center prism relay chevron -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M48.5,43.5 L55.5,43.5 L62.5,53.5 L55.5,63.5 L48.5,63.5 L55.5,53.5 Z" />
+</vector>

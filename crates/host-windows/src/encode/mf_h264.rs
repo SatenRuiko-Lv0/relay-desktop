@@ -850,36 +850,95 @@ mod win_impl {
                     self.mft.gpu_nv12 = recreated;
                 }
             }
-            let in_sample = if let Some(ref mut gpu) = self.mft.gpu_nv12 {
-                unsafe { gpu.convert_to_dxgi_sample(&frame.bgra, frame.stride, pts, duration_100ns)? }
-            } else {
-                bgra_to_nv12_scaled(
-                    &frame.bgra,
-                    frame.width as usize,
-                    frame.height as usize,
-                    frame.stride,
-                    self.width as usize,
-                    self.height as usize,
-                    &mut self.nv12_buf,
-                )?;
-                unsafe { create_nv12_sample(&self.nv12_buf, pts, duration_100ns)? }
-            };
-
             let active_codec = self.mft.codec;
             let ((raw_bytes, clean_point, stream_extradata), fed_input) = if self.mft.is_async {
-                unsafe { encode_async_sample(&mut self.mft, &in_sample, self.width, self.height)? }
+                if self.mft.gpu_nv12.is_none() {
+                    bgra_to_nv12_scaled(
+                        &frame.bgra,
+                        frame.width as usize,
+                        frame.height as usize,
+                        frame.stride,
+                        self.width as usize,
+                        self.height as usize,
+                        &mut self.nv12_buf,
+                    )?;
+                }
+                const MAX_ASYNC_PREFILL_ATTEMPTS: usize = 4;
+                let mut cur_pts = pts;
+                let mut result = None;
+                for _attempt in 0..MAX_ASYNC_PREFILL_ATTEMPTS {
+                    let in_sample = if let Some(ref mut gpu) = self.mft.gpu_nv12 {
+                        unsafe {
+                            gpu.convert_to_dxgi_sample(
+                                &frame.bgra,
+                                frame.stride,
+                                cur_pts,
+                                duration_100ns,
+                            )?
+                        }
+                    } else {
+                        unsafe { create_nv12_sample(&self.nv12_buf, cur_pts, duration_100ns)? }
+                    };
+                    match unsafe {
+                        encode_async_sample(&mut self.mft, &in_sample, self.width, self.height)?
+                    } {
+                        AsyncEncodeOutcome::Output { sample, fed_input } => {
+                            if fed_input {
+                                self.pts_100ns = cur_pts.saturating_add(duration_100ns);
+                                self.last_encode_at = Some(now);
+                            } else {
+                                self.pts_100ns = cur_pts;
+                                if need_idr {
+                                    self.pending_force_idr = true;
+                                }
+                            }
+                            result = Some((sample, fed_input));
+                            break;
+                        }
+                        AsyncEncodeOutcome::NeedMoreInput { stream_extradata } => {
+                            if let Some(ext) = stream_extradata {
+                                if !ext.is_empty() && self.cached_extradata != ext {
+                                    self.cached_extradata = ext;
+                                    self.pending_extradata = true;
+                                }
+                            }
+                            // HW MFT startup pipeline prefill requested another input before its
+                            // first METransformHaveOutput; advance PTS and feed next prefill sample.
+                            cur_pts = cur_pts.saturating_add(duration_100ns);
+                            self.pts_100ns = cur_pts;
+                            self.last_encode_at = Some(now);
+                        }
+                    }
+                }
+                result.ok_or_else(|| {
+                    HostError::Encode(
+                        "async MFT requested more prefill inputs without producing output".into(),
+                    )
+                })?
             } else {
-                (
-                    unsafe { encode_sync_sample(&mut self.mft, &in_sample, self.width, self.height)? },
-                    true,
-                )
-            };
-            if fed_input {
+                let in_sample = if let Some(ref mut gpu) = self.mft.gpu_nv12 {
+                    unsafe {
+                        gpu.convert_to_dxgi_sample(&frame.bgra, frame.stride, pts, duration_100ns)?
+                    }
+                } else {
+                    bgra_to_nv12_scaled(
+                        &frame.bgra,
+                        frame.width as usize,
+                        frame.height as usize,
+                        frame.stride,
+                        self.width as usize,
+                        self.height as usize,
+                        &mut self.nv12_buf,
+                    )?;
+                    unsafe { create_nv12_sample(&self.nv12_buf, pts, duration_100ns)? }
+                };
+                let sample =
+                    unsafe { encode_sync_sample(&mut self.mft, &in_sample, self.width, self.height)? };
                 self.pts_100ns = self.pts_100ns.saturating_add(duration_100ns);
                 self.last_encode_at = Some(now);
-            } else if need_idr {
-                self.pending_force_idr = true;
-            }
+                (sample, true)
+            };
+            let _ = fed_input;
 
             if let Some(ext) = stream_extradata {
                 if !ext.is_empty() && self.cached_extradata != ext {
@@ -1977,6 +2036,26 @@ mod win_impl {
 
     type MftOutputSample = (Vec<u8>, bool, Option<Vec<u8>>);
 
+    enum PullOutcome {
+        Sample(MftOutputSample),
+        /// Async MFT returned `MF_E_TRANSFORM_STREAM_CHANGE` and renegotiated output type;
+        /// per Media Foundation async MFT rules, caller must return to the event loop and await
+        /// the next `METransformHaveOutput` instead of calling `ProcessOutput` again immediately.
+        StreamChanged(Option<Vec<u8>>),
+    }
+
+    enum AsyncEncodeOutcome {
+        Output {
+            sample: MftOutputSample,
+            fed_input: bool,
+        },
+        /// Async HW MFT emitted a follow-up `METransformNeedInput` after `fed_input == true`
+        /// (multi-frame startup prefill buffer) instead of `METransformHaveOutput`.
+        NeedMoreInput {
+            stream_extradata: Option<Vec<u8>>,
+        },
+    }
+
     unsafe fn encode_sync_sample(
         mft: &mut ActiveMft,
         in_sample: &IMFSample,
@@ -1986,7 +2065,12 @@ mod win_impl {
         mft.transform
             .ProcessInput(0, in_sample, 0)
             .map_err(|e| HostError::Encode(format!("ProcessInput failed: {e}")))?;
-        pull_output_sample(mft, width, height)
+        match pull_output_sample(mft, width, height)? {
+            PullOutcome::Sample(out) => Ok(out),
+            PullOutcome::StreamChanged(_) => Err(HostError::Encode(
+                "unexpected async StreamChanged outcome in sync MFT".into(),
+            )),
+        }
     }
 
     unsafe fn encode_async_sample(
@@ -1994,10 +2078,11 @@ mod win_impl {
         in_sample: &IMFSample,
         width: u16,
         height: u16,
-    ) -> Result<(MftOutputSample, bool), HostError> {
+    ) -> Result<AsyncEncodeOutcome, HostError> {
         let deadline = Instant::now() + Duration::from_millis(500);
         let mut fed_input = false;
         let mut non_output_events = 0u32;
+        let mut pending_stream_extradata: Option<Vec<u8>> = None;
 
         if mft.pending_need_inputs > 0 {
             mft.pending_need_inputs -= 1;
@@ -2023,7 +2108,9 @@ mod win_impl {
             if ev_type == METransformNeedInput.0 as u32 {
                 if fed_input {
                     mft.pending_need_inputs = mft.pending_need_inputs.saturating_add(1);
-                    non_output_events += 1;
+                    return Ok(AsyncEncodeOutcome::NeedMoreInput {
+                        stream_extradata: pending_stream_extradata,
+                    });
                 } else {
                     mft.transform
                         .ProcessInput(0, in_sample, 0)
@@ -2031,10 +2118,26 @@ mod win_impl {
                     fed_input = true;
                 }
             } else if ev_type == METransformHaveOutput.0 as u32 {
-                // Return `fed_input` so the caller preserves the reference bitstream without
-                // advancing `pts_100ns` or losing `need_idr` if a buffered output drained first.
-                let out = pull_output_sample(mft, width, height)?;
-                return Ok((out, fed_input));
+                match pull_output_sample(mft, width, height)? {
+                    PullOutcome::Sample((bytes, clean_point, mut ext)) => {
+                        if ext.is_none() {
+                            ext = pending_stream_extradata.take();
+                        }
+                        // Return `fed_input` so the caller preserves the reference bitstream
+                        // without advancing `pts_100ns` or losing `need_idr` if buffered output
+                        // drained first.
+                        return Ok(AsyncEncodeOutcome::Output {
+                            sample: (bytes, clean_point, ext),
+                            fed_input,
+                        });
+                    }
+                    PullOutcome::StreamChanged(ext) => {
+                        if ext.is_some() {
+                            pending_stream_extradata = ext;
+                        }
+                        non_output_events += 1;
+                    }
+                }
             } else {
                 non_output_events += 1;
             }
@@ -2045,7 +2148,7 @@ mod win_impl {
         mft: &mut ActiveMft,
         width: u16,
         height: u16,
-    ) -> Result<MftOutputSample, HostError> {
+    ) -> Result<PullOutcome, HostError> {
         let mut cap = ((width as u32) * (height as u32) * 3 / 2)
             .max(512 * 1024)
             .max(mft.out_cb_size);
@@ -2092,7 +2195,7 @@ mod win_impl {
                         .map_err(|e| HostError::Encode(format!("output buffer Lock failed: {e}")))?;
                     let bytes = std::slice::from_raw_parts(ptr, cur_len as usize).to_vec();
                     let _ = buf.Unlock();
-                    return Ok((bytes, clean_point, stream_extradata));
+                    return Ok(PullOutcome::Sample((bytes, clean_point, stream_extradata)));
                 }
                 Err(e) if e.code() == MF_E_BUFFERTOOSMALL => {
                     if let Ok(info) = mft.transform.GetOutputStreamInfo(0) {
@@ -2129,6 +2232,12 @@ mod win_impl {
                             != 0;
                         mft.out_cb_size = info.cbSize;
                         cap = cap.max(info.cbSize);
+                    }
+                    // WIN-05: Async MFT consumes its single METransformHaveOutput token on
+                    // MF_E_TRANSFORM_STREAM_CHANGE; caller must wait for the next
+                    // METransformHaveOutput instead of immediately re-calling ProcessOutput.
+                    if mft.is_async {
+                        return Ok(PullOutcome::StreamChanged(stream_extradata));
                     }
                     continue;
                 }

@@ -201,8 +201,15 @@ class CursorStateModel(
         if (!newNormX.isFinite() || !newNormY.isFinite()) return
         normX = newNormX.coerceIn(0f, 1f)
         normY = newNormY.coerceIn(0f, 1f)
-        visible = true
         lastLocalMoveMs = clockMs()
+        onInvalidate?.invoke()
+    }
+
+    @Synchronized
+    fun resetForNewSession() {
+        visible = true
+        cursorHash = 0u
+        lastLocalMoveMs = 0L
         onInvalidate?.invoke()
     }
 

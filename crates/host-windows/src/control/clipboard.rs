@@ -3,11 +3,12 @@ use core_proto::ClipboardSync;
 use crate::error::HostError;
 use crate::pipeline::hash_frame_bytes;
 
-/// Bidirectional clipboard handler with `seq_hash` anti-echo loop suppression.
+/// Bidirectional clipboard handler with unified `last_synced_hash` anti-echo loop suppression
+/// (`INP-08`) so `A -> B -> A` repeats are never dropped due to stale opposite-direction hashes.
 pub struct ClipboardHandler {
     dry_run: bool,
-    last_remote_seq_hash: Option<u64>,
-    last_local_seq_hash: Option<u64>,
+    last_synced_hash: Option<u64>,
+    last_synced_wire_seq: Option<u64>,
     last_os_seq_num: u32,
     current_text: String,
 }
@@ -17,8 +18,8 @@ impl ClipboardHandler {
         let initial_seq = Self::os_sequence_number(dry_run);
         Self {
             dry_run,
-            last_remote_seq_hash: None,
-            last_local_seq_hash: None,
+            last_synced_hash: None,
+            last_synced_wire_seq: None,
             last_os_seq_num: initial_seq,
             current_text: String::new(),
         }
@@ -39,18 +40,15 @@ impl ClipboardHandler {
         if sync.text.is_empty() {
             return Ok(false);
         }
-        if self.last_remote_seq_hash == Some(sync.seq_hash)
-            || self.last_local_seq_hash == Some(sync.seq_hash)
+        let content_hash = Self::compute_seq_hash(&sync.text);
+        if self.last_synced_wire_seq == Some(sync.seq_hash)
+            || (self.last_synced_hash == Some(content_hash) && self.current_text == sync.text)
         {
             return Ok(false);
         }
-        let content_hash = Self::compute_seq_hash(&sync.text);
-        if self.last_local_seq_hash == Some(content_hash) && self.current_text == sync.text {
-            return Ok(false);
-        }
 
-        self.last_remote_seq_hash = Some(sync.seq_hash);
-        self.last_local_seq_hash = Some(content_hash);
+        self.last_synced_hash = Some(content_hash);
+        self.last_synced_wire_seq = Some(sync.seq_hash);
         self.current_text = sync.text.clone();
 
         if !self.dry_run {
@@ -65,6 +63,26 @@ impl ClipboardHandler {
         }
 
         Ok(true)
+    }
+
+    /// Processes a newly read local clipboard string against the unified synced hash, returning
+    /// `Some(ClipboardSync)` if it represents new local content (updating the unified synced hash
+    /// and clearing any prior inbound wire seq so subsequent `A -> B -> A` repeats succeed).
+    pub fn on_local_clipboard_text(&mut self, text: &str) -> Option<ClipboardSync> {
+        if text.is_empty() || text.len() > core_proto::frame::MAX_CLIPBOARD_LEN {
+            return None;
+        }
+        let h = Self::compute_seq_hash(text);
+        if self.last_synced_hash == Some(h) && self.current_text == text {
+            return None;
+        }
+        self.last_synced_hash = Some(h);
+        self.last_synced_wire_seq = Some(h);
+        self.current_text = text.to_owned();
+        Some(ClipboardSync {
+            seq_hash: h,
+            text: text.to_owned(),
+        })
     }
 
     /// Polls local Windows clipboard for new user copies, returning `Some(ClipboardSync)`
@@ -83,16 +101,7 @@ impl ClipboardHandler {
             let Some(text) = win_impl::read_unicode_clipboard()? else {
                 return Ok(None);
             };
-            if text.is_empty() || text.len() > core_proto::frame::MAX_CLIPBOARD_LEN {
-                return Ok(None);
-            }
-            let h = Self::compute_seq_hash(&text);
-            if self.last_local_seq_hash == Some(h) && self.current_text == text {
-                return Ok(None);
-            }
-            self.last_local_seq_hash = Some(h);
-            self.current_text = text.clone();
-            Ok(Some(ClipboardSync { seq_hash: h, text }))
+            Ok(self.on_local_clipboard_text(&text))
         }
         #[cfg(not(windows))]
         {

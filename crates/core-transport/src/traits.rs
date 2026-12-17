@@ -207,6 +207,16 @@ pub trait Transport: Send + Sync {
     /// Initial `RelayStatus` returned when registering `Channel::Control`.
     fn initial_control_status(&self) -> RelayStatus;
 
+    /// Explicit non-zero `peer_conn_id` advertised by `relay-server` in the initial `PeerPaired`
+    /// reply, if any (used by standby Host `open_media()` to avoid ambiguous `conn_id = 0` binding).
+    fn initial_peer_conn_id(&self) -> Option<u64> {
+        None
+    }
+
+    /// Overrides the `conn_id` sent when opening `Channel::Media` (used by standby Host once
+    /// `RelayStatus::PeerPaired` delivers the paired client's explicit `peer_conn_id`).
+    fn set_media_conn_id(&self, _conn_id: u64) {}
+
     /// Returns `true` if `Channel::Media` is currently open.
     fn is_media_open(&self) -> bool;
 

@@ -6,11 +6,30 @@ use core_proto::DisplayConfig;
 use crate::display::{DisplayManager, DisplayState, PrivacyScreen};
 use crate::error::HostError;
 
+/// Returns `true` iff `apply_config` should invoke a physical Win32 display mode change (`WIN-06`).
+///
+/// Pure privacy-screen toggles, pure streaming-FPS changes (e.g. 60 -> 30 fps on a 144Hz/240Hz
+/// monitor), virtual display requests, and requests matching the active physical resolution
+/// must NOT touch `ChangeDisplaySettingsExW`.
+pub fn should_change_physical_mode(
+    virtual_display: bool,
+    target_width: u16,
+    target_height: u16,
+    current_phys_width: u16,
+    current_phys_height: u16,
+) -> bool {
+    !virtual_display
+        && target_width > 0
+        && target_height > 0
+        && (target_width != current_phys_width || target_height != current_phys_height)
+}
+
 pub struct Win32DisplayManager {
     mock_mode: bool,
     baseline: DisplayState,
     #[cfg(windows)]
-    baseline_devmode: Option<windows::Win32::Graphics::Gdi::DEVMODEW>,
+    changed_devmodes: Mutex<Vec<(Option<String>, windows::Win32::Graphics::Gdi::DEVMODEW)>>,
+    active_device_name: Mutex<Option<String>>,
     state: Mutex<DisplayState>,
     mode_changed: AtomicBool,
     restore_calls: AtomicU64,
@@ -20,7 +39,7 @@ pub struct Win32DisplayManager {
 impl Win32DisplayManager {
     pub fn new(default_width: u16, default_height: u16, default_fps: u8, mock_mode: bool) -> Self {
         #[cfg(windows)]
-        let (baseline, baseline_devmode) = if mock_mode {
+        let (baseline, _baseline_devmode) = if mock_mode {
             (
                 DisplayState {
                     target_width: default_width.max(2),
@@ -48,7 +67,8 @@ impl Win32DisplayManager {
             mock_mode,
             baseline,
             #[cfg(windows)]
-            baseline_devmode,
+            changed_devmodes: Mutex::new(Vec::new()),
+            active_device_name: Mutex::new(None),
             state: Mutex::new(baseline),
             mode_changed: AtomicBool::new(false),
             restore_calls: AtomicU64::new(0),
@@ -91,6 +111,10 @@ impl DisplayManager for Win32DisplayManager {
         st
     }
 
+    fn set_active_monitor_device(&self, device_name: Option<String>) {
+        *self.active_device_name.lock().unwrap() = device_name;
+    }
+
     fn apply_config(&self, cfg: DisplayConfig) -> Result<DisplayState, HostError> {
         cfg.validate()?;
 
@@ -105,44 +129,60 @@ impl DisplayManager for Win32DisplayManager {
         next.virtual_display = cfg.virtual_display;
         next.privacy_screen = cfg.privacy_screen;
 
-        self.privacy.set_active(cfg.privacy_screen)?;
-
+        // WIN-06 & WIN-08: Apply any needed physical display resolution change FIRST (without
+        // overwriting dmDisplayFrequency on high-Hz panels) before creating/updating the privacy
+        // overlay so the blackout window covers the updated virtual desktop bounds.
+        let mut physical_mode_updated = false;
         #[cfg(windows)]
-        if !self.mock_mode && !cfg.virtual_display && cfg.target_width > 0 && cfg.target_height > 0 {
-            match apply_win32_display_mode(
+        if !self.mock_mode {
+            let active_dev = self.active_device_name.lock().unwrap().clone();
+            if let Ok(cur_dm) = query_device_devmode(active_dev.as_deref()) {
+                let phys_w = ((cur_dm.dmPelsWidth.min(u16::MAX as u32) as u16) & !1).max(2);
+                let phys_h = ((cur_dm.dmPelsHeight.min(u16::MAX as u32) as u16) & !1).max(2);
+                if should_change_physical_mode(
+                    cfg.virtual_display,
+                    cfg.target_width,
+                    cfg.target_height,
+                    phys_w,
+                    phys_h,
+                ) {
+                    match apply_win32_display_mode(
+                        active_dev.as_deref(),
+                        cfg.target_width,
+                        cfg.target_height,
+                    ) {
+                        Ok(()) => {
+                            let mut saved = self.changed_devmodes.lock().unwrap();
+                            if !saved.iter().any(|(d, _)| d == &active_dev) {
+                                saved.push((active_dev, cur_dm));
+                            }
+                            self.mode_changed.store(true, Ordering::Release);
+                            physical_mode_updated = true;
+                        }
+                        Err(err) => {
+                            tracing::debug!(%err, "ChangeDisplaySettingsExW mode not applied physically; using scaled capture/virtual mode");
+                        }
+                    }
+                }
+            }
+        }
+        if self.mock_mode
+            && should_change_physical_mode(
+                cfg.virtual_display,
                 cfg.target_width,
                 cfg.target_height,
-                if cfg.fps > 0 { cfg.fps } else { next.fps },
-            ) {
-                Ok(()) => {
-                    self.mode_changed.store(true, Ordering::Release);
-                }
-                Err(err) => {
-                    tracing::debug!(%err, "ChangeDisplaySettingsExW mode not applied physically; using scaled capture/virtual mode");
-                }
-            }
-        }
-        #[cfg(windows)]
-        if self.mock_mode
-            && !cfg.virtual_display
-            && cfg.target_width > 0
-            && cfg.target_height > 0
-            && (cfg.target_width != self.baseline.target_width
-                || cfg.target_height != self.baseline.target_height)
+                self.baseline.target_width,
+                self.baseline.target_height,
+            )
         {
             self.mode_changed.store(true, Ordering::Release);
+            physical_mode_updated = true;
         }
-        #[cfg(not(windows))]
-        {
-            if self.mock_mode
-                && !cfg.virtual_display
-                && cfg.target_width > 0
-                && cfg.target_height > 0
-                && (cfg.target_width != self.baseline.target_width
-                    || cfg.target_height != self.baseline.target_height)
-            {
-                self.mode_changed.store(true, Ordering::Release);
-            }
+
+        let was_privacy = self.privacy.is_active();
+        self.privacy.set_active(cfg.privacy_screen)?;
+        if was_privacy && cfg.privacy_screen && physical_mode_updated {
+            self.privacy.refresh_bounds();
         }
 
         *self.state.lock().unwrap() = next;
@@ -155,8 +195,12 @@ impl DisplayManager for Win32DisplayManager {
             self.restore_calls.fetch_add(1, Ordering::AcqRel);
             #[cfg(windows)]
             if !self.mock_mode {
-                if let Some(ref dm) = self.baseline_devmode {
-                    let _ = restore_win32_display_mode(dm);
+                let saved: Vec<_> = {
+                    let mut guard = self.changed_devmodes.lock().unwrap();
+                    guard.drain(..).collect()
+                };
+                for (dev, dm) in saved {
+                    let _ = restore_win32_display_mode(dev.as_deref(), &dm);
                 }
             }
         }
@@ -239,34 +283,74 @@ fn query_primary_display_or_default(
 }
 
 #[cfg(windows)]
-fn apply_win32_display_mode(width: u16, height: u16, fps: u8) -> Result<(), HostError> {
+fn device_name_wide(device_name: Option<&str>) -> Option<Vec<u16>> {
+    device_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.encode_utf16().chain(std::iter::once(0)).collect())
+}
+
+#[cfg(windows)]
+fn query_device_devmode(
+    device_name: Option<&str>,
+) -> Result<windows::Win32::Graphics::Gdi::DEVMODEW, HostError> {
+    use windows::core::PCWSTR;
     use windows::Win32::Graphics::Gdi::{
-        ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_TEST, DEVMODEW,
-        DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH,
-        ENUM_CURRENT_SETTINGS,
+        EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS,
     };
+
+    let wide = device_name_wide(device_name);
+    let dev_ptr = wide
+        .as_ref()
+        .map(|w| PCWSTR(w.as_ptr()))
+        .unwrap_or(PCWSTR::null());
 
     let mut dm = DEVMODEW {
         dmSize: std::mem::size_of::<DEVMODEW>() as u16,
         ..Default::default()
     };
-    unsafe {
-        if !EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut dm).as_bool() {
-            return Err(HostError::Display("EnumDisplaySettingsW failed".into()));
-        }
-        dm.dmPelsWidth = width as u32;
-        dm.dmPelsHeight = height as u32;
-        dm.dmDisplayFrequency = fps as u32;
-        dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+    let ok = unsafe { EnumDisplaySettingsW(dev_ptr, ENUM_CURRENT_SETTINGS, &mut dm).as_bool() };
+    if ok {
+        Ok(dm)
+    } else {
+        Err(HostError::Display("EnumDisplaySettingsW failed".into()))
+    }
+}
 
-        let test_res = ChangeDisplaySettingsExW(None, Some(&dm), None, CDS_TEST, None);
+#[cfg(windows)]
+fn apply_win32_display_mode(
+    device_name: Option<&str>,
+    width: u16,
+    height: u16,
+) -> Result<(), HostError> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Graphics::Gdi::{
+        ChangeDisplaySettingsExW, CDS_TEST, DISP_CHANGE_SUCCESSFUL, DM_PELSHEIGHT, DM_PELSWIDTH,
+    };
+
+    let mut dm = query_device_devmode(device_name)?;
+    let wide = device_name_wide(device_name);
+    let dev_ptr = wide
+        .as_ref()
+        .map(|w| PCWSTR(w.as_ptr()))
+        .unwrap_or(PCWSTR::null());
+
+    // WIN-06: Only change resolution dimensions; NEVER overwrite dmDisplayFrequency with
+    // streaming FPS so 144Hz/240Hz physical panels keep their native refresh rate.
+    dm.dmPelsWidth = width as u32;
+    dm.dmPelsHeight = height as u32;
+    dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+
+    unsafe {
+        let test_res = ChangeDisplaySettingsExW(dev_ptr, Some(&dm), None, CDS_TEST, None);
         if test_res != DISP_CHANGE_SUCCESSFUL {
             return Err(HostError::Display(format!(
-                "CDS_TEST rejected {width}x{height}@{fps}Hz (code={})",
+                "CDS_TEST rejected {width}x{height} (code={})",
                 test_res.0
             )));
         }
-        let apply_res = ChangeDisplaySettingsExW(None, Some(&dm), None, Default::default(), None);
+        let apply_res =
+            ChangeDisplaySettingsExW(dev_ptr, Some(&dm), None, Default::default(), None);
         if apply_res != DISP_CHANGE_SUCCESSFUL {
             return Err(HostError::Display(format!(
                 "ChangeDisplaySettingsExW failed (code={})",
@@ -279,11 +363,18 @@ fn apply_win32_display_mode(width: u16, height: u16, fps: u8) -> Result<(), Host
 
 #[cfg(windows)]
 fn restore_win32_display_mode(
+    device_name: Option<&str>,
     dm: &windows::Win32::Graphics::Gdi::DEVMODEW,
 ) -> Result<(), HostError> {
+    use windows::core::PCWSTR;
     use windows::Win32::Graphics::Gdi::{ChangeDisplaySettingsExW, DISP_CHANGE_SUCCESSFUL};
+    let wide = device_name_wide(device_name);
+    let dev_ptr = wide
+        .as_ref()
+        .map(|w| PCWSTR(w.as_ptr()))
+        .unwrap_or(PCWSTR::null());
     unsafe {
-        let res = ChangeDisplaySettingsExW(None, Some(dm), None, Default::default(), None);
+        let res = ChangeDisplaySettingsExW(dev_ptr, Some(dm), None, Default::default(), None);
         if res != DISP_CHANGE_SUCCESSFUL {
             return Err(HostError::Display(format!(
                 "restore ChangeDisplaySettingsExW failed (code={})",

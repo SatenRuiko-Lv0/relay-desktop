@@ -8,11 +8,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use core_proto::{IdentityKeypair, RelayEndpointConfig, RELAY_CONFIG_URI_PREFIX};
 use core_transport::TransportMode;
+use rand::rngs::OsRng;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 
 use crate::error::HostError;
 
 pub const DEFAULT_IPC_ADDR: &str = "127.0.0.1:19850";
+pub const IPC_TOKEN_FILENAME: &str = "ipc_token";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InputMode {
@@ -203,7 +207,7 @@ impl HostSettings {
     }
 
     pub fn save(&self, data_dir: &Path) -> Result<(), HostError> {
-        fs::create_dir_all(data_dir)?;
+        ensure_private_dir(data_dir)?;
         let path = data_dir.join("host_settings.json");
         let bytes = serde_json::to_vec_pretty(self)
             .map_err(|e| HostError::Config(format!("failed to serialize host_settings: {e}")))?;
@@ -351,7 +355,7 @@ pub struct HostIdentityStore {
 
 impl HostIdentityStore {
     pub fn load_or_create(data_dir: &Path) -> Result<Self, HostError> {
-        fs::create_dir_all(data_dir)?;
+        ensure_private_dir(data_dir)?;
         let path = data_dir.join("host_identity.json");
         if path.exists() {
             let raw = fs::read_to_string(&path)?;
@@ -415,25 +419,126 @@ impl HostIdentityStore {
     }
 }
 
-fn atomic_write(path: &Path, data: &[u8]) -> Result<(), HostError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), HostError> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if !dir.exists() {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+/// Generates a fresh 256-bit cryptographically random lowercase hex token (64 hex chars)
+/// using the OS CSPRNG (`OsRng`).
+pub fn generate_ipc_token() -> String {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+/// Validates that `raw` is a 64-character hex IPC token and returns its trimmed value.
+pub fn parse_ipc_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Persists the local IPC session token atomically to `<data_dir>/ipc_token`.
+pub fn write_ipc_token(data_dir: &Path, token: &str) -> Result<PathBuf, HostError> {
+    ensure_private_dir(data_dir)?;
+    let path = data_dir.join(IPC_TOKEN_FILENAME);
+    atomic_write(&path, format!("{token}\n").as_bytes())?;
+    Ok(path)
+}
+
+/// Reads and validates `<data_dir>/ipc_token` if present.
+pub fn read_ipc_token(data_dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(data_dir.join(IPC_TOKEN_FILENAME)).ok()?;
+    parse_ipc_token(&raw)
+}
+
+/// Removes `<data_dir>/ipc_token` only if its current contents match `expected_token`,
+/// so shutting down an older instance never deletes a newer instance's token.
+pub fn cleanup_ipc_token_if_matching(data_dir: &Path, expected_token: &str) {
+    let path = data_dir.join(IPC_TOKEN_FILENAME);
+    if let Ok(raw) = fs::read_to_string(&path) {
+        let on_disk = raw.trim().as_bytes();
+        let expected = expected_token.as_bytes();
+        if on_disk.len() == expected.len() && bool::from(on_disk.ct_eq(expected)) {
+            let _ = fs::remove_file(&path);
         }
     }
-    let tmp = path.with_file_name(format!(
-        "{}.tmp.{}.{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("identity"),
-        std::process::id(),
-        rand::random::<u32>()
-    ));
-    {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
+}
+
+/// Atomically writes `data` to `path` using a CSPRNG-random temporary filename,
+/// exclusive creation (`create_new(true)`), restrictive permissions (`0o600` on Unix),
+/// `sync_all`, atomic rename, and guaranteed temporary file cleanup on error.
+pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<(), HostError> {
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent)?;
     }
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("host_secret");
+
+    let mut last_err = None;
+    let mut created: Option<(PathBuf, fs::File)> = None;
+    for _ in 0..8 {
+        let mut nonce = [0u8; 16];
+        OsRng.fill_bytes(&mut nonce);
+        let tmp = path.with_file_name(format!(".{base_name}.tmp.{}", hex::encode(nonce)));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(f) => {
+                created = Some((tmp, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => return Err(HostError::Io(e)),
+        }
+    }
+    let (tmp, mut file) = created.ok_or_else(|| {
+        HostError::Io(last_err.unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "failed to allocate unique temp file",
+            )
+        }))
+    })?;
+
+    if let Err(e) = file.write_all(data).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(HostError::Io(e));
+    }
+    drop(file);
+
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         HostError::Io(e)

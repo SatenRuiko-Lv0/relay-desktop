@@ -2249,11 +2249,12 @@ async fn raw_tcp_register(
     token: &str,
     conn_id: u64,
 ) -> (tokio::net::TcpStream, core_proto::RawTcpChallenge, RelayReply) {
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     stream.set_nodelay(true).unwrap();
     stream.write_all(&core_proto::RAW_TCP_MAGIC).await.unwrap();
     let challenge = read_raw_tcp_challenge(&mut stream).await;
+    let client_nonce = [0xA5u8; 16];
     let pkt = core_proto::RawTcpRegisterPacket::new_signed(
         role,
         channel,
@@ -2261,10 +2262,29 @@ async fn raw_tcp_register(
         room,
         token,
         &challenge.nonce,
+        client_nonce,
     )
     .unwrap();
     stream.write_all(&pkt.encode().unwrap()).await.unwrap();
     let reply = read_raw_tcp_reply(&mut stream).await;
+    if reply.status != RelayStatus::AuthRejected {
+        let mut proof_buf = [0u8; core_proto::RAW_TCP_SERVER_PROOF_LEN];
+        stream.read_exact(&mut proof_buf).await.unwrap();
+        let proof = core_proto::RawTcpServerProof::decode(&proof_buf).unwrap();
+        assert!(
+            proof.verify(
+                token,
+                &challenge.nonce,
+                &client_nonce,
+                role,
+                channel,
+                conn_id,
+                room,
+                &reply,
+            ),
+            "server RPS1 proof must verify"
+        );
+    }
     (stream, challenge, reply)
 }
 
@@ -2560,6 +2580,417 @@ async fn raw_tcp_control_swallows_zero_len_keepalive_and_advertises_rpt_ka() {
         running.hub.stats().bytes_relayed,
         (real_h2c.len() + real_c2h.len()) as u64
     );
+
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+}
+
+#[tokio::test]
+async fn sec04_relay_hardening_pre_auth_ws_cap_directory_bounds_and_conn_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, running, _) = spawn_test_relay(dir.path()).await;
+    let tls_sha256 = load_tls_identity(
+        &dir.path().join(&cfg.cert_path),
+        &dir.path().join(&cfg.key_path),
+    )
+    .unwrap()
+    .2;
+
+    // 1. Pre-auth WSS /v1/connect sending > 8 KiB (16 KiB) frame is rejected/closed immediately.
+    let mut ws_oversize = connect_wss_path(running.wss_addr, tls_sha256, "/v1/connect")
+        .await
+        .unwrap();
+    let big_pre_auth = vec![0x42u8; 16 * 1024];
+    let _ = ws_oversize.send(Message::Binary(big_pre_auth.into())).await;
+    let next = tokio::time::timeout(Duration::from_secs(2), ws_oversize.next())
+        .await
+        .expect("pre-auth >8KiB WS frame must trigger immediate close/error");
+    assert!(
+        matches!(next, None | Some(Err(_)) | Some(Ok(Message::Close(_)))),
+        "expected immediate close/error on >8KiB pre-auth WS frame, got {next:?}"
+    );
+
+    // 2. Pre-auth WSS /v1/directory sending > 8 KiB text frame is rejected/closed immediately.
+    let mut dir_oversize = connect_wss_path(running.wss_addr, tls_sha256, "/v1/directory")
+        .await
+        .unwrap();
+    let big_json = format!(
+        "{{\"relay_token\":\"{}\",\"pad\":\"{}\"}}",
+        cfg.relay_token,
+        "a".repeat(16 * 1024)
+    );
+    let _ = dir_oversize.send(Message::Text(big_json.into())).await;
+    let dir_next = tokio::time::timeout(Duration::from_secs(2), dir_oversize.next())
+        .await
+        .expect("pre-auth >8KiB /v1/directory frame must trigger immediate close/error");
+    assert!(
+        matches!(dir_next, None | Some(Err(_)) | Some(Ok(Message::Close(_)))),
+        "expected immediate close/error on >8KiB directory frame, got {dir_next:?}"
+    );
+
+    // 3. /v1/directory enforces field length limits: oversized room_id rejected with ok=false,
+    //    and oversized host_name clamped to <= 128 chars when stored.
+    let mut dir_ws = connect_wss_path(running.wss_addr, tls_sha256, "/v1/directory")
+        .await
+        .unwrap();
+    let bad_room_announce = serde_json::json!({
+        "relay_token": cfg.relay_token,
+        "action": "announce_host",
+        "room_id": "r".repeat(200),
+        "host_name": "ValidHost",
+        "host_id_pub_hex": "aa".repeat(32),
+        "width": 1920,
+        "height": 1080,
+        "fps": 60,
+    })
+    .to_string();
+    dir_ws
+        .send(Message::Text(bad_room_announce.into()))
+        .await
+        .unwrap();
+    let resp_msg = tokio::time::timeout(Duration::from_secs(2), dir_ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let resp_text = match resp_msg {
+        Message::Text(t) => t.to_string(),
+        other => panic!("expected JSON text response, got {other:?}"),
+    };
+    let parsed: serde_json::Value = serde_json::from_str(&resp_text).unwrap();
+    assert_eq!(parsed["ok"], serde_json::Value::Bool(false));
+
+    let mut dir_ws2 = connect_wss_path(running.wss_addr, tls_sha256, "/v1/directory")
+        .await
+        .unwrap();
+    let long_name_announce = serde_json::json!({
+        "relay_token": cfg.relay_token,
+        "action": "announce_host",
+        "room_id": "room-dir-bound",
+        "host_name": "H".repeat(200),
+        "host_id_pub_hex": "aa".repeat(32),
+        "width": 1920,
+        "height": 1080,
+        "fps": 60,
+    })
+    .to_string();
+    dir_ws2
+        .send(Message::Text(long_name_announce.into()))
+        .await
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), dir_ws2.next())
+        .await
+        .unwrap();
+    let hosts = running.hub.list_online_hosts();
+    let stored = hosts
+        .iter()
+        .find(|h| h.room_id == "room-dir-bound")
+        .expect("announced host should be present");
+    assert!(
+        stored.host_name.chars().count() <= 128,
+        "stored host_name must be bounded to <= 128 chars, got {}",
+        stored.host_name.chars().count()
+    );
+    drop(dir_ws2);
+
+    // 4. Per-IP Semaphore connection limit caps excess permits and releases on Drop.
+    let test_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+    let mut permits = Vec::new();
+    for _ in 0..relay_server::hub::DEFAULT_MAX_CONNS_PER_IP {
+        permits.push(
+            running
+                .hub
+                .try_acquire_connection(test_ip)
+                .expect("permit within per-IP limit"),
+        );
+    }
+    assert!(
+        running.hub.try_acquire_connection(test_ip).is_none(),
+        "exceeding DEFAULT_MAX_CONNS_PER_IP must be rejected immediately"
+    );
+    permits.pop();
+    assert!(
+        running.hub.try_acquire_connection(test_ip).is_some(),
+        "dropping a permit must immediately release capacity"
+    );
+    drop(permits);
+
+    // 5. QUIC pre-auth AuthRejected closes parent QUIC connection.
+    let (_quic_ep, conn) = connect_quic(running.quic_addr, tls_sha256, b"rp-quic-v1")
+        .await
+        .unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let bad_reg = RelayRegisterPacket {
+        role: Role::Client,
+        channel: Channel::Control,
+        payload: RelayRegisterPayload {
+            room_id: "room-quic-bad".into(),
+            relay_token: "wrong-token".into(),
+            conn_id: 1,
+        },
+    };
+    send.write_all(&bad_reg.encode().unwrap()).await.unwrap();
+    let rep = read_raw_rr(&mut recv).await;
+    assert_eq!(rep.status, RelayStatus::AuthRejected);
+    let closed_res = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+    assert!(
+        closed_res.is_ok(),
+        "parent QUIC connection must be closed on pre-auth AuthRejected"
+    );
+
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+}
+
+#[tokio::test]
+async fn sec05_raii_peer_registration_guard_cleans_up_on_early_disconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, running, _) = spawn_test_relay(dir.path()).await;
+    let tls_sha256 = load_tls_identity(
+        &dir.path().join(&cfg.cert_path),
+        &dir.path().join(&cfg.key_path),
+    )
+    .unwrap()
+    .2;
+
+    // Register a pending Client via WSS, then immediately drop socket; RAII PeerRegistrationGuard
+    // must unregister it so active_rooms returns to 0 with zero zombie state.
+    let mut ws = connect_wss_path(running.wss_addr, tls_sha256, "/v1/connect")
+        .await
+        .unwrap();
+    let reg = RelayRegisterPacket {
+        role: Role::Client,
+        channel: Channel::Control,
+        payload: RelayRegisterPayload {
+            room_id: "room-sec05-raii".into(),
+            relay_token: cfg.relay_token.clone(),
+            conn_id: 777,
+        },
+    };
+    ws.send(Message::Binary(reg.encode().unwrap().into()))
+        .await
+        .unwrap();
+    drop(ws);
+
+    // Also register a Raw TCP Host standby and drop it immediately.
+    let (h_raw, _, h_rep) = raw_tcp_register(
+        running.wss_addr,
+        Role::Host,
+        Channel::Control,
+        "room-sec05-raw",
+        &cfg.relay_token,
+        0,
+    )
+    .await;
+    assert_eq!(h_rep.status, RelayStatus::RegisteredWaiting);
+    drop(h_raw);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if running.hub.stats().active_rooms == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "RAII PeerRegistrationGuard must clean up disconnected peers; remaining active_rooms={}",
+            running.hub.stats().active_rooms
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+}
+
+#[test]
+fn sec06_relay_config_atomic_write_leaves_no_temp_files_and_sets_restrictive_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("private-relay-state");
+    let cfg_path = nested.join("relay.toml");
+    let cfg = run_init(&InitArgs {
+        out: cfg_path.clone(),
+        listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8443),
+        quic_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8444)),
+        admin_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9090)),
+        public_host: Some("127.0.0.1".into()),
+        san: vec![],
+        allow_insecure_local: true,
+        force: false,
+    })
+    .unwrap();
+    let key_file = nested.join(&cfg.key_path);
+    let cert_file = nested.join(&cfg.cert_path);
+    assert!(cfg_path.exists());
+    assert!(key_file.exists());
+    assert!(cert_file.exists());
+
+    // No leftover temp files in directory.
+    for entry in std::fs::read_dir(&nested).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.contains(".tmp."),
+            "leftover temp file found after atomic write: {name}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let cfg_mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(cfg_mode, 0o600, "relay.toml must be 0o600");
+        let key_mode = std::fs::metadata(&key_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(key_mode, 0o600, "tls key must be 0o600");
+        let dir_mode = std::fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "newly created config dir must be 0o700");
+    }
+}
+
+#[tokio::test]
+async fn net04_standby_replacement_explicit_peer_conn_id_prevents_media_misbinding() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, running, _) = spawn_test_relay(dir.path()).await;
+    let tls_sha256 = load_tls_identity(
+        &dir.path().join(&cfg.cert_path),
+        &dir.path().join(&cfg.key_path),
+    )
+    .unwrap()
+    .2;
+    let room = "room-net04-replace";
+
+    // 1. Pair Host1 (standby) + Client1 (conn_id=101) and bind their Media.
+    let (mut h1_ctrl, r) = wss_register(
+        running.wss_addr,
+        tls_sha256,
+        Role::Host,
+        Channel::Control,
+        room,
+        &cfg.relay_token,
+        0,
+    )
+    .await;
+    assert_eq!(r.status, RelayStatus::RegisteredWaiting);
+
+    let (c1_ctrl, r) = wss_register(
+        running.wss_addr,
+        tls_sha256,
+        Role::Client,
+        Channel::Control,
+        room,
+        &cfg.relay_token,
+        101,
+    )
+    .await;
+    assert_eq!(r.status, RelayStatus::PeerPaired);
+
+    let h1_notice = RelayReply::decode(&read_wss_binary(&mut h1_ctrl).await).unwrap();
+    assert_eq!(h1_notice.status, RelayStatus::PeerPaired);
+    assert_eq!(
+        h1_notice.peer_conn_id(),
+        Some(101),
+        "Host1 PeerPaired notice must carry explicit peer_conn_id=101"
+    );
+
+    let (h1_media, r) = wss_register(
+        running.wss_addr,
+        tls_sha256,
+        Role::Host,
+        Channel::Media,
+        room,
+        &cfg.relay_token,
+        101,
+    )
+    .await;
+    assert_eq!(r.status, RelayStatus::RegisteredWaiting);
+    let (c1_media, r) = wss_register(
+        running.wss_addr,
+        tls_sha256,
+        Role::Client,
+        Channel::Media,
+        room,
+        &cfg.relay_token,
+        101,
+    )
+    .await;
+    assert_eq!(r.status, RelayStatus::MediaBound);
+
+    // 2. Register Host2 standby and pair Client2 (conn_id=202) into extra_pairs.
+    let (mut h2_ctrl, r) = wss_register(
+        running.wss_addr,
+        tls_sha256,
+        Role::Host,
+        Channel::Control,
+        room,
+        &cfg.relay_token,
+        0,
+    )
+    .await;
+    assert_eq!(r.status, RelayStatus::RegisteredWaiting);
+
+    let (_c2_ctrl, r) = wss_register(
+        running.wss_addr,
+        tls_sha256,
+        Role::Client,
+        Channel::Control,
+        room,
+        &cfg.relay_token,
+        202,
+    )
+    .await;
+    assert_eq!(r.status, RelayStatus::PeerPaired);
+
+    let h2_notice = RelayReply::decode(&read_wss_binary(&mut h2_ctrl).await).unwrap();
+    assert_eq!(h2_notice.status, RelayStatus::PeerPaired);
+    assert_eq!(
+        h2_notice.peer_conn_id(),
+        Some(202),
+        "Host2 PeerPaired notice must carry explicit peer_conn_id=202"
+    );
+
+    // 3. Reproduce the exact NET-04 race: drop Client1's Media while Client1's Control is STILL open!
+    drop(h1_media);
+    drop(c1_media);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 4. Host2 opens Media with legacy conn_id=0 (verifying media_ever_bound skips Client1!)
+    //    AND client2 binds cleanly to Host2.
+    let (mut h2_media, r) = wss_register(
+        running.wss_addr,
+        tls_sha256,
+        Role::Host,
+        Channel::Media,
+        room,
+        &cfg.relay_token,
+        0,
+    )
+    .await;
+    assert_eq!(r.status, RelayStatus::RegisteredWaiting);
+
+    let (mut c2_media, r) = wss_register(
+        running.wss_addr,
+        tls_sha256,
+        Role::Client,
+        Channel::Media,
+        room,
+        &cfg.relay_token,
+        202,
+    )
+    .await;
+    assert_eq!(
+        r.status,
+        RelayStatus::MediaBound,
+        "Host2 Media must bind to Client2 (202), NOT mis-bind to closing Client1 (101)"
+    );
+
+    // 5. Closing Client1/Host1 Control MUST NOT disturb Client2's Media pipe!
+    drop(h1_ctrl);
+    drop(c1_ctrl);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    h2_media
+        .send(Message::Binary(b"client2-frame-survives".to_vec().into()))
+        .await
+        .unwrap();
+    assert_eq!(read_wss_binary(&mut c2_media).await, b"client2-frame-survives");
 
     let _ = running.shutdown_tx.send(true);
     let _ = running.join_handle.await;

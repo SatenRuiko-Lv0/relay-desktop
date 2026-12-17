@@ -17,6 +17,7 @@ type HmacSha256 = Hmac<Sha256>;
 
 const AUTH_E2EE_INFO: &[u8] = b"rp-e2ee-v1";
 const AUTH_HELLO_DOMAIN: &[u8] = b"AUTH_HELLO";
+const AUTH_CHALLENGE_SIG_DOMAIN: &[u8] = b"RP_AUTH_CHAL_SIG_V1";
 const AUTH_TRANSCRIPT_DOMAIN: &[u8] = b"RP_AUTH_V1";
 const AUTH_CONFIRM_LABEL: &[u8] = b"CONFIRM";
 
@@ -93,6 +94,29 @@ fn build_auth_hello_sign_msg(e_c_pub: &[u8; 32], nonce_c: &[u8; 32], room_id: &s
     msg.extend_from_slice(e_c_pub);
     msg.extend_from_slice(nonce_c);
     msg.extend_from_slice(room_id.as_bytes());
+    msg
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_auth_challenge_sign_msg(
+    room_id: &str,
+    client_id_pub: &[u8; 32],
+    host_id_pub: &[u8; 32],
+    e_c_pub: &[u8; 32],
+    e_h_pub: &[u8; 32],
+    nonce_c: &[u8; 32],
+    nonce_h: &[u8; 32],
+) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(AUTH_CHALLENGE_SIG_DOMAIN.len() + 4 + room_id.len() + 32 * 6);
+    msg.extend_from_slice(AUTH_CHALLENGE_SIG_DOMAIN);
+    msg.extend_from_slice(&(room_id.len() as u32).to_be_bytes());
+    msg.extend_from_slice(room_id.as_bytes());
+    msg.extend_from_slice(client_id_pub);
+    msg.extend_from_slice(host_id_pub);
+    msg.extend_from_slice(e_c_pub);
+    msg.extend_from_slice(e_h_pub);
+    msg.extend_from_slice(nonce_c);
+    msg.extend_from_slice(nonce_h);
     msg
 }
 
@@ -260,6 +284,18 @@ impl ClientAuthHandshake {
             }
         }
 
+        let verify_host_pub = self.pinned_host_pub.unwrap_or(challenge.host_id_pub);
+        let host_sign_msg = build_auth_challenge_sign_msg(
+            &self.room_id,
+            &self.client_id_pub,
+            &challenge.host_id_pub,
+            &self.e_c_pub,
+            &challenge.e_h_pub,
+            &self.nonce_c,
+            &challenge.nonce_h,
+        );
+        verify_ed25519(&verify_host_pub, &host_sign_msg, &challenge.sig_h)?;
+
         let host_e_pub = X25519PublicKey::from(challenge.e_h_pub);
         let shared = self.e_c_priv.diffie_hellman(&host_e_pub);
         let derived = derive_e2ee_keys(
@@ -388,12 +424,23 @@ impl HostAuthHandshake {
             &nonce_h,
         );
         let mac_h = compute_hmac(&derived.master, &[&transcript]);
+        let sig_msg = build_auth_challenge_sign_msg(
+            room_id,
+            &hello.client_id_pub,
+            &host_id_pub,
+            &hello.e_c_pub,
+            &e_h_pub,
+            &hello.nonce_c,
+            &nonce_h,
+        );
+        let sig_h = host_identity.sign(&sig_msg);
 
         let challenge = AuthChallenge {
             e_h_pub,
             nonce_h,
             host_id_pub,
             mac_h,
+            sig_h,
         };
 
         let state = Self {

@@ -305,11 +305,27 @@ impl HostFlowBridge {
 
     /// Configures default bitrate bounds, initial target, and startup FPS cadence for LAN direct
     /// vs WAN relay links unless the client chose a manual `QualityConfig` preset this session.
+    ///
+    /// Whenever `is_lan_direct` changes (e.g. LAN -> WAN fallback), immediately resets the RTT
+    /// baseline tracker and congestion streaks in `ExcessDelayQos` so stale 2ms LAN samples never
+    /// misclassify healthy 160ms WAN RTT as severe standing congestion (`NET-07`).
     pub fn apply_transport_profile(&mut self, is_lan_direct: bool) {
+        let transport_changed = self.is_lan_direct != is_lan_direct;
         self.is_lan_direct = is_lan_direct;
+        if transport_changed {
+            self.ewma_rtt_ms = 0;
+            self.ewma_rtt_f64 = 0.0;
+            self.raw_rtt_ms = 0;
+        }
         if self.user_quality_override {
             if is_lan_direct {
                 self.qos.set_ceiling_fps(60, true);
+            } else if transport_changed {
+                self.qos.set_ceiling_fps(30, false);
+            }
+            if transport_changed {
+                self.qos.on_transport_changed(is_lan_direct);
+                self.state_label = FlowStateLabel::Green;
             }
             return;
         }
@@ -328,17 +344,23 @@ impl HostFlowBridge {
             // WAN relay: gentle RustDesk-style startup (1.5 Mbps, 15 fps ramping smoothly to 30 fps)
             // with 800 kbps floor so cross-border proxy sessions never front-load queue bloat.
             let cfg = ExcessDelayQosConfig::wan_default(30);
+            let prev_target = self.qos.target_bitrate_kbps();
             let _ = self
                 .qos
                 .set_bitrate_bounds(cfg.min_bitrate_kbps, cfg.max_bitrate_kbps);
             if self.last_media_ack_at_ms.is_none()
-                || self.qos.target_bitrate_kbps() > cfg.max_bitrate_kbps
+                || prev_target > cfg.max_bitrate_kbps
+                || transport_changed
             {
                 self.qos.set_target_bitrate_kbps(cfg.initial_bitrate_kbps);
             }
             self.qos.set_ceiling_fps(cfg.ceiling_fps, false);
             self.quality_config.min_bitrate_kbps = cfg.min_bitrate_kbps;
             self.quality_config.max_bitrate_kbps = cfg.max_bitrate_kbps;
+        }
+        if transport_changed {
+            self.qos.on_transport_changed(is_lan_direct);
+            self.state_label = FlowStateLabel::Green;
         }
     }
 

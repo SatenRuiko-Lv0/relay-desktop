@@ -1,9 +1,11 @@
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use core_proto::{
-    RelayRegisterPacket, RelayReply, RelayStatus, MAX_WIRE_RECORD_LEN, RELAY_REPLY_MAGIC,
+    Channel, RelayRegisterPacket, RelayReply, RelayStatus, MAX_CONTROL_WIRE_RECORD_LEN,
+    MAX_ROOM_ID_LEN, MAX_WIRE_RECORD_LEN, RELAY_REPLY_MAGIC,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -12,16 +14,39 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
-use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::protocol::{Role as WsRole, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, warn};
 
-use crate::hub::{OnlineHostInfo, RelayHub, RelayOutbound};
+use crate::hub::{OnlineHostInfo, PeerRegistrationGuard, RelayHub, RelayOutbound};
 
 const DIRECTORY_PATH: &str = "/v1/directory";
 const DIRECTORY_IDLE_TIMEOUT: Duration = Duration::from_secs(70);
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Hard pre-authentication WebSocket message/frame cap (8 KiB) preventing unauthenticated 16 MiB
+/// OOM amplification on both `/v1/connect` and `/v1/directory`.
+pub const PRE_AUTH_MAX_WS_MSG_LEN: usize = 8 * 1024;
+const MAX_DIRECTORY_NAME_CHARS: usize = 64;
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct DirectoryAnnounceGuard {
+    hub: Arc<RelayHub>,
+    room_id: String,
+    dir_id: u64,
+}
+impl Drop for DirectoryAnnounceGuard {
+    fn drop(&mut self) {
+        self.hub.remove_announced_host(&self.room_id, self.dir_id);
+    }
+}
 
 pub async fn run_wss_listener(
     listener: TcpListener,
@@ -47,11 +72,18 @@ pub async fn run_wss_listener(
                         continue;
                     }
                 };
+                let peer_ip = peer_addr.ip();
+                let Some(conn_permit) = hub.try_acquire_connection(peer_ip) else {
+                    debug!(peer = %peer_addr, "dropping tcp connection due to concurrency or rate limit");
+                    drop(stream);
+                    continue;
+                };
                 let _ = stream.set_nodelay(true);
                 let acceptor = acceptor.clone();
                 let hub = Arc::clone(&hub);
                 let expected_path = wss_path.clone();
                 tokio::spawn(async move {
+                    let _permit = conn_permit;
                     let mut first = [0u8; 1];
                     match tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.peek(&mut first)).await {
                         Ok(Ok(1)) if first[0] == core_proto::RAW_TCP_MAGIC[0] => {
@@ -62,8 +94,14 @@ pub async fn run_wss_listener(
                             }
                         }
                         Ok(Ok(1)) => {
-                            if let Err(err) =
-                                handle_wss_connection(stream, acceptor, hub, &expected_path).await
+                            if let Err(err) = handle_wss_connection(
+                                stream,
+                                peer_ip,
+                                acceptor,
+                                hub,
+                                &expected_path,
+                            )
+                            .await
                             {
                                 debug!(peer = %peer_addr, error = %err, "wss connection closed");
                             }
@@ -79,6 +117,7 @@ pub async fn run_wss_listener(
 
 async fn handle_wss_connection(
     tcp: TcpStream,
+    peer_ip: IpAddr,
     acceptor: TlsAcceptor,
     hub: Arc<RelayHub>,
     expected_path: &str,
@@ -88,12 +127,14 @@ async fn handle_wss_connection(
         .context("tls accept timeout")?
         .context("tls accept failed")?;
 
-    let mut ws_cfg = WebSocketConfig::default();
-    ws_cfg.max_message_size = Some(MAX_WIRE_RECORD_LEN);
-    ws_cfg.max_frame_size = Some(MAX_WIRE_RECORD_LEN);
-    // Flush every WebSocket record immediately without tungstenite's default 128 KB write coalescing.
-    ws_cfg.write_buffer_size = 0;
-    ws_cfg.max_write_buffer_size = MAX_WIRE_RECORD_LEN + 4096;
+    // Strictly cap pre-auth WebSocket frames/messages at 8 KiB so unauthenticated peers can never
+    // trigger 16 MiB heap allocations before proving `relay_token`.
+    let mut pre_auth_ws_cfg = WebSocketConfig::default();
+    pre_auth_ws_cfg.max_message_size = Some(PRE_AUTH_MAX_WS_MSG_LEN);
+    pre_auth_ws_cfg.max_frame_size = Some(PRE_AUTH_MAX_WS_MSG_LEN);
+    pre_auth_ws_cfg.read_buffer_size = PRE_AUTH_MAX_WS_MSG_LEN;
+    pre_auth_ws_cfg.write_buffer_size = 0;
+    pre_auth_ws_cfg.max_write_buffer_size = PRE_AUTH_MAX_WS_MSG_LEN * 2;
 
     let expected_owned = expected_path.to_string();
     let matched_path = Arc::new(Mutex::new(String::new()));
@@ -114,7 +155,7 @@ async fn handle_wss_connection(
                 *matched_path_cb.lock().unwrap() = path.to_string();
                 Ok(response)
             },
-            Some(ws_cfg),
+            Some(pre_auth_ws_cfg),
         ),
     )
     .await
@@ -122,7 +163,7 @@ async fn handle_wss_connection(
     .context("websocket upgrade failed")?;
 
     if matched_path.lock().unwrap().as_str() == DIRECTORY_PATH {
-        return handle_directory_ws(ws, hub).await;
+        return handle_directory_ws(ws, peer_ip, hub).await;
     }
 
     let first_msg = tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.next())
@@ -133,84 +174,142 @@ async fn handle_wss_connection(
         Some(Ok(Message::Binary(bytes))) => match RelayRegisterPacket::decode(&bytes) {
             Ok(pkt) => pkt,
             Err(err) => {
-                hub.record_rejected_auth();
+                hub.record_rejected_auth_for_ip(peer_ip);
                 let reply = RelayReply {
                     status: RelayStatus::AuthRejected,
                     reason: format!("invalid registration packet: {err}"),
                 };
                 if let Ok(encoded) = reply.encode() {
-                    let _ = ws.send(Message::Binary(encoded.into())).await;
+                    let _ = tokio::time::timeout(
+                        HANDSHAKE_TIMEOUT,
+                        ws.send(Message::Binary(encoded.into())),
+                    )
+                    .await;
                 }
-                let _ = ws.close(None).await;
+                let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.close(None)).await;
                 return Ok(());
             }
         },
         Some(Ok(Message::Text(_))) => {
-            hub.record_rejected_auth();
+            hub.record_rejected_auth_for_ip(peer_ip);
             let reply = RelayReply {
                 status: RelayStatus::AuthRejected,
                 reason: "text websocket frames are not permitted".to_string(),
             };
             if let Ok(encoded) = reply.encode() {
-                let _ = ws.send(Message::Binary(encoded.into())).await;
+                let _ = tokio::time::timeout(
+                    HANDSHAKE_TIMEOUT,
+                    ws.send(Message::Binary(encoded.into())),
+                )
+                .await;
             }
-            let _ = ws.close(None).await;
+            let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.close(None)).await;
             return Ok(());
         }
         _ => {
-            let _ = ws.close(None).await;
+            let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.close(None)).await;
             return Ok(());
         }
     };
 
     let reg = hub.register(&pkt);
+    if !reg.accepted {
+        hub.record_ip_auth_failure(peer_ip);
+        if let Ok(init_bytes) = reg.initial_reply.encode() {
+            let _ = tokio::time::timeout(
+                HANDSHAKE_TIMEOUT,
+                ws.send(Message::Binary(init_bytes.into())),
+            )
+            .await;
+        }
+        let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.close(None)).await;
+        return Ok(());
+    }
+
+    // RAII guard ensures `hub.unregister(peer_id)` ALWAYS executes even if initial reply write
+    // fails, times out, or this task is cancelled.
+    let peer_id = reg.peer_id;
+    let _peer_guard = PeerRegistrationGuard::new(Arc::clone(&hub), peer_id);
+
     let init_bytes = reg
         .initial_reply
         .encode()
         .context("failed to encode initial RelayReply")?;
-    ws.send(Message::Binary(init_bytes.into()))
-        .await
-        .context("failed to send initial RelayReply")?;
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        ws.send(Message::Binary(init_bytes.into())).await?;
+        ws.flush().await
+    })
+    .await
+    .context("initial RelayReply write timeout")?
+    .context("failed to send initial RelayReply")?;
 
-    if !reg.accepted {
-        let _ = ws.close(None).await;
-        return Ok(());
-    }
+    // Upgrade WebSocket frame limits strictly AFTER authentication succeeds:
+    // Channel::Control is capped at ~1 MiB; only authenticated Channel::Media allows 16 MiB.
+    let max_post_auth_len = match pkt.channel {
+        Channel::Control => MAX_CONTROL_WIRE_RECORD_LEN,
+        Channel::Media => MAX_WIRE_RECORD_LEN,
+    };
+    let mut post_ws_cfg = WebSocketConfig::default();
+    post_ws_cfg.max_message_size = Some(max_post_auth_len);
+    post_ws_cfg.max_frame_size = Some(max_post_auth_len);
+    post_ws_cfg.write_buffer_size = 0;
+    post_ws_cfg.max_write_buffer_size = max_post_auth_len + 4096;
+    let tls_stream = ws.into_inner();
+    let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+        tls_stream,
+        WsRole::Server,
+        Some(post_ws_cfg),
+    )
+    .await;
 
-    let peer_id = reg.peer_id;
     let mut rx = reg.rx;
     let target_slot = reg.target_slot;
     let (mut sink, mut stream) = ws.split();
     let (close_tx, mut close_rx) = watch::channel(false);
 
-    let writer_task = tokio::spawn(async move {
+    let _writer_guard = AbortOnDrop(tokio::spawn(async move {
         while let Some(outbound) = rx.recv().await {
             match outbound {
                 RelayOutbound::InitialReply(rr) | RelayOutbound::NoticeReply(rr) => {
                     if let Ok(encoded) = rr.encode() {
-                        if sink.send(Message::Binary(encoded.into())).await.is_err() {
+                        if !matches!(
+                            tokio::time::timeout(
+                                WS_WRITE_TIMEOUT,
+                                sink.send(Message::Binary(encoded.into())),
+                            )
+                            .await,
+                            Ok(Ok(()))
+                        ) {
                             break;
                         }
                     }
                 }
                 RelayOutbound::Data(bytes) => {
-                    if sink.send(Message::Binary(bytes)).await.is_err() {
+                    if !matches!(
+                        tokio::time::timeout(WS_WRITE_TIMEOUT, sink.send(Message::Binary(bytes)))
+                            .await,
+                        Ok(Ok(()))
+                    ) {
                         break;
                     }
                 }
                 RelayOutbound::Close(maybe_rr) => {
                     if let Some(rr) = maybe_rr {
                         if let Ok(encoded) = rr.encode() {
-                            let _ = sink.send(Message::Binary(encoded.into())).await;
+                            let _ = tokio::time::timeout(
+                                HANDSHAKE_TIMEOUT,
+                                sink.send(Message::Binary(encoded.into())),
+                            )
+                            .await;
                         }
                     }
-                    let _ = sink.close().await;
+                    let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, sink.close()).await;
                     break;
                 }
             }
         }
         let _ = close_tx.send(true);
-    });
+    }));
 
     loop {
         tokio::select! {
@@ -223,11 +322,11 @@ async fn handle_wss_connection(
             msg = stream.next() => {
                 match msg {
                     Some(Ok(Message::Binary(bytes))) => {
-                        if bytes.len() > MAX_WIRE_RECORD_LEN {
+                        if bytes.len() > max_post_auth_len {
                             break;
                         }
                         if bytes.starts_with(&RELAY_REPLY_MAGIC) {
-                            hub.record_rejected_auth();
+                            hub.record_rejected_auth_for_ip(peer_ip);
                             warn!(peer_id, "disconnecting peer attempting to forward forged RelayReply over WSS");
                             break;
                         }
@@ -237,8 +336,9 @@ async fn handle_wss_connection(
                                 biased;
                                 _ = close_rx.changed() => break,
                                 res = peer_tx.send(RelayOutbound::Data(bytes)) => {
-                                    if res.is_ok() {
-                                        hub.record_bytes_relayed(len);
+                                    match res {
+                                        Ok(()) => hub.record_bytes_relayed(len),
+                                        Err(_) => break,
                                     }
                                 }
                             }
@@ -254,8 +354,6 @@ async fn handle_wss_connection(
         }
     }
 
-    hub.unregister(peer_id);
-    writer_task.abort();
     Ok(())
 }
 
@@ -288,96 +386,143 @@ fn unix_now_ms() -> u64 {
         .as_millis() as u64
 }
 
+fn sanitize_opt_client_name(raw: Option<String>) -> Option<String> {
+    raw.and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.chars().take(MAX_DIRECTORY_NAME_CHARS).collect())
+        }
+    })
+}
+
+async fn send_dir_json(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio_rustls::server::TlsStream<TcpStream>>,
+    val: serde_json::Value,
+) -> bool {
+    matches!(
+        tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            ws.send(Message::Text(val.to_string().into())),
+        )
+        .await,
+        Ok(Ok(()))
+    )
+}
+
 async fn handle_directory_ws(
     mut ws: tokio_tungstenite::WebSocketStream<tokio_rustls::server::TlsStream<TcpStream>>,
+    peer_ip: IpAddr,
     hub: Arc<RelayHub>,
 ) -> Result<()> {
     let first = tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.next())
         .await
         .context("directory read timeout")?;
-    let raw_text = match first {
-        Some(Ok(Message::Text(t))) => t.to_string(),
-        Some(Ok(Message::Binary(b))) => String::from_utf8(b.to_vec()).unwrap_or_default(),
+    let parsed_req: Result<DirectoryRequest, String> = match first {
+        Some(Ok(Message::Text(t))) => {
+            if t.len() > PRE_AUTH_MAX_WS_MSG_LEN {
+                Err("directory payload too large".into())
+            } else {
+                serde_json::from_str(t.as_ref()).map_err(|e| format!("invalid json: {e}"))
+            }
+        }
+        Some(Ok(Message::Binary(b))) => {
+            if b.len() > PRE_AUTH_MAX_WS_MSG_LEN {
+                Err("directory payload too large".into())
+            } else {
+                match std::str::from_utf8(b.as_ref()) {
+                    Ok(s) => serde_json::from_str(s).map_err(|e| format!("invalid json: {e}")),
+                    Err(_) => Err("invalid utf8".into()),
+                }
+            }
+        }
         _ => {
-            let _ = ws.close(None).await;
+            let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.close(None)).await;
             return Ok(());
         }
     };
 
-    let req: DirectoryRequest = match serde_json::from_str(&raw_text) {
+    let req = match parsed_req {
         Ok(r) => r,
         Err(err) => {
-            hub.record_rejected_auth();
-            let _ = ws
-                .send(Message::Text(
-                    json!({ "ok": false, "error": format!("invalid json: {err}") })
-                        .to_string()
-                        .into(),
-                ))
-                .await;
-            let _ = ws.close(None).await;
+            hub.record_rejected_auth_for_ip(peer_ip);
+            let _ = send_dir_json(&mut ws, json!({ "ok": false, "error": err })).await;
+            let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.close(None)).await;
             return Ok(());
         }
     };
 
     if !hub.token_matches(&req.relay_token) {
-        hub.record_rejected_auth();
-        let _ = ws
-            .send(Message::Text(
-                json!({ "ok": false, "error": "invalid relay_token" })
-                    .to_string()
-                    .into(),
-            ))
-            .await;
-        let _ = ws.close(None).await;
+        hub.record_rejected_auth_for_ip(peer_ip);
+        let _ = send_dir_json(
+            &mut ws,
+            json!({ "ok": false, "error": "invalid relay_token" }),
+        )
+        .await;
+        let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.close(None)).await;
         return Ok(());
     }
 
     match req.action.as_str() {
         "list_hosts" => {
             let hosts = hub.list_online_hosts();
-            let _ = ws
-                .send(Message::Text(
-                    json!({ "ok": true, "hosts": hosts }).to_string().into(),
-                ))
-                .await;
-            let _ = ws.close(None).await;
+            let _ = send_dir_json(&mut ws, json!({ "ok": true, "hosts": hosts })).await;
+            let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.close(None)).await;
             Ok(())
         }
         "announce_host" => {
-            if req.room_id.trim().is_empty() || req.host_id_pub_hex.len() != 64 {
-                let _ = ws
-                    .send(Message::Text(
-                        json!({ "ok": false, "error": "invalid room_id or host_id_pub_hex" })
-                            .to_string()
-                            .into(),
-                    ))
-                    .await;
-                let _ = ws.close(None).await;
+            let room_id = req.room_id.trim().to_string();
+            let valid_pub_hex = req.host_id_pub_hex.len() == 64
+                && req.host_id_pub_hex.bytes().all(|b| b.is_ascii_hexdigit());
+            if room_id.is_empty() || room_id.len() > MAX_ROOM_ID_LEN || !valid_pub_hex {
+                let _ = send_dir_json(
+                    &mut ws,
+                    json!({ "ok": false, "error": "invalid room_id or host_id_pub_hex" }),
+                )
+                .await;
+                let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.close(None)).await;
                 return Ok(());
             }
             let dir_id = hub.next_directory_id();
-            let room_id = req.room_id.trim().to_string();
             let online_since = unix_now_ms();
             let mut current = OnlineHostInfo {
                 room_id: room_id.clone(),
                 host_name: if req.host_name.trim().is_empty() {
-                    room_id.clone()
+                    room_id.chars().take(MAX_DIRECTORY_NAME_CHARS).collect()
                 } else {
-                    req.host_name.trim().chars().take(64).collect()
+                    req.host_name
+                        .trim()
+                        .chars()
+                        .take(MAX_DIRECTORY_NAME_CHARS)
+                        .collect()
                 },
                 host_id_pub_hex: req.host_id_pub_hex.clone(),
                 width: req.width,
                 height: req.height,
                 fps: req.fps,
                 in_session: req.in_session,
-                active_client_name: req.active_client_name.clone(),
+                active_client_name: sanitize_opt_client_name(req.active_client_name),
                 online_since_ms: online_since,
             };
-            hub.announce_host(dir_id, current.clone());
-            let _ = ws
-                .send(Message::Text(json!({ "ok": true }).to_string().into()))
+            if !hub.announce_host(dir_id, current.clone()) {
+                let _ = send_dir_json(
+                    &mut ws,
+                    json!({ "ok": false, "error": "directory online host capacity reached" }),
+                )
                 .await;
+                let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.close(None)).await;
+                return Ok(());
+            }
+            let _dir_guard = DirectoryAnnounceGuard {
+                hub: Arc::clone(&hub),
+                room_id: room_id.clone(),
+                dir_id,
+            };
+            if !send_dir_json(&mut ws, json!({ "ok": true })).await {
+                let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.close(None)).await;
+                return Ok(());
+            }
 
             let mut epoch_rx = hub.subscribe_token_epoch();
             let initial_epoch = *epoch_rx.borrow();
@@ -392,24 +537,38 @@ async fn handle_directory_ws(
                     next = tokio::time::timeout(DIRECTORY_IDLE_TIMEOUT, ws.next()) => {
                         match next {
                             Ok(Some(Ok(Message::Text(txt)))) => {
+                                if txt.len() > PRE_AUTH_MAX_WS_MSG_LEN {
+                                    break;
+                                }
                                 if let Ok(upd) = serde_json::from_str::<DirectoryRequest>(txt.as_ref()) {
                                     if !hub.token_matches(&upd.relay_token) {
                                         break;
                                     }
                                     if !upd.host_name.trim().is_empty() {
-                                        current.host_name = upd.host_name.trim().chars().take(64).collect();
+                                        current.host_name = upd
+                                            .host_name
+                                            .trim()
+                                            .chars()
+                                            .take(MAX_DIRECTORY_NAME_CHARS)
+                                            .collect();
                                     }
                                     if upd.width > 0 { current.width = upd.width; }
                                     if upd.height > 0 { current.height = upd.height; }
                                     if upd.fps > 0 { current.fps = upd.fps; }
                                     current.in_session = upd.in_session;
-                                    current.active_client_name = upd.active_client_name;
-                                    hub.announce_host(dir_id, current.clone());
-                                    let _ = ws.send(Message::Text(json!({ "ok": true }).to_string().into())).await;
+                                    current.active_client_name =
+                                        sanitize_opt_client_name(upd.active_client_name);
+                                    let _ = hub.announce_host(dir_id, current.clone());
+                                    if !send_dir_json(&mut ws, json!({ "ok": true })).await {
+                                        break;
+                                    }
                                 }
                             }
                             Ok(Some(Ok(Message::Ping(p)))) => {
-                                if ws.send(Message::Pong(p)).await.is_err() {
+                                if !matches!(
+                                    tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.send(Message::Pong(p))).await,
+                                    Ok(Ok(()))
+                                ) {
                                     break;
                                 }
                             }
@@ -420,19 +579,16 @@ async fn handle_directory_ws(
                 }
             }
 
-            hub.remove_announced_host(&room_id, dir_id);
-            let _ = ws.close(None).await;
+            let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.close(None)).await;
             Ok(())
         }
         other => {
-            let _ = ws
-                .send(Message::Text(
-                    json!({ "ok": false, "error": format!("unknown action: {other}") })
-                        .to_string()
-                        .into(),
-                ))
-                .await;
-            let _ = ws.close(None).await;
+            let _ = send_dir_json(
+                &mut ws,
+                json!({ "ok": false, "error": format!("unknown action: {other}") }),
+            )
+            .await;
+            let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.close(None)).await;
             Ok(())
         }
     }

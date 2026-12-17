@@ -177,14 +177,62 @@ pub fn encode_utf16le_bom(text: &str) -> Vec<u8> {
     bytes
 }
 
-/// Decodes `schtasks` stdout which may be UTF-16LE (with or without BOM) or UTF-8/OEM.
+/// Decodes multi-byte output using an explicit Windows code page (e.g. CP936/GBK = 936)
+/// via Win32 `MultiByteToWideChar` (`WIN-07`). Returns `None` on non-Windows or decode failure.
+pub fn decode_with_code_page(bytes: &[u8], code_page: u32) -> Option<String> {
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Globalization::{MultiByteToWideChar, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
+        unsafe {
+            let needed = MultiByteToWideChar(
+                code_page,
+                MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0),
+                bytes,
+                None,
+            );
+            if needed <= 0 {
+                return None;
+            }
+            let mut wide = vec![0u16; needed as usize];
+            let written = MultiByteToWideChar(
+                code_page,
+                MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0),
+                bytes,
+                Some(&mut wide),
+            );
+            if written <= 0 {
+                return None;
+            }
+            wide.truncate(written as usize);
+            Some(String::from_utf16_lossy(&wide))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (bytes, code_page);
+        None
+    }
+}
+
+/// Decodes `schtasks`/`netsh` stdout/stderr which may be UTF-16LE (with or without BOM),
+/// UTF-8 (with or without BOM), or Windows OEM code page (e.g. CP936/GBK on Simplified Chinese
+/// Windows, `WIN-07`).
 pub fn decode_command_text(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
     if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
         let units: Vec<u16> = bytes[2..]
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         return String::from_utf16_lossy(&units);
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+        return String::from_utf8_lossy(&bytes[3..]).into_owned();
     }
     // Heuristic: UTF-16LE without BOM contains frequent NUL odd bytes.
     if bytes.len() >= 8 && bytes.len().is_multiple_of(2) {
@@ -195,6 +243,20 @@ pub fn decode_command_text(bytes: &[u8]) -> String {
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect();
             return String::from_utf16_lossy(&units);
+        }
+    }
+    if let Ok(utf8) = std::str::from_utf8(bytes) {
+        return utf8.to_owned();
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Globalization::{GetOEMCP, CP_ACP};
+        let oem_cp = unsafe { GetOEMCP() };
+        if let Some(decoded) = decode_with_code_page(bytes, oem_cp) {
+            return decoded;
+        }
+        if let Some(decoded) = decode_with_code_page(bytes, CP_ACP) {
+            return decoded;
         }
     }
     String::from_utf8_lossy(bytes).into_owned()
@@ -211,14 +273,158 @@ mod platform {
     use std::path::Path;
     use std::process::Command;
 
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+        RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_EXPAND_SZ,
+        REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
+    };
+
     use crate::control::is_process_elevated;
 
     use super::{
         build_elevated_task_xml, decode_command_text, encode_utf16le_bom, format_run_reg_value,
-        store_cache, AutostartMode, AutostartStatus, RUN_REG_PATH, RUN_VALUE_NAME, TASK_NAME,
+        store_cache, xml_escape, AutostartMode, AutostartStatus, RUN_VALUE_NAME, TASK_NAME,
     };
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+    fn to_wide_nul(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    struct RegKeyGuard(HKEY);
+    impl Drop for RegKeyGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = RegCloseKey(self.0);
+                }
+            }
+        }
+    }
+
+    fn reg_query_user_run_value() -> Option<String> {
+        let subkey_w = to_wide_nul(RUN_SUBKEY);
+        let value_w = to_wide_nul(RUN_VALUE_NAME);
+        unsafe {
+            let mut hkey = HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey_w.as_ptr()),
+                Some(0),
+                KEY_QUERY_VALUE,
+                &mut hkey,
+            )
+            .is_err()
+            {
+                return None;
+            }
+            let _guard = RegKeyGuard(hkey);
+
+            let mut val_type = REG_VALUE_TYPE(0);
+            let mut byte_len: u32 = 0;
+            if RegQueryValueExW(
+                hkey,
+                PCWSTR(value_w.as_ptr()),
+                None,
+                Some(&mut val_type),
+                None,
+                Some(&mut byte_len),
+            )
+            .is_err()
+            {
+                return None;
+            }
+            if (val_type != REG_SZ && val_type != REG_EXPAND_SZ) || byte_len == 0 {
+                return None;
+            }
+
+            let mut buf = vec![0u8; byte_len as usize];
+            if RegQueryValueExW(
+                hkey,
+                PCWSTR(value_w.as_ptr()),
+                None,
+                Some(&mut val_type),
+                Some(buf.as_mut_ptr()),
+                Some(&mut byte_len),
+            )
+            .is_err()
+            {
+                return None;
+            }
+            buf.truncate(byte_len as usize);
+            let mut units: Vec<u16> = buf
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            while units.last() == Some(&0) {
+                units.pop();
+            }
+            Some(String::from_utf16_lossy(&units))
+        }
+    }
+
+    fn reg_set_user_run_value(cmd_val: &str) -> Result<(), String> {
+        let subkey_w = to_wide_nul(RUN_SUBKEY);
+        let value_w = to_wide_nul(RUN_VALUE_NAME);
+        let data_w = to_wide_nul(cmd_val);
+        let data_bytes: Vec<u8> = data_w.iter().flat_map(|u| u.to_le_bytes()).collect();
+        unsafe {
+            let mut hkey = HKEY::default();
+            let open_res = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey_w.as_ptr()),
+                Some(0),
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut hkey,
+                None,
+            );
+            if open_res.is_err() {
+                return Err(format!("RegCreateKeyExW failed (code={})", open_res.0));
+            }
+            let _guard = RegKeyGuard(hkey);
+            let set_res = RegSetValueExW(
+                hkey,
+                PCWSTR(value_w.as_ptr()),
+                Some(0),
+                REG_SZ,
+                Some(&data_bytes),
+            );
+            if set_res.is_err() {
+                return Err(format!("RegSetValueExW failed (code={})", set_res.0));
+            }
+        }
+        Ok(())
+    }
+
+    fn reg_delete_user_run_value() {
+        let subkey_w = to_wide_nul(RUN_SUBKEY);
+        let value_w = to_wide_nul(RUN_VALUE_NAME);
+        unsafe {
+            let mut hkey = HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey_w.as_ptr()),
+                Some(0),
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+            .is_ok()
+            {
+                let _guard = RegKeyGuard(hkey);
+                let res = RegDeleteValueW(hkey, PCWSTR(value_w.as_ptr()));
+                if res.is_err() && res != ERROR_FILE_NOT_FOUND {
+                    tracing::debug!(code = res.0, "RegDeleteValueW failed");
+                }
+            }
+        }
+    }
 
     fn current_user_id() -> Option<String> {
         let user = std::env::var("USERNAME").ok()?;
@@ -233,8 +439,16 @@ mod platform {
     }
 
     fn text_contains_path(haystack: &str, exe_path: &Path) -> bool {
-        let needle = exe_path.to_string_lossy().to_ascii_lowercase();
-        !needle.is_empty() && haystack.to_ascii_lowercase().contains(&needle)
+        let needle = exe_path.to_string_lossy().to_lowercase();
+        !needle.is_empty() && haystack.to_lowercase().contains(&needle)
+    }
+
+    fn xml_contains_path(xml: &str, exe_path: &Path) -> bool {
+        let raw = exe_path.to_string_lossy();
+        let escaped = xml_escape(&raw);
+        let lower_xml = xml.to_lowercase();
+        (!raw.is_empty() && lower_xml.contains(&raw.to_lowercase()))
+            || (!escaped.is_empty() && lower_xml.contains(&escaped.to_lowercase()))
     }
 
     pub fn query_elevated_task(exe_path: &Path) -> Option<bool> {
@@ -245,7 +459,7 @@ mod platform {
             .ok()?;
         if out.status.success() {
             let xml = decode_command_text(&out.stdout);
-            return Some(text_contains_path(&xml, exe_path));
+            return Some(xml_contains_path(&xml, exe_path));
         }
         let err = decode_command_text(&out.stderr);
         let lower = err.to_ascii_lowercase();
@@ -257,16 +471,8 @@ mod platform {
     }
 
     pub fn query_user_run(exe_path: &Path) -> Option<bool> {
-        let out = Command::new("reg")
-            .args(["query", RUN_REG_PATH, "/v", RUN_VALUE_NAME])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .ok()?;
-        if out.status.success() {
-            let text = decode_command_text(&out.stdout);
-            return Some(text_contains_path(&text, exe_path));
-        }
-        None
+        let val = reg_query_user_run_value()?;
+        Some(text_contains_path(&val, exe_path))
     }
 
     pub fn query_status_uncached() -> AutostartStatus {
@@ -293,10 +499,7 @@ mod platform {
     }
 
     pub fn remove_user_run() {
-        let _ = Command::new("reg")
-            .args(["delete", RUN_REG_PATH, "/v", RUN_VALUE_NAME, "/f"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
+        reg_delete_user_run_value();
     }
 
     pub fn enable_user_run() -> Result<AutostartStatus, String> {
@@ -309,25 +512,7 @@ mod platform {
             delete_elevated_task()?;
         }
         let cmd_val = format_run_reg_value(&exe);
-        let out = Command::new("reg")
-            .args([
-                "add",
-                RUN_REG_PATH,
-                "/v",
-                RUN_VALUE_NAME,
-                "/t",
-                "REG_SZ",
-                "/d",
-                &cmd_val,
-                "/f",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("failed to invoke reg.exe: {e}"))?;
-        if !out.status.success() {
-            let err = decode_command_text(&out.stderr);
-            return Err(format!("reg add failed: {}", err.trim()));
-        }
+        reg_set_user_run_value(&cmd_val)?;
         Ok(store_cache(AutostartStatus {
             enabled: true,
             mode: AutostartMode::UserRun,

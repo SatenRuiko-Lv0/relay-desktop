@@ -19,6 +19,12 @@ pub const RAW_TCP_CHALLENGE_MAGIC: [u8; 4] = *b"RPN1";
 /// Client/Host HMAC-authenticated Raw TCP register magic (`"RPR1"`).
 pub const RAW_TCP_REGISTER_MAGIC: [u8; 4] = *b"RPR1";
 
+/// Server mutual-authentication HMAC proof magic (`"RPS1"`) immediately following initial `RelayReply` on `RPT1`.
+pub const RAW_TCP_SERVER_PROOF_MAGIC: [u8; 4] = *b"RPS1";
+
+/// Fixed wire length of [`RawTcpServerProof`]: `magic(4) + server_mac(32) = 36`.
+pub const RAW_TCP_SERVER_PROOF_LEN: usize = 36;
+
 /// Magic bytes for relay registration packets (`"RP"`).
 pub const RELAY_REGISTER_MAGIC: [u8; 2] = *b"RP";
 
@@ -43,6 +49,11 @@ pub const MAX_RELAY_REPLY_MSG_LEN: usize = 4096;
 /// Backward-compatible capability tag appended inside UTF-8 `RelayReply.reason` on `RPT1`
 /// registrations by relays that swallow 0-length (`[0, 0, 0, 0]`) Control keepalive probes.
 pub const RAW_TCP_KEEPALIVE_CAP_TAG: &str = "rpt-ka=1";
+
+/// Backward-compatible metadata tag appended inside UTF-8 `RelayReply.reason` on `PeerPaired`
+/// notifications sent to Host so standby Host `open_media()` binds explicitly to the paired
+/// client's `conn_id` instead of ambiguously sending `conn_id = 0`.
+pub const RELAY_PEER_CONN_ID_TAG_PREFIX: &str = "peer_conn_id=";
 
 /// Maximum permitted `room_id` byte length.
 pub const MAX_ROOM_ID_LEN: usize = 128;
@@ -90,10 +101,51 @@ impl TryFrom<u8> for Channel {
     }
 }
 
+mod serde_relay_bounded {
+    use serde::de::Visitor;
+    use serde::Deserializer;
+
+    pub fn deserialize_string<'de, const MAX: usize, D>(deserializer: D) -> Result<String, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct V<const MAX: usize>;
+        impl<'de, const MAX: usize> Visitor<'de> for V<MAX> {
+            type Value = String;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "a UTF-8 string of at most {MAX} bytes")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                if v.len() > MAX {
+                    return Err(E::custom(format!(
+                        "string length {} exceeds maximum {MAX}",
+                        v.len()
+                    )));
+                }
+                Ok(v.to_owned())
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                if v.len() > MAX {
+                    return Err(E::custom(format!(
+                        "string length {} exceeds maximum {MAX}",
+                        v.len()
+                    )));
+                }
+                Ok(v)
+            }
+        }
+        deserializer.deserialize_str(V::<MAX>)
+    }
+}
+
 /// Postcard-serialized registration metadata visible to `relay-server`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayRegisterPayload {
+    #[serde(deserialize_with = "serde_relay_bounded::deserialize_string::<MAX_ROOM_ID_LEN, _>")]
     pub room_id: String,
+    #[serde(
+        deserialize_with = "serde_relay_bounded::deserialize_string::<MAX_RELAY_TOKEN_LEN, _>"
+    )]
     pub relay_token: String,
     pub conn_id: u64,
 }
@@ -251,7 +303,41 @@ pub struct RelayReply {
 impl RelayReply {
     /// Returns `true` if the relay advertised `rpt-ka=1` standby keepalive support in `reason`.
     pub fn supports_raw_tcp_keepalive(&self) -> bool {
-        self.reason.contains(RAW_TCP_KEEPALIVE_CAP_TAG)
+        self.reason
+            .split(';')
+            .any(|part| part.trim() == RAW_TCP_KEEPALIVE_CAP_TAG)
+    }
+
+    /// Constructs a `RelayReply` carrying an explicit non-zero `peer_conn_id=<u64>` tag in `reason`.
+    pub fn with_peer_conn_id(status: RelayStatus, reason: impl Into<String>, conn_id: u64) -> Self {
+        let mut reply = Self {
+            status,
+            reason: reason.into(),
+        };
+        reply.append_peer_conn_id(conn_id);
+        reply
+    }
+
+    /// Appends `;peer_conn_id=<conn_id>` to `reason` when `conn_id != 0` and not already present.
+    pub fn append_peer_conn_id(&mut self, conn_id: u64) {
+        if conn_id == 0 || self.peer_conn_id().is_some() {
+            return;
+        }
+        if !self.reason.is_empty() {
+            self.reason.push(';');
+        }
+        self.reason
+            .push_str(&format!("{RELAY_PEER_CONN_ID_TAG_PREFIX}{conn_id}"));
+    }
+
+    /// Extracts an explicit non-zero `peer_conn_id` advertised by `relay-server` in `reason`.
+    pub fn peer_conn_id(&self) -> Option<u64> {
+        self.reason.split(';').find_map(|part| {
+            part.trim()
+                .strip_prefix(RELAY_PEER_CONN_ID_TAG_PREFIX)
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|&id| id != 0)
+        })
     }
 
     /// Encodes the 6-byte header followed by UTF-8 `reason`.
@@ -414,11 +500,12 @@ impl RawTcpChallenge {
     }
 }
 
-/// Computes the HMAC-SHA256 authentication tag for a Raw TCP Relay registration so `relay_token`
-/// never traverses the wire in cleartext.
+/// Computes the client/host-to-server HMAC-SHA256 authentication tag for a Raw TCP Relay
+/// registration (`RPR1`) so `relay_token` never traverses the wire in cleartext.
 pub fn compute_raw_tcp_mac(
     relay_token: &str,
-    nonce: &[u8; 16],
+    server_nonce: &[u8; 16],
+    client_nonce: &[u8; 16],
     role: Role,
     channel: Channel,
     conn_id: u64,
@@ -426,8 +513,9 @@ pub fn compute_raw_tcp_mac(
 ) -> [u8; 32] {
     let mut mac =
         HmacSha256::new_from_slice(relay_token.as_bytes()).expect("HMAC accepts any key length");
-    mac.update(b"rp-tcp-v1");
-    mac.update(nonce);
+    mac.update(b"rp-tcp-c2s-v2");
+    mac.update(server_nonce);
+    mac.update(client_nonce);
     mac.update(&[role as u8, channel as u8]);
     mac.update(&conn_id.to_be_bytes());
     mac.update(&(room_id.len() as u16).to_be_bytes());
@@ -438,9 +526,130 @@ pub fn compute_raw_tcp_mac(
     out
 }
 
+/// Computes the server-to-client/host mutual-authentication HMAC-SHA256 proof (`RPS1`)
+/// authenticating `relay-server`'s possession of `relay_token` and binding the initial
+/// `RelayReply` (`status` + `reason`) to both nonces and registration parameters.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_raw_tcp_server_mac(
+    relay_token: &str,
+    server_nonce: &[u8; 16],
+    client_nonce: &[u8; 16],
+    role: Role,
+    channel: Channel,
+    conn_id: u64,
+    room_id: &str,
+    reply_status: RelayStatus,
+    reply_reason: &str,
+) -> [u8; 32] {
+    let mut mac =
+        HmacSha256::new_from_slice(relay_token.as_bytes()).expect("HMAC accepts any key length");
+    mac.update(b"rp-tcp-s2c-v2");
+    mac.update(server_nonce);
+    mac.update(client_nonce);
+    mac.update(&[role as u8, channel as u8]);
+    mac.update(&conn_id.to_be_bytes());
+    mac.update(&(room_id.len() as u16).to_be_bytes());
+    mac.update(room_id.as_bytes());
+    mac.update(&[reply_status as u8]);
+    mac.update(&(reply_reason.len() as u16).to_be_bytes());
+    mac.update(reply_reason.as_bytes());
+    let bytes = mac.finalize().into_bytes();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    out
+}
+
+/// Mutual-authentication server proof (`[b"RPS1", server_mac(32)]`) sent by `relay-server`
+/// immediately after every accepted initial `RelayReply` on `RPT1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawTcpServerProof {
+    pub server_mac: [u8; 32],
+}
+
+impl RawTcpServerProof {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_signed(
+        relay_token: &str,
+        server_nonce: &[u8; 16],
+        client_nonce: &[u8; 16],
+        role: Role,
+        channel: Channel,
+        conn_id: u64,
+        room_id: &str,
+        reply: &RelayReply,
+    ) -> Self {
+        let server_mac = compute_raw_tcp_server_mac(
+            relay_token,
+            server_nonce,
+            client_nonce,
+            role,
+            channel,
+            conn_id,
+            room_id,
+            reply.status,
+            &reply.reason,
+        );
+        Self { server_mac }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify(
+        &self,
+        relay_token: &str,
+        server_nonce: &[u8; 16],
+        client_nonce: &[u8; 16],
+        role: Role,
+        channel: Channel,
+        conn_id: u64,
+        room_id: &str,
+        reply: &RelayReply,
+    ) -> bool {
+        if relay_token.is_empty() {
+            return false;
+        }
+        let expected = compute_raw_tcp_server_mac(
+            relay_token,
+            server_nonce,
+            client_nonce,
+            role,
+            channel,
+            conn_id,
+            room_id,
+            reply.status,
+            &reply.reason,
+        );
+        bool::from(self.server_mac.ct_eq(&expected))
+    }
+
+    pub fn encode(&self) -> [u8; RAW_TCP_SERVER_PROOF_LEN] {
+        let mut out = [0u8; RAW_TCP_SERVER_PROOF_LEN];
+        out[0..4].copy_from_slice(&RAW_TCP_SERVER_PROOF_MAGIC);
+        out[4..36].copy_from_slice(&self.server_mac);
+        out
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
+        if buf.len() < RAW_TCP_SERVER_PROOF_LEN {
+            return Err(ProtoError::Truncated {
+                expected: RAW_TCP_SERVER_PROOF_LEN,
+                actual: buf.len(),
+            });
+        }
+        if buf.len() > RAW_TCP_SERVER_PROOF_LEN {
+            return Err(ProtoError::TrailingBytes);
+        }
+        if buf[0..4] != RAW_TCP_SERVER_PROOF_MAGIC {
+            return Err(ProtoError::InvalidMagic);
+        }
+        let mut server_mac = [0u8; 32];
+        server_mac.copy_from_slice(&buf[4..36]);
+        Ok(Self { server_mac })
+    }
+}
+
 /// Fixed header length of [`RawTcpRegisterPacket`] before `room_id`:
-/// `magic(4) + version(1) + role(1) + channel(1) + conn_id(8) + auth_mac(32) + room_len(2) = 49`.
-pub const RAW_TCP_REGISTER_HEADER_LEN: usize = 49;
+/// `magic(4) + version(1) + role(1) + channel(1) + conn_id(8) + client_nonce(16) + auth_mac(32) + room_len(2) = 65`.
+pub const RAW_TCP_REGISTER_HEADER_LEN: usize = 65;
 
 /// HMAC-authenticated Raw TCP Relay registration packet (`"RPR1"`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -448,6 +657,7 @@ pub struct RawTcpRegisterPacket {
     pub role: Role,
     pub channel: Channel,
     pub conn_id: u64,
+    pub client_nonce: [u8; 16],
     pub room_id: String,
     pub auth_mac: [u8; 32],
 }
@@ -459,7 +669,8 @@ impl RawTcpRegisterPacket {
         conn_id: u64,
         room_id: impl Into<String>,
         relay_token: &str,
-        nonce: &[u8; 16],
+        server_nonce: &[u8; 16],
+        client_nonce: [u8; 16],
     ) -> Result<Self, ProtoError> {
         let room_id = room_id.into();
         if room_id.is_empty() || room_id.len() > MAX_ROOM_ID_LEN {
@@ -468,23 +679,33 @@ impl RawTcpRegisterPacket {
                 room_id.len()
             )));
         }
-        let auth_mac = compute_raw_tcp_mac(relay_token, nonce, role, channel, conn_id, &room_id);
+        let auth_mac = compute_raw_tcp_mac(
+            relay_token,
+            server_nonce,
+            &client_nonce,
+            role,
+            channel,
+            conn_id,
+            &room_id,
+        );
         Ok(Self {
             role,
             channel,
             conn_id,
+            client_nonce,
             room_id,
             auth_mac,
         })
     }
 
-    pub fn verify_mac(&self, relay_token: &str, nonce: &[u8; 16]) -> bool {
+    pub fn verify_mac(&self, relay_token: &str, server_nonce: &[u8; 16]) -> bool {
         if relay_token.is_empty() {
             return false;
         }
         let expected = compute_raw_tcp_mac(
             relay_token,
-            nonce,
+            server_nonce,
+            &self.client_nonce,
             self.role,
             self.channel,
             self.conn_id,
@@ -507,6 +728,7 @@ impl RawTcpRegisterPacket {
         out.push(self.role as u8);
         out.push(self.channel as u8);
         out.extend_from_slice(&self.conn_id.to_be_bytes());
+        out.extend_from_slice(&self.client_nonce);
         out.extend_from_slice(&self.auth_mac);
         out.extend_from_slice(&(room_bytes.len() as u16).to_be_bytes());
         out.extend_from_slice(room_bytes);
@@ -529,9 +751,11 @@ impl RawTcpRegisterPacket {
         let role = Role::try_from(buf[5])?;
         let channel = Channel::try_from(buf[6])?;
         let conn_id = u64::from_be_bytes(buf[7..15].try_into().unwrap());
+        let mut client_nonce = [0u8; 16];
+        client_nonce.copy_from_slice(&buf[15..31]);
         let mut auth_mac = [0u8; 32];
-        auth_mac.copy_from_slice(&buf[15..47]);
-        let room_len = u16::from_be_bytes([buf[47], buf[48]]) as usize;
+        auth_mac.copy_from_slice(&buf[31..63]);
+        let room_len = u16::from_be_bytes([buf[63], buf[64]]) as usize;
         if room_len == 0 || room_len > MAX_ROOM_ID_LEN {
             return Err(ProtoError::InvalidPayload(format!(
                 "room_id length {room_len} must be in 1..={MAX_ROOM_ID_LEN}"
@@ -554,6 +778,7 @@ impl RawTcpRegisterPacket {
             role,
             channel,
             conn_id,
+            client_nonce,
             room_id,
             auth_mac,
         })
@@ -566,10 +791,11 @@ mod raw_tcp_tests {
 
     #[test]
     fn raw_tcp_challenge_and_hmac_register_roundtrip() {
-        let nonce = [0x42u8; 16];
+        let server_nonce = [0x42u8; 16];
+        let client_nonce = [0x99u8; 16];
         let addr: SocketAddr = "203.0.113.9:54321".parse().unwrap();
         let chal = RawTcpChallenge {
-            nonce,
+            nonce: server_nonce,
             reflected_addr: Some(addr),
         };
         let dec = RawTcpChallenge::decode(&chal.encode()).unwrap();
@@ -581,7 +807,8 @@ mod raw_tcp_tests {
             999,
             "room-alpha",
             "super-secret-token",
-            &nonce,
+            &server_nonce,
+            client_nonce,
         )
         .unwrap();
         let wire = reg.encode().unwrap();
@@ -589,7 +816,41 @@ mod raw_tcp_tests {
         assert!(!wire.windows(6).any(|w| w == b"secret"));
         let dec_reg = RawTcpRegisterPacket::decode(&wire).unwrap();
         assert_eq!(dec_reg, reg);
-        assert!(dec_reg.verify_mac("super-secret-token", &nonce));
-        assert!(!dec_reg.verify_mac("wrong-token", &nonce));
+        assert!(dec_reg.verify_mac("super-secret-token", &server_nonce));
+        assert!(!dec_reg.verify_mac("wrong-token", &server_nonce));
+
+        let reply = RelayReply::with_peer_conn_id(RelayStatus::PeerPaired, "peer paired", 777);
+        assert_eq!(reply.peer_conn_id(), Some(777));
+        let proof = RawTcpServerProof::new_signed(
+            "super-secret-token",
+            &server_nonce,
+            &client_nonce,
+            Role::Client,
+            Channel::Media,
+            999,
+            "room-alpha",
+            &reply,
+        );
+        let dec_proof = RawTcpServerProof::decode(&proof.encode()).unwrap();
+        assert!(dec_proof.verify(
+            "super-secret-token",
+            &server_nonce,
+            &client_nonce,
+            Role::Client,
+            Channel::Media,
+            999,
+            "room-alpha",
+            &reply,
+        ));
+        assert!(!dec_proof.verify(
+            "wrong-token",
+            &server_nonce,
+            &client_nonce,
+            Role::Client,
+            Channel::Media,
+            999,
+            "room-alpha",
+            &reply,
+        ));
     }
 }

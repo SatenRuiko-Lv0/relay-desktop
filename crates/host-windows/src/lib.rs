@@ -30,9 +30,12 @@ use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-use crate::capture::{AutoCapturer, CaptureBounds, CapturedFrame, ScreenCapturer};
+use crate::capture::{
+    monitor_device_name, AutoCapturer, CaptureBounds, CapturedFrame, ScreenCapturer,
+};
 use crate::config::{
-    init_dpi_awareness, load_relay_endpoint, HostConfig, HostIdentityStore, SharedDeviceAuditStore,
+    cleanup_ipc_token_if_matching, generate_ipc_token, init_dpi_awareness, load_relay_endpoint,
+    write_ipc_token, HostConfig, HostIdentityStore, SharedDeviceAuditStore,
 };
 use crate::control::ControlDispatcher;
 use crate::display::{DisplayManager, Win32DisplayManager};
@@ -244,6 +247,44 @@ struct MediaPacket {
     video_frame: VideoFrame,
 }
 
+/// Computes the target H.264/HEVC encode dimensions and nominal FPS (`WIN-06`).
+///
+/// - When `scale_to_target` is set (explicit `DisplayConfig` resolution or `virtual_display`),
+///   honors `(target_w, target_h)` even when physical monitor dimensions stayed unchanged.
+/// - Otherwise on WAN without manual display override, caps resolution to `1600x1000` (preserving
+///   aspect ratio) and nominal FPS to `30` so cross-border relays never suffer CBR starvation.
+/// - On LAN direct (or manual FPS-only override without scaling), encodes at native capture size.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_encode_dimensions(
+    frame_w: u16,
+    frame_h: u16,
+    target_w: u16,
+    target_h: u16,
+    target_fps: u8,
+    lan_direct: bool,
+    manual_display_override: bool,
+    scale_to_target: bool,
+) -> (u16, u16, u8) {
+    let fw = (frame_w.max(2) & !1).max(2);
+    let fh = (frame_h.max(2) & !1).max(2);
+    let fps = target_fps.max(1);
+    if scale_to_target && target_w >= 2 && target_h >= 2 {
+        let tw = (target_w & !1).max(2);
+        let th = (target_h & !1).max(2);
+        let nominal_fps = if !lan_direct && !manual_display_override {
+            fps.min(30)
+        } else {
+            fps
+        };
+        (tw, th, nominal_fps)
+    } else if !lan_direct && !manual_display_override {
+        let (w, h) = encode::color::compute_wan_encode_dims(fw, fh, 1600, 1000);
+        (w, h, fps.min(30))
+    } else {
+        (fw, fh, fps)
+    }
+}
+
 /// Complete headless Windows host runtime owning capture, Media Foundation H.264 encode,
 /// bounded drop-oldest queues, active frame-dropping flow control, session management,
 /// control/clipboard/cursor/display/privacy dispatch, and localhost HTTP/IPC.
@@ -260,22 +301,45 @@ pub struct HostRuntime {
     async_tasks: Vec<JoinHandle<()>>,
 }
 
+impl Drop for HostRuntime {
+    fn drop(&mut self) {
+        cleanup_ipc_token_if_matching(&self.ipc_state.data_dir, self.ipc_state.ipc_token());
+    }
+}
+
 impl HostRuntime {
     /// Starts the Windows host runtime from `HostConfig`, loading persistent Ed25519 identity
     /// and `TrustStore` from `config.data_dir` and connecting to `--relay-cfg` if specified.
+    ///
+    /// If a persisted `relay_cfg` fails to load or validate (`WIN-04`), logs a warning and starts
+    /// cleanly in offline/unconfigured mode so the local IPC & WebUI stay reachable for recovery.
     pub async fn start(config: HostConfig) -> Result<Self, HostError> {
         init_dpi_awareness();
+        if !config.ipc_listen.ip().is_loopback() {
+            return Err(HostError::Ipc(format!(
+                "IPC listen address {} must be a loopback address (127.0.0.1 or ::1)",
+                config.ipc_listen
+            )));
+        }
         let identity_store = HostIdentityStore::load_or_create(&config.data_dir)?;
         let trust_repo: Arc<dyn TrustStoreRepository> =
             Arc::new(FileTrustStoreRepo::new(config.data_dir.join("trust_store.bin")));
 
-        let relay_config = match &config.relay_cfg {
-            Some(arg) => {
-                let ep = load_relay_endpoint(arg)?;
+        let (relay_config, relay_config_error) = match &config.relay_cfg {
+            Some(arg) => match load_relay_endpoint(arg).and_then(|ep| {
                 validate_endpoint_config(&ep, config.allow_empty_token_for_test)?;
-                Some(ep)
-            }
-            None => None,
+                Ok(ep)
+            }) {
+                Ok(ep) => (Some(ep), None),
+                Err(err) => {
+                    warn!(
+                        %err,
+                        "saved relay_cfg failed validation/load; starting host runtime in offline mode so local IPC stays reachable"
+                    );
+                    (None, Some(err.to_string()))
+                }
+            },
+            None => (None, None),
         };
 
         let acceptor: Option<Arc<dyn HostTransportAcceptor>> = relay_config.as_ref().map(|ep| {
@@ -304,7 +368,15 @@ impl HostRuntime {
             Arc::new(acc) as Arc<dyn HostTransportAcceptor>
         });
 
-        Self::start_with_parts(config, identity_store, trust_repo, relay_config, acceptor).await
+        Self::start_with_parts_inner(
+            config,
+            identity_store,
+            trust_repo,
+            relay_config,
+            relay_config_error,
+            acceptor,
+        )
+        .await
     }
 
     /// Starts `HostRuntime` with custom `TrustStoreRepository` and `HostTransportAcceptor`
@@ -316,13 +388,44 @@ impl HostRuntime {
         relay_config: Option<RelayEndpointConfig>,
         acceptor: Option<Arc<dyn HostTransportAcceptor>>,
     ) -> Result<Self, HostError> {
+        Self::start_with_parts_inner(
+            config,
+            identity_store,
+            trust_repo,
+            relay_config,
+            None,
+            acceptor,
+        )
+        .await
+    }
+
+    async fn start_with_parts_inner(
+        config: HostConfig,
+        identity_store: HostIdentityStore,
+        trust_repo: Arc<dyn TrustStoreRepository>,
+        relay_config: Option<RelayEndpointConfig>,
+        relay_config_error: Option<String>,
+        acceptor: Option<Arc<dyn HostTransportAcceptor>>,
+    ) -> Result<Self, HostError> {
         init_dpi_awareness();
+
+        // SEC-03: Refuse non-loopback IPC bind addresses before opening any socket.
+        if !config.ipc_listen.ip().is_loopback() {
+            return Err(HostError::Ipc(format!(
+                "IPC listen address {} must be a loopback address (127.0.0.1 or ::1)",
+                config.ipc_listen
+            )));
+        }
 
         // Bind IPC listener first so port conflicts fail cleanly before spawning any workers.
         let ipc_listener = TcpListener::bind(config.ipc_listen).await.map_err(|e| {
             HostError::Ipc(format!("failed to bind IPC {}: {e}", config.ipc_listen))
         })?;
         let ipc_addr = ipc_listener.local_addr()?;
+
+        // SEC-03: Generate fresh 256-bit per-boot IPC session token and persist atomically.
+        let ipc_token = generate_ipc_token();
+        write_ipc_token(&config.data_dir, &ipc_token)?;
 
         let room_id = identity_store.room_id().to_owned();
         let display_mgr: Arc<dyn DisplayManager> = Arc::new(Win32DisplayManager::new(
@@ -331,6 +434,9 @@ impl HostRuntime {
             config.fps,
             config.mock_capture,
         ));
+        if !config.mock_capture {
+            display_mgr.set_active_monitor_device(monitor_device_name(0));
+        }
         let init_disp = display_mgr.current();
 
         let dry_run_input = config.effective_dry_run_input();
@@ -350,6 +456,7 @@ impl HostRuntime {
                 height: m0.height,
                 fps: init_disp.fps,
                 monitor_index: m0.index,
+                scale_to_target: false,
             }
         } else {
             CaptureTarget {
@@ -357,6 +464,7 @@ impl HostRuntime {
                 height: init_disp.target_height,
                 fps: init_disp.fps,
                 monitor_index: 0,
+                scale_to_target: false,
             }
         };
 
@@ -429,8 +537,7 @@ impl HostRuntime {
         let host_id_pub = identity_store.identity().public_bytes();
         let relay_cfg_uri = relay_config
             .as_ref()
-            .and_then(|ep| ep.to_uri().ok())
-            .or_else(|| config.relay_cfg.clone());
+            .and_then(|ep| ep.to_uri().ok());
         let (announce_status_tx, announce_status_rx) = watch::channel(HostAnnounceStatus {
             room_id: room_id.clone(),
             host_name: config.host_name.clone(),
@@ -457,10 +564,13 @@ impl HostRuntime {
         let ipc_state = Arc::new(HostIpcState {
             room_id: room_id.clone(),
             data_dir: config.data_dir.clone(),
+            ipc_token,
+            allow_empty_token_for_test: config.allow_empty_token_for_test,
             host_name: RwLock::new(config.host_name.clone()),
             allow_vps_key_connect: AtomicBool::new(config.allow_vps_key_connect),
             lan_probe: AtomicBool::new(config.lan_probe),
             relay_cfg_uri,
+            relay_config_error,
             device_audit: Arc::clone(&device_audit),
             announce_status_tx: announce_status_tx.clone(),
             restart_notify: Arc::clone(&restart_notify),
@@ -986,6 +1096,7 @@ impl HostRuntime {
                                     height: h,
                                     fps: restored.fps,
                                     monitor_index: mon_list.active_index,
+                                    scale_to_target: false,
                                 });
                                 ipc.announce_status_tx.send_modify(|st| {
                                     st.width = w;
@@ -1067,13 +1178,31 @@ impl HostRuntime {
                             let prev = disp_mgr.current();
                             match disp_mgr.apply_config(dc) {
                                 Ok(next) => {
-                                    manual_disp_ev.store(true, Ordering::Release);
-                                    if next.target_width != prev.target_width
-                                        || next.target_height != prev.target_height
-                                        || next.fps != prev.fps
-                                    {
+                                    let dims_changed = next.target_width != prev.target_width
+                                        || next.target_height != prev.target_height;
+                                    let fps_changed = next.fps != prev.fps;
+                                    let virtual_changed = next.virtual_display != prev.virtual_display;
+                                    // WIN-06: Only mark user_display_override when resolution, FPS,
+                                    // or virtual_display actually changed — a pure privacy_screen
+                                    // toggle must NOT disable WAN 1600x1000@30fps downscaling.
+                                    if dims_changed || fps_changed || virtual_changed {
+                                        manual_disp_ev.store(true, Ordering::Release);
                                         let cur_mon =
                                             ipc.active_monitor_index.load(Ordering::Acquire);
+                                        let prev_target = *reconf_tx.borrow();
+                                        let explicit_dims = dims_changed
+                                            || (dc.target_width > 0
+                                                && dc.target_height > 0
+                                                && next.virtual_display);
+                                        let (w, h, scale_to_target) = if explicit_dims {
+                                            (next.target_width, next.target_height, true)
+                                        } else {
+                                            (
+                                                prev_target.width,
+                                                prev_target.height,
+                                                prev_target.scale_to_target,
+                                            )
+                                        };
                                         last_recovery_idr_at = None;
                                         media_epoch_ref.fetch_add(1, Ordering::AcqRel);
                                         {
@@ -1083,17 +1212,19 @@ impl HostRuntime {
                                                 next.fps,
                                                 lan_direct_ev.load(Ordering::Acquire),
                                             );
-                                            ev_pacing_us.store(pacing.min_interval_us, Ordering::Release);
+                                            ev_pacing_us
+                                                .store(pacing.min_interval_us, Ordering::Release);
                                         }
                                         let _ = reconf_tx.send(CaptureTarget {
-                                            width: next.target_width,
-                                            height: next.target_height,
+                                            width: w,
+                                            height: h,
                                             fps: next.fps,
                                             monitor_index: cur_mon,
+                                            scale_to_target,
                                         });
                                         ipc.announce_status_tx.send_modify(|st| {
-                                            st.width = next.target_width;
-                                            st.height = next.target_height;
+                                            st.width = w;
+                                            st.height = h;
                                             st.fps = next.fps;
                                         });
                                         bump_vcfg_and_idr(&ev_vcfg_gen, &need_vcfg, &idr_flag);
@@ -1207,7 +1338,9 @@ impl HostRuntime {
                             }
                             ctrl_poll.refresh_active_touches();
                             if let Some(cur) = ctrl_poll.poll_cursor_shape() {
-                                let _ = sess_poll.send_cursor_image(cur.image).await;
+                                if let Some(image) = cur.image {
+                                    let _ = sess_poll.send_cursor_image(image).await;
+                                }
                                 let _ = sess_poll.send_cursor_state(cur.state).await;
                             }
                             clip_div = clip_div.wrapping_add(1);
@@ -1255,6 +1388,10 @@ impl HostRuntime {
         self.ipc_addr
     }
 
+    pub fn ipc_token(&self) -> &str {
+        self.ipc_state.ipc_token()
+    }
+
     pub fn ipc_state(&self) -> &Arc<HostIpcState> {
         &self.ipc_state
     }
@@ -1279,6 +1416,7 @@ impl HostRuntime {
         let _ = self.shutdown_tx.send(true);
         self.cap_to_enc.close();
         self.enc_to_tx.close();
+        self.ipc_state.dispatcher.reset_session_caches();
         let _ = self.display_mgr.restore();
         if let Some(ref handle) = self.host_handle {
             handle.shutdown().await;
@@ -1290,6 +1428,7 @@ impl HostRuntime {
             task.abort();
             let _ = task.await;
         }
+        cleanup_ipc_token_if_matching(&self.ipc_state.data_dir, self.ipc_state.ipc_token());
     }
 }
 
@@ -1326,6 +1465,7 @@ fn run_capture_thread(
         height: (init_target.height.max(2) & !1).max(2),
         fps: init_target.fps.max(1),
         monitor_index: init_target.monitor_index,
+        scale_to_target: init_target.scale_to_target,
     };
     let mut last_static = static_capture.load(Ordering::Acquire);
     let mut last_bounds = *capture_bounds.read().unwrap();
@@ -1345,6 +1485,7 @@ fn run_capture_thread(
                 height: (next_raw.height.max(2) & !1).max(2),
                 fps: next_raw.fps.max(1),
                 monitor_index: next_raw.monitor_index,
+                scale_to_target: next_raw.scale_to_target,
             };
             let monitor_changed = next.monitor_index != target.monitor_index;
             let dims_changed = next.width != target.width || next.height != target.height;
@@ -1373,6 +1514,12 @@ fn run_capture_thread(
             next_deadline = None;
             last_resend_at = None;
             no_frame_since = None;
+            // WIN-03: Release live OS capturers (WGC session/yellow border & DXGI duplication)
+            // when no remote client is connected so the next session starts clean on DXGI.
+            if mode != crate::config::CaptureMode::Mock && capturer.is_some() {
+                capturer = None;
+                last_frame = None;
+            }
             std::thread::sleep(Duration::from_millis(15));
             continue;
         }
@@ -1577,7 +1724,11 @@ fn run_encode_thread(
     let mut last_pushed_epoch = 0u64;
     let mut last_pushed_was_idr = false;
     let mut last_bitrate = init_bitrate_kbps;
+    let init_reconf = *reconf_rx.borrow();
+    let mut target_w = init_reconf.width;
+    let mut target_h = init_reconf.height;
     let mut target_fps = init_fps.max(1);
+    let mut scale_to_target = init_reconf.scale_to_target;
     let mut last_enc_params: Option<(u16, u16, u8, VideoCodec)> = None;
     let mut last_encode_start_at: Option<Instant> = None;
     let mut last_pushed_extradata: Option<Vec<u8>> = None;
@@ -1585,7 +1736,10 @@ fn run_encode_thread(
     while let Some(frame) = cap_rx.pop_blocking() {
         if reconf_rx.has_changed().unwrap_or(false) {
             let next = *reconf_rx.borrow_and_update();
+            target_w = next.width;
+            target_h = next.height;
             target_fps = next.fps.max(1);
+            scale_to_target = next.scale_to_target;
         }
 
         if !connected.load(Ordering::Acquire) {
@@ -1605,31 +1759,35 @@ fn run_encode_thread(
             last_pushed_was_idr = false;
             bump_vcfg_and_idr(&vcfg_req_gen, &sender_need_vcfg, &force_idr_flag);
             let next = *reconf_rx.borrow_and_update();
+            target_w = next.width;
+            target_h = next.height;
             target_fps = next.fps.max(1);
+            scale_to_target = next.scale_to_target;
         } else if cur_epoch != seen_epoch {
             seen_epoch = cur_epoch;
             filter.reset();
             last_pushed_extradata = None;
             last_pushed_was_idr = false;
             let next = *reconf_rx.borrow_and_update();
+            target_w = next.width;
+            target_h = next.height;
             target_fps = next.fps.max(1);
+            scale_to_target = next.scale_to_target;
         }
 
         let lan_direct = is_lan_direct.load(Ordering::Acquire);
         let manual_disp = user_display_override.load(Ordering::Acquire);
-        // Smart WAN Relay profile: downscale to 1600x1000 max and cap nominal encoder frame rate
-        // at 30 fps (matching RustDesk `hwcodec`) so frame-slot CBR never suffers 4x starvation
-        // during the gentle 15 fps startup ramp; honors explicit user `DisplayConfig` presets & LAN.
-        let (enc_w, enc_h, nominal_fps) = if !lan_direct && !manual_disp {
-            let (w, h) = encode::color::compute_wan_encode_dims(frame.width, frame.height, 1600, 1000);
-            (w, h, target_fps.min(30))
-        } else {
-            (
-                (frame.width.max(2) & !1).max(2),
-                (frame.height.max(2) & !1).max(2),
-                target_fps,
-            )
-        };
+        // Smart WAN Relay profile + explicit DisplayConfig target scaling (`WIN-06`).
+        let (enc_w, enc_h, nominal_fps) = resolve_encode_dimensions(
+            frame.width,
+            frame.height,
+            target_w,
+            target_h,
+            target_fps,
+            lan_direct,
+            manual_disp,
+            scale_to_target,
+        );
 
         let cur_vcfg_gen = vcfg_req_gen.load(Ordering::Acquire);
         let wants_vcfg_gen = cur_vcfg_gen != encoded_vcfg_gen;

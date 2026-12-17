@@ -36,10 +36,20 @@ class LocalCursorOverlayView(
         setWillNotDraw(false)
     }
 
-    private val bitmapCache = object : LruCache<ULong, Bitmap>(CursorLruCache.MAX_CACHE_ENTRIES) {
-        override fun entryRemoved(evicted: Boolean, key: ULong, oldValue: Bitmap, newValue: Bitmap?) {
-            if (evicted && oldValue !== newValue && !oldValue.isRecycled) {
-                oldValue.recycle()
+    private data class CachedBitmapEntry(
+        val data: CachedCursorData,
+        val bitmap: Bitmap,
+    )
+
+    private val bitmapCache = object : LruCache<ULong, CachedBitmapEntry>(CursorLruCache.MAX_CACHE_ENTRIES) {
+        override fun entryRemoved(
+            evicted: Boolean,
+            key: ULong,
+            oldValue: CachedBitmapEntry,
+            newValue: CachedBitmapEntry?,
+        ) {
+            if (oldValue.bitmap !== newValue?.bitmap && !oldValue.bitmap.isRecycled) {
+                oldValue.bitmap.recycle()
             }
         }
     }
@@ -151,15 +161,18 @@ class LocalCursorOverlayView(
 
         val cached = snap.cachedCursor
         if (cached != null && !buttonPressedHighlight) {
-            var bmp = bitmapCache.get(cached.cursorHash)
-            if (bmp == null || bmp.isRecycled || bmp.width != cached.width || bmp.height != cached.height) {
+            var entry = bitmapCache.get(cached.cursorHash)
+            var bmp = entry?.bitmap
+            if (entry == null || entry.data !== cached || bmp == null || bmp.isRecycled ||
+                bmp.width != cached.width || bmp.height != cached.height
+            ) {
                 bmp = Bitmap.createBitmap(
                     cached.argbPixels,
                     cached.width,
                     cached.height,
                     Bitmap.Config.ARGB_8888,
                 )
-                bitmapCache.put(cached.cursorHash, bmp)
+                bitmapCache.put(cached.cursorHash, CachedBitmapEntry(cached, bmp))
             }
             val scale = (resources.displayMetrics.density / 2.0f).coerceIn(0.85f, 2.0f)
             canvas.save()

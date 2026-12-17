@@ -20,8 +20,10 @@ use crate::heartbeat::HeartbeatTracker;
 use crate::pairing::wait_for_peer_paired;
 use crate::reconnect::ReconnectBackoff;
 use crate::session::{
-    decode_pre_auth_control, extract_media_wire_record, extract_wire_record, send_critical_event,
-    AeadSession, SessionCommand, SessionEvent, SessionHandle, SessionState, SessionStats,
+    decode_pre_auth_control, extract_media_wire_record, extract_wire_record, is_lan_direct_kind,
+    send_critical_event, spawn_lan_relay_keepalive_task, AeadSession, LanUpgradeCoordinator,
+    SessionCommand, SessionEvent, SessionHandle, SessionState, SessionStats,
+    LAN_FALLBACK_REPLAY_GRACE,
 };
 
 /// Client-side E2EE session engine managing:
@@ -78,16 +80,18 @@ async fn set_state(
     send_critical_event(event_tx, SessionEvent::StateChanged(new_state)).await;
 }
 
-const fn is_lan_direct_kind(kind: core_transport::TransportKind) -> bool {
-    matches!(
-        kind,
-        core_transport::TransportKind::WssLanDirect
-            | core_transport::TransportKind::QuicLanDirect
-            | core_transport::TransportKind::TcpLanDirect
-    )
-}
+const CLIENT_CTRL_WRITE_TIMEOUT: Duration = Duration::from_secs(8);
 
-const LAN_FALLBACK_REPLAY_GRACE: Duration = Duration::from_secs(2);
+async fn wait_watch_true(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 async fn run_client_engine(
@@ -570,7 +574,12 @@ async fn perform_client_e2ee_auth(
     )?;
     let hello_frame = Frame::new(1, 0, FramePayload::AuthHello(hello))?;
     let hello_wire = encode_cleartext(&hello_frame)?;
-    transport.send(Channel::Control, &hello_wire).await?;
+    tokio::time::timeout(
+        config.handshake_timeout,
+        transport.send(Channel::Control, &hello_wire),
+    )
+    .await
+    .map_err(|_| ClientError::HandshakeTimeout)??;
 
     let chal_frame = tokio::time::timeout(config.handshake_timeout, async {
         loop {
@@ -606,7 +615,12 @@ async fn perform_client_e2ee_auth(
     let (confirm, session_keys) = hs.process_challenge(&challenge, &credential.trust_secret)?;
     let confirm_frame = Frame::new(2, 0, FramePayload::AuthConfirm(confirm))?;
     let confirm_wire = encode_cleartext(&confirm_frame)?;
-    transport.send(Channel::Control, &confirm_wire).await?;
+    tokio::time::timeout(
+        config.handshake_timeout,
+        transport.send(Channel::Control, &confirm_wire),
+    )
+    .await
+    .map_err(|_| ClientError::HandshakeTimeout)??;
 
     Ok(AeadSession::new(session_keys, Direction::ClientToHost))
 }
@@ -670,6 +684,7 @@ enum LoopExit {
     SwitchMode,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn sync_client_transport_kind(
     transport: &dyn Transport,
     last_kind: &mut core_transport::TransportKind,
@@ -678,17 +693,23 @@ async fn sync_client_transport_kind(
     stats: &Arc<RwLock<SessionStats>>,
     aead: &AeadSession,
     fallback_replay_floor: &mut Option<(u64, Instant)>,
+    ctrl_fallback_replay_floor: &mut Option<(u64, Instant)>,
 ) -> bool {
     let current_kind = transport.kind();
     if current_kind != *last_kind {
         let prev_kind = *last_kind;
         *last_kind = current_kind;
         if is_lan_direct_kind(prev_kind) && !is_lan_direct_kind(current_kind) {
+            let deadline = Instant::now() + LAN_FALLBACK_REPLAY_GRACE;
             if let Some(floor) = aead.media_last_seen_nonce() {
-                *fallback_replay_floor = Some((floor, Instant::now() + LAN_FALLBACK_REPLAY_GRACE));
+                *fallback_replay_floor = Some((floor, deadline));
+            }
+            if let Some(floor) = aead.control_last_seen_nonce() {
+                *ctrl_fallback_replay_floor = Some((floor, deadline));
             }
         } else if is_lan_direct_kind(current_kind) {
             *fallback_replay_floor = None;
+            *ctrl_fallback_replay_floor = None;
         }
         {
             let mut s = stats.write().unwrap();
@@ -735,7 +756,8 @@ async fn run_active_client_loop(
     hb_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let lan_notify = Arc::new(Notify::new());
-    let mut lan_upgrade_task: Option<JoinHandle<()>> = None;
+    let mut lan_upgrader = LanUpgradeCoordinator::new();
+    let relay_keepalive_task = spawn_lan_relay_keepalive_task(Arc::clone(&transport));
 
     const CTRL_URGENT_QUEUE_CAP: usize = 256;
     const CTRL_BULK_QUEUE_CAP: usize = 32;
@@ -755,6 +777,8 @@ async fn run_active_client_loop(
     let mut ctrl_cipher = aead.take_control_sender();
     let ctrl_transport = Arc::clone(&transport);
     let ctrl_stats = Arc::clone(stats);
+    let ctrl_lan_notify = Arc::clone(&lan_notify);
+    let mut ctrl_last_kind = last_kind;
     let ctrl_writer_task = tokio::spawn(async move {
         loop {
             let pending_ack = latest_ack_slot.lock().unwrap().take();
@@ -773,13 +797,7 @@ async fn run_active_client_loop(
             } else {
                 tokio::select! {
                     biased;
-                    res = ctrl_stop_rx.changed() => {
-                        if res.is_err() || *ctrl_stop_rx.borrow() {
-                            None
-                        } else {
-                            continue;
-                        }
-                    }
+                    _ = wait_watch_true(&mut ctrl_stop_rx) => None,
                     item = ctrl_urgent_rx.recv() => item,
                     _ = latest_ack_notify.notified() => {
                         match latest_ack_slot.lock().unwrap().take() {
@@ -804,21 +822,26 @@ async fn run_active_client_loop(
                     break;
                 }
             };
-            let send_res = tokio::select! {
+            let send_outcome = tokio::select! {
                 biased;
-                res = ctrl_stop_rx.changed() => {
-                    if res.is_err() || *ctrl_stop_rx.borrow() {
-                        if let Some(r) = reply {
-                            let _ = r.send(Err(ClientError::Closed));
-                        }
-                        break;
+                _ = wait_watch_true(&mut ctrl_stop_rx) => {
+                    if let Some(r) = reply {
+                        let _ = r.send(Err(ClientError::Closed));
                     }
-                    continue;
+                    break;
                 }
-                r = ctrl_transport.send(Channel::Control, &enc) => r,
+                r = tokio::time::timeout(
+                    CLIENT_CTRL_WRITE_TIMEOUT,
+                    ctrl_transport.send(Channel::Control, &enc),
+                ) => r,
             };
-            match send_res {
-                Ok(metrics) => {
+            let cur_kind = ctrl_transport.kind();
+            if cur_kind != ctrl_last_kind {
+                ctrl_last_kind = cur_kind;
+                ctrl_lan_notify.notify_one();
+            }
+            match send_outcome {
+                Ok(Ok(metrics)) => {
                     {
                         let mut s = ctrl_stats.write().unwrap();
                         s.tx_bytes = s.tx_bytes.saturating_add(enc.len() as u64);
@@ -828,7 +851,7 @@ async fn run_active_client_loop(
                         let _ = r.send(Ok(metrics));
                     }
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     let ce = ClientError::from(e);
                     if let Some(r) = reply {
                         let _ = r.send(Err(ClientError::Transport(ce.to_string())));
@@ -844,6 +867,14 @@ async fn run_active_client_loop(
                         let _ = ctrl_fatal_tx.try_send(ce);
                         break;
                     }
+                }
+                Err(_) => {
+                    let ce = ClientError::Transport("client control send timed out".into());
+                    if let Some(r) = reply {
+                        let _ = r.send(Err(ClientError::Transport(ce.to_string())));
+                    }
+                    let _ = ctrl_fatal_tx.try_send(ce);
+                    break;
                 }
             }
         }
@@ -979,6 +1010,7 @@ async fn run_active_client_loop(
     });
 
     let mut fallback_replay_floor: Option<(u64, Instant)> = None;
+    let mut ctrl_fallback_replay_floor: Option<(u64, Instant)> = None;
     let mut video_discontinuity_pending = false;
     let mut last_drop_ack_at: Option<Instant> = None;
 
@@ -995,6 +1027,7 @@ async fn run_active_client_loop(
                     stats,
                     aead,
                     &mut fallback_replay_floor,
+                    &mut ctrl_fallback_replay_floor,
                 )
                 .await;
                 // Request a fresh IDR immediately after switching onto direct LAN QUIC or falling
@@ -1016,6 +1049,7 @@ async fn run_active_client_loop(
                     stats,
                     aead,
                     &mut fallback_replay_floor,
+                    &mut ctrl_fallback_replay_floor,
                 )
                 .await
                 {
@@ -1095,6 +1129,25 @@ async fn run_active_client_loop(
                     Ok(m) => m,
                     Err(e) => break Err(e.into()),
                 };
+                if sync_client_transport_kind(
+                    transport.as_ref(),
+                    &mut last_kind,
+                    state_tx,
+                    event_tx,
+                    stats,
+                    aead,
+                    &mut fallback_replay_floor,
+                    &mut ctrl_fallback_replay_floor,
+                )
+                .await
+                {
+                    queue_ctrl(
+                        FramePayload::RequestIdr(RequestIdr {
+                            reason: IdrReason::Recovery,
+                        }),
+                        None,
+                    );
+                }
                 let bytes = match extract_wire_record(msg) {
                     Ok(Some(b)) => b,
                     Ok(None) => continue,
@@ -1110,7 +1163,22 @@ async fn run_active_client_loop(
                 let frame = match aead.decrypt_and_validate(Channel::Control, &bytes) {
                     Ok(f) => {
                         *saw_host_mode_b = true;
+                        if let Some((floor, _)) = ctrl_fallback_replay_floor {
+                            if aead.control_last_seen_nonce().is_some_and(|n| n > floor) {
+                                ctrl_fallback_replay_floor = None;
+                            }
+                        }
                         f
+                    }
+                    Err(ClientError::Proto(core_proto::ProtoError::ReplayNonce { nonce, .. }))
+                        if ctrl_fallback_replay_floor
+                            .is_some_and(|(floor, deadline)| nonce <= floor && Instant::now() <= deadline) =>
+                    {
+                        tracing::debug!(
+                            nonce,
+                            "discarded stale pre-upgrade relay control packet on client after LAN fallback"
+                        );
+                        continue;
                     }
                     Err(ClientError::CleartextRejectedPostAuth(_)) if !*saw_host_mode_b => {
                         if let Ok(pre_frame) = decode_pre_auth_control(&bytes) {
@@ -1159,7 +1227,7 @@ async fn run_active_client_loop(
                     now,
                     event_tx,
                     stats,
-                    &mut lan_upgrade_task,
+                    &mut lan_upgrader,
                     &lan_notify,
                 )
                 .await
@@ -1176,6 +1244,7 @@ async fn run_active_client_loop(
                     stats,
                     aead,
                     &mut fallback_replay_floor,
+                    &mut ctrl_fallback_replay_floor,
                 )
                 .await
                 {
@@ -1201,6 +1270,7 @@ async fn run_active_client_loop(
                     stats,
                     aead,
                     &mut fallback_replay_floor,
+                    &mut ctrl_fallback_replay_floor,
                 )
                 .await
                 {
@@ -1284,6 +1354,7 @@ async fn run_active_client_loop(
                     stats,
                     aead,
                     &mut fallback_replay_floor,
+                    &mut ctrl_fallback_replay_floor,
                 )
                 .await
                 {
@@ -1309,9 +1380,8 @@ async fn run_active_client_loop(
     ctrl_writer_task.abort();
     let _ = media_stop_tx.send(true);
     media_writer_task.abort();
-    if let Some(t) = lan_upgrade_task.take() {
-        t.abort();
-    }
+    relay_keepalive_task.abort();
+    lan_upgrader.abort();
     res
 }
 
@@ -1326,7 +1396,7 @@ async fn dispatch_client_control_frame<F>(
     now: Instant,
     event_tx: &mpsc::Sender<SessionEvent>,
     stats: &Arc<RwLock<SessionStats>>,
-    lan_upgrade_task: &mut Option<JoinHandle<()>>,
+    lan_upgrader: &mut LanUpgradeCoordinator,
     lan_notify: &Arc<Notify>,
 ) -> Result<Option<ClientError>, ClientError>
 where
@@ -1372,21 +1442,7 @@ where
                 && current_mode != TransportMode::ForceWss
                 && !is_lan_direct_kind(transport.kind())
             {
-                if let Some(prev) = lan_upgrade_task.take() {
-                    prev.abort();
-                }
-                let tr = Arc::clone(transport);
-                let stats_clone = Arc::clone(stats);
-                let notify = Arc::clone(lan_notify);
-                *lan_upgrade_task = Some(tokio::spawn(async move {
-                    if let Ok(Some(new_kind)) = tr.try_lan_upgrade(cands).await {
-                        {
-                            let mut s = stats_clone.write().unwrap();
-                            s.active_transport = Some(new_kind);
-                        }
-                        notify.notify_one();
-                    }
-                }));
+                lan_upgrader.submit(cands, transport, stats, lan_notify);
             }
         }
         FramePayload::RequestIdr(req) => {
