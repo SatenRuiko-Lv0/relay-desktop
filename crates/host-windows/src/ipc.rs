@@ -24,6 +24,7 @@ use crate::control::{is_process_elevated, ControlDispatcher, InputRecord};
 use crate::display::{DisplayManager, DisplayState};
 use crate::error::HostError;
 use crate::flow::HostFlowBridge;
+use crate::system_ops::{self, ServiceStatus};
 
 const MAX_HTTP_REQ_BYTES: usize = 128 * 1024;
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -154,6 +155,7 @@ pub struct HostStateSnapshot {
     pub host_name: String,
     pub is_elevated: bool,
     pub autostart: AutostartStatus,
+    pub service: ServiceStatus,
     pub blocked_input_count: u64,
     pub relay_configured: bool,
     pub relay_wss_url: Option<String>,
@@ -312,6 +314,7 @@ impl HostIpcState {
             host_name: self.host_name.read().unwrap().clone(),
             is_elevated: is_process_elevated(),
             autostart: autostart::cached_status(),
+            service: system_ops::cached_service_status(),
             blocked_input_count: self.dispatcher.blocked_input_count(),
             relay_configured: self.relay_config.is_some(),
             relay_wss_url: self.relay_config.as_ref().map(|r| r.wss_url.clone()),
@@ -1246,6 +1249,56 @@ async fn handle_http_conn(
                         )
                         .await
                     }
+                }
+            }
+        }
+        ("POST", "/host/service/install") => {
+            let res = tokio::task::spawn_blocking(system_ops::prompt_install_service)
+                .await
+                .unwrap_or_else(|e| Err(format!("service install failed: {e}")));
+            match res {
+                Ok(()) => {
+                    write_json(
+                        &mut stream,
+                        200,
+                        "OK",
+                        &json!({"ok": true, "prompted": true}),
+                    )
+                    .await
+                }
+                Err(err) => {
+                    write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &json!({"ok": false, "error": err}),
+                    )
+                    .await
+                }
+            }
+        }
+        ("POST", "/host/service/uninstall") => {
+            let res = tokio::task::spawn_blocking(system_ops::prompt_uninstall_service)
+                .await
+                .unwrap_or_else(|e| Err(format!("service uninstall failed: {e}")));
+            match res {
+                Ok(()) => {
+                    write_json(
+                        &mut stream,
+                        200,
+                        "OK",
+                        &json!({"ok": true, "prompted": true}),
+                    )
+                    .await
+                }
+                Err(err) => {
+                    write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &json!({"ok": false, "error": err}),
+                    )
+                    .await
                 }
             }
         }

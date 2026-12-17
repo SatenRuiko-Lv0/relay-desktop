@@ -2136,6 +2136,9 @@ where
         FramePayload::RequestMonitors(_) => {
             send_critical_event(&shared.event_tx, SessionEvent::MonitorsRequested).await;
         }
+        FramePayload::SystemAction(action) => {
+            send_critical_event(&shared.event_tx, SessionEvent::SystemAction(action)).await;
+        }
         FramePayload::LanCandidates(cands) => {
             if shared.config.enable_lan_probe
                 && shared.config.transport_mode != TransportMode::ForceWss

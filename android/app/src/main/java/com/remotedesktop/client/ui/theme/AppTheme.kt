@@ -19,6 +19,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.view.WindowInsetsControllerCompat
 
+import com.remotedesktop.client.ui.liquid.ProvideSharedGravityLighting
+
 /** Clean neutral-accent System Blue tokens. */
 val AppleSystemBlueLight = Color(0xFF007AFF)
 val AppleSystemBlueDark = Color(0xFF0A84FF)
@@ -36,6 +38,8 @@ enum class ThemeMode(val id: Int) {
 val LocalThemeMode = staticCompositionLocalOf { ThemeMode.SYSTEM }
 val LocalEnableFloatingBottomBar = staticCompositionLocalOf { true }
 val LocalUseMonet = staticCompositionLocalOf { false }
+val LocalEnableLiquidGlass = staticCompositionLocalOf { true }
+val LocalEnableBlur = staticCompositionLocalOf { true }
 
 @Composable
 @ReadOnlyComposable
@@ -60,6 +64,8 @@ fun AppTheme(
     themeMode: ThemeMode,
     useMonet: Boolean,
     enableFloatingBottomBar: Boolean,
+    enableLiquidGlass: Boolean = true,
+    enableBlur: Boolean = true,
     immersiveDarkStatus: Boolean = false,
     content: @Composable () -> Unit,
 ) {
@@ -124,13 +130,17 @@ fun AppTheme(
                 isAppearanceLightNavigationBars = !darkTheme && !immersiveDarkStatus
             }
         }
-        CompositionLocalProvider(
-            LocalThemeMode provides themeMode,
-            LocalEnableFloatingBottomBar provides enableFloatingBottomBar,
-            LocalUseMonet provides useMonet,
-            LocalContentColor provides MaterialTheme.colorScheme.onBackground,
-        ) {
-            content()
+        ProvideSharedGravityLighting(enabled = enableLiquidGlass && enableBlur) {
+            CompositionLocalProvider(
+                LocalThemeMode provides themeMode,
+                LocalEnableFloatingBottomBar provides enableFloatingBottomBar,
+                LocalUseMonet provides useMonet,
+                LocalEnableLiquidGlass provides enableLiquidGlass,
+                LocalEnableBlur provides enableBlur,
+                LocalContentColor provides MaterialTheme.colorScheme.onBackground,
+            ) {
+                content()
+            }
         }
     }
 }

@@ -82,13 +82,13 @@ class MainShellComposeTest {
 
         composeRule.onNode(hasContentDescription("设置") and hasClickAction()).performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("外观与导航").assertIsDisplayed()
+        composeRule.onNodeWithText("外观与液态玻璃").assertIsDisplayed()
 
-        val initialFloatingBar = uiSettings.enableFloatingBottomBar
+        val initialLiquidGlass = uiSettings.enableLiquidGlass
         val initialSensitivity = uiSettings.cursorSensitivity
 
         // Vertical swipe starting directly on Role.Switch must scroll strictly upward without toggling
-        val anchorBefore = composeRule.onNodeWithText("外观与导航").fetchSemanticsNode().boundsInRoot.top
+        val anchorBefore = composeRule.onNodeWithText("外观与液态玻璃").fetchSemanticsNode().boundsInRoot.top
         composeRule.onAllNodes(
             SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Switch),
             useUnmergedTree = true,
@@ -98,12 +98,12 @@ class MainShellComposeTest {
                 swipeUp(startY = centerY, endY = centerY - 360f)
             }
         composeRule.waitForIdle()
-        val anchorAfter = composeRule.onNodeWithText("外观与导航").fetchSemanticsNode().boundsInRoot.top
+        val anchorAfter = composeRule.onNodeWithText("外观与液态玻璃").fetchSemanticsNode().boundsInRoot.top
         assertTrue(
             "Vertical swipe over Switch must strictly scroll LazyColumn upward ($anchorAfter < $anchorBefore)",
             anchorAfter < anchorBefore,
         )
-        assertEquals(initialFloatingBar, uiSettings.enableFloatingBottomBar)
+        assertEquals(initialLiquidGlass, uiSettings.enableLiquidGlass)
 
         // Vertical swipe directly on LiquidSteppedSlider track scrolls strictly upward without mutating sensitivity
         composeRule.onNodeWithText("触控板指针灵敏度").performScrollTo().assertIsDisplayed()

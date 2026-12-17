@@ -24,7 +24,7 @@ data class AppUiSettings(
     val enableLiquidGlass: Boolean = true,
     val enableFloatingBottomBar: Boolean = true,
     val autoLandscape: Boolean = true,
-    val defaultInputMode: InputMode = InputMode.TRACKPAD,
+    val defaultInputMode: InputMode = InputMode.DIRECT_TOUCH,
     val cursorSensitivity: Float = 1.25f,
     val scrollSpeed: Float = 1.0f,
     val naturalScroll: Boolean = true,
@@ -36,6 +36,7 @@ data class AppUiSettings(
     val sidebarVerticalBias: Float = 0.5f,
     val radialMouseNormX: Float = -1f,
     val radialMouseNormY: Float = -1f,
+    val quickShortcutsJson: String = "",
 ) {
     fun toTouchSettings(): TouchSettings = TouchSettings(
         pointerSensitivity = cursorSensitivity,
@@ -82,6 +83,7 @@ class AppPreferences(context: Context) {
             .putFloat("sidebar_vertical_bias", next.sidebarVerticalBias)
             .putFloat("radial_mouse_norm_x", next.radialMouseNormX)
             .putFloat("radial_mouse_norm_y", next.radialMouseNormY)
+            .putString("quick_shortcuts_json", next.quickShortcutsJson)
             .apply()
     }
 
@@ -104,8 +106,8 @@ class AppPreferences(context: Context) {
     }
 
     private fun loadSettings(): AppUiSettings {
-        val modeStr = prefs.getString("default_input_mode", InputMode.TRACKPAD.name)
-        val inputMode = InputMode.entries.find { it.name == modeStr } ?: InputMode.TRACKPAD
+        val modeStr = prefs.getString("default_input_mode", InputMode.DIRECT_TOUCH.name)
+        val inputMode = InputMode.entries.find { it.name == modeStr } ?: InputMode.DIRECT_TOUCH
         return AppUiSettings(
             themeMode = ThemeMode.fromId(prefs.getInt("theme_mode", ThemeMode.SYSTEM.id)),
             useMonet = prefs.getBoolean("use_monet", false),
@@ -131,6 +133,7 @@ class AppPreferences(context: Context) {
             radialMouseNormY = prefs.getFloat("radial_mouse_norm_y", -1f).let {
                 if (it.isFinite() && it in 0f..1f) it else -1f
             },
+            quickShortcutsJson = prefs.getString("quick_shortcuts_json", "").orEmpty(),
         )
     }
 

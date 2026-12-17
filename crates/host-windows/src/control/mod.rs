@@ -6,6 +6,7 @@ pub mod touch;
 pub mod unicode;
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use core_client::InputEvent;
@@ -78,6 +79,7 @@ struct VirtualCursorState {
 pub struct ControlDispatcher {
     dry_run: bool,
     capture_bounds: Arc<RwLock<CaptureBounds>>,
+    uipi_blocked_seq: Arc<AtomicU32>,
     mouse_key: MouseKeyHandler,
     touch: Mutex<TouchHandler>,
     unicode: UnicodeImeHandler,
@@ -90,12 +92,18 @@ pub struct ControlDispatcher {
 impl ControlDispatcher {
     pub fn new(dry_run: bool) -> Self {
         let capture_bounds = Arc::new(RwLock::new(CaptureBounds::primary_default()));
+        let uipi_blocked_seq = Arc::new(AtomicU32::new(0));
         Self {
             dry_run,
-            mouse_key: MouseKeyHandler::with_capture_bounds(dry_run, Arc::clone(&capture_bounds)),
-            touch: Mutex::new(TouchHandler::with_capture_bounds(
+            mouse_key: MouseKeyHandler::with_capture_bounds_and_uipi(
                 dry_run,
                 Arc::clone(&capture_bounds),
+                Arc::clone(&uipi_blocked_seq),
+            ),
+            touch: Mutex::new(TouchHandler::with_capture_bounds_and_uipi(
+                dry_run,
+                Arc::clone(&capture_bounds),
+                Arc::clone(&uipi_blocked_seq),
             )),
             unicode: UnicodeImeHandler::new(dry_run),
             clipboard: Mutex::new(ClipboardHandler::new(dry_run)),
@@ -104,6 +112,7 @@ impl ControlDispatcher {
                 Arc::clone(&capture_bounds),
             )),
             capture_bounds,
+            uipi_blocked_seq,
             virtual_cursor: Mutex::new(VirtualCursorState {
                 x: 32768,
                 y: 32768,
@@ -112,6 +121,10 @@ impl ControlDispatcher {
             }),
             recorded_inputs: Mutex::new(VecDeque::with_capacity(MAX_RECORDED_INPUTS)),
         }
+    }
+
+    pub fn uipi_blocked_seq(&self) -> u32 {
+        self.uipi_blocked_seq.load(Ordering::Acquire)
     }
 
     pub fn capture_bounds_handle(&self) -> Arc<RwLock<CaptureBounds>> {

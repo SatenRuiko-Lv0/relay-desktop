@@ -113,13 +113,29 @@ import androidx.compose.ui.unit.sp
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.Monitor
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import com.kyant.capsule.ContinuousCapsule
+import com.kyant.capsule.ContinuousRoundedRectangle
 import com.remotedesktop.client.input.InputMode
 import com.remotedesktop.client.input.TouchSettings
 import com.remotedesktop.client.input.WheelScrollIntegrator
+import com.remotedesktop.client.ui.liquid.LiquidGlassSwitch
+import com.remotedesktop.client.ui.liquid.RemoteGlassTileSurface
+import com.remotedesktop.client.ui.liquid.RemoteLiquidGlassSurface
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import uniffi.core_client_ffi.FfiDisplayConfig
+import uniffi.core_client_ffi.FfiHostLockState
 import uniffi.core_client_ffi.FfiOnlineHost
 import uniffi.core_client_ffi.FfiQualityConfig
 import uniffi.core_client_ffi.FfiSessionState
@@ -128,7 +144,7 @@ import uniffi.core_client_ffi.FfiTransportKind
 import uniffi.core_client_ffi.FfiTransportMode
 import uniffi.core_client_ffi.FfiVideoCodec
 
-val RIGHT_SIDEBAR_WIDTH_DP = 54.dp
+val RIGHT_SIDEBAR_WIDTH_DP = 64.dp
 val COLLAPSED_SIDEBAR_HANDLE_TOUCH_WIDTH_DP = 30.dp
 val COLLAPSED_SIDEBAR_RESERVED_END_DP = 36.dp
 
@@ -342,29 +358,277 @@ fun LeftTelemetryOverlay(
 
     val monoStyle = TextStyle(
         fontFamily = FontFamily.Monospace,
-        fontSize = 10.5.sp,
-        lineHeight = 15.sp,
-        color = Color(0xD8E2E8F0),
-        shadow = Shadow(color = Color.Black, offset = Offset(1f, 1f), blurRadius = 3f),
+        fontSize = 10.sp,
+        lineHeight = 14.sp,
+        color = Color(0xE8F1F5F9),
+        shadow = Shadow(color = Color.Black, offset = Offset(0.5f, 0.5f), blurRadius = 2f),
     )
 
-    Column(
+    RemoteLiquidGlassSurface(
+        shape = ContinuousRoundedRectangle(12.dp),
+        alphaScale = 0.72f,
+        borderWidth = 0.75.dp,
+        shadowElevation = 4.dp,
         modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(1.dp),
     ) {
-        Text(text = formatDurationHms(elapsedSec), style = monoStyle)
-        Text(
-            text = formatShortTransportLabel(activeTransport),
-            style = monoStyle.copy(
-                color = if (lanDirect) Color(0xFF4ADE80) else Color(0xD8E2E8F0),
-                fontWeight = if (lanDirect) FontWeight.SemiBold else FontWeight.Normal,
-            ),
-        )
-        Text(text = "${"%.0f".format(displayFps)} fps", style = monoStyle)
-        Text(text = formatBitrate(stats.rxBitrateKbps), style = monoStyle)
-        Text(text = "${rttMs}ms", style = monoStyle.copy(color = rttColor))
-        Text(text = "${videoHeight}P", style = monoStyle)
+        Column(
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 5.dp),
+            verticalArrangement = Arrangement.spacedBy(1.dp),
+        ) {
+            Text(text = formatDurationHms(elapsedSec), style = monoStyle, maxLines = 1, overflow = TextOverflow.Clip)
+            Text(
+                text = formatShortTransportLabel(activeTransport),
+                style = monoStyle.copy(
+                    color = if (lanDirect) Color(0xFF4ADE80) else Color(0xE8F1F5F9),
+                    fontWeight = if (lanDirect) FontWeight.SemiBold else FontWeight.Normal,
+                ),
+                maxLines = 1,
+                overflow = TextOverflow.Clip,
+            )
+            Text(text = "${"%.0f".format(displayFps)} fps", style = monoStyle, maxLines = 1)
+            Text(text = formatBitrate(stats.rxBitrateKbps), style = monoStyle, maxLines = 1)
+            Text(text = "${rttMs}ms", style = monoStyle.copy(color = rttColor), maxLines = 1)
+            Text(text = "${videoHeight}P", style = monoStyle, maxLines = 1)
+        }
     }
+}
+
+/**
+ * Tap-only Liquid Glass multi-monitor switcher pill positioned in the left black bar
+ * (strictly shown when `displays.size > 1`; no vertical swipe gesture to avoid accidental switches).
+ */
+@Composable
+fun LeftMonitorSwitchPill(
+    displays: List<RemoteDisplayInfo>,
+    activeMonitorIndex: Int,
+    onCycleMonitor: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (displays.size <= 1) return
+    val haptic = LocalHapticFeedback.current
+    RemoteLiquidGlassSurface(
+        shape = ContinuousRoundedRectangle(16.dp),
+        alphaScale = 0.88f,
+        modifier = modifier
+            .width(50.dp)
+            .testTag("LeftMonitorSwitchPill")
+            .semantics { contentDescription = "切换显示器" }
+            .clickable {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onCycleMonitor()
+            },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 8.dp, horizontal = 4.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Default.Monitor,
+                contentDescription = null,
+                tint = Color(0xFF93C5FD),
+                modifier = Modifier.size(18.dp),
+            )
+            Text(
+                text = "屏${activeMonitorIndex + 1}/${displays.size}",
+                color = Color.White,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+/**
+ * Floating Liquid Glass Hero Pill shown automatically when the Windows host is on the Lock Screen
+ * (`hostLockState.locked == true`). Disappears immediately the instant Windows unlocks!
+ */
+@Composable
+fun LockScreenUnlockOverlay(
+    hostLockState: FfiHostLockState,
+    hasSavedPassword: Boolean,
+    isUnlocking: Boolean,
+    onOneTapUnlock: () -> Unit,
+    onEditPassword: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    AnimatedVisibility(
+        visible = hostLockState.locked,
+        enter = fadeIn(tween(180)),
+        exit = fadeOut(tween(150)),
+        modifier = modifier,
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.testTag("LockScreenUnlockOverlay"),
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                RemoteLiquidGlassSurface(
+                    shape = ContinuousCapsule,
+                    accentTint = if (hostLockState.serviceReady) Color(0xFF2563EB) else Color(0xFF475569),
+                    alphaScale = 0.96f,
+                    modifier = Modifier
+                        .testTag("UnlockComputerButton")
+                        .clickable(enabled = !isUnlocking) {
+                            if (hostLockState.serviceReady) {
+                                onOneTapUnlock()
+                            } else {
+                                onEditPassword()
+                            }
+                        },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(9.dp),
+                    ) {
+                        if (isUnlocking) {
+                            CircularProgressIndicator(
+                                color = Color.White,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.LockOpen,
+                                contentDescription = "解锁电脑",
+                                tint = Color.White,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                        Text(
+                            text = when {
+                                isUnlocking -> "正在解锁电脑..."
+                                !hostLockState.serviceReady -> "电脑已锁屏（需在电脑端开启系统增强服务）"
+                                hasSavedPassword -> "一键解锁电脑"
+                                else -> "设置密码并解锁电脑"
+                            },
+                            color = Color.White,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                    }
+                }
+
+                if (hostLockState.serviceReady && hasSavedPassword && !isUnlocking) {
+                    RemoteLiquidGlassSurface(
+                        shape = CircleShape,
+                        alphaScale = 0.88f,
+                        modifier = Modifier
+                            .size(44.dp)
+                            .testTag("EditUnlockPasswordBtn")
+                            .clickable(onClick = onEditPassword),
+                    ) {
+                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Default.Key,
+                                contentDescription = "修改解锁密码",
+                                tint = Color(0xFFBAE6FD),
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            val hint = hostLockState.statusHint
+            if (!hint.isNullOrBlank()) {
+                RemoteLiquidGlassSurface(
+                    shape = ContinuousCapsule,
+                    alphaScale = 0.85f,
+                ) {
+                    Text(
+                        text = hint,
+                        color = Color(0xFFFDE68A),
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun UnlockPasswordSetupDialog(
+    hostLabel: String,
+    hasExisting: Boolean,
+    unlockImmediately: Boolean,
+    onDismiss: () -> Unit,
+    onSaveAndMaybeUnlock: (String) -> Unit,
+    onClear: () -> Unit,
+) {
+    var password by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Color(0xF5141B2A),
+        titleContentColor = Color.White,
+        textContentColor = Color(0xFFCBD5E1),
+        title = {
+            Text(
+                text = if (hasExisting) "更新本地解锁密码" else "设置 Windows 一键解锁密码",
+                fontWeight = FontWeight.Bold,
+                fontSize = 16.5.sp,
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "输入「$hostLabel」的 Windows 开机密码或 PIN。密码仅通过本机硬件 Android Keystore 加密存储，绝不上传任何服务器。",
+                    fontSize = 12.5.sp,
+                    lineHeight = 18.sp,
+                    color = Color(0xFF94A3B8),
+                )
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { if (it.length <= 128) password = it },
+                    placeholder = { Text("Windows 密码或 PIN", color = Color(0xFF64748B), fontSize = 13.sp) },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = Color.White,
+                        unfocusedTextColor = Color.White,
+                        focusedBorderColor = Color(0xFF60A5FA),
+                        unfocusedBorderColor = Color.White.copy(alpha = 0.24f),
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("UnlockPasswordInput"),
+                )
+                if (hasExisting) {
+                    TextButton(onClick = onClear) {
+                        Text("清除已保存的密码", color = Color(0xFFF87171), fontSize = 12.sp)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = password.isNotEmpty(),
+                onClick = { onSaveAndMaybeUnlock(password) },
+            ) {
+                Text(
+                    text = if (unlockImmediately) "保存并立即解锁" else "保存",
+                    color = if (password.isNotEmpty()) Color(0xFF60A5FA) else Color(0xFF475569),
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消", color = Color(0xFF94A3B8))
+            }
+        },
+    )
 }
 
 @Composable
@@ -503,6 +767,10 @@ fun FloatingOrbAndControls(
     videoWidth: Int = 0,
     videoHeight: Int = 0,
     stickyModifierTracker: StickyModifierTracker? = null,
+    zoomEnabled: Boolean = false,
+    onToggleZoomEnabled: (Boolean) -> Unit = {},
+    hasSavedUnlockPassword: Boolean = false,
+    onOpenUnlockPasswordDialog: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val haptic = LocalHapticFeedback.current
@@ -554,12 +822,12 @@ fun FloatingOrbAndControls(
         }
     }
 
-    val rightReservedEndDp = if (sidebarVisible) RIGHT_SIDEBAR_WIDTH_DP + safeInsets.end else 0.dp
+    val rightReservedEndDp = RIGHT_SIDEBAR_WIDTH_DP + safeInsets.end
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         val drawerWidthDp = computeDrawerWidthDp(
             containerWidthDp = maxWidth,
-            rightReservedDp = rightReservedEndDp,
+            rightReservedDp = rightReservedEndDp + 6.dp,
             safeStartDp = safeInsets.start,
         )
 
@@ -579,7 +847,7 @@ fun FloatingOrbAndControls(
             )
         }
 
-        // Transient bottom toast (NEVER at TopCenter so Windows titlebars/tabs are never blocked!)
+        // Transient bottom Liquid Glass toast (NEVER at TopCenter so Windows titlebars/tabs are never blocked!)
         AnimatedVisibility(
             visible = !bannerText.isNullOrEmpty() && !drawerExpanded,
             enter = fadeIn(),
@@ -589,49 +857,31 @@ fun FloatingOrbAndControls(
                 .padding(
                     start = safeInsets.start + 12.dp,
                     end = rightReservedEndDp + 12.dp,
-                    bottom = safeInsets.bottom + if (keyboardBarVisible && !keyboardDockedTop) 98.dp else 18.dp,
+                    bottom = safeInsets.bottom + 18.dp,
                 ),
         ) {
-            Surface(
-                shape = CircleShape,
-                color = Color(0xCC0F172A),
-                modifier = Modifier.border(0.75.dp, Color.White.copy(alpha = 0.22f), CircleShape),
+            RemoteLiquidGlassSurface(
+                shape = ContinuousCapsule,
+                alphaScale = 0.90f,
             ) {
                 Text(
                     text = bannerText.orEmpty(),
                     color = Color.White,
                     fontSize = 11.5.sp,
                     fontWeight = FontWeight.Medium,
-                    modifier = Modifier.padding(horizontal = 13.dp, vertical = 5.dp),
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
                 )
             }
         }
 
-        // Floating Quick Keyboard + Sticky Modifiers Bar (mutually exclusive with right drawer)
-        if (keyboardBarVisible && !drawerExpanded) {
-            FloatingKeyboardBar(
-                keySender = keySender,
-                directCommitEnabled = panelUiState.directCommitEnabled,
-                dockedTop = keyboardDockedTop,
-                safeInsets = safeInsets,
-                sidebarReservedEndDp = rightReservedEndDp,
-                onToggleDockPosition = onToggleKeyboardDock,
-                onClose = onToggleKeyboardBar,
-                stickyModifierTracker = stickyModifierTracker,
-                modifier = Modifier
-                    .align(if (keyboardDockedTop) Alignment.TopCenter else Alignment.BottomCenter)
-                    .padding(end = rightReservedEndDp),
-            )
-        }
-
-        // Right Slide-Over Control Drawer (adjacent to the Right Sidebar, bounded <= 304.dp with >= 44.dp scrim)
+        // Right Slide-Over Liquid Glass Control Drawer (adjacent to the Right Sidebar)
         AnimatedVisibility(
             visible = drawerExpanded,
             enter = slideInHorizontally(initialOffsetX = { it }) + fadeIn(),
             exit = slideOutHorizontally(targetOffsetX = { it }) + fadeOut(),
             modifier = Modifier
                 .align(Alignment.CenterEnd)
-                .padding(end = rightReservedEndDp)
+                .padding(end = rightReservedEndDp + 6.dp)
                 .fillMaxHeight(),
         ) {
             UuRightControlDrawer(
@@ -640,7 +890,7 @@ fun FloatingOrbAndControls(
                 renderedFps = renderedFps,
                 drawerWidthDp = drawerWidthDp,
                 safeInsets = safeInsets,
-                sidebarVisible = sidebarVisible,
+                sidebarVisible = true,
                 displays = displays,
                 activeMonitorIndex = activeMonitorIndex,
                 onSelectMonitor = onSelectMonitor,
@@ -653,6 +903,10 @@ fun FloatingOrbAndControls(
                 inputMode = inputMode,
                 touchSettings = touchSettings,
                 zoomScale = zoomScale,
+                zoomEnabled = zoomEnabled,
+                onToggleZoomEnabled = onToggleZoomEnabled,
+                hasSavedUnlockPassword = hasSavedUnlockPassword,
+                onOpenUnlockPasswordDialog = onOpenUnlockPasswordDialog,
                 transportMode = transportMode,
                 showConnectionHud = showConnectionHud,
                 onToggleShowConnectionHud = onToggleShowConnectionHud,
@@ -694,98 +948,51 @@ fun FloatingOrbAndControls(
             )
         }
 
-        // Right Black-Bar Sidebar (background extends across right cutout; content always 54.dp wide)
-        if (sidebarVisible) {
-            RightRemoteSidebar(
-                sessionState = sessionState,
-                stats = stats,
-                safeInsets = safeInsets,
-                displays = displays,
-                activeMonitorIndex = activeMonitorIndex,
-                onCycleMonitor = onCycleMonitor,
-                excessRttMs = excessRttMs,
-                renderStalled = renderStalled,
-                touchSettings = touchSettings,
-                drawerExpanded = drawerExpanded,
-                keyboardBarVisible = keyboardBarVisible,
-                showConnectionHud = showConnectionHud,
-                onSendMouseWheel = onSendMouseWheel,
-                onScrollStripStateChanged = { scrolling, fingerY, trackH ->
-                    rightBarScrolling = scrolling
-                    if (scrolling) {
-                        scrollThumbFingerYPx = fingerY
-                        scrollTrackHeightPx = trackH
-                    }
-                },
-                onToggleDrawer = {
-                    if (drawerExpanded) {
-                        pressTracker.releaseAll()
-                        setDrawerExpanded(false)
-                    } else {
-                        if (keyboardBarVisible) {
-                            onToggleKeyboardBar()
-                        }
-                        setDrawerExpanded(true)
-                    }
-                },
-                onToggleKeyboard = {
-                    if (drawerExpanded) {
-                        pressTracker.releaseAll()
-                        setDrawerExpanded(false)
-                    }
-                    onToggleKeyboardBar()
-                },
-                onShowDesktop = { fireOneShotShortcut(winDShortcut) },
-                onShowAllWindows = { fireOneShotShortcut(winTabShortcut) },
-                onToggleTelemetry = { onToggleShowConnectionHud(!showConnectionHud) },
-                onCollapseSidebar = {
-                    setDrawerExpanded(false)
-                    onToggleSidebarVisible()
-                },
-                modifier = Modifier.align(Alignment.CenterEnd),
-            )
-        } else {
-            // Minimal edge handle when user collapses the right sidebar: tight width keeps adjacent
-            // VirtualMouseToggle (reserved clear of COLLAPSED_SIDEBAR_RESERVED_END_DP) 100% unobstructed.
-            val edgeVerticalBias = (sidebarVerticalBias.coerceIn(0f, 1f) * 2f - 1f)
-            Box(
-                modifier = Modifier
-                    .align(BiasAlignment(horizontalBias = 1f, verticalBias = edgeVerticalBias))
-                    .padding(
-                        top = safeInsets.top,
-                        bottom = safeInsets.bottom,
-                        end = safeInsets.end,
-                    )
-                    .size(width = COLLAPSED_SIDEBAR_HANDLE_TOUCH_WIDTH_DP, height = 56.dp)
-                    .semantics { contentDescription = "FloatingOrb" }
-                    .clickable { onToggleSidebarVisible() },
-                contentAlignment = Alignment.CenterEnd,
-            ) {
-                Box(
-                    modifier = Modifier
-                        .width(22.dp)
-                        .height(54.dp)
-                        .clip(RoundedCornerShape(topStart = 12.dp, bottomStart = 12.dp))
-                        .background(Color(0x99111827))
-                        .border(
-                            0.75.dp,
-                            Color.White.copy(alpha = 0.22f),
-                            RoundedCornerShape(topStart = 12.dp, bottomStart = 12.dp),
-                        ),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.ChevronLeft,
-                        contentDescription = "展开侧边栏",
-                        tint = Color.White.copy(alpha = 0.85f),
-                        modifier = Modifier.size(16.dp),
-                    )
+        // Permanent Widened Liquid Glass Right Dock (no collapse chevron; monitor switcher lives on the left bar)
+        RightRemoteSidebar(
+            sessionState = sessionState,
+            stats = stats,
+            safeInsets = safeInsets,
+            excessRttMs = excessRttMs,
+            renderStalled = renderStalled,
+            touchSettings = touchSettings,
+            drawerExpanded = drawerExpanded,
+            keyboardBarVisible = keyboardBarVisible,
+            showConnectionHud = showConnectionHud,
+            onSendMouseWheel = onSendMouseWheel,
+            onScrollStripStateChanged = { scrolling, fingerY, trackH ->
+                rightBarScrolling = scrolling
+                if (scrolling) {
+                    scrollThumbFingerYPx = fingerY
+                    scrollTrackHeightPx = trackH
                 }
-            }
-        }
+            },
+            onToggleDrawer = {
+                if (drawerExpanded) {
+                    pressTracker.releaseAll()
+                    setDrawerExpanded(false)
+                } else {
+                    if (keyboardBarVisible) {
+                        onToggleKeyboardBar()
+                    }
+                    setDrawerExpanded(true)
+                }
+            },
+            onToggleKeyboard = {
+                if (drawerExpanded) {
+                    pressTracker.releaseAll()
+                    setDrawerExpanded(false)
+                }
+                onToggleKeyboardBar()
+            },
+            onShowDesktop = { fireOneShotShortcut(winDShortcut) },
+            onShowAllWindows = { fireOneShotShortcut(winTabShortcut) },
+            onToggleTelemetry = { onToggleShowConnectionHud(!showConnectionHud) },
+            modifier = Modifier.align(Alignment.CenterEnd),
+        )
 
         // Transient white capsule scrollbar thumb & top-center `滚动` pill (strictly while sliding right bar!)
-        if (sidebarVisible && rightBarScrolling && !drawerExpanded) {
+        if (rightBarScrolling && !drawerExpanded) {
             val thumbHeightDp = 64.dp
             val thumbHeightPx = with(density) { thumbHeightDp.toPx() }
             val thumbPadPx = with(density) { 18.dp.toPx() }
@@ -842,9 +1049,6 @@ private fun RightRemoteSidebar(
     sessionState: FfiSessionState,
     stats: FfiSessionStats,
     safeInsets: SafeEdgeInsets,
-    displays: List<RemoteDisplayInfo>,
-    activeMonitorIndex: Int,
-    onCycleMonitor: () -> Unit,
     excessRttMs: Long = 0L,
     renderStalled: Boolean = false,
     touchSettings: TouchSettings,
@@ -858,7 +1062,6 @@ private fun RightRemoteSidebar(
     onShowDesktop: () -> Unit,
     onShowAllWindows: () -> Unit,
     onToggleTelemetry: () -> Unit,
-    onCollapseSidebar: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
@@ -898,83 +1101,67 @@ private fun RightRemoteSidebar(
         else -> 2
     }
 
-    Column(
+    Box(
         modifier = modifier
             .testTag("RightRemoteSidebar")
             .width(RIGHT_SIDEBAR_WIDTH_DP + safeInsets.end)
             .fillMaxHeight()
-            .background(Color(0xDC05070B))
             .padding(
-                top = safeInsets.top,
-                bottom = safeInsets.bottom,
-                end = safeInsets.end,
-            )
-            .onSizeChanged { sz -> trackHeightPx = sz.height.toFloat() }
-            .pointerInput(scrollSlopPx, scrollStepPx, densityScale) {
-                // Initial pass disambiguates tap (<12dp -> child clickable fires) vs vertical scroll (>=12dp -> cancels tap!)
-                awaitPointerEventScope {
-                    while (true) {
-                        val downEv = awaitPointerEvent(PointerEventPass.Initial)
-                        val down = downEv.changes.firstOrNull { it.pressed } ?: continue
-                        inertiaJob?.cancel()
-                        val pointerId = down.id
-                        val downY = down.position.y
-                        var prevY = downY
-                        var prevMoveMs = down.uptimeMillis
-                        var lastNonZeroMoveMs = down.uptimeMillis
-                        var lastEventMs = down.uptimeMillis
-                        var velYPxPerSec = 0f
-                        var scrolling = false
-                        var scrollAccum = 0f
-                        try {
-                            while (true) {
-                                val ev = awaitPointerEvent(PointerEventPass.Initial)
-                                val ch = ev.changes.firstOrNull { it.id == pointerId } ?: break
-                                lastEventMs = ch.uptimeMillis
-                                if (!ch.pressed) {
-                                    if (scrolling) {
-                                        ch.consume()
+                top = safeInsets.top + 6.dp,
+                bottom = safeInsets.bottom + 6.dp,
+                start = 3.dp,
+                end = safeInsets.end + 4.dp,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        RemoteLiquidGlassSurface(
+            shape = ContinuousRoundedRectangle(24.dp),
+            alphaScale = 0.88f,
+            modifier = Modifier
+                .fillMaxSize()
+                .onSizeChanged { sz -> trackHeightPx = sz.height.toFloat() }
+                .pointerInput(scrollSlopPx, scrollStepPx, densityScale) {
+                    // Initial pass disambiguates tap (<12dp -> child clickable fires) vs vertical scroll (>=12dp -> cancels tap!)
+                    awaitPointerEventScope {
+                        while (true) {
+                            val downEv = awaitPointerEvent(PointerEventPass.Initial)
+                            val down = downEv.changes.firstOrNull { it.pressed } ?: continue
+                            inertiaJob?.cancel()
+                            val pointerId = down.id
+                            val downY = down.position.y
+                            var prevY = downY
+                            var prevMoveMs = down.uptimeMillis
+                            var lastNonZeroMoveMs = down.uptimeMillis
+                            var lastEventMs = down.uptimeMillis
+                            var velYPxPerSec = 0f
+                            var scrolling = false
+                            var scrollAccum = 0f
+                            try {
+                                while (true) {
+                                    val ev = awaitPointerEvent(PointerEventPass.Initial)
+                                    val ch = ev.changes.firstOrNull { it.id == pointerId } ?: break
+                                    lastEventMs = ch.uptimeMillis
+                                    if (!ch.pressed) {
+                                        if (scrolling) {
+                                            ch.consume()
+                                        }
+                                        break
                                     }
-                                    break
-                                }
-                                val curY = ch.position.y
-                                val dyFromDown = curY - downY
-                                if (!scrolling &&
-                                    !latestDrawerExpanded &&
-                                    RightBarScrollHelper.shouldEnterScrollMode(dyFromDown, scrollSlopPx)
-                                ) {
-                                    scrolling = true
-                                    prevY = curY
-                                    prevMoveMs = ch.uptimeMillis
-                                    lastNonZeroMoveMs = ch.uptimeMillis
-                                    latestOnScrollState(true, curY, trackHeightPx)
-                                    val ts = latestTouchSettings
-                                    val (wheelDy, rem) = WheelScrollIntegrator.accumulate(
-                                        prevAccumPx = scrollAccum,
-                                        dyPx = dyFromDown,
-                                        stepPx = scrollStepPx,
-                                        naturalScroll = ts.naturalScroll,
-                                        scrollSpeed = ts.scrollSpeed,
-                                    )
-                                    scrollAccum = rem
-                                    if (wheelDy.toInt() != 0) {
-                                        latestOnSendWheel(0, wheelDy)
-                                    }
-                                    ch.consume()
-                                } else if (scrolling) {
-                                    val dy = curY - prevY
-                                    val dtMs = (ch.uptimeMillis - prevMoveMs).coerceIn(1L, 100L)
-                                    prevY = curY
-                                    prevMoveMs = ch.uptimeMillis
-                                    latestOnScrollState(true, curY, trackHeightPx)
-                                    if (abs(dy) > 0.25f) {
+                                    val curY = ch.position.y
+                                    val dyFromDown = curY - downY
+                                    if (!scrolling &&
+                                        !latestDrawerExpanded &&
+                                        RightBarScrollHelper.shouldEnterScrollMode(dyFromDown, scrollSlopPx)
+                                    ) {
+                                        scrolling = true
+                                        prevY = curY
+                                        prevMoveMs = ch.uptimeMillis
                                         lastNonZeroMoveMs = ch.uptimeMillis
-                                        val instVel = dy / (dtMs / 1000f)
-                                        velYPxPerSec = velYPxPerSec * 0.45f + instVel * 0.55f
+                                        latestOnScrollState(true, curY, trackHeightPx)
                                         val ts = latestTouchSettings
                                         val (wheelDy, rem) = WheelScrollIntegrator.accumulate(
                                             prevAccumPx = scrollAccum,
-                                            dyPx = dy,
+                                            dyPx = dyFromDown,
                                             stepPx = scrollStepPx,
                                             naturalScroll = ts.naturalScroll,
                                             scrollSpeed = ts.scrollSpeed,
@@ -983,41 +1170,65 @@ private fun RightRemoteSidebar(
                                         if (wheelDy.toInt() != 0) {
                                             latestOnSendWheel(0, wheelDy)
                                         }
+                                        ch.consume()
+                                    } else if (scrolling) {
+                                        val dy = curY - prevY
+                                        val dtMs = (ch.uptimeMillis - prevMoveMs).coerceIn(1L, 100L)
+                                        prevY = curY
+                                        prevMoveMs = ch.uptimeMillis
+                                        latestOnScrollState(true, curY, trackHeightPx)
+                                        if (abs(dy) > 0.25f) {
+                                            lastNonZeroMoveMs = ch.uptimeMillis
+                                            val instVel = dy / (dtMs / 1000f)
+                                            velYPxPerSec = velYPxPerSec * 0.45f + instVel * 0.55f
+                                            val ts = latestTouchSettings
+                                            val (wheelDy, rem) = WheelScrollIntegrator.accumulate(
+                                                prevAccumPx = scrollAccum,
+                                                dyPx = dy,
+                                                stepPx = scrollStepPx,
+                                                naturalScroll = ts.naturalScroll,
+                                                scrollSpeed = ts.scrollSpeed,
+                                            )
+                                            scrollAccum = rem
+                                            if (wheelDy.toInt() != 0) {
+                                                latestOnSendWheel(0, wheelDy)
+                                            }
+                                        }
+                                        ch.consume()
                                     }
-                                    ch.consume()
                                 }
-                            }
-                        } finally {
-                            if (scrolling) {
-                                latestOnScrollState(false, 0f, trackHeightPx)
-                                val pauseMs = (lastEventMs - lastNonZeroMoveMs).coerceAtLeast(0L)
-                                val maxVel = WheelScrollIntegrator.MAX_INERTIA_VEL_DP_PER_SEC * densityScale
-                                val minStopVel = 22f * densityScale
-                                if (!latestDrawerExpanded &&
-                                    WheelScrollIntegrator.shouldLaunchInertia(velYPxPerSec, pauseMs, densityScale)
-                                ) {
-                                    inertiaJob = coroutineScope.launch {
-                                        var v = velYPxPerSec.coerceIn(-maxVel, maxVel)
-                                        var rem = scrollAccum
-                                        var lastFrameNs = 0L
-                                        while (abs(v) >= minStopVel && !latestDrawerExpanded) {
-                                            withFrameNanos { ns ->
-                                                val dtSec = if (lastFrameNs == 0L) 1f / 60f
-                                                else ((ns - lastFrameNs) / 1_000_000_000f).coerceIn(0.002f, 0.04f)
-                                                lastFrameNs = ns
-                                                val ts = latestTouchSettings
-                                                val (wheelDy, nextRem) = WheelScrollIntegrator.accumulate(
-                                                    prevAccumPx = rem,
-                                                    dyPx = v * dtSec,
-                                                    stepPx = scrollStepPx,
-                                                    naturalScroll = ts.naturalScroll,
-                                                    scrollSpeed = ts.scrollSpeed,
-                                                )
-                                                rem = nextRem
-                                                if (wheelDy.toInt() != 0) {
-                                                    latestOnSendWheel(0, wheelDy)
+                            } finally {
+                                if (scrolling) {
+                                    latestOnScrollState(false, 0f, trackHeightPx)
+                                    val pauseMs = (lastEventMs - lastNonZeroMoveMs).coerceAtLeast(0L)
+                                    val maxVel = WheelScrollIntegrator.MAX_INERTIA_VEL_DP_PER_SEC * densityScale
+                                    val minStopVel = 22f * densityScale
+                                    if (!latestDrawerExpanded &&
+                                        WheelScrollIntegrator.shouldLaunchInertia(velYPxPerSec, pauseMs, densityScale)
+                                    ) {
+                                        inertiaJob = coroutineScope.launch {
+                                            var v = velYPxPerSec.coerceIn(-maxVel, maxVel)
+                                            var rem = scrollAccum
+                                            var lastFrameNs = 0L
+                                            while (abs(v) >= minStopVel && !latestDrawerExpanded) {
+                                                withFrameNanos { ns ->
+                                                    val dtSec = if (lastFrameNs == 0L) 1f / 60f
+                                                    else ((ns - lastFrameNs) / 1_000_000_000f).coerceIn(0.002f, 0.04f)
+                                                    lastFrameNs = ns
+                                                    val ts = latestTouchSettings
+                                                    val (wheelDy, nextRem) = WheelScrollIntegrator.accumulate(
+                                                        prevAccumPx = rem,
+                                                        dyPx = v * dtSec,
+                                                        stepPx = scrollStepPx,
+                                                        naturalScroll = ts.naturalScroll,
+                                                        scrollSpeed = ts.scrollSpeed,
+                                                    )
+                                                    rem = nextRem
+                                                    if (wheelDy.toInt() != 0) {
+                                                        latestOnSendWheel(0, wheelDy)
+                                                    }
+                                                    v = WheelScrollIntegrator.decayVelocity(v, dtSec)
                                                 }
-                                                v = WheelScrollIntegrator.decayVelocity(v, dtSec)
                                             }
                                         }
                                     }
@@ -1025,95 +1236,73 @@ private fun RightRemoteSidebar(
                             }
                         }
                     }
-                }
-            }
-            .pointerInput(Unit) {
-                awaitPointerEventScope {
-                    while (true) {
-                        val ev = awaitPointerEvent()
-                        ev.changes.forEach { it.consume() }
+                },
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(vertical = 10.dp, horizontal = 4.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.SpaceBetween,
+            ) {
+                SidebarActionItem(
+                    icon = Icons.Default.Tune,
+                    label = "操作",
+                    active = drawerExpanded,
+                    contentDesc = "FloatingOrb",
+                    onClick = onToggleDrawer,
+                )
+                SidebarActionItem(
+                    icon = Icons.Default.Keyboard,
+                    label = "键盘",
+                    active = keyboardBarVisible,
+                    onClick = onToggleKeyboard,
+                )
+                SidebarActionItem(
+                    icon = Icons.Default.DesktopWindows,
+                    label = "桌面",
+                    active = false,
+                    onClick = onShowDesktop,
+                )
+                SidebarActionItem(
+                    icon = Icons.Default.GridView,
+                    label = "窗口",
+                    active = false,
+                    onClick = onShowAllWindows,
+                )
+
+                // Bottom Liquid Glass signal bars indicator (tapping toggles left telemetry HUD!)
+                RemoteGlassTileSurface(
+                    active = showConnectionHud,
+                    accentColor = Color(0xFF2563EB),
+                    shape = ContinuousRoundedRectangle(14.dp),
+                    modifier = Modifier
+                        .width(50.dp)
+                        .clickable(onClick = onToggleTelemetry)
+                        .padding(horizontal = 4.dp, vertical = 7.dp),
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        SignalStrengthBars(
+                            activeBars = signalBars,
+                            activeColor = signalColor,
+                            modifier = Modifier.size(width = 21.dp, height = 14.dp),
+                        )
+                        Text(
+                            text = if (lanDirect) "LAN" else "${rttMs}ms",
+                            color = signalColor,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Clip,
+                        )
                     }
                 }
             }
-            .verticalScroll(rememberScrollState())
-            .padding(vertical = 4.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.SpaceBetween,
-    ) {
-        // Top collapse chevron (>= 40.dp compact height so all 5-6 items fit comfortably in 360dp landscape)
-        Box(
-            modifier = Modifier
-                .defaultMinSize(minWidth = 46.dp, minHeight = 36.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .clickable(onClick = onCollapseSidebar),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = Icons.Default.ChevronRight,
-                contentDescription = "隐藏侧边栏",
-                tint = Color(0xFF94A3B8),
-                modifier = Modifier.size(18.dp),
-            )
-        }
-
-        SidebarActionItem(
-            icon = Icons.Default.Tune,
-            label = "操作",
-            active = drawerExpanded,
-            contentDesc = "FloatingOrb",
-            onClick = onToggleDrawer,
-        )
-        SidebarActionItem(
-            icon = Icons.Default.Keyboard,
-            label = "键盘",
-            active = keyboardBarVisible,
-            onClick = onToggleKeyboard,
-        )
-        if (displays.size > 1) {
-            SidebarActionItem(
-                icon = Icons.Default.Monitor,
-                label = "屏${activeMonitorIndex + 1}/${displays.size}",
-                active = false,
-                contentDesc = "切换显示器",
-                onClick = onCycleMonitor,
-            )
-        }
-        SidebarActionItem(
-            icon = Icons.Default.DesktopWindows,
-            label = "桌面",
-            active = false,
-            onClick = onShowDesktop,
-        )
-        SidebarActionItem(
-            icon = Icons.Default.GridView,
-            label = "窗口",
-            active = false,
-            onClick = onShowAllWindows,
-        )
-
-        // Bottom signal bars indicator (tapping toggles UU-style left black-bar stats!)
-        Column(
-            modifier = Modifier
-                .clip(RoundedCornerShape(10.dp))
-                .background(if (showConnectionHud) Color(0x332563EB) else Color.Transparent)
-                .clickable(onClick = onToggleTelemetry)
-                .padding(horizontal = 6.dp, vertical = 6.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(3.dp),
-        ) {
-            SignalStrengthBars(
-                activeBars = signalBars,
-                activeColor = signalColor,
-                modifier = Modifier.size(width = 20.dp, height = 14.dp),
-            )
-            Text(
-                text = if (lanDirect) "LAN" else "${rttMs}ms",
-                color = signalColor,
-                fontSize = 9.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Clip,
-            )
         }
     }
 }
@@ -1126,31 +1315,36 @@ private fun SidebarActionItem(
     contentDesc: String = label,
     onClick: () -> Unit,
 ) {
-    Column(
+    RemoteGlassTileSurface(
+        active = active,
+        accentColor = Color(0xFF3B82F6),
+        shape = ContinuousRoundedRectangle(15.dp),
         modifier = Modifier
-            .width(48.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(if (active) Color(0xCC2563EB) else Color.Transparent)
+            .width(50.dp)
             .semantics { contentDescription = contentDesc }
             .clickable(onClick = onClick)
-            .padding(vertical = 5.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(2.dp),
+            .padding(vertical = 7.dp),
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = if (active) Color.White else Color(0xFFD5DCE6),
-            modifier = Modifier.size(20.dp),
-        )
-        Text(
-            text = label,
-            color = if (active) Color.White else Color(0xFFB8C2D0),
-            fontSize = 10.sp,
-            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (active) Color.White else Color(0xFFE5EEFF),
+                modifier = Modifier.size(21.dp),
+            )
+            Text(
+                text = label,
+                color = if (active) Color.White else Color(0xFFCBD5E1),
+                fontSize = 10.5.sp,
+                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 
@@ -1218,6 +1412,10 @@ private fun UuRightControlDrawer(
     inputMode: InputMode,
     touchSettings: TouchSettings,
     zoomScale: Float,
+    zoomEnabled: Boolean = false,
+    onToggleZoomEnabled: (Boolean) -> Unit = {},
+    hasSavedUnlockPassword: Boolean = false,
+    onOpenUnlockPasswordDialog: () -> Unit = {},
     transportMode: FfiTransportMode,
     showConnectionHud: Boolean,
     onToggleShowConnectionHud: (Boolean) -> Unit,
@@ -1280,45 +1478,45 @@ private fun UuRightControlDrawer(
 
     val drawerEndInset = if (sidebarVisible) 0.dp else safeInsets.end
 
-    Surface(
+    // Floating Liquid Glass Control Drawer:
+    // Uses Material 3 Surface's `pointerInput(Unit) {}` sibling hit-test shield:
+    // blocks touches from falling through to the scrim/video behind it WITHOUT consuming child
+    // scroll events (0 ms instant verticalScroll!) and WITHOUT merging child semantics.
+    Box(
         modifier = Modifier
             .width(drawerWidthDp + drawerEndInset)
             .fillMaxHeight()
+            .padding(
+                top = safeInsets.top + 6.dp,
+                bottom = safeInsets.bottom + 6.dp,
+                end = drawerEndInset,
+            )
             .testTag("RightControlDrawer")
-            .pointerInput(Unit) {
-                awaitPointerEventScope {
-                    while (true) {
-                        val ev = awaitPointerEvent(PointerEventPass.Main)
-                        ev.changes.forEach { it.consume() }
-                    }
-                }
-            },
-        color = Color(0xF0171A21),
-        tonalElevation = 8.dp,
+            .pointerInput(Unit) {},
     ) {
-        AnimatedContent(
-            targetState = currentPage,
-            transitionSpec = {
-                val forward = targetState.ordinal >= initialState.ordinal
-                val enter = slideInHorizontally(tween(180)) { w -> if (forward) w / 4 else -w / 4 } + fadeIn(tween(150))
-                val exit = slideOutHorizontally(tween(140)) { w -> if (forward) -w / 5 else w / 5 } + fadeOut(tween(110))
-                enter togetherWith exit
-            },
-            label = "uu_drawer_page",
-        ) { page ->
-            val pageScrollState = remember(page) { ScrollState(0) }
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(
-                        top = safeInsets.top,
-                        bottom = safeInsets.bottom,
-                        end = drawerEndInset,
-                    )
-                    .verticalScroll(pageScrollState)
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(11.dp),
-            ) {
+        RemoteLiquidGlassSurface(
+            shape = ContinuousRoundedRectangle(26.dp),
+            alphaScale = 0.94f,
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            AnimatedContent(
+                targetState = currentPage,
+                transitionSpec = {
+                    val forward = targetState.ordinal >= initialState.ordinal
+                    val enter = slideInHorizontally(tween(170)) { w -> if (forward) w / 4 else -w / 4 } + fadeIn(tween(140))
+                    val exit = slideOutHorizontally(tween(130)) { w -> if (forward) -w / 5 else w / 5 } + fadeOut(tween(100))
+                    enter togetherWith exit
+                },
+                label = "uu_drawer_page",
+            ) { page ->
+                val pageScrollState = remember(page) { ScrollState(0) }
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(pageScrollState)
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(11.dp),
+                ) {
                 when (page) {
                     DrawerPage.HOME -> {
                         // Top telemetry header (data usage + live LAN/Relay status)
@@ -1377,7 +1575,7 @@ private fun UuRightControlDrawer(
                             }
                         }
 
-                    // UU-style Horizontal Quick Tile Strip
+                    // Liquid Glass Horizontal Quick Tile Strip (manual clipboard removed — pure auto sync!)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1410,34 +1608,11 @@ private fun UuRightControlDrawer(
                             onClick = onRequestIdr,
                         )
                         UuQuickTile(
-                            icon = Icons.Default.ContentPaste,
-                            label = "剪贴板",
-                            active = false,
-                            onClick = onPushClipboard,
-                        )
-                        UuQuickTile(
                             icon = Icons.Default.VisibilityOff,
                             label = "防窥黑屏",
                             active = panelUiState.privacyScreen,
                             onClick = {
                                 applyDisplayUpdate(panelUiState.copy(privacyScreen = !panelUiState.privacyScreen))
-                            },
-                        )
-                        UuQuickTile(
-                            icon = Icons.Default.ZoomIn,
-                            label = when {
-                                zoomScale < 1.25f -> "放大1.5x"
-                                zoomScale < 1.75f -> "放大2.0x"
-                                else -> "还原1.0x"
-                            },
-                            active = zoomScale > 1.05f,
-                            onClick = {
-                                val nextScale = when {
-                                    zoomScale < 1.25f -> 1.5f
-                                    zoomScale < 1.75f -> 2.0f
-                                    else -> 1.0f
-                                }
-                                onSetZoomScale(nextScale)
                             },
                         )
                         if (zoomScale > 1.05f) {
@@ -1450,92 +1625,59 @@ private fun UuRightControlDrawer(
                         }
                     }
 
-                    // `操作` — Crisp 2-Tab Mode Switcher (`屏幕触控` | `鼠标指针`)
-                    Text("操作", color = Color(0xFF94A3B8), fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                    Column(
+                    // Explicit `画面放大` Liquid Glass Toggle Card (default OFF -> zero accidental pinch-zoom!)
+                    RemoteGlassTileSurface(
+                        active = false,
+                        shape = ContinuousRoundedRectangle(16.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(Color(0xFF232732)),
-                    ) {
-                        Row(modifier = Modifier.fillMaxWidth()) {
-                            UuModeTab(
-                                label = "屏幕触控",
-                                icon = Icons.Default.TouchApp,
-                                selected = inputMode == InputMode.DIRECT_TOUCH,
-                                onClick = { onToggleInputMode(InputMode.DIRECT_TOUCH) },
-                                modifier = Modifier.weight(1f),
-                            )
-                            UuModeTab(
-                                label = "鼠标指针",
-                                icon = Icons.Default.Mouse,
-                                selected = inputMode == InputMode.TRACKPAD,
-                                onClick = { onToggleInputMode(InputMode.TRACKPAD) },
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalArrangement = Arrangement.spacedBy(3.dp),
-                        ) {
-                            Text(
-                                text = if (inputMode == InputMode.DIRECT_TOUCH) "Win 原生多点触控" else "传统鼠标指针（触控板手感）",
-                                color = Color.White,
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Text(
-                                text = if (inputMode == InputMode.DIRECT_TOUCH) {
-                                    "指哪点哪 1:1 直通 Windows 触控屏，支持滑动滚动、长按右键与双指缩放。"
-                                } else {
-                                    "单指相对滑移光标、轻点左键、双指轻点右键、双指滑动滚轮。"
-                                },
-                                color = Color(0xFF9CA3AF),
-                                fontSize = 11.sp,
-                                lineHeight = 15.sp,
-                            )
-                        }
-                    }
-
-                    // Always-visible `虚拟鼠标轮盘` Card (Wujie style — works in BOTH 屏幕触控 & 鼠标指针!)
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(Color(0xFF232732))
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                            .testTag("PinchZoomToggleCard"),
                     ) {
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "虚拟鼠标轮盘",
+                                    text = "双指画面放大",
                                     color = Color.White,
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.SemiBold,
                                 )
                                 Text(
-                                    text = "五区磨砂轮盘 · 触控与指针模式均可展开",
-                                    color = Color(0xFF9CA3AF),
+                                    text = if (zoomEnabled) {
+                                        "已开启（当前 ${"%.1f".format(zoomScale)}x）· 双指捏合放大，关闭自动还原"
+                                    } else {
+                                        "默认关闭，防止双指误放大；打开后支持双指自由放大"
+                                    },
+                                    color = Color(0xFF94A3B8),
                                     fontSize = 10.5.sp,
                                 )
                             }
-                            Switch(
-                                checked = showVirtualMouseWheel,
-                                onCheckedChange = onToggleVirtualMouseWheel,
-                                colors = drawerSwitchColors,
+                            Spacer(Modifier.width(8.dp))
+                            LiquidGlassSwitch(
+                                checked = zoomEnabled,
+                                onCheckedChange = onToggleZoomEnabled,
+                                darkGlass = true,
                             )
                         }
+                    }
 
-                        if (showVirtualMouseWheel) {
-                            HorizontalDivider(color = Color(0xFF313746))
-
+                    // Always-visible `虚拟鼠标轮盘` Liquid Glass Card (works alongside direct touch!)
+                    RemoteGlassTileSurface(
+                        active = false,
+                        shape = ContinuousRoundedRectangle(16.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -1543,22 +1685,53 @@ private fun UuRightControlDrawer(
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "左侧黑边辅助左右键",
-                                        color = Color(0xFFE2E8F0),
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Medium,
+                                        text = "虚拟鼠标轮盘",
+                                        color = Color.White,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
                                     )
                                     Text(
-                                        text = "拖动轮盘 ✛ 时在左侧黑边动态显示",
+                                        text = "直触模式下随时点开精控鼠标、右键与滚轮",
                                         color = Color(0xFF94A3B8),
-                                        fontSize = 10.sp,
+                                        fontSize = 10.5.sp,
                                     )
                                 }
-                                Switch(
-                                    checked = showLeftMouseButtons,
-                                    onCheckedChange = onToggleLeftMouseButtons,
-                                    colors = drawerSwitchColors,
+                                Spacer(Modifier.width(8.dp))
+                                LiquidGlassSwitch(
+                                    checked = showVirtualMouseWheel,
+                                    onCheckedChange = onToggleVirtualMouseWheel,
+                                    darkGlass = true,
                                 )
+                            }
+
+                            if (showVirtualMouseWheel) {
+                                HorizontalDivider(color = Color.White.copy(alpha = 0.12f))
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "左侧黑边辅助左右键",
+                                            color = Color(0xFFE2E8F0),
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        )
+                                        Text(
+                                            text = "仅拖动轮盘 ✛ 时在左侧动态显示",
+                                            color = Color(0xFF94A3B8),
+                                            fontSize = 10.sp,
+                                        )
+                                    }
+                                    Spacer(Modifier.width(8.dp))
+                                    LiquidGlassSwitch(
+                                        checked = showLeftMouseButtons,
+                                        onCheckedChange = onToggleLeftMouseButtons,
+                                        darkGlass = true,
+                                    )
+                                }
                             }
                         }
                     }
@@ -1617,40 +1790,41 @@ private fun UuRightControlDrawer(
                         }
                     }
 
-                    // 3 Clean Sub-Page Navigation Rows (matching UU Remote `显示 / 快捷操作 / 更多`)
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(Color(0xFF232732)),
+                    // 3 Clean Liquid Glass Sub-Page Navigation Rows
+                    RemoteGlassTileSurface(
+                        active = false,
+                        shape = ContinuousRoundedRectangle(16.dp),
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
-                        val resSummary = formatDrawerResolutionSummary(panelUiState, videoWidth, videoHeight)
-                        val brSummary = "${panelUiState.selectedMaxBitrate / 1000u}M"
-                        UuDrawerNavRow(
-                            icon = Icons.Default.Monitor,
-                            title = "显示与画质",
-                            subtitle = "$resSummary · ${panelUiState.selectedFps}帧 · $brSummary",
-                            onClick = { currentPage = DrawerPage.DISPLAY },
-                        )
-                        HorizontalDivider(color = Color(0xFF313746), modifier = Modifier.padding(horizontal = 12.dp))
-                        UuDrawerNavRow(
-                            icon = Icons.Default.Bolt,
-                            title = "系统快捷操作",
-                            subtitle = "复制/粘贴/任务管理器/截屏",
-                            onClick = { currentPage = DrawerPage.SHORTCUTS },
-                        )
-                        HorizontalDivider(color = Color(0xFF313746), modifier = Modifier.padding(horizontal = 12.dp))
-                        UuDrawerNavRow(
-                            icon = Icons.Default.Settings,
-                            title = "操控与网络",
-                            subtitle = when (transportMode) {
-                                FfiTransportMode.TCP_RELAY -> "极速 TCP · 灵敏度 ${"%.1f".format(touchSettings.pointerSensitivity)}x"
-                                FfiTransportMode.AUTO -> "智能通道 · 灵敏度 ${"%.1f".format(touchSettings.pointerSensitivity)}x"
-                                FfiTransportMode.FORCE_WSS -> "WSS 中继 · 灵敏度 ${"%.1f".format(touchSettings.pointerSensitivity)}x"
-                                FfiTransportMode.FORCE_QUIC -> "仅 QUIC · 灵敏度 ${"%.1f".format(touchSettings.pointerSensitivity)}x"
-                            },
-                            onClick = { currentPage = DrawerPage.CONTROL_NET },
-                        )
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            val resSummary = formatDrawerResolutionSummary(panelUiState, videoWidth, videoHeight)
+                            val brSummary = "${panelUiState.selectedMaxBitrate / 1000u}M"
+                            UuDrawerNavRow(
+                                icon = Icons.Default.Monitor,
+                                title = "显示与画质",
+                                subtitle = "$resSummary · ${panelUiState.selectedFps}帧 · $brSummary",
+                                onClick = { currentPage = DrawerPage.DISPLAY },
+                            )
+                            HorizontalDivider(color = Color.White.copy(alpha = 0.10f), modifier = Modifier.padding(horizontal = 12.dp))
+                            UuDrawerNavRow(
+                                icon = Icons.Default.Bolt,
+                                title = "系统快捷操作",
+                                subtitle = "复制/粘贴/任务管理器/截屏（也可从左侧横滑呼出）",
+                                onClick = { currentPage = DrawerPage.SHORTCUTS },
+                            )
+                            HorizontalDivider(color = Color.White.copy(alpha = 0.10f), modifier = Modifier.padding(horizontal = 12.dp))
+                            UuDrawerNavRow(
+                                icon = Icons.Default.Settings,
+                                title = "操控、解锁与网络",
+                                subtitle = when (transportMode) {
+                                    FfiTransportMode.TCP_RELAY -> "极速 TCP · 灵敏度 ${"%.1f".format(touchSettings.pointerSensitivity)}x"
+                                    FfiTransportMode.AUTO -> "智能通道 · 灵敏度 ${"%.1f".format(touchSettings.pointerSensitivity)}x"
+                                    FfiTransportMode.FORCE_WSS -> "WSS 中继 · 灵敏度 ${"%.1f".format(touchSettings.pointerSensitivity)}x"
+                                    FfiTransportMode.FORCE_QUIC -> "仅 QUIC · 灵敏度 ${"%.1f".format(touchSettings.pointerSensitivity)}x"
+                                },
+                                onClick = { currentPage = DrawerPage.CONTROL_NET },
+                            )
+                        }
                     }
                 }
 
@@ -1928,10 +2102,10 @@ private fun UuRightControlDrawer(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text("自然滚动", color = Color(0xFFE2E8F0), fontSize = 12.sp)
-                            Switch(
+                            LiquidGlassSwitch(
                                 checked = touchSettings.naturalScroll,
                                 onCheckedChange = { onUpdateTouchSettings(touchSettings.copy(naturalScroll = it)) },
-                                colors = drawerSwitchColors,
+                                darkGlass = true,
                             )
                         }
                         Row(
@@ -1940,10 +2114,10 @@ private fun UuRightControlDrawer(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text("放大跟随光标", color = Color(0xFFE2E8F0), fontSize = 12.sp)
-                            Switch(
+                            LiquidGlassSwitch(
                                 checked = touchSettings.cursorFollowOnZoom,
                                 onCheckedChange = { onUpdateTouchSettings(touchSettings.copy(cursorFollowOnZoom = it)) },
-                                colors = drawerSwitchColors,
+                                darkGlass = true,
                             )
                         }
                         Row(
@@ -1951,11 +2125,21 @@ private fun UuRightControlDrawer(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text("中文自动上屏", color = Color(0xFFE2E8F0), fontSize = 12.sp)
-                            Switch(
-                                checked = panelUiState.directCommitEnabled,
-                                onCheckedChange = { onPanelUiStateChange(panelUiState.copy(directCommitEnabled = it)) },
-                                colors = drawerSwitchColors,
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("传统触控板指针模式", color = Color(0xFFE2E8F0), fontSize = 12.sp)
+                                Text(
+                                    "默认使用直触平板模式；仅需纯触控板时开启",
+                                    color = Color(0xFF94A3B8),
+                                    fontSize = 10.sp,
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            LiquidGlassSwitch(
+                                checked = inputMode == InputMode.TRACKPAD,
+                                onCheckedChange = { on ->
+                                    onToggleInputMode(if (on) InputMode.TRACKPAD else InputMode.DIRECT_TOUCH)
+                                },
+                                darkGlass = true,
                             )
                         }
                     }
@@ -1992,23 +2176,41 @@ private fun UuRightControlDrawer(
                         }
                     }
 
-                    Row(
+                    RemoteGlassTileSurface(
+                        active = false,
+                        shape = ContinuousRoundedRectangle(14.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Color(0xFF232732))
-                            .clickable(onClick = onToggleSidebarVisible)
-                            .padding(horizontal = 12.dp, vertical = 12.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+                            .clickable(onClick = onOpenUnlockPasswordDialog),
                     ) {
-                        Text("收起右侧操作栏", color = Color(0xFFE2E8F0), fontSize = 12.5.sp)
-                        Text("隐藏到边缘", color = Color(0xFF93C5FD), fontSize = 11.5.sp)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("锁屏一键解锁密码", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+                                Text(
+                                    if (hasSavedUnlockPassword) "已在本机硬件加密保存 · 点击可修改或清除" else "设置后遇到 Windows 锁屏可一键自动解锁",
+                                    color = Color(0xFF94A3B8),
+                                    fontSize = 10.sp,
+                                )
+                            }
+                            Text(
+                                if (hasSavedUnlockPassword) "修改" else "设置",
+                                color = Color(0xFF60A5FA),
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
                     }
                 }
             }
 
             Spacer(Modifier.height(8.dp))
+                }
             }
         }
     }
@@ -2176,32 +2378,37 @@ private fun UuQuickTile(
     tintOverride: Color? = null,
     onClick: () -> Unit,
 ) {
-    val bgColor = if (active) Color(0xFF2563EB) else Color(0xFF262B36)
-    val contentTint = tintOverride ?: if (active) Color.White else Color(0xFFE2E8F0)
-    Column(
+    val contentTint = tintOverride ?: if (active) Color.White else Color(0xFFE5EEFF)
+    RemoteGlassTileSurface(
+        active = active,
+        accentColor = tintOverride ?: Color(0xFF3B82F6),
+        shape = ContinuousRoundedRectangle(16.dp),
         modifier = Modifier
             .size(width = 62.dp, height = 62.dp)
-            .clip(RoundedCornerShape(14.dp))
-            .background(bgColor)
-            .clickable(onClick = onClick)
-            .padding(6.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
+            .clickable(onClick = onClick),
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = label,
-            tint = contentTint,
-            modifier = Modifier.size(22.dp),
-        )
-        Spacer(Modifier.height(4.dp))
-        Text(
-            text = label,
-            color = contentTint,
-            fontSize = 10.sp,
-            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-            maxLines = 1,
-        )
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = contentTint,
+                modifier = Modifier.size(22.dp),
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = label,
+                color = contentTint,
+                fontSize = 10.sp,
+                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1,
+            )
+        }
     }
 }
 

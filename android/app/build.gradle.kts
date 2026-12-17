@@ -11,8 +11,8 @@ android {
         applicationId = "com.remotedesktop.client"
         minSdk = 26
         targetSdk = 36
-        versionCode = 18
-        versionName = "0.6.1"
+        versionCode = 19
+        versionName = "0.6.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -79,6 +79,9 @@ dependencies {
     implementation("androidx.compose.animation:animation")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
+    // Apple iOS 26 Liquid Glass AGSL backdrop blur, specular bloom & Kyant G2 continuous squircles
+    implementation("top.yukonga.miuix.kmp:miuix-blur-android:0.9.4")
+    implementation("io.github.kyant0:capsule:2.1.1")
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
 

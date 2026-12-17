@@ -363,6 +363,19 @@
 
         <div class="switch-row">
           <div>
+            <div style="display:flex;align-items:center;gap:8px;font-weight:700;font-size:14px;">
+              <span>系统增强服务（锁屏解锁 &amp; 管理员窗口控制）</span>
+              <span class="pill" id="serviceBadge">检测中</span>
+            </div>
+            <div style="font-size:12px;color:var(--sub);margin-top:2px;" id="serviceDesc">
+              一次性授权安装轻量系统服务后，支持手机一键解锁 Windows 锁屏，并可直接点击/关闭任务管理器等管理员窗口（后续永久免 UAC 弹窗）
+            </div>
+          </div>
+          <button class="btn primary" id="btnServiceToggle" onclick="toggleSystemService()">启用服务</button>
+        </div>
+
+        <div class="switch-row">
+          <div>
             <div style="font-weight:700;font-size:14px;">允许同 VPS 密钥设备免配对码直连</div>
             <div style="font-size:12px;color:var(--sub);margin-top:2px;">
               关闭后仅接受一次性配对码绑定；已拉黑设备在任何模式下都会被拒绝
@@ -543,6 +556,32 @@ async function refresh() {
       autoBadge.className = 'pill accent';
       autoBadge.textContent = '未开启';
       autoDesc.textContent = '开启后将随当前用户登录自动在系统托盘静默运行（无 UAC 弹窗）';
+    }
+
+    const svcSt = st.service || { installed: false, running: false, pipe_ready: false };
+    window._svcInstalled = !!svcSt.installed;
+    const svcBadge = document.getElementById('serviceBadge');
+    const svcBtn = document.getElementById('btnServiceToggle');
+    const svcDesc = document.getElementById('serviceDesc');
+    if (svcBadge && svcBtn) {
+      if (svcSt.pipe_ready) {
+        svcBadge.className = 'pill ok';
+        svcBadge.textContent = '运行中';
+        svcBtn.className = 'btn ghost';
+        svcBtn.textContent = '卸载服务';
+        svcDesc.textContent = '已就绪：支持手机一键解锁 Windows 锁屏，以及直接点击关闭任务管理器等管理员窗口';
+      } else if (svcSt.installed) {
+        svcBadge.className = 'pill warn';
+        svcBadge.textContent = '已安装(未就绪)';
+        svcBtn.className = 'btn primary';
+        svcBtn.textContent = '重新启用';
+      } else {
+        svcBadge.className = 'pill accent';
+        svcBadge.textContent = '未开启';
+        svcBtn.className = 'btn primary';
+        svcBtn.textContent = '启用服务';
+        svcDesc.textContent = '一次性授权安装轻量系统服务后，支持手机一键解锁 Windows 锁屏，并可直接点击/关闭任务管理器等管理员窗口（后续永久免 UAC 弹窗）';
+      }
     }
 
     const activeBanner = document.getElementById('activeSessionBanner');
@@ -754,6 +793,20 @@ async function setAutostart(enabled) {
   }
   showToast(enabled ? '已开启开机自启动（免弹窗）' : '已关闭开机自启动');
   refresh();
+}
+
+async function toggleSystemService() {
+  const installed = !!window._svcInstalled;
+  const endpoint = installed ? '/host/service/uninstall' : '/host/service/install';
+  const r = await apiFetch(endpoint, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}' });
+  const j = await r.json();
+  if (!j.ok) {
+    showToast(j.error || '操作系统增强服务失败');
+    return;
+  }
+  showToast(installed ? '请在弹出的系统授权框中确认卸载服务' : '请在弹出的系统授权框中确认启用服务');
+  setTimeout(refresh, 1800);
+  setTimeout(refresh, 3800);
 }
 
 async function createLegacyPair() {

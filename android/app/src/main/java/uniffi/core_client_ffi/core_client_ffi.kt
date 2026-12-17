@@ -738,12 +738,15 @@ internal interface UniffiCallbackInterfaceSessionListenerMethod8 : com.sun.jna.C
     fun callback(`uniffiHandle`: Long,`list`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
 internal interface UniffiCallbackInterfaceSessionListenerMethod9 : com.sun.jna.Callback {
-    fun callback(`uniffiHandle`: Long,`stats`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+    fun callback(`uniffiHandle`: Long,`state`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
 internal interface UniffiCallbackInterfaceSessionListenerMethod10 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`stats`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfaceSessionListenerMethod11 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`error`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
-@Structure.FieldOrder("uniffiFree", "uniffiClone", "onStateChanged", "onVideoConfig", "onVideoFrame", "onAudioConfig", "onAudioFrame", "onCursorState", "onCursorImage", "onClipboard", "onMonitorList", "onStats", "onError")
+@Structure.FieldOrder("uniffiFree", "uniffiClone", "onStateChanged", "onVideoConfig", "onVideoFrame", "onAudioConfig", "onAudioFrame", "onCursorState", "onCursorImage", "onClipboard", "onMonitorList", "onHostLockState", "onStats", "onError")
 internal open class UniffiVTableCallbackInterfaceSessionListener(
     @JvmField internal var `uniffiFree`: UniffiCallbackInterfaceFree? = null,
     @JvmField internal var `uniffiClone`: UniffiCallbackInterfaceClone? = null,
@@ -756,8 +759,9 @@ internal open class UniffiVTableCallbackInterfaceSessionListener(
     @JvmField internal var `onCursorImage`: UniffiCallbackInterfaceSessionListenerMethod6? = null,
     @JvmField internal var `onClipboard`: UniffiCallbackInterfaceSessionListenerMethod7? = null,
     @JvmField internal var `onMonitorList`: UniffiCallbackInterfaceSessionListenerMethod8? = null,
-    @JvmField internal var `onStats`: UniffiCallbackInterfaceSessionListenerMethod9? = null,
-    @JvmField internal var `onError`: UniffiCallbackInterfaceSessionListenerMethod10? = null,
+    @JvmField internal var `onHostLockState`: UniffiCallbackInterfaceSessionListenerMethod9? = null,
+    @JvmField internal var `onStats`: UniffiCallbackInterfaceSessionListenerMethod10? = null,
+    @JvmField internal var `onError`: UniffiCallbackInterfaceSessionListenerMethod11? = null,
 ) : Structure() {
     class UniffiByValue(
         `uniffiFree`: UniffiCallbackInterfaceFree? = null,
@@ -771,9 +775,10 @@ internal open class UniffiVTableCallbackInterfaceSessionListener(
         `onCursorImage`: UniffiCallbackInterfaceSessionListenerMethod6? = null,
         `onClipboard`: UniffiCallbackInterfaceSessionListenerMethod7? = null,
         `onMonitorList`: UniffiCallbackInterfaceSessionListenerMethod8? = null,
-        `onStats`: UniffiCallbackInterfaceSessionListenerMethod9? = null,
-        `onError`: UniffiCallbackInterfaceSessionListenerMethod10? = null,
-    ): UniffiVTableCallbackInterfaceSessionListener(`uniffiFree`,`uniffiClone`,`onStateChanged`,`onVideoConfig`,`onVideoFrame`,`onAudioConfig`,`onAudioFrame`,`onCursorState`,`onCursorImage`,`onClipboard`,`onMonitorList`,`onStats`,`onError`,), Structure.ByValue
+        `onHostLockState`: UniffiCallbackInterfaceSessionListenerMethod9? = null,
+        `onStats`: UniffiCallbackInterfaceSessionListenerMethod10? = null,
+        `onError`: UniffiCallbackInterfaceSessionListenerMethod11? = null,
+    ): UniffiVTableCallbackInterfaceSessionListener(`uniffiFree`,`uniffiClone`,`onStateChanged`,`onVideoConfig`,`onVideoFrame`,`onAudioConfig`,`onAudioFrame`,`onCursorState`,`onCursorImage`,`onClipboard`,`onMonitorList`,`onHostLockState`,`onStats`,`onError`,), Structure.ByValue
 
    internal fun uniffiSetValue(other: UniffiVTableCallbackInterfaceSessionListener) {
         `uniffiFree` = other.`uniffiFree`
@@ -787,6 +792,7 @@ internal open class UniffiVTableCallbackInterfaceSessionListener(
         `onCursorImage` = other.`onCursorImage`
         `onClipboard` = other.`onClipboard`
         `onMonitorList` = other.`onMonitorList`
+        `onHostLockState` = other.`onHostLockState`
         `onStats` = other.`onStats`
         `onError` = other.`onError`
     }
@@ -839,6 +845,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_discover_online_hosts(
     ): Int
+    external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_host_lock_state(
+    ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_list_paired_hosts(
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_load_saved_relay_config(
@@ -876,6 +884,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_send_mouse_wheel(
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_send_quality_config(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_send_system_action(
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_send_touch_event(
     ): Int
@@ -918,6 +928,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_core_client_ffi_checksum_method_sessionlistener_on_clipboard(
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessionlistener_on_monitor_list(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_sessionlistener_on_host_lock_state(
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessionlistener_on_stats(
     ): Int
@@ -969,6 +981,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_discover_online_hosts(`ptr`: Long,`relayConfig`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_core_client_ffi_fn_method_sessioncontroller_host_lock_state(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_list_paired_hosts(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_load_saved_relay_config(`ptr`: Long,uniffi_out_err: Pointer, 
@@ -1006,6 +1020,8 @@ internal object UniffiLib {
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_send_mouse_wheel(`ptr`: Long,`dx`: Short,`dy`: Short,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_send_quality_config(`ptr`: Long,`config`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_core_client_ffi_fn_method_sessioncontroller_send_system_action(`ptr`: Long,`action`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_send_touch_event(`ptr`: Long,`points`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
@@ -1187,6 +1203,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_discover_online_hosts() and 0xFFFF) != 62606) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_host_lock_state() and 0xFFFF) != 5340) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_list_paired_hosts() and 0xFFFF) != 25955) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1242,6 +1261,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_send_quality_config() and 0xFFFF) != 30690) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_send_system_action() and 0xFFFF) != 58985) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_send_touch_event() and 0xFFFF) != 53378) {
@@ -1307,10 +1329,13 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_core_client_ffi_checksum_method_sessionlistener_on_monitor_list() and 0xFFFF) != 54848) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_core_client_ffi_checksum_method_sessionlistener_on_stats() and 0xFFFF) != 37599) {
+    if ((lib.uniffi_core_client_ffi_checksum_method_sessionlistener_on_host_lock_state() and 0xFFFF) != 23540) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_core_client_ffi_checksum_method_sessionlistener_on_error() and 0xFFFF) != 46049) {
+    if ((lib.uniffi_core_client_ffi_checksum_method_sessionlistener_on_stats() and 0xFFFF) != 16789) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_sessionlistener_on_error() and 0xFFFF) != 36839) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
 }
@@ -1917,6 +1942,11 @@ public interface SessionControllerInterface {
     fun `discoverOnlineHosts`(`relayConfig`: FfiRelayConfig): List<FfiOnlineHost>
     
     /**
+     * Returns the most recently received host lock/service status snapshot.
+     */
+    fun `hostLockState`(): FfiHostLockState
+    
+    /**
      * Lists all paired hosts stored in the credential store.
      */
     fun `listPairedHosts`(): List<FfiPairedHost>
@@ -1982,6 +2012,12 @@ public interface SessionControllerInterface {
     fun `sendMouseWheel`(`dx`: kotlin.Short, `dy`: kotlin.Short)
     
     fun `sendQualityConfig`(`config`: FfiQualityConfig)
+    
+    /**
+     * Sends an authenticated E2EE system action (`LockScreen`, `Restart`, `Shutdown`,
+     * `QueryLockState`, or `UnlockScreen`) to the connected Windows host.
+     */
+    fun `sendSystemAction`(`action`: FfiSystemAction)
     
     fun `sendTouchEvent`(`points`: List<FfiTouchPoint>)
     
@@ -2300,6 +2336,22 @@ open class SessionController: Disposable, AutoCloseable, SessionControllerInterf
 
     
     /**
+     * Returns the most recently received host lock/service status snapshot.
+     */override fun `hostLockState`(): FfiHostLockState {
+            return FfiConverterTypeFfiHostLockState.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_core_client_ffi_fn_method_sessioncontroller_host_lock_state(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Lists all paired hosts stored in the credential store.
      */
     @Throws(FfiException::class)override fun `listPairedHosts`(): List<FfiPairedHost> {
@@ -2604,6 +2656,24 @@ open class SessionController: Disposable, AutoCloseable, SessionControllerInterf
         it,
         
         FfiConverterTypeFfiQualityConfig.lower(`config`),_status)
+}
+    }
+    
+    
+
+    
+    /**
+     * Sends an authenticated E2EE system action (`LockScreen`, `Restart`, `Shutdown`,
+     * `QueryLockState`, or `UnlockScreen`) to the connected Windows host.
+     */
+    @Throws(FfiException::class)override fun `sendSystemAction`(`action`: FfiSystemAction)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_core_client_ffi_fn_method_sessioncontroller_send_system_action(
+        it,
+        
+        FfiConverterTypeFfiSystemAction.lower(`action`),_status)
 }
     }
     
@@ -3116,6 +3186,54 @@ public object FfiConverterTypeFfiDisplayConfig: FfiConverterRustBuffer<FfiDispla
             FfiConverterUByte.write(value.`fps`, buf)
             FfiConverterBoolean.write(value.`privacyScreen`, buf)
             FfiConverterBoolean.write(value.`virtualDisplay`, buf)
+    }
+}
+
+
+
+data class FfiHostLockState (
+    var `locked`: kotlin.Boolean
+    , 
+    var `serviceReady`: kotlin.Boolean
+    , 
+    var `statusHint`: kotlin.String?
+    , 
+    var `uipiBlockedSeq`: kotlin.UInt
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiHostLockState: FfiConverterRustBuffer<FfiHostLockState> {
+    override fun read(buf: ByteBuffer): FfiHostLockState {
+        return FfiHostLockState(
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiHostLockState) = (
+            FfiConverterBoolean.allocationSize(value.`locked`) +
+            FfiConverterBoolean.allocationSize(value.`serviceReady`) +
+            FfiConverterOptionalString.allocationSize(value.`statusHint`) +
+            FfiConverterUInt.allocationSize(value.`uipiBlockedSeq`)
+    )
+
+    override fun write(value: FfiHostLockState, buf: ByteBuffer) {
+            FfiConverterBoolean.write(value.`locked`, buf)
+            FfiConverterBoolean.write(value.`serviceReady`, buf)
+            FfiConverterOptionalString.write(value.`statusHint`, buf)
+            FfiConverterUInt.write(value.`uipiBlockedSeq`, buf)
     }
 }
 
@@ -4434,6 +4552,121 @@ public object FfiConverterTypeFfiSessionState : FfiConverterRustBuffer<FfiSessio
 
 
 
+sealed class FfiSystemAction {
+    
+    object LockScreen : FfiSystemAction()
+    
+    
+    object Restart : FfiSystemAction()
+    
+    
+    object Shutdown : FfiSystemAction()
+    
+    
+    object QueryLockState : FfiSystemAction()
+    
+    
+    data class UnlockScreen(
+        val `credential`: kotlin.String) : FfiSystemAction()
+        
+    {
+        
+
+        companion object
+    }
+    
+
+    
+
+    
+    
+
+
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiSystemAction : FfiConverterRustBuffer<FfiSystemAction>{
+    override fun read(buf: ByteBuffer): FfiSystemAction {
+        return when(buf.getInt()) {
+            1 -> FfiSystemAction.LockScreen
+            2 -> FfiSystemAction.Restart
+            3 -> FfiSystemAction.Shutdown
+            4 -> FfiSystemAction.QueryLockState
+            5 -> FfiSystemAction.UnlockScreen(
+                FfiConverterString.read(buf),
+                )
+            else -> throw RuntimeException("invalid enum value, something is very wrong!!")
+        }
+    }
+
+    override fun allocationSize(value: FfiSystemAction): ULong = when(value) {
+        is FfiSystemAction.LockScreen -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
+        is FfiSystemAction.Restart -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
+        is FfiSystemAction.Shutdown -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
+        is FfiSystemAction.QueryLockState -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
+        is FfiSystemAction.UnlockScreen -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`credential`)
+            )
+        }
+    }
+
+    override fun write(value: FfiSystemAction, buf: ByteBuffer) {
+        when(value) {
+            is FfiSystemAction.LockScreen -> {
+                buf.putInt(1)
+                Unit
+            }
+            is FfiSystemAction.Restart -> {
+                buf.putInt(2)
+                Unit
+            }
+            is FfiSystemAction.Shutdown -> {
+                buf.putInt(3)
+                Unit
+            }
+            is FfiSystemAction.QueryLockState -> {
+                buf.putInt(4)
+                Unit
+            }
+            is FfiSystemAction.UnlockScreen -> {
+                buf.putInt(5)
+                FfiConverterString.write(value.`credential`, buf)
+                Unit
+            }
+        }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
+    }
+}
+
+
+
+
+
 
 enum class FfiTouchPhase {
     
@@ -4605,6 +4838,8 @@ public interface SessionListener {
     
     fun `onMonitorList`(`list`: FfiMonitorList)
     
+    fun `onHostLockState`(`state`: FfiHostLockState)
+    
     fun `onStats`(`stats`: FfiSessionStats)
     
     fun `onError`(`error`: FfiException)
@@ -4725,7 +4960,19 @@ internal object uniffiCallbackInterfaceSessionListener {
             uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
         }
     }
-    internal object `onStats`: UniffiCallbackInterfaceSessionListenerMethod9 {
+    internal object `onHostLockState`: UniffiCallbackInterfaceSessionListenerMethod9 {
+        override fun callback(`uniffiHandle`: Long,`state`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeSessionListener.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onHostLockState`(
+                    FfiConverterTypeFfiHostLockState.lift(`state`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `onStats`: UniffiCallbackInterfaceSessionListenerMethod10 {
         override fun callback(`uniffiHandle`: Long,`stats`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
             val uniffiObj = FfiConverterTypeSessionListener.handleMap.get(uniffiHandle)
             val makeCall = { ->
@@ -4737,7 +4984,7 @@ internal object uniffiCallbackInterfaceSessionListener {
             uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
         }
     }
-    internal object `onError`: UniffiCallbackInterfaceSessionListenerMethod10 {
+    internal object `onError`: UniffiCallbackInterfaceSessionListenerMethod11 {
         override fun callback(`uniffiHandle`: Long,`error`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
             val uniffiObj = FfiConverterTypeSessionListener.handleMap.get(uniffiHandle)
             val makeCall = { ->
@@ -4774,6 +5021,7 @@ internal object uniffiCallbackInterfaceSessionListener {
         `onCursorImage`,
         `onClipboard`,
         `onMonitorList`,
+        `onHostLockState`,
         `onStats`,
         `onError`,
     )

@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 
 use core_proto::frame::MAX_TOUCH_POINTS;
@@ -6,6 +7,7 @@ use core_proto::{TouchEvent, TouchPhase};
 
 use crate::capture::CaptureBounds;
 use crate::error::HostError;
+use crate::system_ops::{self, ServiceRequest};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolvedTouchAction {
@@ -163,6 +165,7 @@ pub struct TouchHandler {
     dry_run: bool,
     injection_unavailable: bool,
     error_count: u64,
+    uipi_blocked_seq: Arc<AtomicU32>,
     capture_bounds: Arc<RwLock<CaptureBounds>>,
     tracker: TouchContactTracker,
     #[cfg(windows)]
@@ -178,10 +181,19 @@ impl TouchHandler {
         dry_run: bool,
         capture_bounds: Arc<RwLock<CaptureBounds>>,
     ) -> Self {
+        Self::with_capture_bounds_and_uipi(dry_run, capture_bounds, Arc::new(AtomicU32::new(0)))
+    }
+
+    pub fn with_capture_bounds_and_uipi(
+        dry_run: bool,
+        capture_bounds: Arc<RwLock<CaptureBounds>>,
+        uipi_blocked_seq: Arc<AtomicU32>,
+    ) -> Self {
         Self {
             dry_run,
             injection_unavailable: false,
             error_count: 0,
+            uipi_blocked_seq,
             capture_bounds,
             tracker: TouchContactTracker::default(),
             #[cfg(windows)]
@@ -247,6 +259,32 @@ impl TouchHandler {
 
         #[cfg(windows)]
         {
+            // When single-finger tapping an elevated (`HIGH_ADMIN`) window like Task Manager,
+            // route a crisp click through `RelayDesktopService` (if enabled) so UIPI doesn't
+            // silently swallow the tap; otherwise surface a UIPI hint back to Android.
+            if batch.len() == 1 {
+                let pt = batch[0];
+                if system_ops::is_target_window_elevated(Some((pt.px, pt.py))) {
+                    if pt.action == ResolvedTouchAction::Up {
+                        let (vdx, vdy) = win_impl::pixel_to_vdesk_abs(pt.px, pt.py);
+                        if system_ops::forward_service_input(&ServiceRequest::ClickAbs {
+                            vdx,
+                            vdy,
+                            button: 0,
+                        })
+                        .is_ok()
+                        {
+                            return Ok(());
+                        }
+                        self.error_count = self.error_count.saturating_add(1);
+                        self.uipi_blocked_seq.fetch_add(1, Ordering::AcqRel);
+                    } else if pt.action == ResolvedTouchAction::Down
+                        && system_ops::ping_service()
+                    {
+                        return Ok(());
+                    }
+                }
+            }
             if self.backend.is_none() {
                 match win_impl::WinTouchBackend::init() {
                     Ok(b) => {
@@ -304,9 +342,22 @@ mod win_impl {
     use super::*;
     use crate::control::mouse_key::sync_thread_desktop;
 
-    /// Fingertip contact half-size in physical pixels (12x12 px box) for Windows touch targeting.
-    const CONTACT_RADIUS_PX: i32 = 6;
+    /// Fingertip contact half-size in physical pixels (8x8 px precision box for window close buttons).
+    const CONTACT_RADIUS_PX: i32 = 4;
     const POINTER_FEEDBACK_DEFAULT_MODE: u32 = 1;
+
+    pub(super) fn pixel_to_vdesk_abs(px: i32, py: i32) -> (i32, i32) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+        };
+        unsafe {
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+            CaptureBounds::pixel_to_virtual_desktop_abs(px, py, vx, vy, vw, vh)
+        }
+    }
 
     /// Exact ABI layout of Win32 `POINTER_TYPE_INFO` (`sizeof == 152` on x86_64) for `PT_TOUCH`.
     #[repr(C)]

@@ -44,9 +44,10 @@ class RemoteControlsComposeTest {
 
     @Test
     fun drawerNavigationTransportChipsAndPostOpenTopBottomControlsWork() {
-        var inputMode by mutableStateOf(InputMode.TRACKPAD)
+        var inputMode by mutableStateOf(InputMode.DIRECT_TOUCH)
         var touchSettings by mutableStateOf(TouchSettings())
         var zoomScale by mutableFloatStateOf(1.0f)
+        var zoomEnabled by mutableStateOf(false)
         var transportMode by mutableStateOf(FfiTransportMode.AUTO)
         var showHud by mutableStateOf(true)
         var showWheel by mutableStateOf(true)
@@ -146,22 +147,22 @@ class RemoteControlsComposeTest {
                         sidebarVerticalBias = verticalBias,
                         onAdjustVerticalBias = { verticalBias = it },
                         onSetZoomScale = { zoomScale = it },
+                        zoomEnabled = zoomEnabled,
+                        onToggleZoomEnabled = { zoomEnabled = it },
                     )
                 }
             }
         }
 
-        // Open FloatingOrb drawer -> switch input mode -> navigate pages -> adjust top/bottom controls
+        // Open FloatingOrb drawer -> verify pinch-zoom card -> navigate pages -> switch transport
         composeRule.onNodeWithContentDescription("FloatingOrb").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithText("极速 TCP · 162ms · 60fps").assertIsDisplayed()
+        composeRule.onNodeWithText("双指画面放大").performScrollTo().assertIsDisplayed()
 
-        composeRule.onNodeWithText("屏幕触控").performScrollTo().performClick()
+        composeRule.onNodeWithText("操控、解锁与网络").performScrollTo().performClick()
         composeRule.waitForIdle()
-        assertEquals(InputMode.DIRECT_TOUCH, inputMode)
-
-        composeRule.onNodeWithText("操控与网络").performScrollTo().performClick()
-        composeRule.waitForIdle()
+        composeRule.onNodeWithText("传统触控板指针模式").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("极速TCP").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("WSS").performScrollTo().performClick()
         composeRule.waitForIdle()
@@ -172,23 +173,17 @@ class RemoteControlsComposeTest {
         composeRule.onNodeWithContentDescription("关闭抽屉").performClick()
         composeRule.waitForIdle()
 
-        // Open FloatingKeyboardBar -> verify compact uniform top/bottom dock button
+        // Tap 键盘 activates direct native IME state cleanly
         composeRule.onNodeWithText("键盘").performClick()
         composeRule.waitForIdle()
-        val dockBtn = composeRule.onNodeWithContentDescription("置顶键盘")
-        dockBtn.assertIsDisplayed()
-        dockBtn.performClick()
-        composeRule.waitForIdle()
-        assertTrue(keyboardDockedTop)
-        composeRule.onNodeWithContentDescription("置底键盘").assertIsDisplayed()
+        assertTrue(keyboardVisible)
 
-        // Open RadialVirtualMouse -> verify persistent left-bar top/bottom mouse triggers
+        // Open RadialVirtualMouse -> opens compact Liquid Glass wheel cleanly and collapses via ×
         composeRule.onNodeWithContentDescription("VirtualMouseToggle").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithContentDescription("RadialVirtualMouseWheel").assertIsDisplayed()
-        composeRule.onNodeWithContentDescription("VirtualMouseLeftBarRightClick").assertIsDisplayed()
-        composeRule.onNodeWithContentDescription("VirtualMouseLeftBarLeftClick").assertIsDisplayed().performClick()
+        composeRule.onNodeWithContentDescription("收起虚拟鼠标").performClick()
         composeRule.waitForIdle()
-        assertEquals(listOf(FfiMouseButton.LEFT to true, FfiMouseButton.LEFT to false), buttons)
+        assertTrue(!virtualMouseExpanded)
     }
 }

@@ -236,18 +236,18 @@ class AuditUiAndLifecycleFixesTest {
     }
 
     @Test
-    fun `UI-03 collapsed sidebar clears FloatingOrb from VirtualMouseToggle so clicking virtual mouse works`() {
+    fun `UI-03 widened permanent right sidebar clears FloatingOrb from VirtualMouseToggle so clicking virtual mouse works`() {
         assertEquals(60.dp, computeRightOverlayReservedEndDp(sidebarVisible = false, safeEndDp = 24.dp))
-        assertEquals(78.dp, computeRightOverlayReservedEndDp(sidebarVisible = true, safeEndDp = 24.dp))
+        assertEquals(88.dp, computeRightOverlayReservedEndDp(sidebarVisible = true, safeEndDp = 24.dp))
 
-        var sidebarVisible by mutableStateOf(false)
+        var drawerExpanded by mutableStateOf(false)
         var virtualMouseExpanded by mutableStateOf(false)
         var containerW by mutableStateOf(0f)
         var containerH by mutableStateOf(0f)
         val safeInsets = SafeEdgeInsets(end = 12.dp)
 
         composeRule.setContent {
-            val rightReservedDp = computeRightOverlayReservedEndDp(sidebarVisible, safeInsets.end)
+            val rightReservedDp = computeRightOverlayReservedEndDp(sidebarVisible = true, safeEndDp = safeInsets.end)
             val rightReservedPx = with(composeRule.density) { rightReservedDp.toPx() }
             AppTheme(themeMode = ThemeMode.DARK, useMonet = false, enableFloatingBottomBar = false) {
                 Box(
@@ -286,7 +286,7 @@ class AuditUiAndLifecycleFixesTest {
                         sessionState = FfiSessionState.Connected(FfiTransportKind.TCP_RELAY),
                         stats = sampleStats(),
                         safeInsets = safeInsets,
-                        inputMode = InputMode.TRACKPAD,
+                        inputMode = InputMode.DIRECT_TOUCH,
                         touchSettings = TouchSettings(),
                         zoomScale = 1.0f,
                         transportMode = FfiTransportMode.TCP_RELAY,
@@ -297,8 +297,8 @@ class AuditUiAndLifecycleFixesTest {
                         onToggleVirtualMouseWheel = {},
                         showLeftMouseButtons = true,
                         onToggleLeftMouseButtons = {},
-                        sidebarVisible = sidebarVisible,
-                        onToggleSidebarVisible = { sidebarVisible = !sidebarVisible },
+                        sidebarVisible = true,
+                        onToggleSidebarVisible = {},
                         keyboardBarVisible = false,
                         bannerText = null,
                         panelUiState = ControlPanelUiState(),
@@ -315,6 +315,7 @@ class AuditUiAndLifecycleFixesTest {
                         onPushClipboard = {},
                         onRequestIdr = {},
                         onDisconnect = {},
+                        onRightDrawerExpandedChange = { drawerExpanded = it },
                         modifier = Modifier
                             .fillMaxSize()
                             .zIndex(7f),
@@ -332,7 +333,7 @@ class AuditUiAndLifecycleFixesTest {
             .fetchSemanticsNode().boundsInRoot
 
         assertTrue(
-            "VirtualMouseToggle (${toggleBounds.right}) must sit strictly left of FloatingOrb (${orbBounds.left})",
+            "VirtualMouseToggle (${toggleBounds.right}) must sit strictly left of RightRemoteSidebar (${orbBounds.left})",
             toggleBounds.right <= orbBounds.left + 0.5f,
         )
 
@@ -340,12 +341,12 @@ class AuditUiAndLifecycleFixesTest {
         composeRule.onNodeWithContentDescription("VirtualMouseToggle").performClick()
         composeRule.waitForIdle()
         assertTrue("VirtualMouseToggle click must expand wheel", virtualMouseExpanded)
-        assertFalse("VirtualMouseToggle click must not expand sidebar", sidebarVisible)
+        assertFalse("VirtualMouseToggle click must not open drawer", drawerExpanded)
 
-        // Clicking FloatingOrb still expands the sidebar cleanly
+        // Clicking FloatingOrb opens the control drawer cleanly
         composeRule.onNodeWithContentDescription("FloatingOrb").performClick()
         composeRule.waitForIdle()
-        assertTrue("FloatingOrb click must expand sidebar", sidebarVisible)
+        assertTrue("FloatingOrb click must open drawer", drawerExpanded)
     }
 
     @Test

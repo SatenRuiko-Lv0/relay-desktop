@@ -12,8 +12,8 @@ use core_client::{SessionEvent, SessionStats};
 
 use crate::error::FfiError;
 use crate::types::{
-    FfiAudioConfig, FfiAudioFrame, FfiCursorImage, FfiCursorState, FfiMonitorList, FfiSessionState,
-    FfiSessionStats, FfiVideoConfig, FfiVideoFrame,
+    FfiAudioConfig, FfiAudioFrame, FfiCursorImage, FfiCursorState, FfiHostLockState,
+    FfiMonitorList, FfiSessionState, FfiSessionStats, FfiVideoConfig, FfiVideoFrame,
 };
 
 const MAX_NON_IDR_VIDEO_QUEUE: usize = 180;
@@ -70,6 +70,7 @@ pub trait SessionListener: Send + Sync {
     fn on_cursor_image(&self, image: FfiCursorImage);
     fn on_clipboard(&self, seq_hash: u64, text: String);
     fn on_monitor_list(&self, list: FfiMonitorList);
+    fn on_host_lock_state(&self, state: FfiHostLockState);
     fn on_stats(&self, stats: FfiSessionStats);
     fn on_error(&self, error: FfiError);
 }
@@ -85,6 +86,7 @@ pub enum CallbackItem {
     CursorImage(FfiCursorImage),
     Clipboard { seq_hash: u64, text: String },
     MonitorList(FfiMonitorList),
+    HostLockState(FfiHostLockState),
     Stats(FfiSessionStats),
     Error(FfiError),
 }
@@ -468,6 +470,7 @@ fn run_callback_loop(state: Arc<CallbackQueueState>, listener: Arc<dyn SessionLi
             CallbackItem::CursorImage(img) => listener.on_cursor_image(img),
             CallbackItem::Clipboard { seq_hash, text } => listener.on_clipboard(seq_hash, text),
             CallbackItem::MonitorList(list) => listener.on_monitor_list(list),
+            CallbackItem::HostLockState(lock) => listener.on_host_lock_state(lock),
             CallbackItem::Stats(stats) => listener.on_stats(stats),
             CallbackItem::Error(err) => listener.on_error(err),
         }));
@@ -539,11 +542,13 @@ impl RateTracker {
 }
 
 /// Drains `core-client` `SessionEvent`s inside Tokio and feeds the dedicated OS callback dispatcher.
+#[allow(clippy::too_many_arguments)]
 pub async fn forward_session_events(
     mut event_rx: mpsc::Receiver<SessionEvent>,
     dispatcher: Arc<CallbackDispatcher>,
     last_state: Arc<RwLock<FfiSessionState>>,
     last_monitors: Arc<RwLock<FfiMonitorList>>,
+    last_lock_state: Arc<RwLock<FfiHostLockState>>,
     rate_tracker: Arc<Mutex<RateTracker>>,
     lifecycle_gen: Arc<AtomicU64>,
     session_gen: u64,
@@ -641,6 +646,15 @@ pub async fn forward_session_events(
                 *guard = ffi_list.clone();
                 dispatcher.push_for_gen(session_gen, CallbackItem::MonitorList(ffi_list));
             }
+            SessionEvent::HostLockState(ls) => {
+                let ffi_lock: FfiHostLockState = ls.into();
+                let mut guard = last_lock_state.write().unwrap();
+                if lifecycle_gen.load(Ordering::SeqCst) != session_gen {
+                    break;
+                }
+                *guard = ffi_lock.clone();
+                dispatcher.push_for_gen(session_gen, CallbackItem::HostLockState(ffi_lock));
+            }
             SessionEvent::StatsUpdated(raw) => {
                 let computed = {
                     let mut guard = rate_tracker.lock().unwrap();
@@ -661,6 +675,7 @@ pub async fn forward_session_events(
             | SessionEvent::QualityConfig(_)
             | SessionEvent::SwitchMonitor(_)
             | SessionEvent::MonitorsRequested
+            | SessionEvent::SystemAction(_)
             | SessionEvent::MediaAck(_)
             | SessionEvent::IdrRequested { .. } => {}
         }

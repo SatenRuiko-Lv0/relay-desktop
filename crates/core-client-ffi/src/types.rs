@@ -1,8 +1,8 @@
 use core_client::{ClientCredential, OnlineHostEntry, SessionState, SessionStats};
 use core_proto::{
     AudioCodec, AudioConfig, ClientCapabilities, CursorImage, CursorState, DisplayConfig,
-    IdrReason, MonitorInfo, MonitorList, MouseButton, PairingBundle, QualityConfig,
-    RelayEndpointConfig, TouchPhase, TouchPoint, VideoCodec, VideoConfig,
+    HostLockState, IdrReason, MonitorInfo, MonitorList, MouseButton, PairingBundle, QualityConfig,
+    RelayEndpointConfig, SystemAction, TouchPhase, TouchPoint, VideoCodec, VideoConfig,
 };
 use core_transport::{TransportKind, TransportMode};
 
@@ -562,6 +562,62 @@ impl From<MonitorList> for FfiMonitorList {
         Self {
             monitors: value.monitors.into_iter().map(Into::into).collect(),
             active_index: value.active_index,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiSystemAction {
+    LockScreen,
+    Restart,
+    Shutdown,
+    QueryLockState,
+    UnlockScreen { credential: String },
+}
+
+impl std::fmt::Debug for FfiSystemAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LockScreen => f.write_str("FfiSystemAction::LockScreen"),
+            Self::Restart => f.write_str("FfiSystemAction::Restart"),
+            Self::Shutdown => f.write_str("FfiSystemAction::Shutdown"),
+            Self::QueryLockState => f.write_str("FfiSystemAction::QueryLockState"),
+            Self::UnlockScreen { .. } => f.write_str("FfiSystemAction::UnlockScreen([REDACTED])"),
+        }
+    }
+}
+
+impl TryFrom<FfiSystemAction> for SystemAction {
+    type Error = FfiError;
+
+    fn try_from(value: FfiSystemAction) -> Result<Self, Self::Error> {
+        let action = match value {
+            FfiSystemAction::LockScreen => Self::LockScreen,
+            FfiSystemAction::Restart => Self::Restart,
+            FfiSystemAction::Shutdown => Self::Shutdown,
+            FfiSystemAction::QueryLockState => Self::QueryLockState,
+            FfiSystemAction::UnlockScreen { credential } => Self::UnlockScreen { credential },
+        };
+        action.validate()?;
+        Ok(action)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, uniffi::Record)]
+pub struct FfiHostLockState {
+    pub locked: bool,
+    pub service_ready: bool,
+    pub status_hint: Option<String>,
+    pub uipi_blocked_seq: u32,
+}
+
+impl From<HostLockState> for FfiHostLockState {
+    fn from(value: HostLockState) -> Self {
+        Self {
+            locked: value.locked,
+            service_ready: value.service_ready,
+            status_hint: value.status_hint,
+            uipi_blocked_seq: value.uipi_blocked_seq,
         }
     }
 }

@@ -13,7 +13,7 @@ use core_client::{
 use core_proto::frame::MAX_UNICODE_TEXT_LEN;
 use core_proto::{
     ClipboardSync, DisplayConfig, KeyEvent, MediaAck, MouseButtonEvent, MouseMoveAbs,
-    MouseMoveRel, MouseWheel, QualityConfig, TouchEvent,
+    MouseMoveRel, MouseWheel, QualityConfig, SystemAction, TouchEvent,
 };
 use core_transport::{DefaultTransportConnector, NetworkRouteCache, SendMetrics, TransportConnector};
 
@@ -26,9 +26,10 @@ use crate::pairing::{
     validate_ffi_relay_config,
 };
 use crate::types::{
-    FfiClientCapabilities, FfiDisplayConfig, FfiIdrReason, FfiMonitorList, FfiMouseButton,
-    FfiOnlineHost, FfiPairedHost, FfiQualityConfig, FfiRelayConfig, FfiSavedRelayConfig,
-    FfiSessionState, FfiSessionStats, FfiTouchPoint, FfiTransportMode,
+    FfiClientCapabilities, FfiDisplayConfig, FfiHostLockState, FfiIdrReason, FfiMonitorList,
+    FfiMouseButton, FfiOnlineHost, FfiPairedHost, FfiQualityConfig, FfiRelayConfig,
+    FfiSavedRelayConfig, FfiSessionState, FfiSessionStats, FfiSystemAction, FfiTouchPoint,
+    FfiTransportMode,
 };
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -92,6 +93,7 @@ pub struct SessionController {
     lifecycle_gen: Arc<AtomicU64>,
     last_state: Arc<RwLock<FfiSessionState>>,
     last_monitors: Arc<RwLock<FfiMonitorList>>,
+    last_lock_state: Arc<RwLock<FfiHostLockState>>,
     last_room_id: RwLock<Option<String>>,
     rate_tracker: Arc<Mutex<RateTracker>>,
 }
@@ -128,6 +130,7 @@ impl SessionController {
             lifecycle_gen: Arc::new(AtomicU64::new(0)),
             last_state: Arc::new(RwLock::new(FfiSessionState::Disconnected)),
             last_monitors: Arc::new(RwLock::new(FfiMonitorList::default())),
+            last_lock_state: Arc::new(RwLock::new(FfiHostLockState::default())),
             last_room_id: RwLock::new(None),
             rate_tracker: Arc::new(Mutex::new(RateTracker::new())),
         }))
@@ -189,6 +192,15 @@ impl SessionController {
             *monitors_guard = FfiMonitorList::default();
         }
         {
+            let mut lock_guard = self.last_lock_state.write().unwrap();
+            if self.lifecycle_gen.load(Ordering::SeqCst) != my_gen {
+                return Err(FfiError::Transport {
+                    reason: "connect superseded by concurrent lifecycle operation".into(),
+                });
+            }
+            *lock_guard = FfiHostLockState::default();
+        }
+        {
             let mut rt_guard = self.rate_tracker.lock().unwrap();
             if self.lifecycle_gen.load(Ordering::SeqCst) != my_gen {
                 return Err(FfiError::Transport {
@@ -227,6 +239,7 @@ impl SessionController {
             Arc::clone(&self.dispatcher),
             Arc::clone(&self.last_state),
             Arc::clone(&self.last_monitors),
+            Arc::clone(&self.last_lock_state),
             Arc::clone(&self.rate_tracker),
             Arc::clone(&self.lifecycle_gen),
             my_gen,
@@ -703,6 +716,13 @@ impl SessionController {
             }
             *monitors_guard = FfiMonitorList::default();
         }
+        {
+            let mut lock_guard = self.last_lock_state.write().unwrap();
+            if self.lifecycle_gen.load(Ordering::SeqCst) != my_gen {
+                return;
+            }
+            *lock_guard = FfiHostLockState::default();
+        }
         self.set_state_and_emit_for_gen(my_gen, FfiSessionState::Disconnected, purged_state);
     }
 
@@ -865,5 +885,18 @@ impl SessionController {
     pub fn switch_monitor(&self, monitor_index: u32) -> Result<(), FfiError> {
         let handle = self.require_connected_handle()?;
         self.send_with_timeout(async move { handle.switch_monitor(monitor_index).await })
+    }
+
+    /// Returns the most recently received host lock/service status snapshot.
+    pub fn host_lock_state(&self) -> FfiHostLockState {
+        self.last_lock_state.read().unwrap().clone()
+    }
+
+    /// Sends an authenticated E2EE system action (`LockScreen`, `Restart`, `Shutdown`,
+    /// `QueryLockState`, or `UnlockScreen`) to the connected Windows host.
+    pub fn send_system_action(&self, action: FfiSystemAction) -> Result<(), FfiError> {
+        let handle = self.require_connected_handle()?;
+        let proto_action = SystemAction::try_from(action)?;
+        self.send_with_timeout(async move { handle.send_system_action(proto_action).await })
     }
 }

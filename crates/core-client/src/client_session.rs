@@ -471,6 +471,13 @@ async fn run_single_client_attempt(
         let _ = transport.send(Channel::Control, &enc).await;
     }
 
+    if let Ok(enc) = aead.build_and_encrypt(
+        Channel::Control,
+        FramePayload::SystemAction(core_proto::SystemAction::QueryLockState),
+    ) {
+        let _ = transport.send(Channel::Control, &enc).await;
+    }
+
     let mut initial_lan_cands: Option<core_proto::LanCandidates> = None;
     let mut stun_cands_rx: Option<oneshot::Receiver<Option<core_proto::LanCandidates>>> = None;
     if config.enable_lan_probe && *current_mode != TransportMode::ForceWss {
@@ -1459,6 +1466,9 @@ where
         }
         FramePayload::MonitorList(ml) => {
             send_critical_event(event_tx, SessionEvent::MonitorList(ml)).await;
+        }
+        FramePayload::HostLockState(ls) => {
+            send_critical_event(event_tx, SessionEvent::HostLockState(ls)).await;
         }
         _ => {
             // Unexpected pre-auth or host-only frame on authenticated Client Control channel.

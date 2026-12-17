@@ -172,7 +172,7 @@ class Phase2LayoutAndGestureMatrixTest {
             assertEquals("${p.name}: sidebar outer background spans across end cutout", expectedSidebarW, sidebarBounds.width, 2f)
             assertEquals("${p.name}: sidebar flush to container right edge", containerW, sidebarBounds.right, 2f)
             val contentW = (sidebarBounds.width - p.safeInsets.end.value * px)
-            assertEquals("${p.name}: interactive sidebar content remains uncompressed 54dp", RIGHT_SIDEBAR_WIDTH_DP.value * px, contentW, 2f)
+            assertEquals("${p.name}: interactive sidebar content remains uncompressed 64dp", RIGHT_SIDEBAR_WIDTH_DP.value * px, contentW, 2f)
 
             val drawerBounds = composeRule.onNodeWithTag("RightControlDrawer").fetchSemanticsNode().boundsInRoot
             val minLeftPx = (p.safeInsets.start + 44.dp).value * px - 2f
@@ -181,34 +181,11 @@ class Phase2LayoutAndGestureMatrixTest {
             assertTrue("${p.name}: drawer sits flush left of sidebar without overlap", drawerBounds.right <= sidebarBounds.left + 2f)
             assertTrue("${p.name}: obsolete double-arrow card remains deleted", composeRule.onAllNodesWithText("上下调整与停靠位置").fetchSemanticsNodes().isEmpty())
 
-            // Conditional multi-monitor cycle button is present when 2 displays exist
-            composeRule.onNodeWithContentDescription("切换显示器").assertIsDisplayed()
-
-            // Opening keyboard closes drawer (mutual exclusion) and keeps Row-1 height uniform
+            // Opening direct native keyboard closes drawer (mutual exclusion) without bulky FloatingKeyboardBar overlay
             composeRule.onNodeWithText("键盘").performClick()
             composeRule.waitForIdle()
             assertFalse("${p.name}: drawer closes when keyboard opens", drawerOpen)
-            assertTrue("${p.name}: keyboard opens", keyboardOpen)
-
-            val kbBounds = composeRule.onNodeWithTag("FloatingKeyboardBar").fetchSemanticsNode().boundsInRoot
-            val expectedMaxKbHeightPx = (96f + p.safeInsets.bottom.value) * px + 2f
-            assertTrue("${p.name}: keyboard stays compact (${kbBounds.height} <= $expectedMaxKbHeightPx)", kbBounds.height <= expectedMaxKbHeightPx)
-            assertTrue("${p.name}: keyboard does not overlap sidebar", kbBounds.right <= sidebarBounds.left + 2f)
-
-            val row1Children = composeRule.onNodeWithTag("KeyboardStripRow1").fetchSemanticsNode().children
-            assertTrue("${p.name}: keyboard row1 has key chips", row1Children.size >= 5)
-            val heights = row1Children.map { it.size.height.toFloat() }
-            assertTrue("${p.name}: every keyboard row1 chip has non-zero height", heights.all { it > 0f })
-            assertTrue(
-                "${p.name}: keyboard row1 chip height variance must be <= 1px (min=${heights.min()}, max=${heights.max()})",
-                heights.max() - heights.min() <= 1.5f,
-            )
-
-            val imeBoxBounds = composeRule.onNodeWithTag("KeyboardImeInputBox").fetchSemanticsNode().boundsInRoot
-            assertTrue(
-                "${p.name}: IME box stays usable width (${imeBoxBounds.width / px}dp)",
-                imeBoxBounds.width / px >= 135f,
-            )
+            assertTrue("${p.name}: direct native keyboard activates cleanly", keyboardOpen)
         }
     }
 

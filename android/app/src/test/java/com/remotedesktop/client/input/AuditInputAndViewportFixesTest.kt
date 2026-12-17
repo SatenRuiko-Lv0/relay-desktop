@@ -285,6 +285,7 @@ class AuditInputAndViewportFixesTest {
         val disp = RecordingDispatcher()
         val vp = ViewportTransform(viewWidth = 2400f, viewHeight = 1080f, videoWidth = 1920f, videoHeight = 1080f)
         val engine = TouchEngine(disp, vp, touchSlopPx = 42f, density = 3f)
+        engine.setZoomEnabled(true)
 
         // 1) Start 2-finger vertical scroll with initial span = 200px
         engine.onTouchFrame(TouchFrame(TouchActionType.DOWN, 0, 100L, listOf(PointerSample(0, 400f, 400f))))

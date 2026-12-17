@@ -26,6 +26,16 @@ impl UnicodeImeHandler {
         }
         #[cfg(windows)]
         {
+            if crate::system_ops::is_target_window_elevated(None)
+                && crate::system_ops::forward_service_input(
+                    &crate::system_ops::ServiceRequest::UnicodeText {
+                        text: text.to_owned(),
+                    },
+                )
+                .is_ok()
+            {
+                return Ok(());
+            }
             win_impl::send_unicode_utf16(text)?;
         }
         Ok(())

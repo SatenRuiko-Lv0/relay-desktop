@@ -124,13 +124,13 @@ class MainShellAndControlsRobolectricTest {
         // Navigate to 设置 tab via FloatingPillNavBar
         composeRule.onNodeWithText("设置").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("外观与导航").assertIsDisplayed()
+        composeRule.onNodeWithText("外观与液态玻璃").assertIsDisplayed()
 
-        val initialFloatingBar = uiSettings.enableFloatingBottomBar
+        val initialLiquidGlass = uiSettings.enableLiquidGlass
         val initialSensitivity = uiSettings.cursorSensitivity
 
-        // 1) Vertical swipe starting directly over a Material 3 Switch must scroll LazyColumn without toggling
-        val anchorBefore = composeRule.onNodeWithText("外观与导航")
+        // 1) Vertical swipe starting directly over a LiquidGlassSwitch must scroll LazyColumn without toggling
+        val anchorBefore = composeRule.onNodeWithText("外观与液态玻璃")
             .fetchSemanticsNode().boundsInRoot.top
         composeRule.onAllNodes(
             SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Switch),
@@ -141,7 +141,7 @@ class MainShellAndControlsRobolectricTest {
                 swipeUp(startY = centerY, endY = centerY - 360f)
             }
         composeRule.waitForIdle()
-        val anchorAfter = composeRule.onNodeWithText("外观与导航")
+        val anchorAfter = composeRule.onNodeWithText("外观与液态玻璃")
             .fetchSemanticsNode().boundsInRoot.top
         assertTrue(
             "Vertical swipe over Switch must strictly scroll LazyColumn upward ($anchorAfter < $anchorBefore)",
@@ -149,8 +149,8 @@ class MainShellAndControlsRobolectricTest {
         )
         assertEquals(
             "Vertical scroll over Switch must NOT toggle setting",
-            initialFloatingBar,
-            uiSettings.enableFloatingBottomBar,
+            initialLiquidGlass,
+            uiSettings.enableLiquidGlass,
         )
 
         // 2) Scroll to pointer sensitivity LiquidSteppedSlider and verify vertical swipe directly over its track scrolls strictly upward without mutating sensitivity
@@ -195,9 +195,10 @@ class MainShellAndControlsRobolectricTest {
 
     @Test
     fun `floating controls drawer opens, formats EWMA RTT, resets per-page scroll, scrolls transport chips, and provides 48dp top-bottom controls`() {
-        var inputMode by mutableStateOf(InputMode.TRACKPAD)
+        var inputMode by mutableStateOf(InputMode.DIRECT_TOUCH)
         var touchSettings by mutableStateOf(TouchSettings())
         var zoomScale by mutableFloatStateOf(1.0f)
+        var zoomEnabled by mutableStateOf(false)
         var transportMode by mutableStateOf(FfiTransportMode.TCP_RELAY)
         var showHud by mutableStateOf(true)
         var showWheel by mutableStateOf(true)
@@ -258,6 +259,8 @@ class MainShellAndControlsRobolectricTest {
                         sidebarVerticalBias = verticalBias,
                         onAdjustVerticalBias = { verticalBias = it },
                         onSetZoomScale = { zoomScale = it },
+                        zoomEnabled = zoomEnabled,
+                        onToggleZoomEnabled = { zoomEnabled = it },
                     )
                 }
             }
@@ -268,29 +271,27 @@ class MainShellAndControlsRobolectricTest {
         composeRule.onNodeWithContentDescription("FloatingOrb").assertIsDisplayed().performClick()
         composeRule.waitForIdle()
 
-        // Drawer HOME shows smoothed EWMA RTT
+        // Drawer HOME shows smoothed EWMA RTT & explicit pinch-zoom switch (manual clipboard absent)
         composeRule.onNodeWithText("极速 TCP · 168ms · 60fps").assertIsDisplayed()
-
-        // Quick zoom toggle works cleanly (horizontalScroll strip)
-        composeRule.onNodeWithText("放大1.5x").performScrollTo().performClick()
-        composeRule.waitForIdle()
-        assertEquals(1.5f, zoomScale, 1e-3f)
-
-        // Removed redundant 210dp "上下调整与停靠位置" double-arrow card must stay absent
+        assertTrue(composeRule.onAllNodesWithText("剪贴板").fetchSemanticsNodes().isEmpty())
         assertTrue(composeRule.onAllNodesWithText("上下调整与停靠位置").fetchSemanticsNodes().isEmpty())
 
-        // Switch mode to DIRECT_TOUCH & back
-        composeRule.onNodeWithText("屏幕触控").performScrollTo().performClick()
+        // Toggle `双指画面放大` Liquid Glass switch cleanly
+        composeRule.onNodeWithTag("PinchZoomToggleCard").performScrollTo().assertIsDisplayed()
+        composeRule.onAllNodes(
+            SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Switch),
+            useUnmergedTree = true,
+        ).onFirst().performClick()
         composeRule.waitForIdle()
-        assertEquals(InputMode.DIRECT_TOUCH, inputMode)
+        assertTrue("Pinch zoom switch must toggle on", zoomEnabled)
 
         // Sub-page navigation into CONTROL_NET shows top-of-page "指针灵敏度" immediately without scrolling
-        composeRule.onNodeWithText("操控与网络").performScrollTo().performClick()
+        composeRule.onNodeWithText("操控、解锁与网络").performScrollTo().performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithText("指针灵敏度").assertIsDisplayed()
-        composeRule.onNodeWithText("收起右侧操作栏").performScrollTo()
-        composeRule.waitForIdle()
-        composeRule.onNodeWithText("传输通道").assertIsDisplayed()
+        composeRule.onNodeWithText("传统触控板指针模式").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("锁屏一键解锁密码").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("传输通道").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("极速TCP").performTouchInput {
             swipeLeft()
         }
@@ -299,7 +300,7 @@ class MainShellAndControlsRobolectricTest {
         composeRule.waitForIdle()
         assertEquals(FfiTransportMode.FORCE_QUIC, transportMode)
 
-        // Sub-page back + close drawer, then open FloatingKeyboardBar and verify post-open top/bottom dock toggle & arrows
+        // Sub-page back + close drawer, then tap 键盘 activates direct native IME state cleanly
         composeRule.onNodeWithContentDescription("返回").performScrollTo().performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithContentDescription("关闭抽屉").performScrollTo().performClick()
@@ -307,21 +308,11 @@ class MainShellAndControlsRobolectricTest {
 
         composeRule.onNodeWithText("键盘").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("↑").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("↓").performScrollTo().assertIsDisplayed()
-
-        val dockTopBtn = composeRule.onNodeWithContentDescription("置顶键盘")
-        dockTopBtn.assertIsDisplayed()
-        val bottomY = dockTopBtn.fetchSemanticsNode().boundsInRoot.top
-        dockTopBtn.performClick()
-        composeRule.waitForIdle()
-        assertTrue(keyboardDockedTop)
-        val topY = composeRule.onNodeWithContentDescription("置底键盘").fetchSemanticsNode().boundsInRoot.top
-        assertTrue("Docking keyboard to top must move bar upward ($topY < $bottomY)", topY < bottomY)
+        assertTrue("Tapping 键盘 must activate direct native IME state", keyboardVisible)
     }
 
     @Test
-    fun `radial virtual mouse opens on right edge, shows persistent 48dp top-bottom left-bar triggers, and closes cleanly`() {
+    fun `radial virtual mouse opens on right edge without premature left-bar shove and closes cleanly`() {
         var expanded by mutableStateOf(false)
         var boxW by mutableFloatStateOf(0f)
         var boxH by mutableFloatStateOf(0f)
@@ -377,29 +368,20 @@ class MainShellAndControlsRobolectricTest {
         val toggleBounds = toggleNode.fetchSemanticsNode().boundsInRoot
         assertTrue("Collapsed orb must initialize on RIGHT half (${toggleBounds.left} vs $boxW)", toggleBounds.left > boxW * 0.5f)
 
-        // Open radial virtual mouse -> left-bar top (`右键`) & bottom (`左键`) triggers appear IMMEDIATELY without `✛` drag
+        // Open radial virtual mouse -> left-bar triggers stay hidden until actively dragging `✛` (zero desktop shove!)
         toggleNode.performClick()
         composeRule.waitForIdle()
         assertTrue(expanded)
 
         composeRule.onNodeWithContentDescription("RadialVirtualMouseWheel").assertIsDisplayed()
-        val rightTrigger = composeRule.onNodeWithContentDescription("VirtualMouseLeftBarRightClick")
-        val leftTrigger = composeRule.onNodeWithContentDescription("VirtualMouseLeftBarLeftClick")
-        rightTrigger.assertIsDisplayed()
-        leftTrigger.assertIsDisplayed()
-
-        val min48Px = with(composeRule.density) { 48.dp.toPx() } - 1f
-        val rBounds = rightTrigger.fetchSemanticsNode().boundsInRoot
-        val lBounds = leftTrigger.fetchSemanticsNode().boundsInRoot
-        assertTrue("Top trigger width >= 48dp", rBounds.width >= min48Px)
-        assertTrue("Top trigger height >= 48dp", rBounds.height >= min48Px)
-        assertTrue("Bottom trigger height >= 48dp", lBounds.height >= min48Px)
-        assertTrue("Right button sits above Left button", rBounds.top < lBounds.top)
-
-        // Tapping `左键` dispatches LEFT DOWN/UP
-        leftTrigger.performClick()
-        composeRule.waitForIdle()
-        assertEquals(listOf(FfiMouseButton.LEFT to true, FfiMouseButton.LEFT to false), buttons)
+        assertTrue(
+            "Left-bar right-click trigger must stay hidden on initial expand (only shown while dragging ✛)",
+            composeRule.onAllNodesWithContentDescription("VirtualMouseLeftBarRightClick").fetchSemanticsNodes().isEmpty(),
+        )
+        assertTrue(
+            "Left-bar left-click trigger must stay hidden on initial expand (only shown while dragging ✛)",
+            composeRule.onAllNodesWithContentDescription("VirtualMouseLeftBarLeftClick").fetchSemanticsNodes().isEmpty(),
+        )
 
         // Close button `×` has >= 48dp touch target and collapses cleanly
         val closeBtn = composeRule.onNodeWithContentDescription("收起虚拟鼠标")

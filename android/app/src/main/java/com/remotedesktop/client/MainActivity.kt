@@ -394,6 +394,14 @@ class MainActivity : ComponentActivity() {
             if (orientationController.shouldReapplyImmersiveSystemBarsOnFocus()) {
                 applySystemBarsImmersive(enabled = true)
             }
+            if (rustBridge.sessionState.value is FfiSessionState.Connected) {
+                // On Android 10+, clipboard access becomes valid right after gaining window focus.
+                window.decorView.postDelayed({
+                    if (!isDestroyed && rustBridge.sessionState.value is FfiSessionState.Connected) {
+                        clipboardBridge.pushLocalClipboardIfChanged()
+                    }
+                }, 150L)
+            }
         } else {
             stickyModifierTracker.releaseAll()
             touchEngine.cancelAllActiveInputs()

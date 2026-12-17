@@ -232,6 +232,23 @@ class TouchEngine(
     // Direct touch active pointers: id -> last NormalizedPoint
     private val activeTouchPointers = LinkedHashMap<Int, NormalizedPoint>()
 
+    /** Explicit user-controlled pinch-zoom gate (default OFF so 2-finger gestures never accidentally zoom). */
+    var zoomEnabled: Boolean = false
+        private set
+    private var directTouchZoomActive: Boolean = false
+    private var directZoomPrevMidX: Float = 0f
+    private var directZoomPrevMidY: Float = 0f
+    private var directZoomPrevSpan: Float = 0f
+
+    fun setZoomEnabled(enabled: Boolean) {
+        if (zoomEnabled == enabled) return
+        zoomEnabled = enabled
+        if (!enabled) {
+            directTouchZoomActive = false
+            resetZoom()
+        }
+    }
+
     fun updateSettings(newSettings: TouchSettings) {
         settings = newSettings.sanitized()
     }
@@ -343,6 +360,7 @@ class TouchEngine(
             }
         }
         gesture = PointerGesture.IDLE
+        directTouchZoomActive = false
         scrollAxisLock = ScrollAxisLock.NONE
         activeSinglePointerId = MotionEvent.INVALID_POINTER_ID
         accumScrollX = 0f
@@ -696,7 +714,7 @@ class TouchEngine(
 
         if (gesture == PointerGesture.TWO_FINGER_MAYBE_TAP_OR_SCROLL) {
             val pinchActivationPx = PINCH_ACTIVATION_DP * density
-            if (spanDeltaFromInit > pinchActivationPx && spanRatioFromInit > PINCH_ACTIVATION_RATIO) {
+            if (zoomEnabled && spanDeltaFromInit > pinchActivationPx && spanRatioFromInit > PINCH_ACTIVATION_RATIO) {
                 gesture = PointerGesture.PINCH_ZOOM
             } else {
                 val totalDx = mx - twoFingerStartMidX
@@ -1098,14 +1116,83 @@ class TouchEngine(
         }
     }
 
+    private fun cancelActiveDirectTouches() {
+        if (activeTouchPointers.isEmpty()) return
+        val cancelPrev = activeTouchPointers.entries
+            .take(MAX_TOUCH_POINTERS)
+            .map { (id, pt) -> FfiTouchPoint(id.toUInt(), FfiTouchPhase.CANCEL, pt.u16X, pt.u16Y) }
+        activeTouchPointers.clear()
+        if (cancelPrev.isNotEmpty()) {
+            dispatcher.sendTouchEvent(cancelPrev)
+        }
+    }
+
     /**
      * Pure 1:1 native Windows multi-touch passthrough (1–10 simultaneous pointers).
-     * Never hijacks 2-finger gestures so native Windows pinch-zoom, scrolling, swiping,
-     * and touch-and-hold right-click behave identically to a real Windows touchscreen.
+     * When [zoomEnabled] is `false` (default), 2-finger gestures NEVER accidentally zoom the
+     * viewport; when [zoomEnabled] is `true`, 2-finger gestures smoothly pinch-zoom & pan.
      */
     private fun handleDirectTouchFrame(frame: TouchFrame): Boolean {
         val ptrs = frame.pointers
         val cappedPtrs = if (ptrs.size > MAX_TOUCH_POINTERS) ptrs.take(MAX_TOUCH_POINTERS) else ptrs
+
+        // Explicit pinch-zoom & 2-finger pan when user enabled the `画面放大` switch
+        if (zoomEnabled) {
+            when (frame.action) {
+                TouchActionType.POINTER_DOWN -> {
+                    if (cappedPtrs.size >= 2) {
+                        cancelActiveDirectTouches()
+                        val (mx, my, span) = midpointAndSpan(cappedPtrs[0], cappedPtrs[1])
+                        directTouchZoomActive = true
+                        directZoomPrevMidX = mx
+                        directZoomPrevMidY = my
+                        directZoomPrevSpan = span
+                        return true
+                    }
+                }
+                TouchActionType.MOVE -> {
+                    if (directTouchZoomActive) {
+                        if (cappedPtrs.size >= 2) {
+                            val (mx, my, span) = midpointAndSpan(cappedPtrs[0], cappedPtrs[1])
+                            if (mx.isFinite() && my.isFinite() && span.isFinite()) {
+                                val factor = if (directZoomPrevSpan > 1f && span > 1f) {
+                                    span / directZoomPrevSpan
+                                } else {
+                                    1f
+                                }
+                                viewportTransform = viewportTransform.applyZoomAndPan(
+                                    focusX = mx,
+                                    focusY = my,
+                                    zoomFactor = factor,
+                                    panDeltaX = mx - directZoomPrevMidX,
+                                    panDeltaY = my - directZoomPrevMidY,
+                                )
+                                dispatcher.onViewportTransformChanged(viewportTransform)
+                                directZoomPrevMidX = mx
+                                directZoomPrevMidY = my
+                                directZoomPrevSpan = span
+                            }
+                        }
+                        return true
+                    }
+                }
+                TouchActionType.POINTER_UP, TouchActionType.POINTER_CANCEL -> {
+                    if (directTouchZoomActive) {
+                        return true
+                    }
+                }
+                TouchActionType.UP, TouchActionType.CANCEL -> {
+                    if (directTouchZoomActive) {
+                        directTouchZoomActive = false
+                        return true
+                    }
+                }
+                else -> Unit
+            }
+        } else if (directTouchZoomActive) {
+            directTouchZoomActive = false
+        }
+
         val batch = ArrayList<FfiTouchPoint>(cappedPtrs.size)
 
         when (frame.action) {

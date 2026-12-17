@@ -95,11 +95,20 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import com.kyant.capsule.ContinuousCapsule
+import com.kyant.capsule.ContinuousRoundedRectangle
 import com.remotedesktop.client.input.InputMode
+import com.remotedesktop.client.ui.liquid.LiquidGlassAmbientBackground
+import com.remotedesktop.client.ui.liquid.LiquidGlassCard
+import com.remotedesktop.client.ui.liquid.LiquidGlassSwitch
+import com.remotedesktop.client.ui.liquid.rememberSurfaceBackdrop
+import com.remotedesktop.client.ui.theme.LocalEnableBlur
 import com.remotedesktop.client.ui.theme.LocalEnableFloatingBottomBar
+import com.remotedesktop.client.ui.theme.LocalEnableLiquidGlass
 import com.remotedesktop.client.ui.theme.ThemeMode
 import com.remotedesktop.client.ui.theme.appleAccentColor
 import com.remotedesktop.client.ui.theme.isInDarkTheme
+import top.yukonga.miuix.kmp.blur.layerBackdrop
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import uniffi.core_client_ffi.FfiOnlineHost
@@ -145,6 +154,8 @@ fun MainShell(
     onSetTransportMode: (FfiTransportMode) -> Unit,
     onClearHistory: () -> Unit,
     onDismissError: () -> Unit,
+    savedUnlockHostCount: Int = 0,
+    onClearAllUnlockCredentials: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val pagerState = rememberPagerState(initialPage = 0) { RootTab.entries.size }
@@ -183,69 +194,89 @@ fun MainShell(
         if (enableFloatingBar) 60.dp + floatingBottomPadding + 14.dp else 80.dp + bottomInset
     val effectiveBottomBarClearance = if (imeVisible) 0.dp else bottomBarClearance
     val surfaceBg = MaterialTheme.colorScheme.surface
+    val enableBlur = LocalEnableBlur.current
+    val enableLiquidGlass = LocalEnableLiquidGlass.current
+    val shellBackdrop = rememberSurfaceBackdrop(
+        enableBlur = enableBlur && enableLiquidGlass,
+        fillColor = surfaceBg,
+    )
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(surfaceBg),
     ) {
-        HorizontalPager(
-            state = pagerState,
-            beyondViewportPageCount = 1,
+        // Sibling backdrop capture layer (NEVER encloses the FloatingPillNavBar -> 0 RenderNode recursion!)
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .imePadding(),
-        ) { page ->
-            when (page) {
-                0 -> HostsTabScreen(
-                    topInset = statusTopInset,
-                    startInset = startInset,
-                    endInset = endInset,
-                    bottomBarClearance = effectiveBottomBarClearance,
-                    importedRelayConfig = importedRelayConfig,
-                    onlineHosts = onlineHosts,
-                    isDiscoveringHosts = isDiscoveringHosts,
-                    pairedHosts = pairedHosts,
-                    sessionState = sessionState,
-                    statusMessage = statusMessage,
-                    lastError = lastError,
-                    onOpenVpsConfig = { showVpsDialog = true },
-                    onPasteVpsKey = onSaveRelayUri,
-                    onRefreshOnlineHosts = onRefreshOnlineHosts,
-                    onConnectOnlineHost = onConnectOnlineHost,
-                    onConnectPairedHost = onConnectPairedHost,
-                    onRemovePairedHost = onRemovePairedHost,
-                    onDismissError = onDismissError,
-                )
+                .then(if (shellBackdrop != null) Modifier.layerBackdrop(shellBackdrop) else Modifier),
+        ) {
+            LiquidGlassAmbientBackground(
+                isDark = isDark,
+                accent = accent,
+                modifier = Modifier.fillMaxSize(),
+            )
+            HorizontalPager(
+                state = pagerState,
+                beyondViewportPageCount = 1,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .imePadding(),
+            ) { page ->
+                when (page) {
+                    0 -> HostsTabScreen(
+                        topInset = statusTopInset,
+                        startInset = startInset,
+                        endInset = endInset,
+                        bottomBarClearance = effectiveBottomBarClearance,
+                        importedRelayConfig = importedRelayConfig,
+                        onlineHosts = onlineHosts,
+                        isDiscoveringHosts = isDiscoveringHosts,
+                        pairedHosts = pairedHosts,
+                        sessionState = sessionState,
+                        statusMessage = statusMessage,
+                        lastError = lastError,
+                        onOpenVpsConfig = { showVpsDialog = true },
+                        onPasteVpsKey = onSaveRelayUri,
+                        onRefreshOnlineHosts = onRefreshOnlineHosts,
+                        onConnectOnlineHost = onConnectOnlineHost,
+                        onConnectPairedHost = onConnectPairedHost,
+                        onRemovePairedHost = onRemovePairedHost,
+                        onDismissError = onDismissError,
+                    )
 
-                1 -> RecordsTabScreen(
-                    deviceId = deviceId,
-                    importedRelayConfig = importedRelayConfig,
-                    connectionHistory = connectionHistory,
-                    pairedHosts = pairedHosts,
-                    topInset = statusTopInset,
-                    startInset = startInset,
-                    endInset = endInset,
-                    bottomBarClearance = effectiveBottomBarClearance,
-                    onConnectRoom = onConnectPairedHost,
-                    onClearHistory = onClearHistory,
-                    onImportLegacyUri = onImportLegacyUri,
-                    onPairWithCode = onPairWithCode,
-                )
+                    1 -> RecordsTabScreen(
+                        deviceId = deviceId,
+                        importedRelayConfig = importedRelayConfig,
+                        connectionHistory = connectionHistory,
+                        pairedHosts = pairedHosts,
+                        topInset = statusTopInset,
+                        startInset = startInset,
+                        endInset = endInset,
+                        bottomBarClearance = effectiveBottomBarClearance,
+                        onConnectRoom = onConnectPairedHost,
+                        onClearHistory = onClearHistory,
+                        onImportLegacyUri = onImportLegacyUri,
+                        onPairWithCode = onPairWithCode,
+                    )
 
-                else -> SettingsTabScreen(
-                    uiSettings = uiSettings,
-                    transportMode = transportMode,
-                    importedRelayConfig = importedRelayConfig,
-                    topInset = statusTopInset,
-                    startInset = startInset,
-                    endInset = endInset,
-                    bottomBarClearance = effectiveBottomBarClearance,
-                    onUpdateUiSettings = onUpdateUiSettings,
-                    onSetTransportMode = onSetTransportMode,
-                    onOpenVpsConfig = { showVpsDialog = true },
-                    onClearRelayUri = onClearRelayUri,
-                )
+                    else -> SettingsTabScreen(
+                        uiSettings = uiSettings,
+                        transportMode = transportMode,
+                        importedRelayConfig = importedRelayConfig,
+                        topInset = statusTopInset,
+                        startInset = startInset,
+                        endInset = endInset,
+                        bottomBarClearance = effectiveBottomBarClearance,
+                        onUpdateUiSettings = onUpdateUiSettings,
+                        onSetTransportMode = onSetTransportMode,
+                        onOpenVpsConfig = { showVpsDialog = true },
+                        onClearRelayUri = onClearRelayUri,
+                        savedUnlockHostCount = savedUnlockHostCount,
+                        onClearAllUnlockCredentials = onClearAllUnlockCredentials,
+                    )
+                }
             }
         }
 
@@ -287,6 +318,7 @@ fun MainShell(
                     pagePosition = pagerState.currentPage + pagerState.currentPageOffsetFraction,
                     accentColor = accent,
                     isDark = isDark,
+                    backdrop = shellBackdrop,
                     onSelectTab = { idx ->
                         scope.launch { pagerState.animateScrollToPage(idx) }
                     },
@@ -343,24 +375,15 @@ fun MainShell(
 @Composable
 private fun ShellCard(
     modifier: Modifier = Modifier,
-    cornerRadius: Dp = 20.dp,
+    cornerRadius: Dp = 22.dp,
     content: @Composable () -> Unit,
 ) {
-    val isDark = isInDarkTheme()
-    val shape = RoundedCornerShape(cornerRadius)
-    Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .then(
-                if (isDark) Modifier.border(0.7.dp, Color.White.copy(alpha = 0.06f), shape)
-                else Modifier.border(0.7.dp, Color.Black.copy(alpha = 0.04f), shape)
-            ),
-        shape = shape,
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        shadowElevation = if (isDark) 0.dp else 1.5.dp,
-        tonalElevation = 0.dp,
-        content = content,
-    )
+    LiquidGlassCard(
+        modifier = modifier.fillMaxWidth(),
+        cornerRadius = cornerRadius,
+    ) {
+        content()
+    }
 }
 
 @Composable
@@ -381,23 +404,29 @@ private fun HeaderIconButton(
     content: @Composable () -> Unit,
 ) {
     val isDark = isInDarkTheme()
-    Surface(
-        onClick = onClick,
-        shape = CircleShape,
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        shadowElevation = if (isDark) 0.dp else 2.dp,
+    val liquid = LocalEnableLiquidGlass.current
+    val fill = if (liquid) {
+        Brush.verticalGradient(
+            if (isDark) listOf(Color(0xC2222C40), Color(0xA6141B29))
+            else listOf(Color(0xE0FFFFFF), Color(0xBCF1F5FD)),
+        )
+    } else {
+        val c = MaterialTheme.colorScheme.surfaceContainer
+        Brush.verticalGradient(listOf(c, c))
+    }
+    val rim = if (isDark) Color.White.copy(alpha = if (liquid) 0.28f else 0.10f)
+    else Color.White.copy(alpha = if (liquid) 0.92f else 0.10f)
+    Box(
         modifier = Modifier
             .size(42.dp)
-            .border(
-                width = 0.75.dp,
-                color = if (isDark) Color.White.copy(alpha = 0.10f) else Color.Black.copy(alpha = 0.06f),
-                shape = CircleShape,
-            )
-            .semantics { this.contentDescription = contentDescription },
+            .clip(CircleShape)
+            .background(fill)
+            .border(width = 0.9.dp, color = rim, shape = CircleShape)
+            .semantics { this.contentDescription = contentDescription }
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
     ) {
-        Box(contentAlignment = Alignment.Center) {
-            content()
-        }
+        content()
     }
 }
 
@@ -409,26 +438,50 @@ private fun SegmentedOptionRow(
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val trackShape = RoundedCornerShape(12.dp)
-    val thumbShape = RoundedCornerShape(9.dp)
+    val trackShape = ContinuousRoundedRectangle(15.dp)
+    val thumbShape = ContinuousRoundedRectangle(12.dp)
     val isDark = isInDarkTheme()
+    val liquid = LocalEnableLiquidGlass.current
+    val trackBg = if (liquid) {
+        if (isDark) Color(0x99172030) else Color(0x88DCE6F7)
+    } else {
+        MaterialTheme.colorScheme.surfaceContainerHigh
+    }
+    val trackRim = if (isDark) Color.White.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.78f)
+    val selectedFill = if (liquid) {
+        if (isDark) Color(0xD626344A) else Color(0xF5FFFFFF)
+    } else {
+        MaterialTheme.colorScheme.surfaceContainer
+    }
     Row(
         modifier = modifier
             .fillMaxWidth()
             .clip(trackShape)
-            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-            .padding(3.dp),
+            .background(trackBg)
+            .border(0.8.dp, trackRim, trackShape)
+            .padding(3.5.dp),
         horizontalArrangement = Arrangement.spacedBy(3.dp),
     ) {
         options.forEachIndexed { idx, label ->
             val isSelected = idx == selectedIndex
             Surface(
                 shape = thumbShape,
-                color = if (isSelected) MaterialTheme.colorScheme.surfaceContainer else Color.Transparent,
-                shadowElevation = if (isSelected && !isDark) 1.5.dp else 0.dp,
+                color = if (isSelected) selectedFill else Color.Transparent,
+                shadowElevation = if (isSelected && !isDark) 2.dp else 0.dp,
                 modifier = Modifier
                     .weight(1f)
                     .height(36.dp)
+                    .then(
+                        if (isSelected && liquid) {
+                            Modifier.border(
+                                0.8.dp,
+                                Color.White.copy(alpha = if (isDark) 0.30f else 0.95f),
+                                thumbShape,
+                            )
+                        } else {
+                            Modifier
+                        }
+                    )
                     .clip(thumbShape)
                     .semantics { selected = isSelected }
                     .clickable(role = Role.Tab) { onSelect(idx) },
@@ -1275,6 +1328,8 @@ private fun SettingsTabScreen(
     onSetTransportMode: (FfiTransportMode) -> Unit,
     onOpenVpsConfig: () -> Unit,
     onClearRelayUri: () -> Unit,
+    savedUnlockHostCount: Int = 0,
+    onClearAllUnlockCredentials: () -> Unit = {},
 ) {
     val accent = appleAccentColor()
     val colors = MaterialTheme.colorScheme
@@ -1322,10 +1377,34 @@ private fun SettingsTabScreen(
         }
 
         item {
-            SectionHeader("外观与导航")
+            SectionHeader("外观与液态玻璃")
             Spacer(Modifier.height(4.dp))
             ShellCard {
                 Column(modifier = Modifier.fillMaxWidth()) {
+                    SettingSwitchRow(
+                        title = "液态玻璃质感",
+                        summary = "全界面（含投屏左右边栏与抽屉）启用半透明高光玻璃卡片与圆角",
+                        checked = uiSettings.enableLiquidGlass,
+                        accent = accent,
+                        onCheckedChange = { on -> onUpdateUiSettings { it.copy(enableLiquidGlass = on) } },
+                    )
+                    if (uiSettings.enableLiquidGlass && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        HorizontalDivider(
+                            color = colors.outlineVariant,
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        )
+                        SettingSwitchRow(
+                            title = "实时光学折射模糊",
+                            summary = "悬浮胶囊底栏启用 AGSL 实时背景模糊与边缘折射高光",
+                            checked = uiSettings.enableBlur,
+                            accent = accent,
+                            onCheckedChange = { on -> onUpdateUiSettings { it.copy(enableBlur = on) } },
+                        )
+                    }
+                    HorizontalDivider(
+                        color = colors.outlineVariant,
+                        modifier = Modifier.padding(horizontal = 16.dp),
+                    )
                     SettingSwitchRow(
                         title = "悬浮胶囊底栏",
                         summary = "关闭后切换为贴底导航栏",
@@ -1521,6 +1600,38 @@ private fun SettingsTabScreen(
                             }
                         }
                     }
+                    HorizontalDivider(color = colors.outlineVariant)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "本地加密解锁密码",
+                                color = colors.onSurface,
+                                fontSize = 14.5.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = if (savedUnlockHostCount > 0) {
+                                    "已在本机硬件 Keystore 安全保存 $savedUnlockHostCount 台电脑的解锁密码（绝不上传服务器）"
+                                } else {
+                                    "连上处于锁屏状态的电脑时可一键设置并本地加密保存"
+                                },
+                                color = colors.onSurfaceVariant,
+                                fontSize = 12.sp,
+                            )
+                        }
+                        if (savedUnlockHostCount > 0) {
+                            Spacer(Modifier.width(8.dp))
+                            SmallActionPill(
+                                label = "清除",
+                                color = colors.error,
+                                onClick = onClearAllUnlockCredentials,
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -1631,13 +1742,10 @@ private fun SettingSwitchRow(
                 lineHeight = 16.sp,
             )
         }
-        Switch(
+        LiquidGlassSwitch(
             checked = checked,
             onCheckedChange = onCheckedChange,
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = Color.White,
-                checkedTrackColor = accent,
-            ),
+            accentColor = accent,
         )
     }
 }
@@ -1648,10 +1756,16 @@ private fun SmallActionPill(
     color: Color,
     onClick: () -> Unit,
 ) {
+    val liquid = LocalEnableLiquidGlass.current
     Box(
         modifier = Modifier
-            .clip(CircleShape)
-            .background(color.copy(alpha = 0.14f))
+            .clip(ContinuousCapsule)
+            .background(color.copy(alpha = if (liquid) 0.16f else 0.14f))
+            .border(
+                width = if (liquid) 0.8.dp else 0.dp,
+                color = if (liquid) color.copy(alpha = 0.35f) else Color.Transparent,
+                shape = ContinuousCapsule,
+            )
             .clickable(onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 7.dp),
     ) {
@@ -1674,12 +1788,23 @@ private fun AccentPillButton(
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
-    val bg = if (filled) accent else accent.copy(alpha = 0.13f)
+    val liquid = LocalEnableLiquidGlass.current
     val fg = if (filled) Color.White else accent
+    val bgBrush = if (filled) {
+        if (liquid) {
+            Brush.verticalGradient(listOf(accent.copy(alpha = 0.96f), accent.copy(alpha = 0.80f)))
+        } else {
+            Brush.verticalGradient(listOf(accent, accent))
+        }
+    } else {
+        Brush.verticalGradient(listOf(accent.copy(alpha = 0.16f), accent.copy(alpha = 0.10f)))
+    }
+    val rim = if (filled) Color.White.copy(alpha = 0.42f) else accent.copy(alpha = 0.32f)
     Row(
         modifier = modifier
-            .clip(CircleShape)
-            .background(bg)
+            .clip(ContinuousCapsule)
+            .background(bgBrush)
+            .border(if (liquid) 0.9.dp else 0.dp, rim, ContinuousCapsule)
             .clickable(onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 12.dp),
         horizontalArrangement = Arrangement.Center,

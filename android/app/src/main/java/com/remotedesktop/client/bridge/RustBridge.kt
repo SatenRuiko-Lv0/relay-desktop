@@ -33,6 +33,7 @@ import uniffi.core_client_ffi.FfiCursorImage
 import uniffi.core_client_ffi.FfiCursorState
 import uniffi.core_client_ffi.FfiDisplayConfig
 import uniffi.core_client_ffi.FfiException
+import uniffi.core_client_ffi.FfiHostLockState
 import uniffi.core_client_ffi.FfiIdrReason
 import uniffi.core_client_ffi.FfiMonitorList
 import uniffi.core_client_ffi.FfiMouseButton
@@ -43,6 +44,7 @@ import uniffi.core_client_ffi.FfiQualityConfig
 import uniffi.core_client_ffi.FfiRelayConfig
 import uniffi.core_client_ffi.FfiSessionState
 import uniffi.core_client_ffi.FfiSessionStats
+import uniffi.core_client_ffi.FfiSystemAction
 import uniffi.core_client_ffi.FfiTouchPhase
 import uniffi.core_client_ffi.FfiTouchPoint
 import uniffi.core_client_ffi.FfiTransportMode
@@ -294,6 +296,16 @@ class RustBridge internal constructor(
     private val _activeMonitorIndex = MutableStateFlow(0)
     val activeMonitorIndex: StateFlow<Int> = _activeMonitorIndex.asStateFlow()
 
+    private val _hostLockState = MutableStateFlow(
+        FfiHostLockState(
+            locked = false,
+            serviceReady = false,
+            statusHint = null,
+            uipiBlockedSeq = 0u,
+        )
+    )
+    val hostLockState: StateFlow<FfiHostLockState> = _hostLockState.asStateFlow()
+
     @Volatile
     private var lastAutoEnrollHost: FfiOnlineHost? = null
 
@@ -333,6 +345,12 @@ class RustBridge internal constructor(
                         _videoConfig.value = null
                         _monitors.value = emptyList()
                         _activeMonitorIndex.value = 0
+                        _hostLockState.value = FfiHostLockState(
+                            locked = false,
+                            serviceReady = false,
+                            statusHint = null,
+                            uipiBlockedSeq = 0u,
+                        )
                         _stats.value = emptySessionStats()
                         rttWindow.clear()
                         baselineRttMs = 0L
@@ -430,6 +448,12 @@ class RustBridge internal constructor(
                     )
                 }
                 updateMonitorList(mapped, list.activeIndex.toInt())
+            }
+        }
+
+        override fun onHostLockState(state: FfiHostLockState) {
+            safeCallback("onHostLockState") {
+                _hostLockState.value = state
             }
         }
 
@@ -1125,6 +1149,12 @@ class RustBridge internal constructor(
                     _videoConfig.value = null
                     _monitors.value = emptyList()
                     _activeMonitorIndex.value = 0
+                    _hostLockState.value = FfiHostLockState(
+                        locked = false,
+                        serviceReady = false,
+                        statusHint = null,
+                        uipiBlockedSeq = 0u,
+                    )
                     controller?.disconnect()
                     _statusMessage.value = "Disconnected"
                 } catch (t: CancellationException) {
@@ -1232,6 +1262,27 @@ class RustBridge internal constructor(
         urgentControlChannel.trySend {
             controller?.switchMonitor(safeIndex.toUInt())
         }
+    }
+
+    /** Sends an authenticated E2EE Windows system action (`LockScreen`, `Restart`, `Shutdown`, `UnlockScreen`). */
+    fun sendSystemAction(action: FfiSystemAction) {
+        if (closed.get()) return
+        urgentControlChannel.trySend {
+            controller?.sendSystemAction(action)
+        }
+    }
+
+    fun lockRemoteHost() = sendSystemAction(FfiSystemAction.LockScreen)
+
+    fun restartRemoteHost() = sendSystemAction(FfiSystemAction.Restart)
+
+    fun shutdownRemoteHost() = sendSystemAction(FfiSystemAction.Shutdown)
+
+    fun queryHostLockState() = sendSystemAction(FfiSystemAction.QueryLockState)
+
+    fun unlockRemoteHost(credential: String) {
+        if (credential.isBlank()) return
+        sendSystemAction(FfiSystemAction.UnlockScreen(credential))
     }
 
     fun sendMediaAck(lastDecodedSeq: UInt, decodeMs: UShort, recvQueueDepth: UShort) {

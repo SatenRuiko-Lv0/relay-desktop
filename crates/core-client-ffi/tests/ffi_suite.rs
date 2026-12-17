@@ -523,6 +523,8 @@ impl SessionListener for ListenerAdapter {
         self.0.cvar.notify_all();
     }
 
+    fn on_host_lock_state(&self, _state: core_client_ffi::FfiHostLockState) {}
+
     fn on_stats(&self, stats: FfiSessionStats) {
         self.0.inner.lock().unwrap().stats.push(stats);
         self.0.cvar.notify_all();
@@ -1142,6 +1144,7 @@ fn reentrant_session_listener_does_not_deadlock_or_panic() {
         fn on_cursor_image(&self, _image: FfiCursorImage) {}
         fn on_clipboard(&self, _seq_hash: u64, _text: String) {}
         fn on_monitor_list(&self, _list: core_client_ffi::FfiMonitorList) {}
+        fn on_host_lock_state(&self, _state: core_client_ffi::FfiHostLockState) {}
         fn on_stats(&self, _stats: FfiSessionStats) {}
         fn on_error(&self, _error: FfiError) {}
     }
@@ -1260,6 +1263,7 @@ fn callback_dispatcher_preserves_critical_events_under_non_idr_backpressure() {
         fn on_cursor_image(&self, _image: FfiCursorImage) {}
         fn on_clipboard(&self, _seq_hash: u64, _text: String) {}
         fn on_monitor_list(&self, _list: core_client_ffi::FfiMonitorList) {}
+        fn on_host_lock_state(&self, _state: core_client_ffi::FfiHostLockState) {}
         fn on_stats(&self, _stats: FfiSessionStats) {}
         fn on_error(&self, _error: FfiError) {}
     }
@@ -1879,6 +1883,7 @@ fn callback_dispatcher_coalesces_cursor_state_while_preserving_cursor_image() {
         }
         fn on_clipboard(&self, _seq_hash: u64, _text: String) {}
         fn on_monitor_list(&self, _list: core_client_ffi::FfiMonitorList) {}
+        fn on_host_lock_state(&self, _state: core_client_ffi::FfiHostLockState) {}
         fn on_stats(&self, _stats: FfiSessionStats) {}
         fn on_error(&self, _error: FfiError) {}
     }
@@ -2780,6 +2785,7 @@ fn callback_dispatcher_purges_stale_generation_and_caps_idr_queue() {
         fn on_cursor_image(&self, _image: FfiCursorImage) {}
         fn on_clipboard(&self, _seq_hash: u64, _text: String) {}
         fn on_monitor_list(&self, _list: core_client_ffi::FfiMonitorList) {}
+        fn on_host_lock_state(&self, _state: core_client_ffi::FfiHostLockState) {}
         fn on_stats(&self, _stats: FfiSessionStats) {}
         fn on_error(&self, _error: FfiError) {}
     }
@@ -3172,6 +3178,7 @@ fn med08_dispatcher_close_and_clear_skips_tokio_join_and_isolates_callback_panic
         fn on_cursor_image(&self, _image: FfiCursorImage) {}
         fn on_clipboard(&self, _seq_hash: u64, _text: String) {}
         fn on_monitor_list(&self, _list: FfiMonitorList) {}
+        fn on_host_lock_state(&self, _state: core_client_ffi::FfiHostLockState) {}
         fn on_stats(&self, _stats: FfiSessionStats) {}
         fn on_error(&self, _error: FfiError) {}
     }
@@ -3248,6 +3255,7 @@ fn med08_dispatcher_close_and_clear_skips_tokio_join_and_isolates_callback_panic
         fn on_cursor_image(&self, _image: FfiCursorImage) {}
         fn on_clipboard(&self, _seq_hash: u64, _text: String) {}
         fn on_monitor_list(&self, _list: FfiMonitorList) {}
+        fn on_host_lock_state(&self, _state: core_client_ffi::FfiHostLockState) {}
         fn on_stats(&self, _stats: FfiSessionStats) {}
         fn on_error(&self, _error: FfiError) {}
     }

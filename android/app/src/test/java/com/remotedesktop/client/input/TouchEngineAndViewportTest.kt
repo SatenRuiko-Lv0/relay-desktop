@@ -307,6 +307,7 @@ class TouchEngineAndViewportTest {
             disp,
             ViewportTransform(viewWidth = 1080f, viewHeight = 1920f, videoWidth = 1920f, videoHeight = 1080f)
         )
+        engine.setZoomEnabled(true)
         engine.onTouchFrame(TouchFrame(TouchActionType.DOWN, 0, 10L, listOf(PointerSample(0, 440f, 960f))))
         engine.onTouchFrame(
             TouchFrame(

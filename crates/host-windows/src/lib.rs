@@ -8,6 +8,7 @@ pub mod error;
 pub mod flow;
 pub mod ipc;
 pub mod pipeline;
+pub mod system_ops;
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -21,8 +22,8 @@ use core_client::{
     SessionConfig, SessionEvent, SessionState, TrustStoreRepository,
 };
 use core_proto::{
-    CursorState, FlowConfig, IdrReason, MonitorInfo, RelayEndpointConfig, VideoCodec, VideoConfig,
-    VideoFrame,
+    CursorState, FlowConfig, HostLockState, IdrReason, MonitorInfo, RelayEndpointConfig,
+    SystemAction, VideoCodec, VideoConfig, VideoFrame,
 };
 use core_transport::{DefaultTransportConnector, NetworkRouteCache, TransportKind, TransportMode};
 use tokio::net::TcpListener;
@@ -554,6 +555,7 @@ impl HostRuntime {
         let show_notify = Arc::new(Notify::new());
         let monitor_list_notify = Arc::new(Notify::new());
         let client_supports_monitors = Arc::new(AtomicBool::new(false));
+        let client_supports_lock_state = Arc::new(AtomicBool::new(false));
         let cap_clear_ref = Arc::clone(&cap_to_enc);
         let enc_clear_ref = Arc::clone(&enc_to_tx);
         let clear_media_queues: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -915,6 +917,7 @@ impl HostRuntime {
             let pending_cursor_tx = Arc::clone(&pending_cursor_state);
             let cursor_notify_tx = Arc::clone(&cursor_notify);
             let supports_monitors_ev = Arc::clone(&client_supports_monitors);
+            let supports_lock_ev = Arc::clone(&client_supports_lock_state);
             let clear_queues_ev = Arc::clone(&clear_media_queues);
             let ipc = Arc::clone(&ipc_state);
             let disp_mgr = Arc::clone(&display_mgr);
@@ -968,6 +971,7 @@ impl HostRuntime {
                             ctrl.reset_session_caches();
                             *pending_cursor_tx.lock().unwrap() = None;
                             supports_monitors_ev.store(false, Ordering::Release);
+                            supports_lock_ev.store(false, Ordering::Release);
                             last_connected_transport = None;
                             last_recovery_idr_at = None;
                             sess_gen.fetch_add(1, Ordering::AcqRel);
@@ -1030,6 +1034,7 @@ impl HostRuntime {
                             connected.store(false, Ordering::Release);
                             *pending_cursor_tx.lock().unwrap() = None;
                             supports_monitors_ev.store(false, Ordering::Release);
+                            supports_lock_ev.store(false, Ordering::Release);
                             manual_disp_ev.store(false, Ordering::Release);
                             last_connected_transport = handle.stats().active_transport;
                             last_recovery_idr_at = None;
@@ -1064,6 +1069,7 @@ impl HostRuntime {
                             ctrl.reset_session_caches();
                             *pending_cursor_tx.lock().unwrap() = None;
                             supports_monitors_ev.store(false, Ordering::Release);
+                            supports_lock_ev.store(false, Ordering::Release);
                             lan_direct_ev.store(false, Ordering::Release);
                             manual_disp_ev.store(false, Ordering::Release);
                             last_connected_transport = None;
@@ -1155,6 +1161,127 @@ impl HostRuntime {
                             supports_monitors_ev.store(true, Ordering::Release);
                             let list = ipc.current_monitor_list();
                             let _ = handle.session().send_monitor_list(list).await;
+                        }
+                        SessionEvent::SystemAction(action) => {
+                            supports_lock_ev.store(true, Ordering::Release);
+                            let dry = ctrl.is_dry_run();
+                            let sess = handle.session().clone();
+                            let uipi_seq = ctrl.uipi_blocked_seq();
+                            match action {
+                                SystemAction::QueryLockState => {
+                                    let st = tokio::task::spawn_blocking(move || {
+                                        let locked = if dry { false } else { system_ops::is_session_locked() };
+                                        let svc = if dry { false } else { system_ops::cached_service_status().pipe_ready };
+                                        HostLockState {
+                                            locked,
+                                            service_ready: svc,
+                                            status_hint: None,
+                                            uipi_blocked_seq: uipi_seq,
+                                        }
+                                    })
+                                    .await
+                                    .unwrap_or_default();
+                                    let _ = sess.send_host_lock_state(st).await;
+                                }
+                                SystemAction::LockScreen => {
+                                    info!("remote client requested LockScreen");
+                                    ctrl.reset_session_caches();
+                                    if !dry {
+                                        let res = tokio::task::spawn_blocking(system_ops::lock_workstation)
+                                            .await
+                                            .unwrap_or_else(|e| Err(e.to_string()));
+                                        let svc = tokio::task::spawn_blocking(|| {
+                                            system_ops::cached_service_status().pipe_ready
+                                        })
+                                        .await
+                                        .unwrap_or(false);
+                                        let hint = res.err().map(|e| format!("锁屏失败: {e}"));
+                                        let _ = sess
+                                            .send_host_lock_state(HostLockState {
+                                                locked: hint.is_none(),
+                                                service_ready: svc,
+                                                status_hint: hint,
+                                                uipi_blocked_seq: uipi_seq,
+                                            })
+                                            .await;
+                                    }
+                                }
+                                SystemAction::Restart => {
+                                    info!("remote client requested Restart");
+                                    ctrl.reset_session_caches();
+                                    if !dry {
+                                        let _ = tokio::task::spawn_blocking(system_ops::restart_computer).await;
+                                    }
+                                }
+                                SystemAction::Shutdown => {
+                                    info!("remote client requested Shutdown");
+                                    ctrl.reset_session_caches();
+                                    if !dry {
+                                        let _ = tokio::task::spawn_blocking(system_ops::shutdown_computer).await;
+                                    }
+                                }
+                                SystemAction::UnlockScreen { mut credential } => {
+                                    info!("remote client requested UnlockScreen");
+                                    if dry {
+                                        system_ops::zeroize_string(&mut credential);
+                                        let _ = sess
+                                            .send_host_lock_state(HostLockState {
+                                                locked: false,
+                                                service_ready: true,
+                                                status_hint: None,
+                                                uipi_blocked_seq: uipi_seq,
+                                            })
+                                            .await;
+                                    } else {
+                                        let unlock_task_sess = sess.clone();
+                                        let need_vcfg_unlock = Arc::clone(&need_vcfg);
+                                        let vcfg_gen_unlock = Arc::clone(&ev_vcfg_gen);
+                                        let idr_unlock = Arc::clone(&idr_flag);
+                                        tokio::spawn(async move {
+                                            let res = tokio::task::spawn_blocking(move || {
+                                                let r = system_ops::request_service_unlock(&credential);
+                                                system_ops::zeroize_string(&mut credential);
+                                                let locked = system_ops::is_session_locked();
+                                                let svc = system_ops::refresh_service_status().pipe_ready;
+                                                (r, locked, svc)
+                                            })
+                                            .await;
+                                            let next_state = match res {
+                                                Ok((Ok(()), locked, svc)) => {
+                                                    if !locked {
+                                                        bump_vcfg_and_idr(
+                                                            &vcfg_gen_unlock,
+                                                            &need_vcfg_unlock,
+                                                            &idr_unlock,
+                                                        );
+                                                    }
+                                                    HostLockState {
+                                                        locked,
+                                                        service_ready: svc,
+                                                        status_hint: None,
+                                                        uipi_blocked_seq: uipi_seq,
+                                                    }
+                                                }
+                                                Ok((Err(msg), locked, svc)) => HostLockState {
+                                                    locked,
+                                                    service_ready: svc,
+                                                    status_hint: Some(msg),
+                                                    uipi_blocked_seq: uipi_seq,
+                                                },
+                                                Err(_) => HostLockState {
+                                                    locked: true,
+                                                    service_ready: false,
+                                                    status_hint: Some("解锁任务异常中断，请重试".into()),
+                                                    uipi_blocked_seq: uipi_seq,
+                                                },
+                                            };
+                                            let _ = unlock_task_sess
+                                                .send_host_lock_state(next_state)
+                                                .await;
+                                        });
+                                    }
+                                }
+                            }
                         }
                         SessionEvent::SwitchMonitor(sm) => {
                             supports_monitors_ev.store(true, Ordering::Release);
@@ -1300,12 +1427,16 @@ impl HostRuntime {
             let connected_poll = Arc::clone(&session_connected);
             let ipc_poll = Arc::clone(&ipc_state);
             let supports_monitors_poll = Arc::clone(&client_supports_monitors);
+            let supports_lock_poll = Arc::clone(&client_supports_lock_state);
             let mon_notify_poll = Arc::clone(&monitor_list_notify);
+            let dry_poll = dispatcher.is_dry_run();
             let mut shut_poll = shutdown_rx.clone();
             async_tasks.push(tokio::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_millis(40));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut clip_div: u8 = 0;
+                let mut lock_div: u8 = 0;
+                let mut last_sent_lock: Option<(bool, bool, u32)> = None;
                 loop {
                     tokio::select! {
                         biased;
@@ -1330,6 +1461,7 @@ impl HostRuntime {
                         }
                         _ = tick.tick() => {
                             if !connected_poll.load(Ordering::Acquire) {
+                                last_sent_lock = None;
                                 continue;
                             }
                             let maybe_cs = pending_cursor_state.lock().unwrap().take();
@@ -1347,6 +1479,40 @@ impl HostRuntime {
                             if clip_div.is_multiple_of(4) {
                                 if let Ok(Some(sync)) = ctrl_poll.poll_local_clipboard() {
                                     let _ = sess_poll.send_clipboard(sync).await;
+                                }
+                            }
+                            lock_div = lock_div.wrapping_add(1);
+                            if lock_div.is_multiple_of(12)
+                                && supports_lock_poll.load(Ordering::Acquire)
+                            {
+                                let locked = if dry_poll {
+                                    false
+                                } else {
+                                    system_ops::is_session_locked()
+                                };
+                                let svc_ready = if dry_poll {
+                                    false
+                                } else {
+                                    system_ops::cached_service_status().pipe_ready
+                                };
+                                let uipi_seq = ctrl_poll.uipi_blocked_seq();
+                                let tuple = (locked, svc_ready, uipi_seq);
+                                if last_sent_lock != Some(tuple) {
+                                    let prev_locked = last_sent_lock.map(|t| t.0).unwrap_or(false);
+                                    last_sent_lock = Some(tuple);
+                                    let _ = sess_poll
+                                        .send_host_lock_state(HostLockState {
+                                            locked,
+                                            service_ready: svc_ready,
+                                            status_hint: None,
+                                            uipi_blocked_seq: uipi_seq,
+                                        })
+                                        .await;
+                                    if prev_locked && !locked {
+                                        // Desktop just unlocked: request fresh VideoConfig + IDR!
+                                        ipc_poll.need_video_config_flag.store(true, Ordering::Release);
+                                        ipc_poll.force_idr_flag.store(true, Ordering::Release);
+                                    }
                                 }
                             }
                         }

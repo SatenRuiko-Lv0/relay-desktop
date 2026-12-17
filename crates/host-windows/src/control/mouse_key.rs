@@ -1,11 +1,12 @@
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use core_proto::{KeyEvent, MouseButton, MouseButtonEvent, MouseMoveAbs, MouseMoveRel, MouseWheel};
 
 use crate::capture::CaptureBounds;
 use crate::error::HostError;
+use crate::system_ops::{self, ServiceRequest};
 
 /// Returns `true` when the current Windows process holds administrator elevation
 /// (required by Windows UIPI to inject mouse/keyboard/touch into elevated windows).
@@ -23,6 +24,7 @@ pub fn is_process_elevated() -> bool {
 pub struct MouseKeyHandler {
     dry_run: bool,
     blocked_inputs: AtomicU64,
+    uipi_blocked_seq: Arc<AtomicU32>,
     pressed_buttons: AtomicU8,
     pressed_keys: Mutex<BTreeSet<(u16, u16)>>,
     capture_bounds: Arc<RwLock<CaptureBounds>>,
@@ -55,9 +57,18 @@ impl MouseKeyHandler {
         dry_run: bool,
         capture_bounds: Arc<RwLock<CaptureBounds>>,
     ) -> Self {
+        Self::with_capture_bounds_and_uipi(dry_run, capture_bounds, Arc::new(AtomicU32::new(0)))
+    }
+
+    pub fn with_capture_bounds_and_uipi(
+        dry_run: bool,
+        capture_bounds: Arc<RwLock<CaptureBounds>>,
+        uipi_blocked_seq: Arc<AtomicU32>,
+    ) -> Self {
         Self {
             dry_run,
             blocked_inputs: AtomicU64::new(0),
+            uipi_blocked_seq,
             pressed_buttons: AtomicU8::new(0),
             pressed_keys: Mutex::new(BTreeSet::new()),
             capture_bounds,
@@ -171,6 +182,19 @@ impl MouseKeyHandler {
         }
         #[cfg(windows)]
         {
+            if system_ops::is_target_window_elevated(None) {
+                let req = ServiceRequest::MouseButton {
+                    button: ev.button as u8,
+                    pressed: ev.pressed,
+                };
+                if system_ops::forward_service_input(&req).is_ok() {
+                    return Ok(());
+                }
+                if ev.pressed {
+                    self.blocked_inputs.fetch_add(1, Ordering::AcqRel);
+                    self.uipi_blocked_seq.fetch_add(1, Ordering::AcqRel);
+                }
+            }
             win_impl::send_mouse_button(ev.button, ev.pressed, &self.blocked_inputs)?;
         }
         #[cfg(not(windows))]
@@ -184,6 +208,15 @@ impl MouseKeyHandler {
         }
         #[cfg(windows)]
         {
+            if system_ops::is_target_window_elevated(None)
+                && system_ops::forward_service_input(&ServiceRequest::MouseWheel {
+                    dx: ev.dx,
+                    dy: ev.dy,
+                })
+                .is_ok()
+            {
+                return Ok(());
+            }
             win_impl::send_mouse_wheel(ev.dx, ev.dy, &self.blocked_inputs)?;
         }
         #[cfg(not(windows))]
@@ -205,6 +238,20 @@ impl MouseKeyHandler {
         }
         #[cfg(windows)]
         {
+            if system_ops::is_target_window_elevated(None) {
+                let req = ServiceRequest::KeyEvent {
+                    scancode: ev.scancode,
+                    vk: ev.vk,
+                    pressed: ev.pressed,
+                };
+                if system_ops::forward_service_input(&req).is_ok() {
+                    return Ok(());
+                }
+                if ev.pressed {
+                    self.blocked_inputs.fetch_add(1, Ordering::AcqRel);
+                    self.uipi_blocked_seq.fetch_add(1, Ordering::AcqRel);
+                }
+            }
             win_impl::send_key(ev, &self.blocked_inputs)?;
         }
         #[cfg(not(windows))]

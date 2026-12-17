@@ -60,6 +60,12 @@ pub const MAX_MONITORS: usize = 16;
 /// Maximum permitted `MonitorInfo.name` length in bytes.
 pub const MAX_MONITOR_NAME_LEN: usize = 128;
 
+/// Maximum permitted `SystemAction::UnlockScreen.credential` length in bytes.
+pub const MAX_UNLOCK_CREDENTIAL_LEN: usize = 128;
+
+/// Maximum permitted `HostLockState.status_hint` length in bytes.
+pub const MAX_HOST_STATUS_MSG_LEN: usize = 192;
+
 /// Minimum permitted bitrate in `QUALITY_CONFIG` (kbps).
 pub const MIN_BITRATE_KBPS: u32 = 100;
 
@@ -289,6 +295,8 @@ pub enum FrameType {
     MonitorList = 0x42,
     SwitchMonitor = 0x43,
     RequestMonitors = 0x44,
+    SystemAction = 0x45,
+    HostLockState = 0x46,
 }
 
 impl FrameType {
@@ -368,6 +376,8 @@ impl FrameType {
             | Self::SwitchMonitor
             | Self::RequestMonitors => 64,
             Self::MonitorList => 4096,
+            Self::SystemAction => 256,
+            Self::HostLockState => 320,
         }
     }
 }
@@ -408,6 +418,8 @@ impl TryFrom<u8> for FrameType {
             0x42 => Ok(Self::MonitorList),
             0x43 => Ok(Self::SwitchMonitor),
             0x44 => Ok(Self::RequestMonitors),
+            0x45 => Ok(Self::SystemAction),
+            0x46 => Ok(Self::HostLockState),
             other => Err(ProtoError::InvalidFrameType(other)),
         }
     }
@@ -1203,6 +1215,78 @@ pub struct SwitchMonitor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RequestMonitors {}
 
+/// `SYSTEM_ACTION` (`0x45`) payload (Client -> Host, authenticated E2EE Control channel only).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SystemAction {
+    LockScreen,
+    Restart,
+    Shutdown,
+    QueryLockState,
+    UnlockScreen {
+        #[serde(
+            deserialize_with = "serde_bounded::deserialize_string::<MAX_UNLOCK_CREDENTIAL_LEN, _>"
+        )]
+        credential: String,
+    },
+}
+
+impl std::fmt::Debug for SystemAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LockScreen => f.write_str("SystemAction::LockScreen"),
+            Self::Restart => f.write_str("SystemAction::Restart"),
+            Self::Shutdown => f.write_str("SystemAction::Shutdown"),
+            Self::QueryLockState => f.write_str("SystemAction::QueryLockState"),
+            Self::UnlockScreen { .. } => f.write_str("SystemAction::UnlockScreen([REDACTED])"),
+        }
+    }
+}
+
+impl SystemAction {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if let Self::UnlockScreen { credential } = self {
+            if credential.is_empty() || credential.len() > MAX_UNLOCK_CREDENTIAL_LEN {
+                return Err(ProtoError::InvalidPayload(format!(
+                    "unlock credential len {} must be in 1..={MAX_UNLOCK_CREDENTIAL_LEN}",
+                    credential.len()
+                )));
+            }
+            if credential.chars().any(|c| c == '\0' || c == '\r' || c == '\n') {
+                return Err(ProtoError::InvalidPayload(
+                    "unlock credential must not contain control line breaks or NUL".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `HOST_LOCK_STATE` (`0x46`) payload (Host -> Client, authenticated E2EE Control channel only).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HostLockState {
+    pub locked: bool,
+    pub service_ready: bool,
+    #[serde(
+        deserialize_with = "serde_bounded::deserialize_opt_string::<MAX_HOST_STATUS_MSG_LEN, _>"
+    )]
+    pub status_hint: Option<String>,
+    pub uipi_blocked_seq: u32,
+}
+
+impl HostLockState {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if let Some(ref hint) = self.status_hint {
+            if hint.len() > MAX_HOST_STATUS_MSG_LEN {
+                return Err(ProtoError::InvalidPayload(format!(
+                    "host status_hint len {} exceeds {MAX_HOST_STATUS_MSG_LEN}",
+                    hint.len()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Typed enumeration of all canonical protocol payloads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FramePayload {
@@ -1237,6 +1321,8 @@ pub enum FramePayload {
     MonitorList(MonitorList),
     SwitchMonitor(SwitchMonitor),
     RequestMonitors(RequestMonitors),
+    SystemAction(SystemAction),
+    HostLockState(HostLockState),
 }
 
 impl FramePayload {
@@ -1274,6 +1360,8 @@ impl FramePayload {
             Self::MonitorList(_) => FrameType::MonitorList,
             Self::SwitchMonitor(_) => FrameType::SwitchMonitor,
             Self::RequestMonitors(_) => FrameType::RequestMonitors,
+            Self::SystemAction(_) => FrameType::SystemAction,
+            Self::HostLockState(_) => FrameType::HostLockState,
         }
     }
 
@@ -1318,6 +1406,8 @@ impl FramePayload {
             Self::QualityConfig(v) => v.validate(),
             Self::MonitorList(v) => v.validate(),
             Self::SwitchMonitor(_) | Self::RequestMonitors(_) => Ok(()),
+            Self::SystemAction(v) => v.validate(),
+            Self::HostLockState(v) => v.validate(),
         }
     }
 
@@ -1358,6 +1448,8 @@ impl FramePayload {
             Self::MonitorList(v) => postcard::to_allocvec(v)?,
             Self::SwitchMonitor(v) => postcard::to_allocvec(v)?,
             Self::RequestMonitors(v) => postcard::to_allocvec(v)?,
+            Self::SystemAction(v) => postcard::to_allocvec(v)?,
+            Self::HostLockState(v) => postcard::to_allocvec(v)?,
         };
         let max_len = self.frame_type().max_payload_len();
         if bytes.len() > max_len {
@@ -1421,6 +1513,8 @@ impl FramePayload {
             FrameType::MonitorList => Self::MonitorList(decode_exact_postcard(payload)?),
             FrameType::SwitchMonitor => Self::SwitchMonitor(decode_exact_postcard(payload)?),
             FrameType::RequestMonitors => Self::RequestMonitors(decode_exact_postcard(payload)?),
+            FrameType::SystemAction => Self::SystemAction(decode_exact_postcard(payload)?),
+            FrameType::HostLockState => Self::HostLockState(decode_exact_postcard(payload)?),
         };
         decoded.validate()?;
         Ok(decoded)

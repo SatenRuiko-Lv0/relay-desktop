@@ -110,6 +110,8 @@
 | `0x32` | `CLIPBOARD_SYNC` | 双向 | UTF-8 文本双向剪贴板同步（带防循环标记） |
 | `0x40` | `DISPLAY_CONFIG` | C → H | 请求切换目标分辨率、刷新率、是否启用虚拟屏、是否开启隐私熄屏 |
 | `0x41` | `QUALITY_CONFIG` | C → H | 用户手动设定画质偏好（目标码率上下限、编码格式 HEVC/H.264、帧率上限） |
+| `0x45` | `SYSTEM_ACTION` | C → H | 远程系统控制（锁屏 `LockScreen`、重启 `Restart`、关机 `Shutdown`、锁屏一键解锁 `UnlockScreen`、查询状态 `QueryLockState`） |
+| `0x46` | `HOST_LOCK_STATE` | H → C | 被控端锁屏状态、系统增强服务就绪状态及 UIPI 高权限窗口拦截提示 |
 
 ---
 

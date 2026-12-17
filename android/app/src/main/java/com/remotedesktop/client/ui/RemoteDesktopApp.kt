@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -26,6 +27,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -38,6 +40,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
@@ -103,6 +106,10 @@ fun RemoteDesktopApp(
     val decodedVideoSize by decodedVideoSizeFlow.collectAsState()
     val uiSettings by appPreferences.settings.collectAsState()
     val connectionHistory by appPreferences.history.collectAsState()
+    val context = LocalContext.current
+    val unlockStore = remember(context) { SecureUnlockCredentialStore(context) }
+    var unlockStoreVersion by remember { mutableIntStateOf(0) }
+    val savedUnlockHostCount = remember(unlockStoreVersion) { unlockStore.savedHostCount() }
 
     val showStreamView = when (sessionState) {
         is FfiSessionState.Connecting,
@@ -129,6 +136,8 @@ fun RemoteDesktopApp(
         themeMode = if (showStreamView) ThemeMode.DARK else uiSettings.themeMode,
         useMonet = if (showStreamView) false else uiSettings.useMonet,
         enableFloatingBottomBar = uiSettings.enableFloatingBottomBar,
+        enableLiquidGlass = uiSettings.enableLiquidGlass,
+        enableBlur = uiSettings.enableBlur,
         immersiveDarkStatus = showStreamView,
     ) {
         if (showStreamView) {
@@ -181,6 +190,12 @@ fun RemoteDesktopApp(
                         it.copy(radialMouseNormX = nx, radialMouseNormY = ny)
                     }
                 },
+                quickShortcutsJson = uiSettings.quickShortcutsJson,
+                onUpdateQuickShortcutsJson = { json ->
+                    appPreferences.updateSettings { it.copy(quickShortcutsJson = json) }
+                },
+                unlockStore = unlockStore,
+                onUnlockStoreChanged = { unlockStoreVersion++ },
                 onPushClipboard = onPushClipboard,
                 stickyModifierTracker = stickyModifierTracker,
                 onPersistTouchSettings = { mode, ts ->
@@ -223,6 +238,11 @@ fun RemoteDesktopApp(
                 onSetTransportMode = { mode -> rustBridge.setTransportMode(mode) },
                 onClearHistory = { appPreferences.clearHistory() },
                 onDismissError = { rustBridge.clearError() },
+                savedUnlockHostCount = savedUnlockHostCount,
+                onClearAllUnlockCredentials = {
+                    unlockStore.clearAll()
+                    unlockStoreVersion++
+                },
             )
         }
 
@@ -355,6 +375,10 @@ private fun RemoteSessionScreen(
     radialMouseNormX: Float,
     radialMouseNormY: Float,
     onUpdateRadialMouseNormPos: (Float, Float) -> Unit,
+    quickShortcutsJson: String,
+    onUpdateQuickShortcutsJson: (String) -> Unit,
+    unlockStore: SecureUnlockCredentialStore,
+    onUnlockStoreChanged: () -> Unit,
     onPushClipboard: () -> Boolean,
     stickyModifierTracker: StickyModifierTracker? = null,
     onPersistTouchSettings: (InputMode, TouchSettings) -> Unit,
@@ -363,8 +387,10 @@ private fun RemoteSessionScreen(
     val hostView = LocalView.current
     val safeInsets = rememberSafeEdgeInsets()
     val stats by rustBridge.stats.collectAsState()
+    val hostLockState by rustBridge.hostLockState.collectAsState()
     var inputMode by remember { mutableStateOf(touchEngine.mode) }
     var touchSettings by remember { mutableStateOf(touchEngine.settings) }
+    var zoomEnabled by remember { mutableStateOf(touchEngine.zoomEnabled) }
     var viewportTransform by remember { mutableStateOf(touchEngine.viewportTransform) }
     var viewSizeW by remember { mutableStateOf(0f) }
     var viewSizeH by remember { mutableStateOf(0f) }
@@ -374,16 +400,30 @@ private fun RemoteSessionScreen(
     val excessRttMs by rustBridge.excessRttMs.collectAsState()
     var panelUiState by remember { mutableStateOf(ControlPanelUiState()) }
     var drawerExpanded by remember { mutableStateOf(false) }
+    var leftQuickRailExpanded by remember { mutableStateOf(false) }
     var keyboardBarVisible by remember { mutableStateOf(false) }
     var sidebarVisible by remember { mutableStateOf(true) }
     var virtualMouseExpanded by remember { mutableStateOf(false) }
     var virtualMouseBtnPressed by remember { mutableStateOf(false) }
+    var leftMouseTriggersVisible by remember { mutableStateOf(false) }
     var lastBackPressMs by remember { mutableStateOf(0L) }
     var cursorUnshiftedPos by remember { mutableStateOf(touchEngine.currentCursorUnliftedScreenPos()) }
     var surfaceViewRef by remember { mutableStateOf<SurfaceView?>(null) }
     var cursorViewRef by remember { mutableStateOf<LocalCursorOverlayView?>(null) }
     var activeRipples by remember { mutableStateOf<List<TouchFeedbackEvent>>(emptyList()) }
     var bannerText by remember { mutableStateOf<String?>(null) }
+    var isUnlocking by remember { mutableStateOf(false) }
+    var showUnlockPasswordDialog by remember { mutableStateOf(false) }
+    var unlockDialogShouldSubmit by remember { mutableStateOf(false) }
+    var localCredVersion by remember { mutableIntStateOf(0) }
+    var lastSeenUipiSeq by remember { mutableStateOf(0u) }
+    val hostCredKey = activeRoomId?.takeIf { it.isNotBlank() } ?: currentHostName
+    val hasSavedUnlockPassword = remember(hostCredKey, localCredVersion) {
+        unlockStore.hasCredential(hostCredKey)
+    }
+    val quickShortcutItems = remember(quickShortcutsJson) {
+        QuickShortcutDefaults.deserialize(quickShortcutsJson)
+    }
 
     // Synchronous zero-lag transform propagation: updates SurfaceView, LocalCursorOverlayView,
     // and Compose state in the EXACT same frame so edge-shifting never drifts or jitters.
@@ -435,15 +475,43 @@ private fun RemoteSessionScreen(
     val ownedStickyTracker = remember(keySender) { StickyModifierTracker(keySender) }
     val effectiveStickyTracker = stickyModifierTracker ?: ownedStickyTracker
 
+    fun showBanner(msg: String) {
+        bannerText = msg
+    }
+
     LaunchedEffect(activeRoomId) {
         panelUiState = ControlPanelUiState(directCommitEnabled = panelUiState.directCommitEnabled)
+        zoomEnabled = false
+        touchEngine.setZoomEnabled(false)
+        syncTransformAndCursorImmediately()
+        isUnlocking = false
+        lastSeenUipiSeq = 0u
+    }
+
+    LaunchedEffect(hostLockState) {
+        if (!hostLockState.locked || !hostLockState.statusHint.isNullOrBlank()) {
+            isUnlocking = false
+        }
+        if (hostLockState.uipiBlockedSeq > lastSeenUipiSeq) {
+            lastSeenUipiSeq = hostLockState.uipiBlockedSeq
+            showBanner("该窗口为管理员权限，请在电脑端开启「系统增强服务」即可点击")
+        }
+    }
+
+    LaunchedEffect(isUnlocking) {
+        if (isUnlocking) {
+            delay(5_000L)
+            isUnlocking = false
+        }
     }
 
     LaunchedEffect(sessionState is FfiSessionState.Connected) {
         if (sessionState !is FfiSessionState.Connected) {
             effectiveStickyTracker.releaseAll()
             drawerExpanded = false
+            leftQuickRailExpanded = false
             keyboardBarVisible = false
+            isUnlocking = false
             touchEngine.setCanvasEdgeOffsets(0f, 0f)
             syncTransformAndCursorImmediately()
         }
@@ -454,10 +522,6 @@ private fun RemoteSessionScreen(
             effectiveStickyTracker.releaseAll()
             touchEngine.setCanvasEdgeOffsets(0f, 0f)
         }
-    }
-
-    fun showBanner(msg: String) {
-        bannerText = msg
     }
 
     LaunchedEffect(bannerText) {
@@ -538,6 +602,7 @@ private fun RemoteSessionScreen(
     // Priority back-gesture stack prevents Android edge-back swipe from abruptly dropping the session.
     BackHandler(enabled = true) {
         when {
+            leftQuickRailExpanded -> leftQuickRailExpanded = false
             drawerExpanded -> drawerExpanded = false
             keyboardBarVisible -> keyboardBarVisible = false
             virtualMouseExpanded -> {
@@ -728,6 +793,10 @@ private fun RemoteSessionScreen(
                 .pointerInteropFilter { motionEvent ->
                     if (motionEvent.actionMasked == MotionEvent.ACTION_DOWN) {
                         hostView.requestUnbufferedDispatch(motionEvent)
+                        // Cleanly dismiss native soft keyboard when tapping remote desktop outside IME
+                        if (keyboardBarVisible) {
+                            keyboardBarVisible = false
+                        }
                     }
                     val handled = touchEngine.onAndroidMotionEvent(motionEvent)
                     syncTransformAndCursorImmediately()
@@ -777,7 +846,9 @@ private fun RemoteSessionScreen(
                     )
                 }
             }
-            if (showConnectionHud) {
+            if (showConnectionHud && !leftQuickRailExpanded) {
+                val leftBlackBarDp = with(density) { fitRect.left.toDp() }
+                val maxHudWidthDp = (leftBlackBarDp - 12.dp).coerceIn(58.dp, 88.dp)
                 LeftTelemetryOverlay(
                     sessionState = sessionState,
                     stats = stats,
@@ -788,7 +859,25 @@ private fun RemoteSessionScreen(
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .zIndex(3f)
-                        .padding(start = safeInsets.start + 10.dp, top = safeInsets.top + 14.dp),
+                        .padding(start = 8.dp, top = safeInsets.top + 8.dp)
+                        .widthIn(max = maxHudWidthDp),
+                )
+            }
+            if (effectiveDisplays.size > 1 && !leftMouseTriggersVisible && !leftQuickRailExpanded) {
+                LeftMonitorSwitchPill(
+                    displays = effectiveDisplays,
+                    activeMonitorIndex = activeMonitorIndex,
+                    onCycleMonitor = {
+                        val next = (activeMonitorIndex + 1) % effectiveDisplays.size
+                        effectiveStickyTracker.releaseAll()
+                        touchEngine.cancelAllActiveInputs()
+                        rustBridge.switchMonitor(next)
+                        showBanner("已切换至显示器 ${next + 1}")
+                    },
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .zIndex(4f)
+                        .padding(start = 8.dp, bottom = safeInsets.bottom + 18.dp),
                 )
             }
             if (viewportTransform.scale > 1.05f) {
@@ -811,7 +900,8 @@ private fun RemoteSessionScreen(
         }
 
         // Rigid 5-zone radial virtual mouse wheel + left-edge dual-thumb triggers (z = 5f, below cursor z = 6f).
-        if (isConnected && showVirtualMouseWheel) {
+        // Hide the collapsed mouse ball while the translucent right control drawer is open so it never peeks through glass.
+        if (isConnected && showVirtualMouseWheel && !(drawerExpanded && !virtualMouseExpanded)) {
             RadialVirtualMouseOverlay(
                 containerWidthPx = viewSizeW,
                 containerHeightPx = viewSizeH,
@@ -840,7 +930,8 @@ private fun RemoteSessionScreen(
                 },
                 onAnyButtonPressedChange = { pressed -> virtualMouseBtnPressed = pressed },
                 onPointerDragActiveChange = {},
-                onLeftBarTriggersVisibleChange = {},
+                onLeftBarTriggersVisibleChange = { visible -> leftMouseTriggersVisible = visible },
+                hasActiveLeftDrawer = leftQuickRailExpanded,
                 getCursorUnliftedScreenPos = { touchEngine.currentCursorUnliftedScreenPos() },
                 onMoveCursorByScreenDeltaApplied = { dx, dy ->
                     val applied = touchEngine.moveCursorDirectScreenDeltaApplied(dx, dy)
@@ -945,7 +1036,10 @@ private fun RemoteSessionScreen(
             },
             onToggleKeyboardBar = {
                 val next = !keyboardBarVisible
-                if (next) drawerExpanded = false
+                if (next) {
+                    drawerExpanded = false
+                    leftQuickRailExpanded = false
+                }
                 keyboardBarVisible = next
             },
             onToggleOrientation = {
@@ -983,6 +1077,7 @@ private fun RemoteSessionScreen(
             onRightDrawerExpandedChange = { expanded ->
                 if (expanded) {
                     keyboardBarVisible = false
+                    leftQuickRailExpanded = false
                 }
                 drawerExpanded = expanded
             },
@@ -991,9 +1086,138 @@ private fun RemoteSessionScreen(
             videoWidth = videoWidth,
             videoHeight = videoHeight,
             stickyModifierTracker = effectiveStickyTracker,
+            zoomEnabled = zoomEnabled,
+            onToggleZoomEnabled = { enabled ->
+                zoomEnabled = enabled
+                touchEngine.setZoomEnabled(enabled)
+                syncTransformAndCursorImmediately()
+                showBanner(if (enabled) "已开启双指画面放大" else "已关闭画面放大并还原 1.0x")
+            },
+            hasSavedUnlockPassword = hasSavedUnlockPassword,
+            onOpenUnlockPasswordDialog = {
+                drawerExpanded = false
+                unlockDialogShouldSubmit = hostLockState.locked && hostLockState.serviceReady
+                showUnlockPasswordDialog = true
+            },
             modifier = Modifier
                 .fillMaxSize()
                 .zIndex(7f),
         )
+
+        // Zero-clutter native Android soft keyboard host (directly pops system IME + fixes Backspace!)
+        if (isConnected) {
+            DirectRemoteImeBridge(
+                visible = keyboardBarVisible && !drawerExpanded && !leftQuickRailExpanded,
+                keySender = keySender,
+                stickyModifierTracker = effectiveStickyTracker,
+                onDismiss = { keyboardBarVisible = false },
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .zIndex(1f),
+            )
+        }
+
+        // Upper-Left Edge Horizontal Swipe-Out Customizable Liquid Glass Shortcut Rail (z = 8f)
+        if (isConnected) {
+            val shortcutPressTracker = remember(keySender) { ShortcutPressTracker(keySender) }
+            LeftQuickShortcutEdgeAndRail(
+                expanded = leftQuickRailExpanded,
+                items = quickShortcutItems,
+                safeInsets = safeInsets,
+                topHandleOffsetDp = if (showConnectionHud) safeInsets.top + 114.dp else safeInsets.top + 32.dp,
+                onExpandedChange = { next ->
+                    if (next) {
+                        drawerExpanded = false
+                        keyboardBarVisible = false
+                    }
+                    leftQuickRailExpanded = next
+                },
+                onFireShortcut = { item ->
+                    val sk = ShortcutKey(
+                        id = item.id,
+                        label = item.label,
+                        scancode = item.scancode.toUShort(),
+                        vk = item.vk.toUShort(),
+                        modifiers = item.modifiers.toUByte(),
+                    )
+                    shortcutPressTracker.onPress(sk)
+                    shortcutPressTracker.onRelease(sk)
+                    showBanner("已发送：${item.label}")
+                },
+                onLockHost = {
+                    rustBridge.lockRemoteHost()
+                    showBanner("已锁定电脑屏幕")
+                },
+                onRestartHost = {
+                    rustBridge.restartRemoteHost()
+                    showBanner("已发送重启指令")
+                },
+                onShutdownHost = {
+                    rustBridge.shutdownRemoteHost()
+                    showBanner("已发送关机指令")
+                },
+                onUpdateItems = { updated ->
+                    onUpdateQuickShortcutsJson(QuickShortcutDefaults.serialize(updated))
+                },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(8f),
+            )
+        }
+
+        // Floating Liquid Glass One-Tap Unlock Hero Pill when PC is locked (auto-vanishes on unlock!)
+        if (isConnected) {
+            LockScreenUnlockOverlay(
+                hostLockState = hostLockState,
+                hasSavedPassword = hasSavedUnlockPassword,
+                isUnlocking = isUnlocking,
+                onOneTapUnlock = {
+                    val saved = unlockStore.loadCredential(hostCredKey)
+                    if (!saved.isNullOrEmpty()) {
+                        isUnlocking = true
+                        rustBridge.unlockRemoteHost(saved)
+                    } else {
+                        unlockDialogShouldSubmit = true
+                        showUnlockPasswordDialog = true
+                    }
+                },
+                onEditPassword = {
+                    unlockDialogShouldSubmit = hostLockState.locked && hostLockState.serviceReady
+                    showUnlockPasswordDialog = true
+                },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = safeInsets.bottom + 24.dp, end = rightReservedEndDp)
+                    .zIndex(9f),
+            )
+        }
+
+        if (showUnlockPasswordDialog) {
+            UnlockPasswordSetupDialog(
+                hostLabel = currentHostName,
+                hasExisting = hasSavedUnlockPassword,
+                unlockImmediately = unlockDialogShouldSubmit,
+                onDismiss = { showUnlockPasswordDialog = false },
+                onSaveAndMaybeUnlock = { pwd ->
+                    unlockStore.saveCredential(hostCredKey, pwd)
+                    localCredVersion++
+                    onUnlockStoreChanged()
+                    showUnlockPasswordDialog = false
+                    if (unlockDialogShouldSubmit && hostLockState.locked && hostLockState.serviceReady) {
+                        isUnlocking = true
+                        rustBridge.unlockRemoteHost(pwd)
+                    } else {
+                        showBanner("已在本机安全保存解锁密码")
+                    }
+                },
+                onClear = {
+                    unlockStore.clearCredential(hostCredKey)
+                    localCredVersion++
+                    onUnlockStoreChanged()
+                    showUnlockPasswordDialog = false
+                    showBanner("已清除本机解锁密码")
+                },
+            )
+        }
     }
 }

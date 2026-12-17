@@ -13,7 +13,8 @@ use core_proto::{
     DisplayConfig, EnvelopeKind, Frame, FramePayload, IdrReason, KeyEvent, LanCandidates, MediaAck,
     MonitorList, MouseButtonEvent, MouseMoveAbs, MouseMoveRel, MouseWheel, NonceCounter,
     QualityConfig, RelayReply, RelayStatus, ReplayGuard, RequestIdr, RequestMonitors, SessionKeys,
-    SwitchMonitor, TouchEvent, TrustedDevice, UnicodeText, VideoConfig, VideoFrame,
+    SwitchMonitor, SystemAction, TouchEvent, TrustedDevice, UnicodeText, VideoConfig, VideoFrame,
+    HostLockState,
 };
 use core_transport::{SendMetrics, Transport, TransportKind, TransportMessage, TransportMode};
 
@@ -547,6 +548,8 @@ pub enum SessionEvent {
     MonitorList(MonitorList),
     SwitchMonitor(SwitchMonitor),
     MonitorsRequested,
+    SystemAction(SystemAction),
+    HostLockState(HostLockState),
     MediaAck(MediaAck),
     IdrRequested {
         reason: IdrReason,
@@ -684,6 +687,16 @@ impl SessionHandle {
             FramePayload::RequestMonitors(RequestMonitors {}),
         )
         .await
+    }
+
+    pub async fn send_system_action(&self, action: SystemAction) -> Result<SendMetrics, ClientError> {
+        self.send_payload(Channel::Control, FramePayload::SystemAction(action))
+            .await
+    }
+
+    pub async fn send_host_lock_state(&self, state: HostLockState) -> Result<SendMetrics, ClientError> {
+        self.send_payload(Channel::Control, FramePayload::HostLockState(state))
+            .await
     }
 
     pub async fn send_media_ack(&self, ack: MediaAck) -> Result<SendMetrics, ClientError> {

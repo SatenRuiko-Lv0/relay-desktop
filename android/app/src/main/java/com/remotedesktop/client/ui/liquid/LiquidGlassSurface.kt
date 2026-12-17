@@ -1,0 +1,496 @@
+package com.remotedesktop.client.ui.liquid
+
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import com.kyant.capsule.ContinuousCapsule
+import com.kyant.capsule.ContinuousRoundedRectangle
+import com.remotedesktop.client.ui.theme.LocalEnableBlur
+import com.remotedesktop.client.ui.theme.LocalEnableLiquidGlass
+import com.remotedesktop.client.ui.theme.appleAccentColor
+import com.remotedesktop.client.ui.theme.isInDarkTheme
+import top.yukonga.miuix.kmp.blur.LayerBackdrop
+import top.yukonga.miuix.kmp.blur.blur
+import top.yukonga.miuix.kmp.blur.drawBackdrop
+import top.yukonga.miuix.kmp.shader.isRenderEffectSupported
+
+/**
+ * Luminous Apple iOS 26 ambient canvas rendered behind `MainShell` so Liquid Glass cards
+ * and refractive floating bars catch soft specular color depth in both Light and Dark themes.
+ */
+@Composable
+fun LiquidGlassAmbientBackground(
+    isDark: Boolean,
+    accent: Color,
+    modifier: Modifier = Modifier,
+) {
+    val enabled = LocalEnableLiquidGlass.current
+    val baseTop = if (isDark) Color(0xFF070B14) else Color(0xFFEAF1FC)
+    val baseMid = if (isDark) Color(0xFF0B1120) else Color(0xFFF3F6FC)
+    val baseBottom = if (isDark) Color(0xFF090D16) else Color(0xFFE8EEF8)
+
+    Canvas(modifier = modifier.fillMaxSize()) {
+        drawRect(
+            brush = Brush.verticalGradient(
+                colors = listOf(baseTop, baseMid, baseBottom),
+            ),
+        )
+        if (!enabled) return@Canvas
+
+        // Soft top-left cool azure orb
+        val orb1Radius = size.minDimension * 0.72f
+        drawCircle(
+            brush = Brush.radialGradient(
+                colors = listOf(
+                    accent.copy(alpha = if (isDark) 0.24f else 0.16f),
+                    accent.copy(alpha = if (isDark) 0.08f else 0.05f),
+                    Color.Transparent,
+                ),
+                center = Offset(size.width * 0.14f, size.height * 0.08f),
+                radius = orb1Radius,
+            ),
+            radius = orb1Radius,
+            center = Offset(size.width * 0.14f, size.height * 0.08f),
+        )
+
+        // Soft mid-right crystal cyan/indigo orb
+        val orb2Radius = size.minDimension * 0.68f
+        val orb2Color = if (isDark) Color(0xFF38BDF8) else Color(0xFF60A5FA)
+        drawCircle(
+            brush = Brush.radialGradient(
+                colors = listOf(
+                    orb2Color.copy(alpha = if (isDark) 0.16f else 0.14f),
+                    orb2Color.copy(alpha = if (isDark) 0.05f else 0.04f),
+                    Color.Transparent,
+                ),
+                center = Offset(size.width * 0.90f, size.height * 0.36f),
+                radius = orb2Radius,
+            ),
+            radius = orb2Radius,
+            center = Offset(size.width * 0.90f, size.height * 0.36f),
+        )
+
+        // Bottom-left violet crystal reflection orb (illuminates floating Liquid Glass bottom bar!)
+        val orb3Radius = size.minDimension * 0.65f
+        val orb3Color = if (isDark) Color(0xFF6366F1) else Color(0xFF818CF8)
+        drawCircle(
+            brush = Brush.radialGradient(
+                colors = listOf(
+                    orb3Color.copy(alpha = if (isDark) 0.18f else 0.13f),
+                    Color.Transparent,
+                ),
+                center = Offset(size.width * 0.24f, size.height * 0.92f),
+                radius = orb3Radius,
+            ),
+            radius = orb3Radius,
+            center = Offset(size.width * 0.24f, size.height * 0.92f),
+        )
+    }
+}
+
+/**
+ * Apple iOS 26 Liquid Glass Card (`ContinuousRoundedRectangle` G2 squircle) for MainShell
+ * Devices / Records / Settings / Dialogs. Zero RenderNode recursion risk inside scrolling lists.
+ */
+@Composable
+fun LiquidGlassCard(
+    modifier: Modifier = Modifier,
+    cornerRadius: Dp = 22.dp,
+    accentTint: Color? = null,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    val isDark = isInDarkTheme()
+    val liquid = LocalEnableLiquidGlass.current
+    val shape = remember(cornerRadius) { ContinuousRoundedRectangle(cornerRadius) }
+
+    val fillBrush = remember(isDark, liquid, accentTint) {
+        if (!liquid) {
+            val solid = if (isDark) Color(0xFF151B25) else Color.White
+            Brush.verticalGradient(listOf(solid, solid))
+        } else if (isDark) {
+            val top = accentTint?.copy(alpha = 0.20f) ?: Color(0xB81E2738)
+            val bot = accentTint?.copy(alpha = 0.10f) ?: Color(0x9E121824)
+            Brush.verticalGradient(listOf(top, bot))
+        } else {
+            val top = accentTint?.copy(alpha = 0.14f) ?: Color(0xD8FFFFFF)
+            val bot = accentTint?.copy(alpha = 0.08f) ?: Color(0xB8F5F8FF)
+            Brush.verticalGradient(listOf(top, bot))
+        }
+    }
+
+    val rimBrush = remember(isDark, liquid, accentTint) {
+        if (!liquid) {
+            val b = if (isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.07f)
+            Brush.linearGradient(listOf(b, b))
+        } else if (isDark) {
+            Brush.linearGradient(
+                0f to Color.White.copy(alpha = 0.30f),
+                0.35f to (accentTint?.copy(alpha = 0.22f) ?: Color.White.copy(alpha = 0.10f)),
+                0.70f to Color.White.copy(alpha = 0.06f),
+                1f to Color.White.copy(alpha = 0.22f),
+            )
+        } else {
+            Brush.linearGradient(
+                0f to Color.White.copy(alpha = 0.95f),
+                0.42f to Color.White.copy(alpha = 0.50f),
+                0.76f to Color(0xFFCBD5E1).copy(alpha = 0.45f),
+                1f to Color.White.copy(alpha = 0.85f),
+            )
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .shadow(
+                elevation = if (liquid) (if (isDark) 10.dp else 8.dp) else 2.dp,
+                shape = shape,
+                ambientColor = if (isDark) Color.Black.copy(alpha = 0.55f) else Color(0xFF0F172A).copy(alpha = 0.12f),
+                spotColor = if (isDark) Color.Black.copy(alpha = 0.65f) else Color(0xFF1E3A8A).copy(alpha = 0.12f),
+            )
+            .clip(shape)
+            .background(fillBrush)
+            .drawBehind {
+                if (liquid) {
+                    // Inner top specular crystal sheen
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            0f to Color.White.copy(alpha = if (isDark) 0.11f else 0.48f),
+                            0.28f to Color.Transparent,
+                        ),
+                    )
+                }
+            }
+            .border(width = if (liquid) 1.dp else 0.75.dp, brush = rimBrush, shape = shape),
+        content = content,
+    )
+}
+
+/**
+ * Floating crystal **Remote Desktop Liquid Glass** container designed to sit over dark
+ * pillarboxes AND live video frames (SurfaceView-safe: zero RenderNode recursion, zero frame lag):
+ * used by the Left Telemetry HUD, Left Swipe-Out Shortcut Rail, Left `屏1/2` pill, Widened Right
+ * Liquid Glass Dock, Right `操作` Drawer, Virtual Mouse Ball, and `解锁电脑` Hero Pill.
+ */
+@Composable
+fun RemoteLiquidGlassSurface(
+    modifier: Modifier = Modifier,
+    shape: Shape = ContinuousRoundedRectangle(22.dp),
+    accentTint: Color? = null,
+    alphaScale: Float = 1f,
+    borderWidth: Dp = 1.dp,
+    shadowElevation: Dp = 12.dp,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    val liquid = LocalEnableLiquidGlass.current
+    val safeAlpha = alphaScale.coerceIn(0.45f, 1.15f)
+
+    val fillBrush = remember(liquid, accentTint, safeAlpha) {
+        if (!liquid) {
+            val base = Color(0xE8141821)
+            Brush.verticalGradient(listOf(base, base))
+        } else if (accentTint != null) {
+            Brush.verticalGradient(
+                0f to accentTint.copy(alpha = (0.34f * safeAlpha).coerceAtMost(0.92f)),
+                0.45f to Color(0xC4131B2B).copy(alpha = (0.80f * safeAlpha).coerceAtMost(0.95f)),
+                1f to Color(0xD40B101A).copy(alpha = (0.86f * safeAlpha).coerceAtMost(0.96f)),
+            )
+        } else {
+            Brush.verticalGradient(
+                0f to Color(0xCC1E283B).copy(alpha = (0.76f * safeAlpha).coerceAtMost(0.94f)),
+                0.45f to Color(0xBD121826).copy(alpha = (0.72f * safeAlpha).coerceAtMost(0.92f)),
+                1f to Color(0xCC0B1019).copy(alpha = (0.80f * safeAlpha).coerceAtMost(0.95f)),
+            )
+        }
+    }
+
+    val rimBrush = remember(liquid, accentTint) {
+        if (!liquid) {
+            val b = Color.White.copy(alpha = 0.14f)
+            Brush.linearGradient(listOf(b, b))
+        } else {
+            val accentRim = accentTint?.copy(alpha = 0.55f) ?: Color(0xFF93C5FD).copy(alpha = 0.34f)
+            Brush.linearGradient(
+                0f to Color.White.copy(alpha = 0.42f),
+                0.28f to Color.White.copy(alpha = 0.14f),
+                0.68f to Color.White.copy(alpha = 0.07f),
+                1f to accentRim,
+            )
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .shadow(
+                elevation = if (liquid) shadowElevation else 4.dp,
+                shape = shape,
+                ambientColor = Color.Black.copy(alpha = 0.65f),
+                spotColor = Color.Black.copy(alpha = 0.72f),
+            )
+            .clip(shape)
+            .background(fillBrush)
+            .drawBehind {
+                if (liquid) {
+                    // Subtle optical crystal top-left specular bloom
+                    drawRect(
+                        brush = Brush.linearGradient(
+                            0f to Color.White.copy(alpha = 0.14f),
+                            0.38f to Color.White.copy(alpha = 0.03f),
+                            1f to Color.Transparent,
+                        ),
+                    )
+                }
+            }
+            .border(width = borderWidth, brush = rimBrush, shape = shape),
+        content = content,
+    )
+}
+
+/**
+ * Interactive crystal-glass tile used inside the Right Control Drawer and Left Swipe-Out Shortcut Rail.
+ */
+@Composable
+fun RemoteGlassTileSurface(
+    active: Boolean,
+    accentColor: Color = Color(0xFF3B82F6),
+    shape: Shape = ContinuousRoundedRectangle(15.dp),
+    modifier: Modifier = Modifier,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    val liquid = LocalEnableLiquidGlass.current
+    val fillBrush = remember(active, accentColor, liquid) {
+        if (active) {
+            Brush.verticalGradient(
+                listOf(
+                    accentColor.copy(alpha = if (liquid) 0.52f else 0.85f),
+                    accentColor.copy(alpha = if (liquid) 0.34f else 0.72f),
+                ),
+            )
+        } else {
+            Brush.verticalGradient(
+                listOf(
+                    Color.White.copy(alpha = if (liquid) 0.13f else 0.09f),
+                    Color.White.copy(alpha = if (liquid) 0.06f else 0.05f),
+                ),
+            )
+        }
+    }
+    val rimBrush = remember(active, accentColor, liquid) {
+        if (active) {
+            Brush.linearGradient(
+                listOf(
+                    Color.White.copy(alpha = 0.55f),
+                    accentColor.copy(alpha = 0.45f),
+                    Color.White.copy(alpha = 0.32f),
+                ),
+            )
+        } else {
+            Brush.linearGradient(
+                listOf(
+                    Color.White.copy(alpha = if (liquid) 0.24f else 0.12f),
+                    Color.White.copy(alpha = 0.05f),
+                    Color.White.copy(alpha = if (liquid) 0.14f else 0.08f),
+                ),
+            )
+        }
+    }
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .background(fillBrush)
+            .border(0.85.dp, rimBrush, shape),
+        content = content,
+    )
+}
+
+/**
+ * Apple iOS 26 Liquid Glass capsule switch usable across BOTH MainShell Settings and Remote Drawer.
+ */
+@Composable
+fun LiquidGlassSwitch(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+    darkGlass: Boolean = isInDarkTheme(),
+    accentColor: Color = appleAccentColor(),
+    enabled: Boolean = true,
+) {
+    val liquid = LocalEnableLiquidGlass.current
+    val trackColor by animateColorAsState(
+        targetValue = when {
+            checked -> if (liquid) accentColor.copy(alpha = 0.84f) else accentColor
+            darkGlass -> Color.White.copy(alpha = if (liquid) 0.16f else 0.22f)
+            else -> Color(0xFF94A3B8).copy(alpha = if (liquid) 0.34f else 0.45f)
+        },
+        label = "liquid_switch_track",
+    )
+    val thumbOffsetX by animateDpAsState(
+        targetValue = if (checked) 22.dp else 2.dp,
+        animationSpec = spring(
+            dampingRatio = 0.72f,
+            stiffness = Spring.StiffnessMediumLow,
+        ),
+        label = "liquid_switch_thumb",
+    )
+    val rimColor = if (checked) {
+        Color.White.copy(alpha = 0.44f)
+    } else if (darkGlass) {
+        Color.White.copy(alpha = 0.22f)
+    } else {
+        Color.White.copy(alpha = 0.75f)
+    }
+
+    Box(
+        modifier = modifier
+            .width(50.dp)
+            .height(30.dp)
+            .clip(ContinuousCapsule)
+            .background(trackColor)
+            .border(0.85.dp, rimColor, ContinuousCapsule)
+            .semantics { toggleableState = ToggleableState(checked) }
+            .clickable(
+                enabled = enabled,
+                role = Role.Switch,
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = { onCheckedChange(!checked) },
+            ),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        Box(
+            modifier = Modifier
+                .offset(x = thumbOffsetX)
+                .size(26.dp)
+                .shadow(4.dp, CircleShape)
+                .clip(CircleShape)
+                .background(
+                    Brush.verticalGradient(
+                        listOf(
+                            Color.White,
+                            if (liquid) Color(0xFFF1F5F9) else Color.White,
+                        ),
+                    ),
+                )
+                .border(0.6.dp, Color.White.copy(alpha = 0.9f), CircleShape),
+        )
+    }
+}
+
+/**
+ * True AGSL refractive Liquid Glass Floating Container backed by a sibling [LayerBackdrop]
+ * (for MainShell floating bottom pill bar & floating overlays — NEVER nested inside its own backdrop!).
+ */
+@Composable
+fun RefractiveGlassContainer(
+    backdrop: LayerBackdrop?,
+    shape: Shape = ContinuousCapsule,
+    isDark: Boolean = isInDarkTheme(),
+    blurRadiusDp: Dp = 20.dp,
+    refractionHeightDp: Dp = 14.dp,
+    refractionAmountDp: Dp = 18.dp,
+    modifier: Modifier = Modifier,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    val liquid = LocalEnableLiquidGlass.current
+    val enableBlur = LocalEnableBlur.current
+    val useRealBackdrop = liquid && enableBlur && backdrop != null && isRenderEffectSupported()
+    val gravityHighlight by rememberGravityRotatedHighlight(IosClearSpecular)
+
+    if (useRealBackdrop) {
+        val tint = if (isDark) Color(0x8C111827) else Color(0x88FFFFFF)
+        Box(
+            modifier = modifier
+                .shadow(
+                    elevation = if (isDark) 16.dp else 14.dp,
+                    shape = shape,
+                    ambientColor = Color.Black.copy(alpha = if (isDark) 0.55f else 0.16f),
+                    spotColor = Color.Black.copy(alpha = if (isDark) 0.65f else 0.18f),
+                )
+                .drawBackdrop(
+                    backdrop = backdrop!!,
+                    shape = { shape },
+                    effects = {
+                        vibrancy(
+                            brightness = if (isDark) 0.02f else 0.04f,
+                            contrast = 1.04f,
+                            saturation = if (isDark) 1.38f else 1.28f,
+                        )
+                        val r = blurRadiusDp.toPx()
+                        blur(r, r)
+                        lens(
+                            refractionHeight = refractionHeightDp.toPx(),
+                            refractionAmount = refractionAmountDp.toPx(),
+                            depthEffect = true,
+                            chromaticAberration = 0.35f,
+                        )
+                    },
+                    highlight = { gravityHighlight },
+                    onDrawSurface = { drawRect(tint) },
+                ),
+            content = content,
+        )
+    } else {
+        // High-craft fallback on Robolectric / API < 31 / blur disabled
+        val bg = if (isDark) Color(0xEB151D2C) else Color(0xF0FFFFFF)
+        val rim = if (isDark) {
+            Brush.linearGradient(
+                listOf(
+                    Color.White.copy(alpha = 0.36f),
+                    Color.White.copy(alpha = 0.10f),
+                    Color.White.copy(alpha = 0.24f),
+                ),
+            )
+        } else {
+            Brush.linearGradient(
+                listOf(
+                    Color.White,
+                    Color(0xFFCBD5E1).copy(alpha = 0.65f),
+                    Color.White,
+                ),
+            )
+        }
+        Surface(
+            modifier = modifier.border(1.dp, rim, shape),
+            shape = shape,
+            color = bg,
+            shadowElevation = if (isDark) 14.dp else 12.dp,
+            tonalElevation = 0.dp,
+        ) {
+            Box(content = content)
+        }
+    }
+}

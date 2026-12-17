@@ -61,14 +61,25 @@ try {
         "build",
         "-p", "core-client-ffi"
     )
+    $prevRustFlags = $env:RUSTFLAGS
     if ($Profile -eq "release") {
         $ndkArgs += "--release"
+        $remapFlags = "--remap-path-prefix=$env:USERPROFILE=/u --remap-path-prefix=$RepoRoot=/w -C strip=debuginfo"
+        if ([string]::IsNullOrWhiteSpace($env:RUSTFLAGS)) {
+            $env:RUSTFLAGS = $remapFlags
+        } elseif (-not $env:RUSTFLAGS.Contains("--remap-path-prefix=")) {
+            $env:RUSTFLAGS = "$($env:RUSTFLAGS) $remapFlags"
+        }
     }
 
     Write-Host "[build-android-ffi] Running: cargo $($ndkArgs -join ' ')"
-    & cargo @ndkArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw "cargo ndk build failed with exit code $LASTEXITCODE"
+    try {
+        & cargo @ndkArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo ndk build failed with exit code $LASTEXITCODE"
+        }
+    } finally {
+        $env:RUSTFLAGS = $prevRustFlags
     }
 
     $x86So = Join-Path $RepoRoot "android\app\src\main\jniLibs\x86_64\libcore_client_ffi.so"

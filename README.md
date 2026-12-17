@@ -16,11 +16,12 @@ Low-latency, zero-trust dual-channel remote desktop system built with a single *
   - Excess-delay BDP-aware congestion control keeps high bitrate and smooth framerate across high-RTT cross-region links without collapsing on jitter spikes.
   - Supports **Raw TCP (`RPT1`)**, **QUIC (UDP)**, and **WSS (TCP/TLS 1.3)** racing (`AutoTransport`), plus optional **LAN Direct Offload**.
 - **Zero-UAC Windows Host App (`relay-host-app.exe`)**:
-  - Install-and-run per-user app (`%LOCALAPPDATA%\RelayDesktop\relay-host-app.exe`) with single-instance window focus, system tray support, optional `HKCU\...\Run` logon autostart (no UAC prompt), DXGI capture with event-driven Media Foundation hardware H.264, real OS cursor sync, privacy blackout screen, and live device security audit.
-- **Android Client (`android`, Material 3)**:
-  - Lightweight Material 3 3-tab shell (**「电脑」**, **「记录」**, **「设置」**) with floating pill navigation bar, display cutout safe insets, Light/Dark/System themes, and dynamic color.
+  - Install-and-run per-user app (`%LOCALAPPDATA%\RelayDesktop\relay-host-app.exe`) with single-instance window focus, system tray support, optional `HKCU\...\Run` logon autostart (no UAC prompt), DXGI capture with event-driven Media Foundation hardware H.264, real OS cursor sync, privacy blackout screen, native lock/restart/shutdown actions, and live device security audit.
+  - Optional 1-click **System Enhancement Service (`RelayDesktopService`)** in WebUI: enables clicking/closing elevated Administrator windows (e.g. Task Manager, UAC prompts) via hardened SDDL Named Pipe routing and 1-tap Windows Lock Screen (`Winlogon`) auto-unlock.
+- **Android Client (`android`, Liquid Glass + Material 3)**:
+  - Full-app Apple iOS 26 **Liquid Glass** interface (`miuix-blur` AGSL real-time optical refraction on API 33+ with crystal glass fallback on API 26–32, Kyant G2 continuous squircles) across the 3-tab shell (**「电脑」**, **「记录」**, **「设置」**) and remote-session sidebars/drawers/HUD/virtual mouse.
   - Hardware `MediaCodec` low-latency decoding with skip-to-latest rendering.
-  - **3 touch modes** (Trackpad, Touch-Mouse, Native Multi-Touch), rigid radial virtual mouse wheel, quick keyboard bar, monotonic host/local cursor sync, and double-back exit guard.
+  - Default **Direct Touch** + always-available compact Liquid Glass **Radial Virtual Mouse**, explicit `双指画面放大` toggle (default OFF), direct native soft keyboard (`BaseInputConnection` with Pinyin-safe Backspace & hold-delete), upper-left swipe-out customizable shortcut rail (instant Lock, 2-step confirmed Restart/Shutdown), tap-only left `屏1/2` monitor switcher, pure automatic clipboard sync, and local `AndroidKeyStore` AES-256-GCM **1-tap Lock Screen Unlock**.
 
 ## Architecture & Protocol Docs
 

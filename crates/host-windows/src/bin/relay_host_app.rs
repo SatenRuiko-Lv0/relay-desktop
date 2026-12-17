@@ -34,11 +34,53 @@ struct Args {
     /// Internal cleanup helper: switch startup entry to HKCU\\Run and exit
     #[arg(long, default_value_t = false, hide = true)]
     switch_user_autostart_only: bool,
+
+    /// Windows Service entrypoint (LocalSystem enhancement service for lock-screen unlock & UIPI)
+    #[arg(long, default_value_t = false, hide = true)]
+    service: bool,
+
+    /// Elevated one-time CLI helper: install and start RelayDesktopService
+    #[arg(long, default_value_t = false, hide = true)]
+    install_service: bool,
+
+    /// Elevated one-time CLI helper: stop and uninstall RelayDesktopService
+    #[arg(long, default_value_t = false, hide = true)]
+    uninstall_service: bool,
+
+    /// Internal SYSTEM worker launched on winsta0\\Winlogon for one-tap unlock
+    #[arg(long, default_value_t = false, hide = true)]
+    unlock_winlogon_worker: bool,
+
+    /// Internal SYSTEM worker launched on winsta0\\Default for UIPI-free elevated window control
+    #[arg(long, default_value_t = false, hide = true)]
+    uipi_input_worker: bool,
 }
 
 fn main() -> anyhow::Result<()> {
-    init_dpi_awareness();
     let args = Args::parse();
+    if args.service {
+        host_windows::system_ops::run_windows_service().map_err(|e| anyhow::anyhow!(e))?;
+        return Ok(());
+    }
+    if args.install_service {
+        host_windows::system_ops::run_install_service_cli().map_err(|e| anyhow::anyhow!(e))?;
+        return Ok(());
+    }
+    if args.uninstall_service {
+        host_windows::system_ops::run_uninstall_service_cli().map_err(|e| anyhow::anyhow!(e))?;
+        return Ok(());
+    }
+    if args.unlock_winlogon_worker {
+        init_dpi_awareness();
+        host_windows::system_ops::run_unlock_winlogon_worker().map_err(|e| anyhow::anyhow!(e))?;
+        return Ok(());
+    }
+    if args.uipi_input_worker {
+        init_dpi_awareness();
+        host_windows::system_ops::run_uipi_input_worker().map_err(|e| anyhow::anyhow!(e))?;
+        return Ok(());
+    }
+    init_dpi_awareness();
 
     #[cfg(windows)]
     {

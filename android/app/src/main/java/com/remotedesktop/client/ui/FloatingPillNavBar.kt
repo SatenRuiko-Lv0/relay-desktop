@@ -11,17 +11,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
@@ -29,6 +26,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
@@ -40,6 +38,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.kyant.capsule.ContinuousCapsule
+import com.remotedesktop.client.ui.liquid.RefractiveGlassContainer
+import com.remotedesktop.client.ui.theme.LocalEnableLiquidGlass
+import top.yukonga.miuix.kmp.blur.LayerBackdrop
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -50,11 +52,9 @@ data class PillNavTab(
 )
 
 /**
- * Lightweight, dependency-free translucent floating capsule navigation bar backed directly by
- * [pagePosition] (`pagerState.currentPage + pagerState.currentPageOffsetFraction`).
- *
- * Tracking the pager fraction directly eliminates spring overshoot, tab-switch flicker, and
- * gesture conflicts with `HorizontalPager` while keeping zero AGSL/RenderNode backdrop overhead.
+ * Apple iOS 26 Liquid Glass Floating Capsule Navigation Bar backed by a sibling [LayerBackdrop]
+ * (real AGSL blur + optical refraction lens + chromatic dispersion + gravity specular bloom)
+ * while tracking `pagerState.currentPage + currentPageOffsetFraction` directly with zero flicker.
  */
 @Composable
 fun FloatingPillNavBar(
@@ -65,44 +65,60 @@ fun FloatingPillNavBar(
     isDark: Boolean,
     onSelectTab: (Int) -> Unit,
     modifier: Modifier = Modifier,
+    backdrop: LayerBackdrop? = null,
 ) {
     if (tabs.isEmpty()) return
     val count = tabs.size
+    val liquid = LocalEnableLiquidGlass.current
     val clampedPos = if (pagePosition.isFinite()) {
         pagePosition.coerceIn(0f, (count - 1).toFloat())
     } else {
         selectedIndex.coerceIn(0, count - 1).toFloat()
     }
-    val containerColor = if (isDark) {
-        Color(0xF5181E29)
-    } else {
-        Color(0xF8FFFFFF)
+
+    val pillBrush = remember(isDark, accentColor, liquid) {
+        if (liquid) {
+            if (isDark) {
+                Brush.verticalGradient(
+                    listOf(
+                        accentColor.copy(alpha = 0.38f),
+                        accentColor.copy(alpha = 0.20f),
+                    ),
+                )
+            } else {
+                Brush.verticalGradient(
+                    listOf(
+                        Color.White.copy(alpha = 0.86f),
+                        accentColor.copy(alpha = 0.14f),
+                    ),
+                )
+            }
+        } else {
+            val flat = accentColor.copy(alpha = if (isDark) 0.25f else 0.14f)
+            Brush.verticalGradient(listOf(flat, flat))
+        }
     }
-    val borderColor = if (isDark) {
-        Color.White.copy(alpha = 0.16f)
+    val pillRim = if (isDark) {
+        Color.White.copy(alpha = if (liquid) 0.36f else 0.12f)
     } else {
-        Color.Black.copy(alpha = 0.09f)
-    }
-    val pillColor = if (isDark) {
-        accentColor.copy(alpha = 0.25f)
-    } else {
-        accentColor.copy(alpha = 0.14f)
+        Color.White.copy(alpha = if (liquid) 0.95f else 0.30f)
     }
     val inactiveColor = MaterialTheme.colorScheme.onSurfaceVariant
 
-    Surface(
+    RefractiveGlassContainer(
+        backdrop = backdrop,
+        shape = ContinuousCapsule,
+        isDark = isDark,
+        blurRadiusDp = 22.dp,
+        refractionHeightDp = 14.dp,
+        refractionAmountDp = 20.dp,
         modifier = modifier
             .widthIn(min = (count * 84).dp, max = 308.dp)
-            .height(60.dp)
-            .border(0.8.dp, borderColor, CircleShape),
-        shape = CircleShape,
-        color = containerColor,
-        shadowElevation = if (isDark) 12.dp else 14.dp,
-        tonalElevation = 0.dp,
+            .height(62.dp),
     ) {
         BoxWithConstraints(
             modifier = Modifier
-                .padding(4.dp)
+                .padding(5.dp)
                 .defaultMinSize(minWidth = (count * 88).dp)
                 .fillMaxHeight(),
         ) {
@@ -116,8 +132,9 @@ fun FloatingPillNavBar(
                     .offset { IntOffset(indicatorOffsetPx, 0) }
                     .width(slotWidthDp)
                     .fillMaxHeight()
-                    .clip(CircleShape)
-                    .background(pillColor),
+                    .clip(ContinuousCapsule)
+                    .background(pillBrush)
+                    .border(0.85.dp, pillRim, ContinuousCapsule),
             )
 
             Row(
@@ -134,7 +151,7 @@ fun FloatingPillNavBar(
                         modifier = Modifier
                             .width(slotWidthDp)
                             .fillMaxHeight()
-                            .clip(CircleShape)
+                            .clip(ContinuousCapsule)
                             .semantics { selected = isSelected }
                             .clickable(
                                 role = Role.Tab,
