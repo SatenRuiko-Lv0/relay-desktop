@@ -24,8 +24,8 @@ use core_proto::{
 use crate::error::TransportError;
 use crate::tls::{build_rustls_client_config, is_local_host_str, is_local_ip};
 use crate::traits::{
-    SendMetrics, StallMetrics, StallTracker, Transport, TransportConnectConfig, TransportKind,
-    TransportMessage, DEFAULT_WSS_PATH,
+    wait_epoch_changed, wait_watch_true, ActiveWriteGuard, SendMetrics, StallMetrics, StallTracker,
+    Transport, TransportConnectConfig, TransportKind, TransportMessage, DEFAULT_WSS_PATH,
 };
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -35,28 +35,6 @@ type WsSource = SplitStream<WsStream>;
 const WSS_TCP_ADDR_STAGGER: Duration = Duration::from_millis(120);
 const WSS_CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(8);
 const WSS_MEDIA_WRITE_TIMEOUT: Duration = Duration::from_secs(12);
-
-async fn wait_ctrl_closed(rx: &mut watch::Receiver<bool>) {
-    loop {
-        if *rx.borrow() {
-            return;
-        }
-        if rx.changed().await.is_err() {
-            return;
-        }
-    }
-}
-
-async fn wait_epoch_changed(rx: &mut watch::Receiver<u64>, start_epoch: u64) {
-    loop {
-        if *rx.borrow() != start_epoch {
-            return;
-        }
-        if rx.changed().await.is_err() {
-            return;
-        }
-    }
-}
 
 /// Normalizes a WebSocket relay URL:
 /// - Preserves an explicit non-root path if provided.
@@ -571,12 +549,11 @@ impl Transport for WssTransport {
             .into());
         }
 
-        let (tx_lock, tracker, closed_tx, closed_err, write_timeout, stage) = match channel {
+        let (tx_lock, tracker, closed_tx, write_timeout, stage) = match channel {
             Channel::Control => (
                 &self.ctrl_tx,
                 &self.ctrl_stall,
                 &self.ctrl_closed_tx,
-                TransportError::Closed,
                 WSS_CONTROL_WRITE_TIMEOUT,
                 "wss_control_write",
             ),
@@ -588,46 +565,43 @@ impl Transport for WssTransport {
                     &self.media_tx,
                     &self.media_stall,
                     &self.media_closed_tx,
-                    TransportError::MediaNotOpen,
                     WSS_MEDIA_WRITE_TIMEOUT,
                     "wss_media_write",
                 )
             }
         };
+        let closed_err = || match channel {
+            Channel::Control => TransportError::Closed,
+            Channel::Media => TransportError::MediaNotOpen,
+        };
         let mut closed_rx = closed_tx.subscribe();
 
         if *closed_rx.borrow() {
-            return Err(closed_err);
+            return Err(closed_err());
         }
 
-        let mut guard = loop {
-            tokio::select! {
-                biased;
-                res = closed_rx.changed() => {
-                    if res.is_err() || *closed_rx.borrow() {
-                        return Err(closed_err);
-                    }
-                    continue;
-                }
-                g = tx_lock.lock() => break g,
-            }
+        let guard = tokio::select! {
+            biased;
+            _ = wait_watch_true(&mut closed_rx) => return Err(closed_err()),
+            g = tx_lock.lock() => g,
         };
-        if *closed_rx.borrow() {
-            return Err(closed_err);
+        if *closed_rx.borrow() || guard.is_none() {
+            return Err(closed_err());
         }
-        let sink = guard.as_mut().ok_or(match channel {
-            Channel::Control => TransportError::Closed,
-            Channel::Media => TransportError::MediaNotOpen,
-        })?;
 
         let started = Instant::now();
         let msg = Message::Binary(Bytes::copy_from_slice(record));
+        let mut active_guard = ActiveWriteGuard::new(guard, |taken| {
+            drop(taken);
+            if channel == Channel::Media {
+                self.media_open.store(false, Ordering::Release);
+            }
+            let _ = closed_tx.send(true);
+        });
+        let sink = active_guard.get_mut().ok_or_else(closed_err)?;
         let send_outcome: Result<(), TransportError> = tokio::select! {
             biased;
-            res = closed_rx.changed() => {
-                let _ = res;
-                Err(closed_err)
-            }
+            _ = wait_watch_true(&mut closed_rx) => Err(closed_err()),
             timed = tokio::time::timeout(write_timeout, sink.send(msg)) => {
                 match timed {
                     Ok(Ok(())) => Ok(()),
@@ -640,13 +614,10 @@ impl Transport for WssTransport {
             }
         };
         if let Err(err) = send_outcome {
-            *guard = None;
-            if channel == Channel::Media {
-                self.media_open.store(false, Ordering::Release);
-            }
-            let _ = closed_tx.send(true);
+            drop(active_guard);
             return Err(err);
         }
+        active_guard.disarm();
         let elapsed_ms = started.elapsed().as_millis() as u64;
         tracker.record(elapsed_ms);
 
@@ -665,32 +636,37 @@ impl Transport for WssTransport {
                 (&self.media_rx, self.media_closed_tx.subscribe())
             }
         };
-
-        if *closed_rx.borrow() {
-            return Err(match channel {
-                Channel::Control => TransportError::Closed,
-                Channel::Media => TransportError::MediaNotOpen,
-            });
-        }
-
-        let mut guard = rx_lock.lock().await;
-        let stream = guard.as_mut().ok_or(match channel {
+        let closed_err = || match channel {
             Channel::Control => TransportError::Closed,
             Channel::Media => TransportError::MediaNotOpen,
-        })?;
+        };
+
+        if *closed_rx.borrow() {
+            return Err(closed_err());
+        }
+
+        let mut guard = tokio::select! {
+            biased;
+            _ = wait_watch_true(&mut closed_rx) => return Err(closed_err()),
+            g = rx_lock.lock() => g,
+        };
+        if *closed_rx.borrow() {
+            return Err(closed_err());
+        }
+        let stream = guard.as_mut().ok_or_else(closed_err)?;
+
+        let close_media_if_needed = |guard: &mut Option<WsSource>| {
+            if channel == Channel::Media {
+                *guard = None;
+                self.media_open.store(false, Ordering::Release);
+                let _ = self.media_closed_tx.send(true);
+            }
+        };
 
         loop {
             let next_msg = tokio::select! {
                 biased;
-                res = closed_rx.changed() => {
-                    if res.is_err() || *closed_rx.borrow() {
-                        return Err(match channel {
-                            Channel::Control => TransportError::Closed,
-                            Channel::Media => TransportError::MediaNotOpen,
-                        });
-                    }
-                    continue;
-                }
+                _ = wait_watch_true(&mut closed_rx) => return Err(closed_err()),
                 msg = stream.next() => msg,
             };
 
@@ -701,6 +677,7 @@ impl Transport for WssTransport {
                         Channel::Media => MAX_WIRE_RECORD_LEN,
                     };
                     if b.len() > max_len {
+                        close_media_if_needed(&mut guard);
                         return Err(core_proto::ProtoError::OversizedPayload {
                             len: b.len(),
                             max: max_len,
@@ -709,6 +686,7 @@ impl Transport for WssTransport {
                     }
                     if b.starts_with(&RELAY_REPLY_MAGIC) {
                         if channel != Channel::Control {
+                            close_media_if_needed(&mut guard);
                             return Err(core_proto::ProtoError::InvalidMagic.into());
                         }
                         let reply = RelayReply::decode(&b)?;
@@ -717,14 +695,21 @@ impl Transport for WssTransport {
                     return Ok(TransportMessage::WireRecord(b));
                 }
                 Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => continue,
-                Some(Ok(Message::Close(_))) | None => return Err(TransportError::Closed),
+                Some(Ok(Message::Close(_))) | None => {
+                    close_media_if_needed(&mut guard);
+                    return Err(TransportError::Closed);
+                }
                 Some(Ok(Message::Text(_))) => {
+                    close_media_if_needed(&mut guard);
                     return Err(TransportError::WebSocket(
                         "unexpected text websocket message".into(),
                     ));
                 }
                 Some(Ok(Message::Frame(_))) => continue,
-                Some(Err(e)) => return Err(TransportError::WebSocket(e.to_string())),
+                Some(Err(e)) => {
+                    close_media_if_needed(&mut guard);
+                    return Err(TransportError::WebSocket(e.to_string()));
+                }
             }
         }
     }
@@ -743,7 +728,7 @@ impl Transport for WssTransport {
 
         let _init_guard = tokio::select! {
             biased;
-            _ = wait_ctrl_closed(&mut ctrl_closed_rx) => return Err(TransportError::Closed),
+            _ = wait_watch_true(&mut ctrl_closed_rx) => return Err(TransportError::Closed),
             _ = wait_epoch_changed(&mut media_cancel_rx, start_epoch) => {
                 return Err(TransportError::MediaNotOpen);
             }
@@ -771,7 +756,7 @@ impl Transport for WssTransport {
         };
         let (mut media_sink, media_source, _reply) = tokio::select! {
             biased;
-            _ = wait_ctrl_closed(&mut ctrl_closed_rx) => return Err(TransportError::Closed),
+            _ = wait_watch_true(&mut ctrl_closed_rx) => return Err(TransportError::Closed),
             _ = wait_epoch_changed(&mut media_cancel_rx, start_epoch) => {
                 return Err(TransportError::MediaNotOpen);
             }
@@ -852,26 +837,39 @@ impl Transport for WssTransport {
         if *closed_rx.borrow() {
             return Err(TransportError::Closed);
         }
-        let mut guard = tokio::select! {
+        let guard = tokio::select! {
             biased;
-            res = closed_rx.changed() => {
-                let _ = res;
-                return Err(TransportError::Closed);
-            }
+            _ = wait_watch_true(&mut closed_rx) => return Err(TransportError::Closed),
             g = self.ctrl_tx.lock() => g,
         };
-        if *closed_rx.borrow() {
+        if *closed_rx.borrow() || guard.is_none() {
             return Err(TransportError::Closed);
         }
-        let sink = guard.as_mut().ok_or(TransportError::Closed)?;
-        match tokio::time::timeout(Duration::from_secs(5), sink.send(Message::Ping(Bytes::new()))).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(TransportError::WebSocket(e.to_string())),
-            Err(_) => Err(TransportError::Timeout {
-                stage: "wss_keepalive_ping",
-                timeout_ms: 5_000,
-            }),
+        let mut active_guard = ActiveWriteGuard::new(guard, |taken| {
+            drop(taken);
+            let _ = self.ctrl_closed_tx.send(true);
+        });
+        let sink = active_guard.get_mut().ok_or(TransportError::Closed)?;
+        let send_outcome: Result<(), TransportError> = tokio::select! {
+            biased;
+            _ = wait_watch_true(&mut closed_rx) => Err(TransportError::Closed),
+            timed = tokio::time::timeout(Duration::from_secs(5), sink.send(Message::Ping(Bytes::new()))) => {
+                match timed {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(e)) => Err(TransportError::WebSocket(e.to_string())),
+                    Err(_) => Err(TransportError::Timeout {
+                        stage: "wss_keepalive_ping",
+                        timeout_ms: 5_000,
+                    }),
+                }
+            }
+        };
+        if let Err(err) = send_outcome {
+            drop(active_guard);
+            return Err(err);
         }
+        active_guard.disarm();
+        Ok(())
     }
 
     async fn close(&self) -> Result<(), TransportError> {

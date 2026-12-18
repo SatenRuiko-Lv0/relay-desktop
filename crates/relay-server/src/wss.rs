@@ -18,24 +18,20 @@ use tokio_tungstenite::tungstenite::protocol::{Role as WsRole, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, warn};
 
+use crate::geo::GeoPolicyMode;
 use crate::hub::{OnlineHostInfo, PeerRegistrationGuard, RelayHub, RelayOutbound};
+use crate::tcp_relay::{configure_raw_tcp_socket, AbortOnDrop, WRITER_DRAIN_TIMEOUT};
 
 const DIRECTORY_PATH: &str = "/v1/directory";
 const DIRECTORY_IDLE_TIMEOUT: Duration = Duration::from_secs(70);
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_WS_FEED_BATCH: usize = 32;
 /// Hard pre-authentication WebSocket message/frame cap (8 KiB) preventing unauthenticated 16 MiB
 /// OOM amplification on both `/v1/connect` and `/v1/directory`.
 pub const PRE_AUTH_MAX_WS_MSG_LEN: usize = 8 * 1024;
 const MAX_DIRECTORY_NAME_CHARS: usize = 64;
-
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
 
 struct DirectoryAnnounceGuard {
     hub: Arc<RelayHub>,
@@ -73,12 +69,17 @@ pub async fn run_wss_listener(
                     }
                 };
                 let peer_ip = peer_addr.ip();
+                if !hub.geo_guard().is_allowed(peer_ip) {
+                    debug!(peer = %peer_addr, "silently dropping tcp connection blocked by GeoIP policy");
+                    drop(stream);
+                    continue;
+                }
                 let Some(conn_permit) = hub.try_acquire_connection(peer_ip) else {
                     debug!(peer = %peer_addr, "dropping tcp connection due to concurrency or rate limit");
                     drop(stream);
                     continue;
                 };
-                let _ = stream.set_nodelay(true);
+                configure_raw_tcp_socket(&stream);
                 let acceptor = acceptor.clone();
                 let hub = Arc::clone(&hub);
                 let expected_path = wss_path.clone();
@@ -267,45 +268,72 @@ async fn handle_wss_connection(
     let (mut sink, mut stream) = ws.split();
     let (close_tx, mut close_rx) = watch::channel(false);
 
-    let _writer_guard = AbortOnDrop(tokio::spawn(async move {
-        while let Some(outbound) = rx.recv().await {
-            match outbound {
-                RelayOutbound::InitialReply(rr) | RelayOutbound::NoticeReply(rr) => {
-                    if let Ok(encoded) = rr.encode() {
+    let mut writer_guard = AbortOnDrop::new(tokio::spawn(async move {
+        while let Some(first) = rx.recv().await {
+            let mut should_close = false;
+            let mut write_failed = false;
+            let mut batch_count = 0usize;
+            let mut current = Some(first);
+            while let Some(outbound) = current {
+                match outbound {
+                    RelayOutbound::InitialReply(rr) | RelayOutbound::NoticeReply(rr) => {
+                        if let Ok(encoded) = rr.encode() {
+                            if !matches!(
+                                tokio::time::timeout(
+                                    WS_WRITE_TIMEOUT,
+                                    sink.feed(Message::Binary(encoded.into())),
+                                )
+                                .await,
+                                Ok(Ok(()))
+                            ) {
+                                write_failed = true;
+                                break;
+                            }
+                        }
+                    }
+                    RelayOutbound::Data(bytes) => {
                         if !matches!(
                             tokio::time::timeout(
                                 WS_WRITE_TIMEOUT,
-                                sink.send(Message::Binary(encoded.into())),
+                                sink.feed(Message::Binary(bytes)),
                             )
                             .await,
                             Ok(Ok(()))
                         ) {
+                            write_failed = true;
                             break;
                         }
                     }
-                }
-                RelayOutbound::Data(bytes) => {
-                    if !matches!(
-                        tokio::time::timeout(WS_WRITE_TIMEOUT, sink.send(Message::Binary(bytes)))
-                            .await,
-                        Ok(Ok(()))
-                    ) {
+                    RelayOutbound::Close(maybe_rr) => {
+                        if let Some(rr) = maybe_rr {
+                            if let Ok(encoded) = rr.encode() {
+                                let _ = tokio::time::timeout(
+                                    HANDSHAKE_TIMEOUT,
+                                    sink.send(Message::Binary(encoded.into())),
+                                )
+                                .await;
+                            }
+                        }
+                        let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, sink.close()).await;
+                        should_close = true;
                         break;
                     }
                 }
-                RelayOutbound::Close(maybe_rr) => {
-                    if let Some(rr) = maybe_rr {
-                        if let Ok(encoded) = rr.encode() {
-                            let _ = tokio::time::timeout(
-                                HANDSHAKE_TIMEOUT,
-                                sink.send(Message::Binary(encoded.into())),
-                            )
-                            .await;
-                        }
-                    }
-                    let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, sink.close()).await;
+                batch_count += 1;
+                if batch_count >= MAX_WS_FEED_BATCH {
                     break;
                 }
+                current = rx.try_recv().ok();
+            }
+
+            if write_failed || should_close {
+                break;
+            }
+            if !matches!(
+                tokio::time::timeout(WS_WRITE_TIMEOUT, sink.flush()).await,
+                Ok(Ok(()))
+            ) {
+                break;
             }
         }
         let _ = close_tx.send(true);
@@ -354,6 +382,9 @@ async fn handle_wss_connection(
         }
     }
 
+    drop(_peer_guard);
+    writer_guard.finish_or_abort(WRITER_DRAIN_TIMEOUT).await;
+
     Ok(())
 }
 
@@ -377,6 +408,8 @@ struct DirectoryRequest {
     in_session: bool,
     #[serde(default)]
     active_client_name: Option<String>,
+    #[serde(default)]
+    policy: Option<String>,
 }
 
 fn unix_now_ms() -> u64 {
@@ -394,6 +427,18 @@ fn sanitize_opt_client_name(raw: Option<String>) -> Option<String> {
         } else {
             Some(trimmed.chars().take(MAX_DIRECTORY_NAME_CHARS).collect())
         }
+    })
+}
+
+fn geo_status_json(st: &crate::geo::GeoPolicyStatus) -> serde_json::Value {
+    json!({
+        "ok": true,
+        "configured": st.configured,
+        "effective": st.effective,
+        "vps_region": st.vps_region,
+        "blocked_count": st.blocked_count,
+        "cn_v4_ranges": st.cn_v4_ranges,
+        "cn_v6_ranges": st.cn_v6_ranges,
     })
 }
 
@@ -468,6 +513,48 @@ async fn handle_directory_ws(
         "list_hosts" => {
             let hosts = hub.list_online_hosts();
             let _ = send_dir_json(&mut ws, json!({ "ok": true, "hosts": hosts })).await;
+            let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.close(None)).await;
+            Ok(())
+        }
+        "get_geo_policy" => {
+            let st = hub.geo_policy_status();
+            let _ = send_dir_json(&mut ws, geo_status_json(&st)).await;
+            let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.close(None)).await;
+            Ok(())
+        }
+        "set_geo_policy" => {
+            let parsed_mode = req
+                .policy
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("missing policy field"))
+                .and_then(|raw| raw.parse::<GeoPolicyMode>());
+            match parsed_mode {
+                Ok(mode) => {
+                    let hub_geo = Arc::clone(&hub);
+                    match tokio::task::spawn_blocking(move || hub_geo.set_geo_policy(mode)).await {
+                        Ok(Ok(st)) => {
+                            let _ = send_dir_json(&mut ws, geo_status_json(&st)).await;
+                        }
+                        Ok(Err(err)) => {
+                            let _ = send_dir_json(
+                                &mut ws,
+                                json!({ "ok": false, "error": format!("failed to persist geo_policy: {err}") }),
+                            )
+                            .await;
+                        }
+                        Err(join_err) => {
+                            let _ = send_dir_json(
+                                &mut ws,
+                                json!({ "ok": false, "error": format!("geo_policy persist task panicked: {join_err}") }),
+                            )
+                            .await;
+                        }
+                    }
+                }
+                Err(err) => {
+                    let _ = send_dir_json(&mut ws, json!({ "ok": false, "error": err.to_string() })).await;
+                }
+            }
             let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.close(None)).await;
             Ok(())
         }

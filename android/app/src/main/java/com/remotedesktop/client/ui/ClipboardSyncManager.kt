@@ -49,12 +49,20 @@ class ClipboardAntiLoopGuard {
     }
 
     @Synchronized
-    fun prepareOutboundClipboard(text: String): ULong? {
+    fun prepareOutboundCandidate(text: String): ULong? {
         if (text.isEmpty()) return null
         val contentHash = computeContentHash(text)
-        if (contentHash == lastSyncedContentHash) {
-            return null
-        }
+        return if (contentHash == lastSyncedContentHash) null else contentHash
+    }
+
+    @Synchronized
+    fun commitOutboundHash(contentHash: ULong) {
+        lastSyncedContentHash = contentHash
+    }
+
+    @Synchronized
+    fun prepareOutboundClipboard(text: String): ULong? {
+        val contentHash = prepareOutboundCandidate(text) ?: return null
         lastSyncedContentHash = contentHash
         return contentHash
     }
@@ -68,7 +76,8 @@ class ClipboardAntiLoopGuard {
 class AndroidClipboardBridge(
     context: Context,
     private val canSend: () -> Boolean = { true },
-    private val onSendClipboard: (ULong, String) -> Unit,
+    private val sendClipboardChecked: ((ULong, String) -> Boolean)? = null,
+    private val onSendClipboard: (ULong, String) -> Unit = { _, _ -> },
 ) {
     private val appContext = context.applicationContext ?: context
     private val manager = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -77,23 +86,32 @@ class AndroidClipboardBridge(
     @Volatile
     private var suppressingLocalListener = false
 
+    private var listenerRegistered = false
+
     private val listener = ClipboardManager.OnPrimaryClipChangedListener {
         if (suppressingLocalListener) return@OnPrimaryClipChangedListener
         pushLocalClipboardIfChanged()
     }
 
+    @Synchronized
     fun start() {
+        if (listenerRegistered) return
         try {
             manager?.addPrimaryClipChangedListener(listener)
+            listenerRegistered = true
         } catch (t: Throwable) {
             Log.w("ClipboardBridge", "Failed to register clipboard listener: ${t.message}")
         }
     }
 
+    @Synchronized
     fun stop() {
+        if (!listenerRegistered) return
         try {
             manager?.removePrimaryClipChangedListener(listener)
         } catch (_: Throwable) {
+        } finally {
+            listenerRegistered = false
         }
     }
 
@@ -120,8 +138,21 @@ class AndroidClipboardBridge(
             null
         } ?: return false
 
-        val seqHash = guard.prepareOutboundClipboard(text) ?: return false
-        onSendClipboard(seqHash, text)
+        val seqHash = guard.prepareOutboundCandidate(text) ?: return false
+        val sent = try {
+            if (sendClipboardChecked != null) {
+                sendClipboardChecked.invoke(seqHash, text)
+            } else {
+                onSendClipboard(seqHash, text)
+                true
+            }
+        } catch (_: Throwable) {
+            false
+        }
+        if (!sent || !canSend()) {
+            return false
+        }
+        guard.commitOutboundHash(seqHash)
         return true
     }
 }

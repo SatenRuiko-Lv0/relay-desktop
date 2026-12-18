@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::watch;
 
@@ -84,7 +84,158 @@ struct AnnounceAckResponse {
     error: Option<String>,
 }
 
-/// Queries the personal VPS `/v1/directory` endpoint for all currently online hosts
+/// GeoIP access-guard enforcement mode configured on a relay server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GeoPolicyMode {
+    #[default]
+    Auto,
+    BlockCn,
+    BlockNonCn,
+    AllowAll,
+}
+
+impl GeoPolicyMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::BlockCn => "block_cn",
+            Self::BlockNonCn => "block_non_cn",
+            Self::AllowAll => "allow_all",
+        }
+    }
+}
+
+/// Detected deployment region of the relay server's `public_host`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VpsRegion {
+    Cn,
+    Overseas,
+    Local,
+}
+
+/// Live GeoIP access-guard status returned by `/v1/directory`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayGeoPolicyStatus {
+    pub configured: GeoPolicyMode,
+    pub effective: GeoPolicyMode,
+    pub vps_region: VpsRegion,
+    pub blocked_count: u64,
+    pub cn_v4_ranges: u64,
+    pub cn_v6_ranges: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct GeoPolicyWireResponse {
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    configured: Option<GeoPolicyMode>,
+    #[serde(default)]
+    effective: Option<GeoPolicyMode>,
+    #[serde(default)]
+    vps_region: Option<VpsRegion>,
+    #[serde(default)]
+    blocked_count: u64,
+    #[serde(default)]
+    cn_v4_ranges: u64,
+    #[serde(default)]
+    cn_v6_ranges: u64,
+}
+
+async fn send_geo_policy_directory_cmd(
+    endpoint: &RelayEndpointConfig,
+    req_json: String,
+    timeout: Duration,
+) -> Result<RelayGeoPolicyStatus, ClientError> {
+    let mut ch = WssTextChannel::connect(endpoint, VPS_DIRECTORY_PATH, timeout).await?;
+    let send_res = tokio::time::timeout(timeout, ch.send_text(req_json))
+        .await
+        .map_err(|_| ClientError::HandshakeTimeout)?;
+    if let Err(err) = send_res {
+        ch.close().await;
+        return Err(err.into());
+    }
+
+    let raw = match tokio::time::timeout(timeout, ch.recv_text()).await {
+        Ok(Ok(Some(txt))) => txt,
+        Ok(Ok(None)) => {
+            ch.close().await;
+            return Err(ClientError::Transport(
+                "directory closed without geo policy response".into(),
+            ));
+        }
+        Ok(Err(err)) => {
+            ch.close().await;
+            return Err(err.into());
+        }
+        Err(_) => {
+            ch.close().await;
+            return Err(ClientError::HandshakeTimeout);
+        }
+    };
+    ch.close().await;
+
+    let resp: GeoPolicyWireResponse = serde_json::from_str(&raw)
+        .map_err(|e| ClientError::Transport(format!("invalid geo policy response: {e}")))?;
+    if !resp.ok {
+        let msg = resp
+            .error
+            .unwrap_or_else(|| "directory geo policy request rejected".into());
+        if msg.contains("relay_token") {
+            return Err(ClientError::RelayAuthRejected(msg));
+        }
+        return Err(ClientError::Transport(msg));
+    }
+
+    Ok(RelayGeoPolicyStatus {
+        configured: resp
+            .configured
+            .ok_or_else(|| ClientError::Transport("missing configured field in geo policy".into()))?,
+        effective: resp
+            .effective
+            .ok_or_else(|| ClientError::Transport("missing effective field in geo policy".into()))?,
+        vps_region: resp
+            .vps_region
+            .ok_or_else(|| ClientError::Transport("missing vps_region field in geo policy".into()))?,
+        blocked_count: resp.blocked_count,
+        cn_v4_ranges: resp.cn_v4_ranges,
+        cn_v6_ranges: resp.cn_v6_ranges,
+    })
+}
+
+/// Queries the VPS `/v1/directory` endpoint for the active GeoIP access-guard policy & stats.
+pub async fn fetch_relay_geo_policy(
+    endpoint: &RelayEndpointConfig,
+    timeout: Duration,
+) -> Result<RelayGeoPolicyStatus, ClientError> {
+    let req = json!({
+        "relay_token": endpoint.relay_token,
+        "action": "get_geo_policy",
+    })
+    .to_string();
+    send_geo_policy_directory_cmd(endpoint, req, timeout).await
+}
+
+/// Updates the live VPS GeoIP access-guard policy over `/v1/directory` and returns the
+/// resulting persisted policy status.
+pub async fn set_relay_geo_policy(
+    endpoint: &RelayEndpointConfig,
+    mode: GeoPolicyMode,
+    timeout: Duration,
+) -> Result<RelayGeoPolicyStatus, ClientError> {
+    let req = json!({
+        "relay_token": endpoint.relay_token,
+        "action": "set_geo_policy",
+        "policy": mode.as_str(),
+    })
+    .to_string();
+    send_geo_policy_directory_cmd(endpoint, req, timeout).await
+}
+
+/// Queries the personal VPS `/v1/directory` for all currently online hosts
 /// sharing the same `relay_token`.
 pub async fn discover_online_hosts(
     endpoint: &RelayEndpointConfig,

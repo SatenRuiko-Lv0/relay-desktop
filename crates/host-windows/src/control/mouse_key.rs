@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use core_proto::{KeyEvent, MouseButton, MouseButtonEvent, MouseMoveAbs, MouseMoveRel, MouseWheel};
 
@@ -11,13 +11,55 @@ use crate::system_ops::{self, ServiceRequest};
 /// Returns `true` when the current Windows process holds administrator elevation
 /// (required by Windows UIPI to inject mouse/keyboard/touch into elevated windows).
 pub fn is_process_elevated() -> bool {
-    #[cfg(windows)]
-    {
-        unsafe { windows::Win32::UI::Shell::IsUserAnAdmin().as_bool() }
+    static ELEVATED: OnceLock<bool> = OnceLock::new();
+    *ELEVATED.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            unsafe { windows::Win32::UI::Shell::IsUserAnAdmin().as_bool() }
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn cached_virtual_screen_rect(bounds: CaptureBounds) -> (i32, i32, i32, i32) {
+    use std::time::{Duration, Instant};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
+
+    struct VScreenCache {
+        bounds: CaptureBounds,
+        rect: (i32, i32, i32, i32),
+        refreshed_at: Instant,
     }
-    #[cfg(not(windows))]
-    {
-        false
+    static CACHE: OnceLock<Mutex<Option<VScreenCache>>> = OnceLock::new();
+    let cell = CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = cell.lock().unwrap();
+    let needs_refresh = match guard.as_ref() {
+        Some(c) => c.bounds != bounds || c.refreshed_at.elapsed() >= Duration::from_secs(2),
+        None => true,
+    };
+    if needs_refresh {
+        let rect = unsafe {
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+            (vx, vy, vw, vh)
+        };
+        *guard = Some(VScreenCache {
+            bounds,
+            rect,
+            refreshed_at: Instant::now(),
+        });
+        rect
+    } else {
+        guard.as_ref().unwrap().rect
     }
 }
 
@@ -182,7 +224,7 @@ impl MouseKeyHandler {
         }
         #[cfg(windows)]
         {
-            if system_ops::is_target_window_elevated(None) {
+            if system_ops::is_pointer_target_elevated(None) {
                 let req = ServiceRequest::MouseButton {
                     button: ev.button as u8,
                     pressed: ev.pressed,
@@ -208,14 +250,17 @@ impl MouseKeyHandler {
         }
         #[cfg(windows)]
         {
-            if system_ops::is_target_window_elevated(None)
-                && system_ops::forward_service_input(&ServiceRequest::MouseWheel {
+            if system_ops::is_pointer_target_elevated(None) {
+                if system_ops::forward_service_input(&ServiceRequest::MouseWheel {
                     dx: ev.dx,
                     dy: ev.dy,
                 })
                 .is_ok()
-            {
-                return Ok(());
+                {
+                    return Ok(());
+                }
+                self.blocked_inputs.fetch_add(1, Ordering::AcqRel);
+                self.uipi_blocked_seq.fetch_add(1, Ordering::AcqRel);
             }
             win_impl::send_mouse_wheel(ev.dx, ev.dy, &self.blocked_inputs)?;
         }
@@ -238,7 +283,7 @@ impl MouseKeyHandler {
         }
         #[cfg(windows)]
         {
-            if system_ops::is_target_window_elevated(None) {
+            if system_ops::is_foreground_window_elevated() {
                 let req = ServiceRequest::KeyEvent {
                     scancode: ev.scancode,
                     vk: ev.vk,
@@ -321,10 +366,6 @@ mod win_impl {
         MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP,
         MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-        SM_YVIRTUALSCREEN,
-    };
 
     use super::*;
 
@@ -377,13 +418,8 @@ mod win_impl {
         bounds: CaptureBounds,
         blocked: &AtomicU64,
     ) -> Result<(), HostError> {
-        let (vdx, vdy) = unsafe {
-            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
-            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
-            bounds.normalized_to_virtual_desktop_abs(x, y, vx, vy, vw, vh)
-        };
+        let (vx, vy, vw, vh) = cached_virtual_screen_rect(bounds);
+        let (vdx, vdy) = bounds.normalized_to_virtual_desktop_abs(x, y, vx, vy, vw, vh);
         let input = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {

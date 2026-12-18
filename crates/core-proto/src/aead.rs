@@ -1,10 +1,10 @@
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::aead::{Aead, AeadInPlace, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::ProtoError;
 use crate::frame::{
-    Frame, FrameHeader, FRAME_HEADER_LEN, MAX_CLIPBOARD_LEN, MAX_FRAME_PAYLOAD_LEN,
+    Frame, FrameHeader, FrameType, FRAME_HEADER_LEN, MAX_CLIPBOARD_LEN, MAX_FRAME_PAYLOAD_LEN,
 };
 use crate::relay::Channel;
 
@@ -311,9 +311,33 @@ pub fn encrypt_record(
     nonce_counter: &mut NonceCounter,
     frame: &Frame,
 ) -> Result<Vec<u8>, ProtoError> {
-    let plaintext = frame.encode_plaintext()?;
+    let plaintext_len = frame.validated_plaintext_len()?;
     let nonce_u64 = nonce_counter.next_nonce()?;
-    encrypt_record_with_nonce(key, channel, direction, nonce_u64, &plaintext)
+    let mut out = Vec::with_capacity(1 + 8 + plaintext_len + AEAD_TAG_LEN);
+    out.push(EnvelopeKind::Aead as u8);
+    out.extend_from_slice(&nonce_u64.to_be_bytes());
+    if let Err(err) = frame.encode_plaintext_into(&mut out) {
+        if frame.header.frame_type == FrameType::SystemAction && out.len() > 9 {
+            out[9..].zeroize();
+        }
+        return Err(err);
+    }
+
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+    let nonce96 = make_nonce96(nonce_u64);
+    let aad = make_aad(channel, direction);
+    let tag = match cipher.encrypt_in_place_detached(Nonce::from_slice(&nonce96), &aad, &mut out[9..])
+    {
+        Ok(tag) => tag,
+        Err(_) => {
+            if frame.header.frame_type == FrameType::SystemAction && out.len() > 9 {
+                out[9..].zeroize();
+            }
+            return Err(ProtoError::AeadError);
+        }
+    };
+    out.extend_from_slice(&tag);
+    Ok(out)
 }
 
 /// Low-level Mode B AEAD encryption given an explicit `nonce_u64` and `[20B Header || Payload]` plaintext.
@@ -327,20 +351,14 @@ pub fn encrypt_record_with_nonce(
     let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
     let nonce96 = make_nonce96(nonce_u64);
     let aad = make_aad(channel, direction);
-    let ciphertext = cipher
-        .encrypt(
-            Nonce::from_slice(&nonce96),
-            Payload {
-                msg: plaintext,
-                aad: &aad,
-            },
-        )
-        .map_err(|_| ProtoError::AeadError)?;
-
-    let mut out = Vec::with_capacity(1 + 8 + ciphertext.len());
+    let mut out = Vec::with_capacity(1 + 8 + plaintext.len() + AEAD_TAG_LEN);
     out.push(EnvelopeKind::Aead as u8);
     out.extend_from_slice(&nonce_u64.to_be_bytes());
-    out.extend_from_slice(&ciphertext);
+    out.extend_from_slice(plaintext);
+    let tag = cipher
+        .encrypt_in_place_detached(Nonce::from_slice(&nonce96), &aad, &mut out[9..])
+        .map_err(|_| ProtoError::AeadError)?;
+    out.extend_from_slice(&tag);
     Ok(out)
 }
 
@@ -381,7 +399,7 @@ pub fn decrypt_record(
     let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
     let nonce96 = make_nonce96(nonce_u64);
     let aad = make_aad(channel, direction);
-    let plaintext = cipher
+    let mut plaintext = cipher
         .decrypt(
             Nonce::from_slice(&nonce96),
             Payload {
@@ -395,7 +413,12 @@ pub fn decrypt_record(
     // On authenticated `InvalidFrameType`, commit the nonce so unknown forward-compat frames
     // ignored by a receiver cannot be replayed before the next valid frame, while other decode
     // errors and unauthenticated ciphertexts leave `replay_guard` unchanged.
-    let frame = match Frame::decode_plaintext(&plaintext) {
+    let is_sensitive = plaintext.first().copied() == Some(FrameType::SystemAction as u8);
+    let decode_res = Frame::decode_plaintext(&plaintext);
+    if is_sensitive {
+        plaintext.zeroize();
+    }
+    let frame = match decode_res {
         Ok(frame) => frame,
         Err(err @ ProtoError::InvalidFrameType(_)) => {
             replay_guard.commit(nonce_u64);
@@ -451,4 +474,73 @@ pub fn decode_quic_record_prefix(buf: &[u8]) -> Result<(&[u8], usize), ProtoErro
         });
     }
     Ok((&buf[4..total], total))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::{FramePayload, SystemAction, VideoFrame};
+
+    #[test]
+    fn encrypt_in_place_roundtrip_and_system_action_zeroization() {
+        let key = [0x42u8; 32];
+        let mut tx_nonce = NonceCounter::new();
+        let mut rx_guard = ReplayGuard::new();
+
+        let sys_frame = Frame::new(
+            1,
+            100,
+            FramePayload::SystemAction(SystemAction::UnlockScreen {
+                credential: "my-password-456".to_string(),
+            }),
+        )
+        .unwrap();
+        let rec = encrypt_record(
+            &key,
+            Channel::Control,
+            Direction::ClientToHost,
+            &mut tx_nonce,
+            &sys_frame,
+        )
+        .unwrap();
+        assert!(!rec.windows(15).any(|w| w == b"my-password-456"));
+        let decoded = decrypt_record(
+            &key,
+            Channel::Control,
+            Direction::ClientToHost,
+            &mut rx_guard,
+            &rec,
+        )
+        .unwrap();
+        assert_eq!(decoded, sys_frame);
+
+        let vf = Frame::new(
+            2,
+            200,
+            FramePayload::VideoFrame(VideoFrame {
+                is_idr: true,
+                data: vec![0xAB; 4096],
+            }),
+        )
+        .unwrap();
+        let pt = vf.encode_plaintext().unwrap();
+        let rec_direct = encrypt_record(
+            &key,
+            Channel::Media,
+            Direction::HostToClient,
+            &mut NonceCounter::new(),
+            &vf,
+        )
+        .unwrap();
+        let rec_explicit = encrypt_record_with_nonce(
+            &key,
+            Channel::Media,
+            Direction::HostToClient,
+            0,
+            &pt,
+        )
+        .unwrap();
+        assert_eq!(rec_direct, rec_explicit);
+        assert_eq!(rec_direct.len(), 1 + 8 + pt.len() + AEAD_TAG_LEN);
+    }
 }

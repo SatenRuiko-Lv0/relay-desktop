@@ -98,6 +98,9 @@ struct QueuedCallback {
 
 struct CallbackQueueInner {
     queue: VecDeque<QueuedCallback>,
+    latest_cursor_state: Option<(u64, FfiCursorState)>,
+    latest_monitor_list: Option<(u64, FfiMonitorList)>,
+    latest_stats: Option<(u64, FfiSessionStats)>,
     non_idr_video_count: usize,
     idr_video_count: usize,
     audio_count: usize,
@@ -127,6 +130,9 @@ impl CallbackDispatcher {
         let state = Arc::new(CallbackQueueState {
             mutex: Mutex::new(CallbackQueueInner {
                 queue: VecDeque::with_capacity(64),
+                latest_cursor_state: None,
+                latest_monitor_list: None,
+                latest_stats: None,
                 non_idr_video_count: 0,
                 idr_video_count: 0,
                 audio_count: 0,
@@ -189,6 +195,27 @@ impl CallbackDispatcher {
             kept.push_back(entry);
         }
         inner.queue = kept;
+        if inner
+            .latest_cursor_state
+            .as_ref()
+            .is_some_and(|(g, _)| *g != 0 && *g < inner.min_session_gen)
+        {
+            inner.latest_cursor_state = None;
+        }
+        if inner
+            .latest_monitor_list
+            .as_ref()
+            .is_some_and(|(g, _)| *g != 0 && *g < inner.min_session_gen)
+        {
+            inner.latest_monitor_list = None;
+        }
+        if inner
+            .latest_stats
+            .as_ref()
+            .is_some_and(|(g, _)| *g != 0 && *g < inner.min_session_gen)
+        {
+            inner.latest_stats = None;
+        }
         inner.non_idr_video_count = non_idr;
         inner.idr_video_count = idr;
         inner.audio_count = audio;
@@ -202,6 +229,9 @@ impl CallbackDispatcher {
         let mut inner = self.state.mutex.lock().unwrap();
         inner.closed = true;
         inner.queue.clear();
+        inner.latest_cursor_state = None;
+        inner.latest_monitor_list = None;
+        inner.latest_stats = None;
         inner.non_idr_video_count = 0;
         inner.idr_video_count = 0;
         inner.audio_count = 0;
@@ -232,7 +262,6 @@ impl CallbackDispatcher {
 
     fn flush_orphaned_non_idr_locked(inner: &mut CallbackQueueInner) {
         let mut kept = VecDeque::with_capacity(inner.queue.len());
-        let mut non_idr = 0usize;
         let mut idr = 0usize;
         while let Some(entry) = inner.queue.pop_front() {
             match &entry.item {
@@ -245,9 +274,8 @@ impl CallbackDispatcher {
             }
         }
         inner.queue = kept;
-        inner.non_idr_video_count = non_idr;
+        inner.non_idr_video_count = 0;
         inner.idr_video_count = idr;
-        let _ = &mut non_idr;
     }
 
     fn replace_or_push_discontinuity_locked(
@@ -309,8 +337,23 @@ impl CallbackDispatcher {
             return;
         }
 
-        match &item {
-            CallbackItem::VideoFrame(vf) if !vf.is_idr => {
+        match item {
+            CallbackItem::CursorState(cs) => {
+                inner.latest_cursor_state = Some((session_gen, cs));
+                self.state.cvar.notify_one();
+                return;
+            }
+            CallbackItem::MonitorList(list) => {
+                inner.latest_monitor_list = Some((session_gen, list));
+                self.state.cvar.notify_one();
+                return;
+            }
+            CallbackItem::Stats(stats) => {
+                inner.latest_stats = Some((session_gen, stats));
+                self.state.cvar.notify_one();
+                return;
+            }
+            CallbackItem::VideoFrame(ref vf) if !vf.is_idr => {
                 if inner.awaiting_idr_after_drop {
                     Self::replace_or_push_discontinuity_locked(&mut inner, session_gen, vf.seq_id);
                     self.state.cvar.notify_one();
@@ -339,6 +382,9 @@ impl CallbackDispatcher {
                     }
                 }
                 inner.non_idr_video_count = inner.non_idr_video_count.saturating_add(1);
+                inner.queue.push_back(QueuedCallback { session_gen, item });
+                self.state.cvar.notify_one();
+                return;
             }
             CallbackItem::VideoFrame(_) => {
                 inner.awaiting_idr_after_drop = false;
@@ -377,33 +423,6 @@ impl CallbackDispatcher {
                 }
                 inner.audio_count = inner.audio_count.saturating_add(1);
             }
-            CallbackItem::Stats(_) => {
-                if let Some(pos) = inner
-                    .queue
-                    .iter()
-                    .position(|ev| matches!(&ev.item, CallbackItem::Stats(_)))
-                {
-                    inner.queue.remove(pos);
-                }
-            }
-            CallbackItem::MonitorList(_) => {
-                if let Some(pos) = inner
-                    .queue
-                    .iter()
-                    .position(|ev| matches!(&ev.item, CallbackItem::MonitorList(_)))
-                {
-                    inner.queue.remove(pos);
-                }
-            }
-            CallbackItem::CursorState(_) => {
-                if let Some(pos) = inner
-                    .queue
-                    .iter()
-                    .position(|ev| matches!(&ev.item, CallbackItem::CursorState(_)))
-                {
-                    inner.queue.remove(pos);
-                }
-            }
             _ => {}
         }
 
@@ -433,6 +452,24 @@ fn run_callback_loop(state: Arc<CallbackQueueState>, listener: Arc<dyn SessionLi
             loop {
                 if inner.closed {
                     break None;
+                }
+                if let Some((session_gen, list)) = inner.latest_monitor_list.take() {
+                    if session_gen != 0 && session_gen < inner.min_session_gen {
+                        continue;
+                    }
+                    break Some(CallbackItem::MonitorList(list));
+                }
+                if let Some((session_gen, cs)) = inner.latest_cursor_state.take() {
+                    if session_gen != 0 && session_gen < inner.min_session_gen {
+                        continue;
+                    }
+                    break Some(CallbackItem::CursorState(cs));
+                }
+                if let Some((session_gen, stats)) = inner.latest_stats.take() {
+                    if session_gen != 0 && session_gen < inner.min_session_gen {
+                        continue;
+                    }
+                    break Some(CallbackItem::Stats(stats));
                 }
                 if let Some(entry) = inner.queue.pop_front() {
                     match &entry.item {
@@ -679,5 +716,184 @@ pub async fn forward_session_events(
             | SessionEvent::MediaAck(_)
             | SessionEvent::IdrRequested { .. } => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{FfiDirectPathKind, FfiMonitorInfo, FfiTransportKind, FfiVideoCodec};
+    use std::sync::atomic::AtomicUsize;
+
+    struct CoalesceProbeListener {
+        cursors: Mutex<Vec<FfiCursorState>>,
+        monitors: Mutex<Vec<FfiMonitorList>>,
+        stats: Mutex<Vec<FfiSessionStats>>,
+        states: Mutex<Vec<FfiSessionState>>,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+        done_count: AtomicUsize,
+        done_cvar: Arc<(Mutex<usize>, Condvar)>,
+    }
+
+    impl SessionListener for CoalesceProbeListener {
+        fn on_state_changed(&self, state: FfiSessionState) {
+            self.states.lock().unwrap().push(state);
+            let mut g = self.done_cvar.0.lock().unwrap();
+            *g += 1;
+            self.done_cvar.1.notify_all();
+        }
+        fn on_video_config(&self, _config: FfiVideoConfig) {
+            let (m, cv) = &*self.gate;
+            let mut opened = m.lock().unwrap();
+            while !*opened {
+                opened = cv.wait(opened).unwrap();
+            }
+        }
+        fn on_video_frame(&self, _frame: FfiVideoFrame) {}
+        fn on_audio_config(&self, _config: FfiAudioConfig) {}
+        fn on_audio_frame(&self, _frame: FfiAudioFrame) {}
+        fn on_cursor_state(&self, state: FfiCursorState) {
+            self.cursors.lock().unwrap().push(state);
+            self.done_count.fetch_add(1, Ordering::Relaxed);
+        }
+        fn on_cursor_image(&self, _image: FfiCursorImage) {}
+        fn on_clipboard(&self, _seq_hash: u64, _text: String) {}
+        fn on_monitor_list(&self, list: FfiMonitorList) {
+            self.monitors.lock().unwrap().push(list);
+        }
+        fn on_host_lock_state(&self, _state: FfiHostLockState) {}
+        fn on_stats(&self, stats: FfiSessionStats) {
+            self.stats.lock().unwrap().push(stats);
+        }
+        fn on_error(&self, _error: FfiError) {}
+    }
+
+    #[test]
+    fn coalesced_slots_o1_delivery_and_gen_purge() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let done_cvar = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let listener = Arc::new(CoalesceProbeListener {
+            cursors: Mutex::new(Vec::new()),
+            monitors: Mutex::new(Vec::new()),
+            stats: Mutex::new(Vec::new()),
+            states: Mutex::new(Vec::new()),
+            gate: Arc::clone(&gate),
+            done_count: AtomicUsize::new(0),
+            done_cvar: Arc::clone(&done_cvar),
+        });
+        let disp = CallbackDispatcher::spawn(listener.clone()).unwrap();
+
+        // Block callback thread on VideoConfig so all following pushes coalesce while blocked.
+        disp.push_for_gen(
+            1,
+            CallbackItem::VideoConfig(FfiVideoConfig {
+                codec: FfiVideoCodec::H264,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                extradata: vec![],
+            }),
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        // Stale gen=1 coalesced items should be purged by purge_before_gen(2), while gen=2 survives.
+        for i in 0..1000u16 {
+            disp.push_for_gen(
+                1,
+                CallbackItem::CursorState(FfiCursorState {
+                    visible: true,
+                    x: i,
+                    y: i,
+                    cursor_hash: i as u64,
+                }),
+            );
+            disp.push_for_gen(
+                1,
+                CallbackItem::Stats(FfiSessionStats {
+                    ewma_rtt_ms: i as f64,
+                    last_rtt_ms: i as u64,
+                    min_rtt_ms: 1,
+                    rx_video_frames: i as u64,
+                    tx_bytes: 0,
+                    rx_bytes: i as u64,
+                    rx_bitrate_kbps: i as u32,
+                    rx_fps: 60.0,
+                    reconnect_count: 0,
+                    active_transport: Some(FfiTransportKind::Quic),
+                    direct_path: FfiDirectPathKind::None,
+                    direct_control_active: false,
+                }),
+            );
+        }
+        disp.purge_before_gen(2);
+
+        for i in 0..50u16 {
+            disp.push_for_gen(
+                2,
+                CallbackItem::CursorState(FfiCursorState {
+                    visible: true,
+                    x: 2000 + i,
+                    y: 3000 + i,
+                    cursor_hash: 9000 + i as u64,
+                }),
+            );
+            disp.push_for_gen(
+                2,
+                CallbackItem::MonitorList(FfiMonitorList {
+                    monitors: vec![FfiMonitorInfo {
+                        index: i as u32,
+                        name: format!("Mon-{i}"),
+                        left: 0,
+                        top: 0,
+                        width: 1920,
+                        height: 1080,
+                        is_primary: true,
+                    }],
+                    active_index: i as u32,
+                }),
+            );
+            disp.push_for_gen(
+                2,
+                CallbackItem::Stats(FfiSessionStats {
+                    ewma_rtt_ms: 12.5,
+                    last_rtt_ms: 100 + i as u64,
+                    min_rtt_ms: 5,
+                    rx_video_frames: 500 + i as u64,
+                    tx_bytes: 0,
+                    rx_bytes: 1024,
+                    rx_bitrate_kbps: 8000,
+                    rx_fps: 60.0,
+                    reconnect_count: 0,
+                    active_transport: Some(FfiTransportKind::Quic),
+                    direct_path: FfiDirectPathKind::None,
+                    direct_control_active: false,
+                }),
+            );
+        }
+        disp.push_for_gen(2, CallbackItem::StateChanged(FfiSessionState::Disconnected));
+
+        {
+            let mut g = gate.0.lock().unwrap();
+            *g = true;
+            gate.1.notify_all();
+        }
+        {
+            let mut g = done_cvar.0.lock().unwrap();
+            while *g == 0 {
+                g = done_cvar.1.wait(g).unwrap();
+            }
+        }
+
+        let cursors = listener.cursors.lock().unwrap();
+        assert_eq!(cursors.len(), 1);
+        assert_eq!(cursors[0].x, 2049);
+
+        let monitors = listener.monitors.lock().unwrap();
+        assert_eq!(monitors.len(), 1);
+        assert_eq!(monitors[0].active_index, 49);
+
+        let stats = listener.stats.lock().unwrap();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].last_rtt_ms, 149);
     }
 }

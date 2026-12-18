@@ -1,10 +1,16 @@
 package com.remotedesktop.client
 
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
+import android.util.Log
 import android.view.KeyEvent
 import android.view.ViewConfiguration
 import android.view.WindowManager
@@ -34,6 +40,8 @@ import com.remotedesktop.client.ui.AppPreferences
 import com.remotedesktop.client.ui.KeyEventSender
 import com.remotedesktop.client.ui.RemoteDesktopApp
 import com.remotedesktop.client.ui.StickyModifierTracker
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -49,6 +57,55 @@ import uniffi.core_client_ffi.FfiTouchPoint
 import uniffi.core_client_ffi.FfiVideoCodec
 import uniffi.core_client_ffi.FfiVideoConfig
 import uniffi.core_client_ffi.FfiVideoFrame
+
+internal class NetworkHandoverTracker {
+    private val lock = Any()
+    private var callbackRegisteredElapsedMs = 0L
+    private var lastNetworkHandle: Long? = null
+    private var lastLinkAddressesHash: Int? = null
+
+    fun computeLinkAddressesHash(linkProperties: LinkProperties?): Int? {
+        if (linkProperties == null) return null
+        return linkProperties.linkAddresses.map { it.toString() }.sorted().hashCode()
+    }
+
+    fun onCallbackRegistered(
+        nowElapsedMs: Long,
+        newHandle: Long?,
+        newHash: Int?,
+    ): Boolean = synchronized(lock) {
+        val prevHandle = lastNetworkHandle
+        val prevHash = lastLinkAddressesHash
+        callbackRegisteredElapsedMs = nowElapsedMs
+        lastNetworkHandle = newHandle
+        lastLinkAddressesHash = newHash
+        prevHandle != null && (
+            (newHandle != null && newHandle != prevHandle) ||
+                (prevHash != null && newHash != null && prevHash != newHash)
+            )
+    }
+
+    fun onCallbackEvent(
+        nowElapsedMs: Long,
+        handle: Long,
+        linkHash: Int?,
+    ): Boolean = synchronized(lock) {
+        val prevHandle = lastNetworkHandle
+        val prevHash = lastLinkAddressesHash
+        lastNetworkHandle = handle
+        if (linkHash != null) {
+            lastLinkAddressesHash = linkHash
+        } else if (prevHandle != handle) {
+            lastLinkAddressesHash = null
+        }
+        val initialStickyWithoutActiveNet =
+            prevHandle == null && (nowElapsedMs - callbackRegisteredElapsedMs) < 250L
+        val handleChanged = prevHandle != null && prevHandle != handle
+        val addrChanged = prevHandle == handle && prevHash != null && linkHash != null && prevHash != linkHash
+        val becameOnlineAfterStartup = prevHandle == null && !initialStickyWithoutActiveNet
+        handleChanged || addrChanged || becameOnlineAfterStartup
+    }
+}
 
 internal object DeepLinkIntentGuard {
     fun isSupportedDeepLink(uri: String?): Boolean {
@@ -129,6 +186,76 @@ class MainActivity : ComponentActivity() {
     private var isLandscapeUi by mutableStateOf(false)
     private var pendingDeepLinkUri by mutableStateOf<String?>(null)
     private val orientationController = SessionOrientationController()
+    private var keepScreenOnTimeoutJob: Job? = null
+
+    private val networkCallbackLock = Any()
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallbackRegistered = false
+    private val networkHandoverTracker = NetworkHandoverTracker()
+
+    private val defaultNetworkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            handleNetworkCallbackChange(network.networkHandle, linkHash = null)
+        }
+
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+            val linkHash = networkHandoverTracker.computeLinkAddressesHash(linkProperties)
+            handleNetworkCallbackChange(network.networkHandle, linkHash)
+        }
+    }
+
+    private fun handleNetworkCallbackChange(handle: Long, linkHash: Int?) {
+        if (networkHandoverTracker.onCallbackEvent(SystemClock.elapsedRealtime(), handle, linkHash)) {
+            rustBridge.onNetworkChanged()
+        }
+    }
+
+    private fun registerNetworkCallback() {
+        val changedInBackground = synchronized(networkCallbackLock) {
+            if (networkCallbackRegistered) return
+            val cm = connectivityManager ?: (getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)?.also {
+                connectivityManager = it
+            } ?: return
+            val activeNet = runCatching { cm.activeNetwork }.getOrNull()
+            val newHandle = activeNet?.networkHandle
+            val newHash = activeNet?.let { net ->
+                runCatching { networkHandoverTracker.computeLinkAddressesHash(cm.getLinkProperties(net)) }.getOrNull()
+            }
+            val changed = networkHandoverTracker.onCallbackRegistered(
+                nowElapsedMs = SystemClock.elapsedRealtime(),
+                newHandle = newHandle,
+                newHash = newHash,
+            )
+            try {
+                cm.registerDefaultNetworkCallback(defaultNetworkCallback)
+                networkCallbackRegistered = true
+            } catch (t: Throwable) {
+                Log.w("MainActivity", "Failed to register network callback: ${t.message}")
+            }
+            changed
+        }
+        if (changedInBackground) {
+            rustBridge.onNetworkChanged()
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        synchronized(networkCallbackLock) {
+            if (!networkCallbackRegistered) return
+            try {
+                connectivityManager?.unregisterNetworkCallback(defaultNetworkCallback)
+            } catch (_: Throwable) {
+            } finally {
+                networkCallbackRegistered = false
+            }
+        }
+    }
+
+    private val pendingClipboardPushRunnable = Runnable {
+        if (!isDestroyed && hasWindowFocus() && rustBridge.sessionState.value is FfiSessionState.Connected) {
+            clipboardBridge.pushLocalClipboardIfChanged()
+        }
+    }
 
     private val keyEventSender by lazy {
         object : KeyEventSender {
@@ -156,7 +283,9 @@ class MainActivity : ComponentActivity() {
         }
         isLandscapeUi = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
-        rustBridge = RustBridge()
+        rustBridge = RustBridge(
+            prefs = getSharedPreferences("relay_desktop_core_prefs", Context.MODE_PRIVATE),
+        )
         cursorModel = CursorStateModel()
         appPreferences = AppPreferences(this)
         stickyModifierTracker = StickyModifierTracker(keyEventSender)
@@ -238,10 +367,9 @@ class MainActivity : ComponentActivity() {
 
         clipboardBridge = AndroidClipboardBridge(
             context = this,
-            canSend = { rustBridge.sessionState.value is FfiSessionState.Connected },
-        ) { seqHash, text ->
-            rustBridge.sendClipboard(seqHash, text)
-        }
+            canSend = { !isDestroyed && hasWindowFocus() && rustBridge.sessionState.value is FfiSessionState.Connected },
+            sendClipboardChecked = { seqHash, text -> rustBridge.sendClipboard(seqHash, text) },
+        )
 
         rustBridge.attachVideoSink(object : VideoEventSink {
             override fun onVideoConfig(config: FfiVideoConfig) {
@@ -296,11 +424,15 @@ class MainActivity : ComponentActivity() {
 
         lifecycleScope.launch {
             rustBridge.sessionState.collect { state ->
+                updateKeepScreenOn(state)
                 if (state is FfiSessionState.Connected) {
                     val room = rustBridge.activeRoomId.value.orEmpty()
                     val name = rustBridge.activeHostName.value ?: room
                     if (room.isNotBlank()) {
                         appPreferences.recordConnection(room, name)
+                    }
+                    if (hasWindowFocus()) {
+                        clipboardBridge.pushLocalClipboardIfChanged()
                     }
                 } else if (state is FfiSessionState.Reconnecting ||
                     state is FfiSessionState.Disconnected ||
@@ -308,6 +440,7 @@ class MainActivity : ComponentActivity() {
                     state is FfiSessionState.Replaced ||
                     state is FfiSessionState.AuthRejected
                 ) {
+                    cancelPendingClipboardPush()
                     stickyModifierTracker.releaseAll()
                     touchEngine.cancelAllActiveInputs()
                     if (state !is FfiSessionState.Reconnecting) {
@@ -324,7 +457,8 @@ class MainActivity : ComponentActivity() {
             height = dm.heightPixels,
             refreshHz = 60,
             dpi = dm.densityDpi,
-        ).copy(supportedCodecs = listOf(FfiVideoCodec.H264))
+            supportedCodecs = listOf(FfiVideoCodec.H264),
+        )
 
         rustBridge.initialize(
             storageDir = filesDir.absolutePath,
@@ -332,7 +466,6 @@ class MainActivity : ComponentActivity() {
             deviceName = "Android-${Build.MODEL ?: "Client"}",
         )
         mediaPipeline.start()
-        clipboardBridge.start()
 
         captureViewIntent(intent, isFreshCreation = savedInstanceState == null)
 
@@ -362,15 +495,52 @@ class MainActivity : ComponentActivity() {
         requestedOrientation = orientationController.onUserToggleOrientation(isLandscapeUi)
     }
 
+    private fun cancelPendingClipboardPush() {
+        window?.decorView?.removeCallbacks(pendingClipboardPushRunnable)
+    }
+
+    private fun updateKeepScreenOn(state: FfiSessionState) {
+        when (state) {
+            is FfiSessionState.Connected,
+            is FfiSessionState.Connecting,
+            is FfiSessionState.WaitingForPeer,
+            is FfiSessionState.Authenticating,
+            is FfiSessionState.Pairing -> {
+                keepScreenOnTimeoutJob?.cancel()
+                keepScreenOnTimeoutJob = null
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+
+            is FfiSessionState.Reconnecting -> {
+                if (keepScreenOnTimeoutJob?.isActive != true) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    keepScreenOnTimeoutJob = lifecycleScope.launch {
+                        delay(15_000L)
+                        if (!isDestroyed && rustBridge.sessionState.value is FfiSessionState.Reconnecting) {
+                            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        }
+                    }
+                }
+            }
+
+            is FfiSessionState.Disconnected,
+            is FfiSessionState.Failed,
+            is FfiSessionState.Replaced,
+            is FfiSessionState.AuthRejected -> {
+                keepScreenOnTimeoutJob?.cancel()
+                keepScreenOnTimeoutJob = null
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+        }
+    }
+
     private fun applySystemBarsImmersive(enabled: Boolean) {
         val controller = WindowCompat.getInsetsController(window, window.decorView)
         if (enabled) {
-            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             controller.systemBarsBehavior =
                 WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             controller.hide(WindowInsetsCompat.Type.systemBars())
         } else {
-            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             controller.show(WindowInsetsCompat.Type.systemBars())
         }
     }
@@ -381,6 +551,12 @@ class MainActivity : ComponentActivity() {
         if (targetOrientation != null && requestedOrientation != targetOrientation) {
             requestedOrientation = targetOrientation
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        clipboardBridge.start()
+        registerNetworkCallback()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -396,19 +572,20 @@ class MainActivity : ComponentActivity() {
             }
             if (rustBridge.sessionState.value is FfiSessionState.Connected) {
                 // On Android 10+, clipboard access becomes valid right after gaining window focus.
-                window.decorView.postDelayed({
-                    if (!isDestroyed && rustBridge.sessionState.value is FfiSessionState.Connected) {
-                        clipboardBridge.pushLocalClipboardIfChanged()
-                    }
-                }, 150L)
+                cancelPendingClipboardPush()
+                window.decorView.postDelayed(pendingClipboardPushRunnable, 150L)
             }
         } else {
+            cancelPendingClipboardPush()
             stickyModifierTracker.releaseAll()
             touchEngine.cancelAllActiveInputs()
         }
     }
 
     override fun onStop() {
+        cancelPendingClipboardPush()
+        unregisterNetworkCallback()
+        clipboardBridge.stop()
         stickyModifierTracker.releaseAll()
         touchEngine.cancelAllActiveInputs()
         super.onStop()
@@ -440,6 +617,10 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        cancelPendingClipboardPush()
+        unregisterNetworkCallback()
+        keepScreenOnTimeoutJob?.cancel()
+        keepScreenOnTimeoutJob = null
         stickyModifierTracker.releaseAll()
         touchEngine.cancelAllActiveInputs()
         clipboardBridge.stop()

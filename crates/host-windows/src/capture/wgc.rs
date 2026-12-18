@@ -44,6 +44,8 @@ mod win_impl {
     use crate::capture::enumerate_win32_monitors;
     use crate::pipeline::{check_strided_then_full_rows, hash_frame_bytes};
 
+    const BGRA_POOL_LEN: usize = 2;
+
     pub struct WgcCapturer {
         device: ID3D11Device,
         context: ID3D11DeviceContext,
@@ -63,6 +65,7 @@ mod win_impl {
         seq: u64,
         last_hash: Option<u64>,
         last_bgra: Option<std::sync::Arc<Vec<u8>>>,
+        bgra_pool: Vec<std::sync::Arc<Vec<u8>>>,
     }
 
     // SAFETY: `WgcCapturer` is only ever moved across thread boundaries while exclusively owned
@@ -213,7 +216,29 @@ mod win_impl {
                     seq: 0,
                     last_hash: None,
                     last_bgra: None,
+                    bgra_pool: Vec::with_capacity(BGRA_POOL_LEN),
                 })
+            }
+        }
+
+        fn acquire_pooled_bgra(&mut self, byte_len: usize) -> Vec<u8> {
+            for i in 0..self.bgra_pool.len() {
+                if std::sync::Arc::strong_count(&self.bgra_pool[i]) == 1 {
+                    let arc = self.bgra_pool.swap_remove(i);
+                    if let Ok(mut buf) = std::sync::Arc::try_unwrap(arc) {
+                        if buf.len() != byte_len {
+                            buf.resize(byte_len, 0);
+                        }
+                        return buf;
+                    }
+                }
+            }
+            vec![0u8; byte_len]
+        }
+
+        fn store_pooled_bgra(&mut self, arc: &std::sync::Arc<Vec<u8>>) {
+            if self.bgra_pool.len() < BGRA_POOL_LEN {
+                self.bgra_pool.push(std::sync::Arc::clone(arc));
             }
         }
     }
@@ -347,6 +372,7 @@ mod win_impl {
                     unsafe { create_staging(&self.device, self.width as u32, self.height as u32)? };
                 self.last_hash = None;
                 self.last_bgra = None;
+                self.bgra_pool.clear();
                 return Ok(None);
             }
 
@@ -389,6 +415,7 @@ mod win_impl {
                     unsafe { create_staging(&self.device, self.width as u32, self.height as u32)? };
                 self.last_hash = None;
                 self.last_bgra = None;
+                self.bgra_pool.clear();
             }
 
             unsafe {
@@ -431,7 +458,7 @@ mod win_impl {
                     }
                 }
 
-                let mut bgra = vec![0u8; dst_stride * h];
+                let mut bgra = self.acquire_pooled_bgra(dst_stride * h);
                 for y in 0..h {
                     let src_row = std::slice::from_raw_parts(src_ptr.add(y * src_stride), dst_stride);
                     bgra[y * dst_stride..(y + 1) * dst_stride].copy_from_slice(src_row);
@@ -448,6 +475,7 @@ mod win_impl {
                 self.last_hash = Some(frame_hash);
                 let bgra_arc = std::sync::Arc::new(bgra);
                 self.last_bgra = Some(std::sync::Arc::clone(&bgra_arc));
+                self.store_pooled_bgra(&bgra_arc);
 
                 let cap = CapturedFrame {
                     seq: self.seq,

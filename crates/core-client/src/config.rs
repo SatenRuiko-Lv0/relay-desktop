@@ -437,6 +437,8 @@ pub struct SessionConfig {
     /// Optional explicit `relay_token` used to derive the VPS-Key auto-enrollment secret on Host.
     /// When `None`, `HostSessionManager` automatically inherits the token from `HostTransportAcceptor::relay_token()`.
     pub vps_enroll_relay_token: Option<String>,
+    /// Public RFC 5389 UDP STUN servers queried in parallel with self-hosted RPS STUN.
+    pub stun_servers: Vec<String>,
 }
 
 impl Default for SessionConfig {
@@ -467,6 +469,7 @@ impl Default for SessionConfig {
             allow_empty_token_for_test: false,
             allow_vps_key_auto_enroll: false,
             vps_enroll_relay_token: None,
+            stun_servers: core_transport::default_stun_servers(),
         }
     }
 }

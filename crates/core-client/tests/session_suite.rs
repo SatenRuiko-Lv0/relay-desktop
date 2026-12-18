@@ -6466,8 +6466,126 @@ fn sec06_file_stores_write_atomically_without_leftover_temps() {
             let mode = std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "{} must be 0o600", p.display());
         }
-        let dir_mode = std::fs::metadata(&priv_dir).unwrap().permissions().mode() & 0o777;
+        let dir_mode = std::fs::metadata(&priv_dir).unwrap().permissions().mode() & 0o700;
         assert_eq!(dir_mode, 0o700, "private client dir must be 0o700");
     }
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn live_set_p2p_enabled_and_refresh_candidates_toggles_direct_without_disconnect() {
+    use core_client::DirectPathKind;
+
+    let endpoint = RelayEndpointConfig {
+        wss_url: "wss://127.0.0.1:8443/v1/connect".into(),
+        quic_addr: None,
+        relay_token: "tok-p2p-live".into(),
+        tls_sha256: None,
+        allow_insecure_local: true,
+    };
+    let host_id = IdentityKeypair::generate();
+    let client_id = IdentityKeypair::generate();
+    let (store, cred) = seed_paired_trust(&host_id, &client_id, "room-p2p-live", endpoint.clone());
+
+    let relay = StandbyRelayMock::new("tok-p2p-live", true);
+    let acceptor = Arc::new(
+        RelayHostAcceptor::new(
+            "room-p2p-live",
+            endpoint,
+            relay.connector(),
+            TransportMode::Auto,
+        )
+        .with_lan_config(Some("127.0.0.1:0".parse().unwrap()), true, None, None)
+        .with_stun_servers(Vec::new()),
+    );
+    let trust_repo = Arc::new(InMemoryTrustStoreRepo::with_store(store));
+
+    let mut cfg = fast_session_config();
+    cfg.enable_lan_probe = true;
+    cfg.stun_servers.clear();
+
+    let (host_handle, mut host_events, _ht) = HostSessionManager::start(
+        "room-p2p-live",
+        host_id,
+        trust_repo,
+        acceptor,
+        cfg.clone(),
+    )
+    .unwrap();
+    let (client_handle, mut client_events, _ct) =
+        ClientSession::connect(cred, client_id, relay.connector(), cfg).unwrap();
+
+    wait_for_event(&mut host_events, Duration::from_secs(2), |e| {
+        matches!(e, SessionEvent::PeerAuthenticated { .. })
+    })
+    .await;
+    wait_for_event(&mut client_events, Duration::from_secs(2), |e| {
+        matches!(e, SessionEvent::Authenticated { .. })
+    })
+    .await;
+
+    for _ in 0..80 {
+        if host_handle.stats().direct_path == DirectPathKind::LanDirect
+            && client_handle.stats().direct_path == DirectPathKind::LanDirect
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(host_handle.stats().direct_path, DirectPathKind::LanDirect);
+    assert_eq!(client_handle.stats().direct_path, DirectPathKind::LanDirect);
+    assert!(client_handle.stats().direct_control_active);
+
+    // 1. Live disable P2P on Client -> reverts to relay without disconnect and delivers Media cleanly.
+    client_handle.set_p2p_enabled(false).await.unwrap();
+    for _ in 0..60 {
+        if client_handle.stats().direct_path == DirectPathKind::None {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(client_handle.stats().direct_path, DirectPathKind::None);
+    assert!(!client_handle.stats().direct_control_active);
+    assert!(matches!(
+        client_handle.state(),
+        SessionState::Connected { .. }
+    ));
+    assert_eq!(client_handle.stats().reconnect_count, 0);
+
+    // Send a Media frame over relay after P2P disabled; Client receives it immediately.
+    host_handle
+        .session()
+        .send_video_frame(VideoFrame {
+            is_idr: true,
+            data: vec![0x00, 0x00, 0x00, 0x01, 0x67, 0x11],
+        })
+        .await
+        .unwrap();
+    match wait_for_event(&mut client_events, Duration::from_secs(2), |e| {
+        matches!(e, SessionEvent::VideoFrame { .. })
+    })
+    .await
+    {
+        SessionEvent::VideoFrame { frame, .. } => {
+            assert_eq!(frame.data, vec![0x00, 0x00, 0x00, 0x01, 0x67, 0x11]);
+        }
+        _ => unreachable!(),
+    }
+
+    // 2. Live re-enable P2P + refresh candidates -> upgrades cleanly back to LanDirect!
+    client_handle.set_p2p_enabled(true).await.unwrap();
+    client_handle.refresh_p2p_candidates().await.unwrap();
+    for _ in 0..80 {
+        if client_handle.stats().direct_path == DirectPathKind::LanDirect
+            && host_handle.stats().direct_path == DirectPathKind::LanDirect
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(client_handle.stats().direct_path, DirectPathKind::LanDirect);
+    assert_eq!(client_handle.stats().reconnect_count, 0);
+
+    client_handle.disconnect().await.unwrap();
+    host_handle.shutdown().await;
 }

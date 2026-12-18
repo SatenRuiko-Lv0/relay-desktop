@@ -3,17 +3,22 @@ package com.remotedesktop.client.ui.liquid
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableFloatState
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
+import kotlinx.coroutines.flow.distinctUntilChanged
 import top.yukonga.miuix.kmp.blur.LayerBackdrop
 import top.yukonga.miuix.kmp.blur.highlight.BloomStroke
 import top.yukonga.miuix.kmp.blur.highlight.Highlight
@@ -27,26 +32,6 @@ import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
-
-val IosLiquidSpecular: Highlight = Highlight(
-    width = 1.15.dp,
-    alpha = 1f,
-    style = BloomStroke(
-        color = Color.White.copy(alpha = 0.18f),
-        innerBlurRadius = 1.35.dp,
-        primaryLight = LightSource(
-            position = LightPosition(0.5f, -0.3f, -0.05f),
-            color = Color.White,
-            intensity = 1f,
-        ),
-        secondaryLight = LightSource(
-            position = LightPosition(0.5f, 0.8f, -0.5f),
-            color = Color.White,
-            intensity = 0.52f,
-        ),
-        dualPeak = true,
-    ),
-)
 
 val IosClearSpecular: Highlight = Highlight(
     width = 1.3.dp,
@@ -83,21 +68,26 @@ fun ProvideSharedGravityLighting(
     enabled: Boolean,
     content: @Composable () -> Unit,
 ) {
+    val angleState = remember { mutableFloatStateOf(DEFAULT_GRAVITY_ANGLE) }
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     val sensorActive = enabled && lifecycleState.isAtLeast(Lifecycle.State.RESUMED)
-    val angleState: State<Float> = if (sensorActive) {
-        rememberSingleQuantizedGravityAngle()
+    if (sensorActive) {
+        GravityAngleSensorUpdater(angleState)
     } else {
-        DefaultGravityAngleState
+        SideEffect {
+            if (angleState.floatValue != DEFAULT_GRAVITY_ANGLE) {
+                angleState.floatValue = DEFAULT_GRAVITY_ANGLE
+            }
+        }
     }
     CompositionLocalProvider(LocalGravityAngle provides angleState, content = content)
 }
 
 @Composable
-private fun rememberSingleQuantizedGravityAngle(): State<Float> {
+private fun GravityAngleSensorUpdater(target: MutableFloatState) {
     val tiltState = rememberDeviceTilt()
-    return remember(tiltState) {
-        derivedStateOf {
+    LaunchedEffect(tiltState, target) {
+        snapshotFlow {
             val tilt = tiltState.value
             val magSq = tilt.gravityX * tilt.gravityX + tilt.gravityY * tilt.gravityY
             if (magSq > GRAVITY_DIR_THRESHOLD_SQ) {
@@ -106,12 +96,16 @@ private fun rememberSingleQuantizedGravityAngle(): State<Float> {
                 DEFAULT_GRAVITY_ANGLE
             }
         }
+            .distinctUntilChanged()
+            .collect { quantized ->
+                target.floatValue = quantized
+            }
     }
 }
 
 @Composable
 fun rememberGravityRotatedHighlight(
-    base: Highlight = IosLiquidSpecular,
+    base: Highlight = IosClearSpecular,
     extraDegrees: Float = -45f,
 ): State<Highlight> {
     val baseStyle = base.style as BloomStroke

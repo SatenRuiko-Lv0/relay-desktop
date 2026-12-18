@@ -5,9 +5,10 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use core_client::{
-    discover_online_hosts, enroll_with_vps_key, run_host_directory_announcer, ClientError,
-    ClientSession, HostAnnounceStatus, HostSessionManager, InMemoryCredentialStore,
-    InMemoryTrustStoreRepo, RelayHostAcceptor, SessionConfig, SessionState,
+    discover_online_hosts, enroll_with_vps_key, fetch_relay_geo_policy,
+    run_host_directory_announcer, set_relay_geo_policy, ClientError, ClientSession, GeoPolicyMode,
+    HostAnnounceStatus, HostSessionManager, InMemoryCredentialStore, InMemoryTrustStoreRepo,
+    RelayHostAcceptor, SessionConfig, SessionState, VpsRegion,
 };
 use core_proto::{IdentityKeypair, RelayEndpointConfig};
 use core_transport::{
@@ -251,5 +252,44 @@ async fn vps_directory_announce_discover_vps_key_enroll_block_and_unblock() {
     let _ = ann_task.await;
     host_handle.shutdown().await;
     let _ = host_events.try_recv();
+    let _ = relay.shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn fetch_and_set_relay_geo_policy_over_directory() {
+    let relay = start_test_relay("geo-client-token-0123456789abcdef").await;
+
+    let mut bad_ep = relay.endpoint.clone();
+    bad_ep.relay_token = "invalid-tok".to_string();
+    let err = fetch_relay_geo_policy(&bad_ep, Duration::from_secs(3))
+        .await
+        .expect_err("wrong token must fail");
+    assert!(matches!(err, ClientError::RelayAuthRejected(_)));
+
+    let initial = fetch_relay_geo_policy(&relay.endpoint, Duration::from_secs(3))
+        .await
+        .expect("fetch_relay_geo_policy");
+    assert_eq!(initial.configured, GeoPolicyMode::Auto);
+    assert_eq!(initial.effective, GeoPolicyMode::AllowAll);
+    assert_eq!(initial.vps_region, VpsRegion::Local);
+    assert!(initial.cn_v4_ranges > 3_000);
+    assert!(initial.cn_v6_ranges > 1_000);
+
+    let updated = set_relay_geo_policy(
+        &relay.endpoint,
+        GeoPolicyMode::BlockCn,
+        Duration::from_secs(3),
+    )
+    .await
+    .expect("set_relay_geo_policy");
+    assert_eq!(updated.configured, GeoPolicyMode::BlockCn);
+    assert_eq!(updated.effective, GeoPolicyMode::BlockCn);
+
+    let fetched_after = fetch_relay_geo_policy(&relay.endpoint, Duration::from_secs(3))
+        .await
+        .expect("fetch_relay_geo_policy after toggle");
+    assert_eq!(fetched_after.configured, GeoPolicyMode::BlockCn);
+    assert_eq!(fetched_after.effective, GeoPolicyMode::BlockCn);
+
     let _ = relay.shutdown_tx.send(true);
 }

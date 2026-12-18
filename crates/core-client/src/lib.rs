@@ -13,14 +13,16 @@ pub mod reconnect;
 pub mod session;
 
 pub use client_session::ClientSession;
+pub use core_transport::DirectPathKind;
 pub use config::{
     clear_relay_config_uri, load_relay_config_uri, save_relay_config_uri, validate_endpoint_config,
     ClientCredential, CredentialStore, FileCredentialStore, FileTrustStoreRepo,
     InMemoryCredentialStore, InMemoryTrustStoreRepo, SessionConfig, TrustStoreRepository,
 };
 pub use directory::{
-    discover_online_hosts, enroll_with_vps_key, run_host_directory_announcer,
-    run_host_directory_announcer_with_timeouts, HostAnnounceStatus, OnlineHostEntry,
+    discover_online_hosts, enroll_with_vps_key, fetch_relay_geo_policy,
+    run_host_directory_announcer, run_host_directory_announcer_with_timeouts, set_relay_geo_policy,
+    GeoPolicyMode, HostAnnounceStatus, OnlineHostEntry, RelayGeoPolicyStatus, VpsRegion,
     VPS_DIRECTORY_PATH,
 };
 pub use error::ClientError;

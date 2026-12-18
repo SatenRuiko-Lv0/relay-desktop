@@ -43,7 +43,7 @@ mod win_impl {
         processor: ID3D11VideoProcessor,
         bgra_upload: ID3D11Texture2D,
         bgra_input_view: ID3D11VideoProcessorInputView,
-        nv12_ring: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
+        nv12_ring: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView, IMFSample)>,
         ring_idx: usize,
         src_width: u32,
         src_height: u32,
@@ -268,7 +268,23 @@ mod win_impl {
                 let out_view = out_view.ok_or_else(|| {
                     HostError::Encode("CreateVideoProcessorOutputView returned None".into())
                 })?;
-                nv12_ring.push((nv12_tex, out_view));
+                let sample = MFCreateSample()
+                    .map_err(|e| HostError::Encode(format!("MFCreateSample(DXGI) failed: {e}")))?;
+                let buffer =
+                    MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &nv12_tex, 0, false)
+                        .map_err(|e| {
+                            HostError::Encode(format!("MFCreateDXGISurfaceBuffer failed: {e}"))
+                        })?;
+                let contig_len = buffer
+                    .cast::<IMF2DBuffer>()
+                    .ok()
+                    .and_then(|b2d| b2d.GetContiguousLength().ok())
+                    .unwrap_or((dw * dh * 3) / 2);
+                let _ = buffer.SetCurrentLength(contig_len);
+                sample
+                    .AddBuffer(&buffer)
+                    .map_err(|e| HostError::Encode(format!("AddBuffer(DXGI) failed: {e}")))?;
+                nv12_ring.push((nv12_tex, out_view, sample));
             }
 
             Ok(Self {
@@ -328,7 +344,7 @@ mod win_impl {
 
             let slot = self.ring_idx % self.nv12_ring.len();
             self.ring_idx = self.ring_idx.wrapping_add(1);
-            let (ref nv12_tex, ref nv12_out_view) = self.nv12_ring[slot];
+            let (ref _nv12_tex, ref nv12_out_view, ref sample) = self.nv12_ring[slot];
 
             let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
@@ -354,26 +370,13 @@ mod win_impl {
             std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurfaceRight);
             blt_res.map_err(|e| HostError::Encode(format!("VideoProcessorBlt failed: {e}")))?;
 
-            let sample = MFCreateSample()
-                .map_err(|e| HostError::Encode(format!("MFCreateSample(DXGI) failed: {e}")))?;
-            let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, nv12_tex, 0, false)
-                .map_err(|e| HostError::Encode(format!("MFCreateDXGISurfaceBuffer failed: {e}")))?;
-            let contig_len = buffer
-                .cast::<IMF2DBuffer>()
-                .ok()
-                .and_then(|b2d| b2d.GetContiguousLength().ok())
-                .unwrap_or((self.dst_width * self.dst_height * 3) / 2);
-            let _ = buffer.SetCurrentLength(contig_len);
-            sample
-                .AddBuffer(&buffer)
-                .map_err(|e| HostError::Encode(format!("AddBuffer(DXGI) failed: {e}")))?;
             sample
                 .SetSampleTime(pts_100ns)
                 .map_err(|e| HostError::Encode(format!("SetSampleTime(DXGI) failed: {e}")))?;
             sample
                 .SetSampleDuration(duration_100ns)
                 .map_err(|e| HostError::Encode(format!("SetSampleDuration(DXGI) failed: {e}")))?;
-            Ok(sample)
+            Ok(sample.clone())
         }
     }
 }

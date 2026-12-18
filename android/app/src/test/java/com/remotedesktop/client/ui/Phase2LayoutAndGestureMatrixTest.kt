@@ -38,6 +38,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import uniffi.core_client_ffi.FfiDirectPathKind
 import uniffi.core_client_ffi.FfiMouseButton
 import uniffi.core_client_ffi.FfiSessionState
 import uniffi.core_client_ffi.FfiSessionStats
@@ -80,6 +81,8 @@ class Phase2LayoutAndGestureMatrixTest {
         lastRttMs = 154uL,
         minRttMs = 148uL,
         activeTransport = FfiTransportKind.TCP_RELAY,
+        directPath = FfiDirectPathKind.NONE,
+        directControlActive = false,
         rxBitrateKbps = 3200u,
         rxFps = 30.0,
         rxVideoFrames = 600uL,

@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$Repo = $(if ($env:RELAY_REPO) { $env:RELAY_REPO } else { "SatenRuiko-Lv0/relay-desktop" }),
     [string]$Version = $(if ($env:RELAY_VERSION) { $env:RELAY_VERSION } else { "latest" }),
@@ -307,9 +307,99 @@ function Test-LegacyElevatedTask {
     }
 }
 
+function Test-IsAdministrator {
+    try {
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+        return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch {
+        return $false
+    }
+}
+
+function Get-RelayServiceImagePath {
+    try {
+        $item = Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\RelayDesktopService" -Name "ImagePath" -ErrorAction Stop
+        return [string]$item.ImagePath
+    } catch {
+        return $null
+    }
+}
+
+function Test-LegacyServiceInInstallDir {
+    param(
+        [string]$ServiceImagePath,
+        [string]$UserInstallDir
+    )
+    if ([string]::IsNullOrWhiteSpace($ServiceImagePath)) {
+        return $false
+    }
+    $clean = $ServiceImagePath.Trim()
+    if ($clean.StartsWith('"')) {
+        $endIdx = $clean.IndexOf('"', 1)
+        if ($endIdx -gt 1) {
+            $clean = $clean.Substring(1, $endIdx - 1)
+        }
+    } else {
+        $spaceIdx = $clean.IndexOf(' ')
+        if ($spaceIdx -gt 0) {
+            $clean = $clean.Substring(0, $spaceIdx)
+        }
+    }
+    try {
+        $normSvc = [System.IO.Path]::GetFullPath($clean).ToLowerInvariant()
+        $normDir = [System.IO.Path]::GetFullPath($UserInstallDir).TrimEnd('\').ToLowerInvariant() + "\"
+        $localApp = if ($env:LOCALAPPDATA) { [System.IO.Path]::GetFullPath($env:LOCALAPPDATA).TrimEnd('\').ToLowerInvariant() + "\" } else { $null }
+        return $normSvc.StartsWith($normDir) -or ($null -ne $localApp -and $normSvc.StartsWith($localApp))
+    } catch {
+        return $false
+    }
+}
+
 if ($Uninstall) {
-    Write-Step "Uninstalling Relay Desktop from $InstallDir (no UAC required)..."
+    Write-Step "Uninstalling Relay Desktop from $InstallDir..."
     Stop-InstalledHost -ExpectedPath $TargetExe -Port $IpcPort
+
+    $svc = Get-Service -Name "RelayDesktopService" -ErrorAction SilentlyContinue
+    $svcImg = if ($null -ne $svc) { Get-RelayServiceImagePath } else { $null }
+    $isLegacyLocalSvc = Test-LegacyServiceInInstallDir -ServiceImagePath $svcImg -UserInstallDir $InstallDir
+    if ($null -ne $svc) {
+        if (Test-IsAdministrator) {
+            if (Test-Path -LiteralPath $TargetExe -PathType Leaf) {
+                Write-Step "Uninstalling RelayDesktopService..."
+                & $TargetExe --uninstall-service
+                if ($LASTEXITCODE -ne 0) {
+                    Write-WarnLine "Service uninstall helper exited with code $LASTEXITCODE; falling back to sc.exe..."
+                    sc.exe stop RelayDesktopService | Out-Null
+                    for ($i = 0; $i -lt 50; $i++) {
+                        $curSvc = Get-Service -Name "RelayDesktopService" -ErrorAction SilentlyContinue
+                        if ($null -eq $curSvc -or $curSvc.Status -eq "Stopped") { break }
+                        Start-Sleep -Milliseconds 100
+                    }
+                    sc.exe delete RelayDesktopService | Out-Null
+                }
+            } else {
+                Write-Step "Stopping and removing RelayDesktopService..."
+                sc.exe stop RelayDesktopService | Out-Null
+                for ($i = 0; $i -lt 50; $i++) {
+                    $curSvc = Get-Service -Name "RelayDesktopService" -ErrorAction SilentlyContinue
+                    if ($null -eq $curSvc -or $curSvc.Status -eq "Stopped") { break }
+                    Start-Sleep -Milliseconds 100
+                }
+                sc.exe delete RelayDesktopService | Out-Null
+                $progSvcDir = Join-Path $env:ProgramData "RelayDesktop\service"
+                if (Test-Path -LiteralPath $progSvcDir) {
+                    Remove-Item -LiteralPath $progSvcDir -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
+        } else {
+            if ($isLegacyLocalSvc -and (Test-Path -LiteralPath $TargetExe -PathType Leaf)) {
+                Write-WarnLine "RelayDesktopService requires administrator rights to uninstall. Run once in an elevated terminal: & `"$TargetExe`" --uninstall-service"
+            } else {
+                Write-WarnLine "RelayDesktopService requires administrator rights to uninstall. Run once in an elevated terminal: sc.exe stop RelayDesktopService; sc.exe delete RelayDesktopService; Remove-Item -Recurse -Force `"$env:ProgramData\RelayDesktop\service`" -ErrorAction SilentlyContinue"
+            }
+        }
+    }
 
     if (-not $NoAutostart) {
         try {
@@ -337,7 +427,11 @@ if ($Uninstall) {
             Remove-Item -LiteralPath $InstallDir -Recurse -Force -ErrorAction Stop
             Write-Step "Removed directory: $InstallDir"
         } catch {
-            Write-ErrLine "Could not remove $InstallDir because relay-host-app.exe is still locked (if an older elevated tray app is running, right-click it -> exit, then re-run)."
+            if ($isLegacyLocalSvc) {
+                Write-ErrLine "Could not remove $InstallDir because an older pre-v1.0 RelayDesktopService ($svcImg) is locking relay-host-app.exe. Run `& `"$TargetExe`" --uninstall-service` in an elevated terminal, then re-run uninstall."
+            } else {
+                Write-ErrLine "Could not remove $InstallDir because relay-host-app.exe is still locked (if an older elevated tray app is running, right-click it -> exit, then re-run)."
+            }
             Exit-Script 3
         }
     }
@@ -452,6 +546,20 @@ if ($Uninstall) {
             New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
         }
 
+        $svc = Get-Service -Name "RelayDesktopService" -ErrorAction SilentlyContinue
+        $svcImg = if ($null -ne $svc) { Get-RelayServiceImagePath } else { $null }
+        $isLegacyLocalSvc = Test-LegacyServiceInInstallDir -ServiceImagePath $svcImg -UserInstallDir $InstallDir
+        $isAdmin = Test-IsAdministrator
+        if ($isLegacyLocalSvc -and $isAdmin) {
+            Write-Step "Stopping legacy pre-v1.0 RelayDesktopService in $InstallDir so it can migrate to %ProgramData%..."
+            sc.exe stop RelayDesktopService | Out-Null
+            for ($i = 0; $i -lt 50; $i++) {
+                $curSvc = Get-Service -Name "RelayDesktopService" -ErrorAction SilentlyContinue
+                if ($null -eq $curSvc -or $curSvc.Status -eq "Stopped") { break }
+                Start-Sleep -Milliseconds 100
+            }
+        }
+
         Stop-InstalledHost -ExpectedPath $TargetExe -Port $IpcPort
 
         Copy-Item -LiteralPath $candidateExe -Destination $stageExe -Force
@@ -472,11 +580,28 @@ if ($Uninstall) {
                 Remove-Item -LiteralPath $stageExe -Force -ErrorAction SilentlyContinue
             }
             Write-ErrLine "Unable to replace $TargetExe ($($lastErr.Exception.Message))."
-            Write-ErrLine "An existing instance (likely an older elevated version) is still open."
-            Write-ErrLine "Please right-click the Relay Desktop tray icon -> Exit once, then re-run this installer (zero UAC from this version onward)."
+            if ($isLegacyLocalSvc) {
+                Write-ErrLine "Upgrade hint: an older pre-v1.0 RelayDesktopService points to %LOCALAPPDATA% ($svcImg) and is locking $TargetExe."
+                Write-ErrLine "Run once in an elevated terminal: & `"$TargetExe`" --install-service (or disable & re-enable 系统增强服务 in the app) to move the service to %ProgramData%\RelayDesktop\service\ so all future upgrades succeed with zero UAC."
+            } else {
+                Write-ErrLine "An existing instance (likely an older elevated version) is still open."
+                Write-ErrLine "Please right-click the Relay Desktop tray icon -> Exit once, then re-run this installer (zero UAC from this version onward)."
+            }
             Exit-Script 3
         }
         Write-Step "Installed to $TargetExe (per-user, zero UAC)."
+
+        if ($null -ne $svc) {
+            if ($isAdmin) {
+                Write-Step "Updating RelayDesktopService binary in %ProgramData%\RelayDesktop\service\..."
+                & $TargetExe --install-service
+                if ($LASTEXITCODE -ne 0) {
+                    Write-WarnLine "RelayDesktopService update exited with code $LASTEXITCODE; you can re-enable it from Settings -> 系统增强服务."
+                }
+            } elseif ($isLegacyLocalSvc) {
+                Write-WarnLine "Upgrade hint: legacy pre-v1.0 RelayDesktopService still points to %LOCALAPPDATA% ($svcImg). Re-enable 系统增强服务 once in Settings (or run `& `"$TargetExe`" --install-service` elevated) to migrate it to %ProgramData%\RelayDesktop\service\."
+            }
+        }
 
         if (-not $NoAutostart) {
             if (-not (Test-Path -LiteralPath $RunRegPath)) {

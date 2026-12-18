@@ -17,6 +17,27 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import com.remotedesktop.client.input.TouchFeedbackEvent
 import com.remotedesktop.client.input.TouchFeedbackType
 
+private val LeftClickFillColor = Color(0xFF38BDF8)
+private val LeftClickRingColor = Color(0xFF7DD3FC)
+private val RightClickFillColor = Color(0xFFF59E0B)
+private val RightClickOuterColor = Color(0xFFFBBF24)
+private val RightClickInnerColor = Color(0xFFFDE68A)
+private val LongPressFillColor = Color(0xFFFB923C)
+private val LongPressRingColor = Color(0xFFFDBA74)
+private val DragStartFillColor = Color(0xFF34D399)
+private val DragStartRingColor = Color(0xFF6EE7B7)
+private val ThreeFingerColor = Color(0xFFA78BFA)
+
+private val LeftClickStrokes = Array(8) { idx ->
+    val t = idx / 7f
+    Stroke(width = 3f * (1f - t * 0.5f))
+}
+private val RightOuterStroke = Stroke(width = 3.5f)
+private val RightInnerStroke = Stroke(width = 2.5f)
+private val LongPressStroke = Stroke(width = 4f)
+private val DragStartStroke = Stroke(width = 3.5f)
+private val ThreeFingerStroke = Stroke(width = 3f)
+
 /**
  * Lightweight, non-intercepting visual ripple overlay inspired by NetEase UU Remote.
  * Gives instant 0ms visual confirmation on tap, right-click, long-press arm, and drag start
@@ -67,16 +88,17 @@ fun TouchFeedbackOverlay(
             when (ev.type) {
                 TouchFeedbackType.LEFT_CLICK -> {
                     val radius = 12f + t * 34f
+                    val stroke = LeftClickStrokes[(t * 7f).toInt().coerceIn(0, 7)]
                     drawCircle(
-                        color = Color(0xFF38BDF8).copy(alpha = alpha * 0.25f),
+                        color = LeftClickFillColor.copy(alpha = alpha * 0.25f),
                         radius = radius,
                         center = center,
                     )
                     drawCircle(
-                        color = Color(0xFF7DD3FC).copy(alpha = alpha),
+                        color = LeftClickRingColor.copy(alpha = alpha),
                         radius = radius,
                         center = center,
-                        style = Stroke(width = 3f * (1f - t * 0.5f)),
+                        style = stroke,
                     )
                 }
 
@@ -84,61 +106,61 @@ fun TouchFeedbackOverlay(
                     val outer = 16f + t * 44f
                     val inner = 8f + t * 24f
                     drawCircle(
-                        color = Color(0xFFF59E0B).copy(alpha = alpha * 0.22f),
+                        color = RightClickFillColor.copy(alpha = alpha * 0.22f),
                         radius = outer,
                         center = center,
                     )
                     drawCircle(
-                        color = Color(0xFFFBBF24).copy(alpha = alpha),
+                        color = RightClickOuterColor.copy(alpha = alpha),
                         radius = outer,
                         center = center,
-                        style = Stroke(width = 3.5f),
+                        style = RightOuterStroke,
                     )
                     drawCircle(
-                        color = Color(0xFFFDE68A).copy(alpha = alpha * 0.9f),
+                        color = RightClickInnerColor.copy(alpha = alpha * 0.9f),
                         radius = inner,
                         center = center,
-                        style = Stroke(width = 2.5f),
+                        style = RightInnerStroke,
                     )
                 }
 
                 TouchFeedbackType.LONG_PRESS_ARMED -> {
                     val radius = 22f + t * 28f
                     drawCircle(
-                        color = Color(0xFFFB923C).copy(alpha = alpha * 0.28f),
+                        color = LongPressFillColor.copy(alpha = alpha * 0.28f),
                         radius = radius,
                         center = center,
                     )
                     drawCircle(
-                        color = Color(0xFFFDBA74).copy(alpha = alpha),
+                        color = LongPressRingColor.copy(alpha = alpha),
                         radius = radius,
                         center = center,
-                        style = Stroke(width = 4f),
+                        style = LongPressStroke,
                     )
                 }
 
                 TouchFeedbackType.DRAG_START -> {
                     val radius = 14f + t * 30f
                     drawCircle(
-                        color = Color(0xFF34D399).copy(alpha = alpha * 0.26f),
+                        color = DragStartFillColor.copy(alpha = alpha * 0.26f),
                         radius = radius,
                         center = center,
                     )
                     drawCircle(
-                        color = Color(0xFF6EE7B7).copy(alpha = alpha),
+                        color = DragStartRingColor.copy(alpha = alpha),
                         radius = radius,
                         center = center,
-                        style = Stroke(width = 3.5f),
+                        style = DragStartStroke,
                     )
                 }
 
                 TouchFeedbackType.THREE_FINGER_KEYBOARD -> {
                     val radius = 24f + t * 48f
                     drawCircle(
-                        color = Color(0xFFA78BFA).copy(alpha = alpha),
+                        color = ThreeFingerColor.copy(alpha = alpha),
                         radius = radius,
                         center = center,
-                        style = Stroke(width = 3f),
+                        style = ThreeFingerStroke,
                     )
                 }
             }

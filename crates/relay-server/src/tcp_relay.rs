@@ -1,18 +1,18 @@
+use std::io::IoSlice;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use core_proto::{
-    encode_quic_record, Channel, RawTcpChallenge, RawTcpRegisterPacket, RawTcpServerProof,
-    RelayReply, RelayStatus, Role, MAX_CONTROL_WIRE_RECORD_LEN, MAX_ROOM_ID_LEN,
-    MAX_WIRE_RECORD_LEN, RAW_TCP_KEEPALIVE_CAP_TAG, RAW_TCP_MAGIC, RAW_TCP_REGISTER_HEADER_LEN,
-    RELAY_REPLY_MAGIC,
+    Channel, RawTcpChallenge, RawTcpRegisterPacket, RawTcpServerProof, RelayReply, RelayStatus,
+    Role, MAX_CONTROL_WIRE_RECORD_LEN, MAX_ROOM_ID_LEN, MAX_WIRE_RECORD_LEN,
+    RAW_TCP_KEEPALIVE_CAP_TAG, RAW_TCP_MAGIC, RAW_TCP_REGISTER_HEADER_LEN, RELAY_REPLY_MAGIC,
 };
 use rand::rngs::OsRng;
 use rand::RngCore;
 use socket2::{SockRef, TcpKeepalive};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tracing::warn;
@@ -26,14 +26,74 @@ const MEDIA_PAIR_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// so a completely static desktop never drops mid-session.
 const MEDIA_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const MEDIA_COPY_BUF_BYTES: usize = 64 * 1024;
-const INITIAL_RECORD_BUF_CAP: usize = 8 * 1024;
+const INITIAL_CONTROL_RECORD_BUF_CAP: usize = 8 * 1024;
+const INITIAL_MEDIA_RECORD_BUF_CAP: usize = 64 * 1024;
 const RECORD_READ_CHUNK_BYTES: usize = 16 * 1024;
+pub(crate) const WRITER_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+pub(crate) struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortOnDrop {
+    pub(crate) fn new(handle: tokio::task::JoinHandle<()>) -> Self {
+        Self(Some(handle))
+    }
+
+    pub(crate) async fn finish_or_abort(&mut self, timeout: Duration) {
+        if let Some(mut handle) = self.0.take() {
+            if tokio::time::timeout(timeout, &mut handle).await.is_err() {
+                handle.abort();
+            }
+        }
+    }
+}
+
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
-        self.0.abort();
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
     }
+}
+
+pub(crate) async fn write_length_prefixed_vectored<W>(
+    writer: &mut W,
+    payload: &[u8],
+) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    if payload.len() > MAX_WIRE_RECORD_LEN {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "record exceeds MAX_WIRE_RECORD_LEN",
+        ));
+    }
+    let len_u32 = u32::try_from(payload.len()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "record exceeds u32::MAX",
+        )
+    })?;
+    let hdr = len_u32.to_be_bytes();
+    let total = 4 + payload.len();
+    let mut written = 0usize;
+    while written < total {
+        if written < 4 {
+            let bufs = [IoSlice::new(&hdr[written..]), IoSlice::new(payload)];
+            let n = writer.write_vectored(&bufs).await?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write length-prefixed record",
+                ));
+            }
+            written += n;
+        } else {
+            writer.write_all(&payload[written - 4..]).await?;
+            break;
+        }
+    }
+    Ok(())
 }
 
 struct RawTcpMediaGuard {
@@ -383,7 +443,7 @@ async fn handle_framed_raw_tcp(
     let (mut read_half, mut write_half) = stream.into_split();
     let (close_tx, mut close_rx) = watch::channel(false);
 
-    let _writer_guard = AbortOnDrop(tokio::spawn(async move {
+    let mut writer_guard = AbortOnDrop::new(tokio::spawn(async move {
         while let Some(outbound) = rx.recv().await {
             match outbound {
                 RelayOutbound::InitialReply(rr) => {
@@ -400,46 +460,40 @@ async fn handle_framed_raw_tcp(
                 RelayOutbound::NoticeReply(rr) => {
                     if channel == Channel::Control {
                         if let Ok(encoded) = rr.encode() {
-                            if let Ok(framed) = encode_quic_record(&encoded) {
-                                if !matches!(
-                                    tokio::time::timeout(
-                                        MEDIA_WRITE_TIMEOUT,
-                                        write_half.write_all(&framed),
-                                    )
-                                    .await,
-                                    Ok(Ok(()))
-                                ) {
-                                    break;
-                                }
+                            if !matches!(
+                                tokio::time::timeout(
+                                    MEDIA_WRITE_TIMEOUT,
+                                    write_length_prefixed_vectored(&mut write_half, &encoded),
+                                )
+                                .await,
+                                Ok(Ok(()))
+                            ) {
+                                break;
                             }
                         }
                     }
                 }
                 RelayOutbound::Data(bytes) => {
-                    if let Ok(framed) = encode_quic_record(&bytes) {
-                        if !matches!(
-                            tokio::time::timeout(
-                                MEDIA_WRITE_TIMEOUT,
-                                write_half.write_all(&framed),
-                            )
-                            .await,
-                            Ok(Ok(()))
-                        ) {
-                            break;
-                        }
+                    if !matches!(
+                        tokio::time::timeout(
+                            MEDIA_WRITE_TIMEOUT,
+                            write_length_prefixed_vectored(&mut write_half, &bytes),
+                        )
+                        .await,
+                        Ok(Ok(()))
+                    ) {
+                        break;
                     }
                 }
                 RelayOutbound::Close(maybe_rr) => {
                     if channel == Channel::Control {
                         if let Some(rr) = maybe_rr {
                             if let Ok(encoded) = rr.encode() {
-                                if let Ok(framed) = encode_quic_record(&encoded) {
-                                    let _ = tokio::time::timeout(
-                                        HANDSHAKE_TIMEOUT,
-                                        write_half.write_all(&framed),
-                                    )
-                                    .await;
-                                }
+                                let _ = tokio::time::timeout(
+                                    HANDSHAKE_TIMEOUT,
+                                    write_length_prefixed_vectored(&mut write_half, &encoded),
+                                )
+                                .await;
                             }
                         }
                     }
@@ -451,9 +505,9 @@ async fn handle_framed_raw_tcp(
         let _ = close_tx.send(true);
     }));
 
-    let max_record_len = match channel {
-        Channel::Control => MAX_CONTROL_WIRE_RECORD_LEN,
-        Channel::Media => MAX_WIRE_RECORD_LEN,
+    let (max_record_len, initial_buf_cap) = match channel {
+        Channel::Control => (MAX_CONTROL_WIRE_RECORD_LEN, INITIAL_CONTROL_RECORD_BUF_CAP),
+        Channel::Media => (MAX_WIRE_RECORD_LEN, INITIAL_MEDIA_RECORD_BUF_CAP),
     };
     let mut chunk = [0u8; RECORD_READ_CHUNK_BYTES];
     loop {
@@ -479,7 +533,7 @@ async fn handle_framed_raw_tcp(
         if record_len > max_record_len {
             break;
         }
-        let mut buf = Vec::with_capacity(record_len.min(INITIAL_RECORD_BUF_CAP));
+        let mut buf = Vec::with_capacity(record_len.min(initial_buf_cap));
         let mut body_ok = true;
         while buf.len() < record_len {
             let remaining = record_len - buf.len();
@@ -533,6 +587,9 @@ async fn handle_framed_raw_tcp(
             }
         }
     }
+
+    drop(_peer_guard);
+    writer_guard.finish_or_abort(WRITER_DRAIN_TIMEOUT).await;
 
     Ok(())
 }

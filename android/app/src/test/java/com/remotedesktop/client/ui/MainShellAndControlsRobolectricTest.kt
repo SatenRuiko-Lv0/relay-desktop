@@ -43,6 +43,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import uniffi.core_client_ffi.FfiDirectPathKind
 import uniffi.core_client_ffi.FfiMouseButton
 import uniffi.core_client_ffi.FfiSessionState
 import uniffi.core_client_ffi.FfiSessionStats
@@ -73,6 +74,8 @@ class MainShellAndControlsRobolectricTest {
         lastRttMs = lastRttMs,
         minRttMs = 152uL,
         activeTransport = FfiTransportKind.TCP_RELAY,
+        directPath = FfiDirectPathKind.NONE,
+        directControlActive = false,
         rxBitrateKbps = 8000u,
         rxFps = 60.0,
         rxVideoFrames = 1800uL,
@@ -200,6 +203,7 @@ class MainShellAndControlsRobolectricTest {
         var zoomScale by mutableFloatStateOf(1.0f)
         var zoomEnabled by mutableStateOf(false)
         var transportMode by mutableStateOf(FfiTransportMode.TCP_RELAY)
+        var p2pEnabled by mutableStateOf(true)
         var showHud by mutableStateOf(true)
         var showWheel by mutableStateOf(true)
         var showLeftBtns by mutableStateOf(true)
@@ -250,6 +254,8 @@ class MainShellAndControlsRobolectricTest {
                         onSendQualityConfig = {},
                         onSendDisplayConfig = {},
                         onSetTransportMode = { transportMode = it },
+                        p2pEnabled = p2pEnabled,
+                        onSelectNetworkMode = { p2pEnabled = it },
                         onPushClipboard = {},
                         onRequestIdr = {},
                         onDisconnect = {},
@@ -272,7 +278,7 @@ class MainShellAndControlsRobolectricTest {
         composeRule.waitForIdle()
 
         // Drawer HOME shows smoothed EWMA RTT & explicit pinch-zoom switch (manual clipboard absent)
-        composeRule.onNodeWithText("极速 TCP · 168ms · 60fps").assertIsDisplayed()
+        composeRule.onNodeWithText("极速中继 · 168ms · 60fps").assertIsDisplayed()
         assertTrue(composeRule.onAllNodesWithText("剪贴板").fetchSemanticsNodes().isEmpty())
         assertTrue(composeRule.onAllNodesWithText("上下调整与停靠位置").fetchSemanticsNodes().isEmpty())
 
@@ -291,14 +297,15 @@ class MainShellAndControlsRobolectricTest {
         composeRule.onNodeWithText("指针灵敏度").assertIsDisplayed()
         composeRule.onNodeWithText("传统触控板指针模式").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("锁屏一键解锁密码").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("传输通道").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("极速TCP").performTouchInput {
-            swipeLeft()
-        }
+        composeRule.onNodeWithText("当前链路：极速中继").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("连接模式（免断线即时切换）").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("DrawerNetworkModeDirect").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("DrawerNetworkModeRelay").performScrollTo().performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("QUIC").performScrollTo().performClick()
+        assertTrue("Selecting 仅走中继 must disable p2pEnabled live", !p2pEnabled)
+        composeRule.onNodeWithTag("DrawerNetworkModeDirect").performScrollTo().performClick()
         composeRule.waitForIdle()
-        assertEquals(FfiTransportMode.FORCE_QUIC, transportMode)
+        assertTrue("Selecting 智能直连 must enable p2pEnabled live", p2pEnabled)
 
         // Sub-page back + close drawer, then tap 键盘 activates direct native IME state cleanly
         composeRule.onNodeWithContentDescription("返回").performScrollTo().performClick()

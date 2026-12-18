@@ -5,6 +5,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
+use zeroize::Zeroize;
 
 use core_proto::frame::MAX_LAN_ADDRS;
 use core_proto::{
@@ -16,7 +17,9 @@ use core_proto::{
     SwitchMonitor, SystemAction, TouchEvent, TrustedDevice, UnicodeText, VideoConfig, VideoFrame,
     HostLockState,
 };
-use core_transport::{SendMetrics, Transport, TransportKind, TransportMessage, TransportMode};
+use core_transport::{
+    DirectPathKind, SendMetrics, Transport, TransportKind, TransportMessage, TransportMode,
+};
 
 use crate::error::ClientError;
 
@@ -81,20 +84,27 @@ impl AeadSession {
     pub fn build_and_encrypt(
         &mut self,
         channel: Channel,
-        payload: FramePayload,
+        mut payload: FramePayload,
     ) -> Result<Vec<u8>, ClientError> {
         let ft = payload.frame_type();
         if ft.expected_channel() != Some(channel) {
+            payload.zeroize();
             return Err(ClientError::ChannelMismatch {
                 frame_type: ft,
                 expected: ft.expected_channel(),
                 actual: channel,
             });
         }
-        let frame = Frame::new(self.next_seq(channel), self.next_timestamp_us(), payload)?;
-        match channel {
-            Channel::Control => self.encrypt_control(&frame),
-            Channel::Media => self.encrypt_media(&frame),
+        match Frame::new(self.next_seq(channel), self.next_timestamp_us(), payload) {
+            Ok(mut frame) => {
+                let enc = match channel {
+                    Channel::Control => self.encrypt_control(&frame),
+                    Channel::Media => self.encrypt_media(&frame),
+                };
+                frame.payload.zeroize();
+                enc
+            }
+            Err(e) => Err(ClientError::from(e)),
         }
     }
 
@@ -191,10 +201,11 @@ pub(crate) struct ControlSendCipher {
 impl ControlSendCipher {
     pub(crate) fn build_and_encrypt(
         &mut self,
-        payload: FramePayload,
+        mut payload: FramePayload,
     ) -> Result<Vec<u8>, ClientError> {
         let ft = payload.frame_type();
         if ft.expected_channel() != Some(Channel::Control) {
+            payload.zeroize();
             return Err(ClientError::ChannelMismatch {
                 frame_type: ft,
                 expected: ft.expected_channel(),
@@ -203,14 +214,16 @@ impl ControlSendCipher {
         }
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let ts = self.session_epoch.elapsed().as_micros() as u64;
-        let frame = Frame::new(seq, ts, payload)?;
-        Ok(encrypt_record(
+        let mut frame = Frame::new(seq, ts, payload)?;
+        let res = encrypt_record(
             &self.key,
             Channel::Control,
             self.local_dir,
             &mut self.nonce,
             &frame,
-        )?)
+        );
+        frame.payload.zeroize();
+        Ok(res?)
     }
 }
 
@@ -268,10 +281,12 @@ pub(crate) const LAN_FALLBACK_REPLAY_GRACE: Duration = Duration::from_secs(2);
 /// LAN/P2P channel is active, preventing intermediate NATs/LBs from idling out the relay socket.
 pub(crate) const LAN_ACTIVE_RELAY_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
 
+type PendingUpgradeSlot = Arc<Mutex<Option<(LanCandidates, Option<u32>)>>>;
+
 /// Serializes LAN/P2P direct upgrade attempts without aborting an in-flight `try_lan_upgrade`
 /// when follow-up `LanCandidates` (e.g., STUN-enriched addresses) arrive.
 pub(crate) struct LanUpgradeCoordinator {
-    pending: Arc<Mutex<Option<LanCandidates>>>,
+    pending: PendingUpgradeSlot,
     notify: Arc<Notify>,
     task: Option<JoinHandle<()>>,
 }
@@ -288,14 +303,17 @@ impl LanUpgradeCoordinator {
     pub(crate) fn submit(
         &mut self,
         cands: LanCandidates,
+        relay_ewma_rtt_ms: Option<u32>,
         transport: &Arc<dyn Transport>,
         stats: &Arc<RwLock<SessionStats>>,
         lan_notify: &Arc<Notify>,
     ) {
         {
             let mut slot = self.pending.lock().unwrap();
-            let merged = merge_lan_candidates(slot.take(), cands);
-            *slot = Some(merged);
+            let prev = slot.take();
+            let prev_rtt = prev.as_ref().and_then(|(_, r)| *r);
+            let merged = merge_lan_candidates(prev.map(|(c, _)| c), cands);
+            *slot = Some((merged, relay_ewma_rtt_ms.or(prev_rtt)));
         }
         if self.task.as_ref().is_none_or(|t| t.is_finished()) {
             let pending = Arc::clone(&self.pending);
@@ -306,7 +324,7 @@ impl LanUpgradeCoordinator {
             self.task = Some(tokio::spawn(async move {
                 loop {
                     let next = { pending.lock().unwrap().take() };
-                    let Some(cands) = next else {
+                    let Some((cands, rtt_hint)) = next else {
                         notify.notified().await;
                         continue;
                     };
@@ -314,11 +332,18 @@ impl LanUpgradeCoordinator {
                         pending.lock().unwrap().take();
                         continue;
                     }
-                    if let Ok(Some(new_kind)) = tr.try_lan_upgrade(cands).await {
-                        {
-                            let mut s = stats_clone.write().unwrap();
-                            s.active_transport = Some(new_kind);
+                    let live_rtt = rtt_hint.or_else(|| {
+                        let ewma = stats_clone.read().unwrap().ewma_rtt_ms;
+                        if ewma > 0.0 {
+                            Some(ewma.round() as u32)
+                        } else {
+                            None
                         }
+                    });
+                    if let Ok(Some(new_kind)) =
+                        tr.try_lan_upgrade_with_relay_rtt(cands, live_rtt).await
+                    {
+                        sync_stats_direct_fields(&stats_clone, tr.as_ref(), new_kind);
                         // Discard any pending follow-up candidates now that direct upgrade succeeded.
                         pending.lock().unwrap().take();
                         lan_notify_clone.notify_one();
@@ -340,6 +365,205 @@ impl LanUpgradeCoordinator {
 impl Drop for LanUpgradeCoordinator {
     fn drop(&mut self) {
         self.abort();
+    }
+}
+
+const P2P_FALLBACK_BACKOFF_SECS: [u64; 3] = [15, 30, 60];
+
+pub(crate) struct P2pRefreshState {
+    pub(crate) enabled: bool,
+    pub(crate) discovery_rx: Option<oneshot::Receiver<Option<LanCandidates>>>,
+    discovery_task: Option<JoinHandle<()>>,
+    last_sent_local_cands: Option<LanCandidates>,
+    pub(crate) last_peer_cands: Option<LanCandidates>,
+    pub(crate) retry_at: Option<Instant>,
+    backoff_idx: usize,
+}
+
+impl P2pRefreshState {
+    pub(crate) fn spawn_discovery_task(
+        transport: &Arc<dyn Transport>,
+    ) -> (oneshot::Receiver<Option<LanCandidates>>, JoinHandle<()>) {
+        let (tx, rx) = oneshot::channel();
+        let tr = Arc::clone(transport);
+        let task = tokio::spawn(async move {
+            let _ = tx.send(tr.discover_local_lan_candidates().await);
+        });
+        (rx, task)
+    }
+
+    pub(crate) fn new(
+        enabled: bool,
+        last_sent_local_cands: Option<LanCandidates>,
+        discovery: Option<(oneshot::Receiver<Option<LanCandidates>>, JoinHandle<()>)>,
+    ) -> Self {
+        let (discovery_rx, discovery_task) = match discovery {
+            Some((rx, task)) => (Some(rx), Some(task)),
+            None => (None, None),
+        };
+        Self {
+            enabled,
+            discovery_rx,
+            discovery_task,
+            last_sent_local_cands,
+            last_peer_cands: None,
+            retry_at: None,
+            backoff_idx: 0,
+        }
+    }
+
+    pub(crate) fn clear_discovery(&mut self) {
+        self.discovery_rx = None;
+        if let Some(task) = self.discovery_task.take() {
+            task.abort();
+        }
+    }
+
+    pub(crate) fn spawn_discovery(&mut self, transport: &Arc<dyn Transport>) {
+        self.clear_discovery();
+        if !self.enabled {
+            return;
+        }
+        let (rx, task) = Self::spawn_discovery_task(transport);
+        self.discovery_rx = Some(rx);
+        self.discovery_task = Some(task);
+    }
+
+    pub(crate) fn on_discovery_finished(&mut self, cands: LanCandidates) -> Option<LanCandidates> {
+        if self.last_sent_local_cands.as_ref() == Some(&cands) {
+            None
+        } else {
+            self.last_sent_local_cands = Some(cands.clone());
+            Some(cands)
+        }
+    }
+
+    pub(crate) fn schedule_fallback_retry(&mut self, now: Instant) {
+        if !self.enabled {
+            self.retry_at = None;
+            return;
+        }
+        let idx = self.backoff_idx.min(P2P_FALLBACK_BACKOFF_SECS.len() - 1);
+        let delay = Duration::from_secs(P2P_FALLBACK_BACKOFF_SECS[idx]);
+        self.backoff_idx = (idx + 1).min(P2P_FALLBACK_BACKOFF_SECS.len() - 1);
+        self.retry_at = Some(now + delay);
+    }
+
+    pub(crate) fn on_direct_connected(&mut self) {
+        self.retry_at = None;
+        self.backoff_idx = 0;
+    }
+
+    pub(crate) fn reset_local_cache(&mut self) {
+        self.last_sent_local_cands = None;
+    }
+
+    pub(crate) fn disable(&mut self) {
+        self.enabled = false;
+        self.clear_discovery();
+        self.retry_at = None;
+        self.backoff_idx = 0;
+    }
+
+    pub(crate) fn enable(&mut self) {
+        self.enabled = true;
+        self.retry_at = None;
+        self.backoff_idx = 0;
+        self.last_sent_local_cands = None;
+    }
+}
+
+impl Drop for P2pRefreshState {
+    fn drop(&mut self) {
+        self.clear_discovery();
+    }
+}
+
+pub(crate) fn sync_stats_direct_fields(
+    stats: &Arc<RwLock<SessionStats>>,
+    transport: &dyn Transport,
+    current_kind: TransportKind,
+) {
+    let mut s = stats.write().unwrap();
+    s.active_transport = Some(current_kind);
+    s.direct_path = transport.direct_path_kind();
+    s.direct_control_active = transport.direct_control_active();
+}
+
+pub(crate) fn clear_stats_transport(stats: &Arc<RwLock<SessionStats>>) {
+    let mut s = stats.write().unwrap();
+    s.active_transport = None;
+    s.direct_path = DirectPathKind::None;
+    s.direct_control_active = false;
+}
+
+pub(crate) fn live_ewma_rtt_ms(ewma_rtt_ms: f64) -> Option<u32> {
+    if ewma_rtt_ms > 0.0 {
+        Some(ewma_rtt_ms.round() as u32)
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_p2p_set_enabled<F>(
+    enabled: bool,
+    mode_allows_p2p: bool,
+    p2p: &mut P2pRefreshState,
+    lan_upgrader: &mut LanUpgradeCoordinator,
+    transport: &Arc<dyn Transport>,
+    stats: &Arc<RwLock<SessionStats>>,
+    lan_notify: &Arc<Notify>,
+    relay_ewma_rtt_ms: Option<u32>,
+    queue_ctrl: &F,
+) where
+    F: Fn(FramePayload, Option<oneshot::Sender<Result<SendMetrics, ClientError>>>),
+{
+    if !enabled {
+        p2p.disable();
+        lan_upgrader.abort();
+        if is_lan_direct_kind(transport.kind())
+            || transport.direct_path_kind() != DirectPathKind::None
+        {
+            transport.revert_direct_to_relay().await;
+            lan_notify.notify_one();
+        }
+        return;
+    }
+
+    p2p.enable();
+    if !mode_allows_p2p || is_lan_direct_kind(transport.kind()) {
+        return;
+    }
+    if let Some(cands) = transport.local_lan_candidates() {
+        if let Some(to_send) = p2p.on_discovery_finished(cands) {
+            queue_ctrl(FramePayload::LanCandidates(to_send), None);
+        }
+    }
+    p2p.spawn_discovery(transport);
+    if let Some(peer_cands) = p2p.last_peer_cands.clone() {
+        lan_upgrader.submit(peer_cands, relay_ewma_rtt_ms, transport, stats, lan_notify);
+    }
+}
+
+pub(crate) fn handle_p2p_refresh_candidates(
+    mode_allows_p2p: bool,
+    p2p: &mut P2pRefreshState,
+    lan_upgrader: &mut LanUpgradeCoordinator,
+    transport: &Arc<dyn Transport>,
+    stats: &Arc<RwLock<SessionStats>>,
+    lan_notify: &Arc<Notify>,
+    relay_ewma_rtt_ms: Option<u32>,
+) {
+    if !p2p.enabled || !mode_allows_p2p {
+        return;
+    }
+    p2p.reset_local_cache();
+    p2p.spawn_discovery(transport);
+    if !is_lan_direct_kind(transport.kind()) {
+        if let Some(peer_cands) = p2p.last_peer_cands.clone() {
+            lan_upgrader.submit(peer_cands, relay_ewma_rtt_ms, transport, stats, lan_notify);
+        }
     }
 }
 
@@ -383,6 +607,29 @@ pub(crate) fn spawn_lan_relay_keepalive_task(transport: Arc<dyn Transport>) -> J
     })
 }
 
+/// Waits until `rx` observes `true` (or its sender closes), avoiding missed wakeups on `select!`.
+pub(crate) async fn wait_watch_true(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Signals a background writer task to stop and awaits up to 250ms before aborting.
+pub(crate) async fn stop_writer_task(stop_tx: &watch::Sender<bool>, mut task: JoinHandle<()>) {
+    let _ = stop_tx.send(true);
+    if tokio::time::timeout(Duration::from_millis(250), &mut task)
+        .await
+        .is_err()
+    {
+        task.abort();
+    }
+}
+
 /// Delivers a critical lifecycle/config/IDR event without silently dropping it during transient
 /// input or frame bursts, while still bounding wait time so callers that drop/ignore `event_rx`
 /// cannot deadlock the session loop.
@@ -390,7 +637,7 @@ pub(crate) async fn send_critical_event(tx: &mpsc::Sender<SessionEvent>, ev: Ses
     match tx.try_send(ev) {
         Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
         Err(mpsc::error::TrySendError::Full(ev)) => {
-            let _ = tokio::time::timeout(std::time::Duration::from_millis(50), tx.send(ev)).await;
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(250), tx.send(ev)).await;
         }
     }
 }
@@ -480,6 +727,8 @@ pub struct SessionStats {
     pub rx_bytes: u64,
     pub reconnect_count: u32,
     pub active_transport: Option<TransportKind>,
+    pub direct_path: DirectPathKind,
+    pub direct_control_active: bool,
 }
 
 /// Decoded remote input event delivered to the Host control dispatcher.
@@ -567,6 +816,8 @@ pub(crate) enum SessionCommand {
         reply: oneshot::Sender<Result<SendMetrics, ClientError>>,
     },
     SwitchTransportMode(TransportMode),
+    SetP2pEnabled(bool),
+    RefreshP2pCandidates,
     Disconnect,
 }
 
@@ -746,8 +997,115 @@ impl SessionHandle {
             .map_err(|_| ClientError::Closed)
     }
 
+    pub async fn set_p2p_enabled(&self, enabled: bool) -> Result<(), ClientError> {
+        self.cmd_tx
+            .send(SessionCommand::SetP2pEnabled(enabled))
+            .await
+            .map_err(|_| ClientError::Closed)
+    }
+
+    pub async fn refresh_p2p_candidates(&self) -> Result<(), ClientError> {
+        self.cmd_tx
+            .send(SessionCommand::RefreshP2pCandidates)
+            .await
+            .map_err(|_| ClientError::Closed)
+    }
+
     pub async fn disconnect(&self) -> Result<(), ClientError> {
         let _ = self.cmd_tx.send(SessionCommand::Disconnect).await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_transport::TransportError;
+
+    #[tokio::test]
+    async fn p2p_refresh_state_aborts_stale_and_in_flight_discovery_tasks() {
+        struct DropCounter(Arc<AtomicU32>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        struct HangingDiscoveryTransport {
+            started: Arc<AtomicU32>,
+            aborted: Arc<AtomicU32>,
+        }
+
+        #[async_trait::async_trait]
+        impl Transport for HangingDiscoveryTransport {
+            fn kind(&self) -> TransportKind {
+                TransportKind::Wss
+            }
+            fn conn_id(&self) -> u64 {
+                1
+            }
+            fn initial_control_status(&self) -> RelayStatus {
+                RelayStatus::PeerPaired
+            }
+            async fn send(&self, _c: Channel, _r: &[u8]) -> Result<SendMetrics, TransportError> {
+                Ok(SendMetrics { send_stall_ms: 0 })
+            }
+            async fn recv(&self, _c: Channel) -> Result<TransportMessage, TransportError> {
+                std::future::pending().await
+            }
+            async fn open_media(&self) -> Result<(), TransportError> {
+                Ok(())
+            }
+            async fn close_media(&self) -> Result<(), TransportError> {
+                Ok(())
+            }
+            async fn discover_local_lan_candidates(&self) -> Option<LanCandidates> {
+                self.started.fetch_add(1, Ordering::AcqRel);
+                let _drop = DropCounter(Arc::clone(&self.aborted));
+                std::future::pending::<()>().await;
+                None
+            }
+            async fn close(&self) -> Result<(), TransportError> {
+                Ok(())
+            }
+            fn is_media_open(&self) -> bool {
+                false
+            }
+            fn stall_metrics(&self, _c: Channel) -> core_transport::StallMetrics {
+                core_transport::StallMetrics::default()
+            }
+            fn take_media_peak_stall_ms(&self) -> u64 {
+                0
+            }
+        }
+
+        let started = Arc::new(AtomicU32::new(0));
+        let aborted = Arc::new(AtomicU32::new(0));
+        let tr: Arc<dyn Transport> = Arc::new(HangingDiscoveryTransport {
+            started: Arc::clone(&started),
+            aborted: Arc::clone(&aborted),
+        });
+
+        let mut state = P2pRefreshState::new(true, None, None);
+        state.spawn_discovery(&tr);
+        tokio::task::yield_now().await;
+        // Overwrite first discovery with second -> aborts first task!
+        state.spawn_discovery(&tr);
+        tokio::task::yield_now().await;
+        assert_eq!(aborted.load(Ordering::Acquire), 1);
+
+        // Disable -> aborts second task!
+        state.disable();
+        tokio::task::yield_now().await;
+        assert_eq!(aborted.load(Ordering::Acquire), 2);
+
+        // Re-enable, spawn third, drop P2pRefreshState -> aborts third task!
+        state.enable();
+        state.spawn_discovery(&tr);
+        tokio::task::yield_now().await;
+        drop(state);
+        tokio::task::yield_now().await;
+        assert_eq!(started.load(Ordering::Acquire), 3);
+        assert_eq!(aborted.load(Ordering::Acquire), 3);
     }
 }

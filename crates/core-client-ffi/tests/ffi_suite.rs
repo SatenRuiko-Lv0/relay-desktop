@@ -18,9 +18,10 @@ use core_client_ffi::bridge::{self, CallbackDispatcher, CallbackItem};
 use core_client_ffi::{
     parse_pairing_bundle, parse_relay_config, parse_transport_mode, FfiAudioCodec, FfiAudioConfig,
     FfiAudioFrame, FfiClientCapabilities, FfiCursorImage, FfiCursorState, FfiDisplayConfig,
-    FfiError, FfiIdrReason, FfiMouseButton, FfiQualityConfig, FfiRelayConfig, FfiSessionState,
-    FfiSessionStats, FfiTouchPhase, FfiTouchPoint, FfiTransportKind, FfiTransportMode,
-    FfiVideoCodec, FfiVideoConfig, FfiVideoFrame, SessionController, SessionListener,
+    FfiError, FfiGeoPolicyMode, FfiIdrReason, FfiMouseButton, FfiQualityConfig, FfiRelayConfig,
+    FfiRelayGeoPolicyStatus, FfiSessionState, FfiSessionStats, FfiTouchPhase, FfiTouchPoint,
+    FfiTransportKind, FfiTransportMode, FfiVideoCodec, FfiVideoConfig, FfiVideoFrame,
+    FfiVpsRegion, SessionController, SessionListener,
 };
 use core_proto::{
     AudioCodec, AudioConfig, AudioFrame, Channel, ClipboardSync, CursorImage, CursorState,
@@ -3322,4 +3323,130 @@ fn med08_dispatcher_close_and_clear_skips_tokio_join_and_isolates_callback_panic
         0,
         "close_and_clear() on Drop must discard all pending queued callbacks"
     );
+}
+
+#[test]
+fn ffi_geo_policy_conversions_and_validation() {
+    let status = core_client::RelayGeoPolicyStatus {
+        configured: core_client::GeoPolicyMode::Auto,
+        effective: core_client::GeoPolicyMode::BlockCn,
+        vps_region: core_client::VpsRegion::Overseas,
+        blocked_count: 17,
+        cn_v4_ranges: 4117,
+        cn_v6_ranges: 2014,
+    };
+    let ffi: FfiRelayGeoPolicyStatus = status.into();
+    assert_eq!(ffi.configured, FfiGeoPolicyMode::Auto);
+    assert_eq!(ffi.effective, FfiGeoPolicyMode::BlockCn);
+    assert_eq!(ffi.vps_region, FfiVpsRegion::Overseas);
+    assert_eq!(ffi.blocked_count, 17);
+    assert_eq!(ffi.cn_v4_ranges, 4117);
+    assert_eq!(ffi.cn_v6_ranges, 2014);
+
+    assert_eq!(
+        core_client::GeoPolicyMode::from(FfiGeoPolicyMode::BlockNonCn),
+        core_client::GeoPolicyMode::BlockNonCn
+    );
+    assert_eq!(
+        core_client::GeoPolicyMode::from(FfiGeoPolicyMode::AllowAll),
+        core_client::GeoPolicyMode::AllowAll
+    );
+
+    let ctrl = SessionController::new_in_memory(Box::new(ListenerAdapter(RecordingListener::new())));
+    let bad_cfg = FfiRelayConfig {
+        wss_url: "wss:///v1/connect".into(),
+        quic_addr: None,
+        relay_token: "tok".into(),
+        tls_sha256: None,
+        allow_insecure_local: false,
+    };
+    assert!(matches!(
+        ctrl.fetch_relay_geo_policy(bad_cfg.clone()),
+        Err(FfiError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        ctrl.set_relay_geo_policy(bad_cfg, FfiGeoPolicyMode::AllowAll),
+        Err(FfiError::InvalidInput { .. })
+    ));
+}
+
+#[test]
+fn ffi_p2p_controls_and_direct_path_stats_roundtrip() {
+    use core_client::DirectPathKind;
+    use core_client_ffi::{FfiDirectPathKind, FfiSessionStats};
+
+    for (raw_kind, expected_ffi) in [
+        (DirectPathKind::None, FfiDirectPathKind::None),
+        (DirectPathKind::LanDirect, FfiDirectPathKind::LanDirect),
+        (DirectPathKind::P2pIpv6, FfiDirectPathKind::P2pIpv6),
+        (DirectPathKind::P2pIpv4, FfiDirectPathKind::P2pIpv4),
+    ] {
+        let raw = core_client::SessionStats {
+            direct_path: raw_kind,
+            direct_control_active: raw_kind != DirectPathKind::None,
+            ..Default::default()
+        };
+        let ffi = FfiSessionStats::from_raw(&raw, 4000, 60.0);
+        assert_eq!(ffi.direct_path, expected_ffi);
+        assert_eq!(ffi.direct_control_active, raw_kind != DirectPathKind::None);
+    }
+
+    let endpoint = make_test_endpoint("tok-p2p-ffi");
+    let sb = LoopbackSwitchboard::new("tok-p2p-ffi");
+    let host_identity = IdentityKeypair::generate();
+    let host_trust_repo = Arc::new(InMemoryTrustStoreRepo::new());
+
+    let rt = bridge::runtime().unwrap();
+    let (host_handle, _host_events, host_task) = {
+        let _g = rt.enter();
+        HostSessionManager::start(
+            "room-p2p-ffi",
+            host_identity,
+            host_trust_repo,
+            sb.acceptor(),
+            fast_session_config(),
+        )
+        .unwrap()
+    };
+
+    let in_mem =
+        SessionController::new_in_memory(Box::new(ListenerAdapter(RecordingListener::new())));
+    assert!(in_mem.p2p_enabled());
+
+    let mut cfg = fast_session_config();
+    cfg.enable_lan_probe = true;
+    cfg.stun_servers.clear();
+
+    let (pair_uri, _) = host_handle.create_pairing_session(endpoint).unwrap();
+    let ctrl = SessionController::new_with_connector(
+        Arc::new(InMemoryCredentialStore::new()),
+        sb.connector(),
+        cfg,
+        Box::new(ListenerAdapter(RecordingListener::new())),
+    )
+    .unwrap();
+
+    assert!(ctrl.p2p_enabled());
+    ctrl.set_p2p_enabled(false);
+    assert!(!ctrl.p2p_enabled());
+
+    ctrl.pair_with_bundle(pair_uri, "P2pPhone".into()).unwrap();
+    ctrl.connect("room-p2p-ffi".into()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !matches!(ctrl.state(), FfiSessionState::Connected { .. }) {
+        assert!(Instant::now() < deadline, "timed out waiting for FFI connect");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    ctrl.notify_network_changed();
+    ctrl.set_p2p_enabled(true);
+    assert!(ctrl.p2p_enabled());
+    ctrl.notify_network_changed();
+    assert_eq!(ctrl.stats().direct_path, FfiDirectPathKind::None);
+
+    ctrl.disconnect();
+    rt.block_on(async {
+        host_handle.shutdown().await;
+        let _ = host_task.await;
+    });
 }

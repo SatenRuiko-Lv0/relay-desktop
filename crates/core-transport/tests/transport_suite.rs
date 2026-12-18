@@ -4304,3 +4304,553 @@ async fn net05_and_net06_lan_reaccept_control_fallback_late_relay_delivery_and_a
     let _ = shutdown_tx.send(true);
     let _ = srv_task.await;
 }
+
+#[tokio::test]
+async fn cancellation_safe_write_guard_and_media_eof_propagation() {
+    let cert = generate_test_cert();
+    let (cfg, running, relay_sha) = spawn_raw_relay().await;
+
+    // 1. RawTcpTransport: cancel send(Channel::Media) mid-write while peer stops reading ->
+    //    write_guard drops write_half so subsequent send returns MediaNotOpen instead of
+    //    corrupting partial framing!
+    let ep = RelayEndpointConfig {
+        wss_url: format!("wss://127.0.0.1:{}/v1/connect", running.wss_addr.port()),
+        quic_addr: Some(running.quic_addr.to_string()),
+        relay_token: cfg.relay_token.clone(),
+        tls_sha256: Some(relay_sha),
+        allow_insecure_local: false,
+    };
+    let host = core_transport::RawTcpTransport::connect_control(TransportConnectConfig {
+        mode: TransportMode::TcpRelay,
+        ..TransportConnectConfig::new(Role::Host, "room-cancel-guard", 0, ep.clone())
+    })
+    .await
+    .unwrap();
+    let client = core_transport::RawTcpTransport::connect_control(TransportConnectConfig {
+        mode: TransportMode::TcpRelay,
+        ..TransportConnectConfig::new(Role::Client, "room-cancel-guard", 42, ep.clone())
+    })
+    .await
+    .unwrap();
+    host.set_media_conn_id(42);
+    tokio::try_join!(host.open_media(), client.open_media()).unwrap();
+    assert!(host.is_media_open());
+    assert!(client.is_media_open());
+
+    // Build a stalled local TCP server to deterministically suspend `RawTcpTransport::send` mid-write.
+    let stalled_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stalled_addr = stalled_listener.local_addr().unwrap();
+    let tok = cfg.relay_token.clone();
+    let srv = tokio::spawn(async move {
+        let (mut s, _) = stalled_listener.accept().await.unwrap();
+        let mut magic = [0u8; 4];
+        tokio::io::AsyncReadExt::read_exact(&mut s, &mut magic).await.unwrap();
+        let server_nonce = [0x33u8; 16];
+        let ch = core_proto::RawTcpChallenge {
+            nonce: server_nonce,
+            reflected_addr: None,
+        };
+        s.write_all(&ch.encode()).await.unwrap();
+        let mut hdr = [0u8; core_proto::RAW_TCP_REGISTER_HEADER_LEN];
+        tokio::io::AsyncReadExt::read_exact(&mut s, &mut hdr).await.unwrap();
+        let rlen = u16::from_be_bytes([hdr[63], hdr[64]]) as usize;
+        let mut full = Vec::with_capacity(hdr.len() + rlen);
+        full.extend_from_slice(&hdr);
+        let mut rbuf = vec![0u8; rlen];
+        tokio::io::AsyncReadExt::read_exact(&mut s, &mut rbuf).await.unwrap();
+        full.extend_from_slice(&rbuf);
+        let pkt = core_proto::RawTcpRegisterPacket::decode(&full).unwrap();
+        let reply = RelayReply {
+            status: RelayStatus::PeerPaired,
+            reason: "ok".into(),
+        };
+        let mut out = reply.encode().unwrap();
+        out.extend_from_slice(
+            &core_proto::RawTcpServerProof::new_signed(
+                &tok,
+                &server_nonce,
+                &pkt.client_nonce,
+                pkt.role,
+                pkt.channel,
+                pkt.conn_id,
+                &pkt.room_id,
+                &reply,
+            )
+            .encode(),
+        );
+        s.write_all(&out).await.unwrap();
+        // Intentionally NEVER read from `s` so TCP send buffer fills and `write_all` suspends!
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+
+    let stalled_ep = RelayEndpointConfig {
+        wss_url: format!("ws://127.0.0.1:{}/v1/connect", stalled_addr.port()),
+        quic_addr: None,
+        relay_token: cfg.relay_token.clone(),
+        tls_sha256: None,
+        allow_insecure_local: true,
+    };
+    let stalled_tcp = core_transport::RawTcpTransport::connect_control(TransportConnectConfig {
+        mode: TransportMode::TcpRelay,
+        ..TransportConnectConfig::new(Role::Client, "room-stall", 1, stalled_ep)
+    })
+    .await
+    .unwrap();
+    let big_payload = vec![0x77u8; 400_000];
+    let mut cancelled_once = false;
+    for _ in 0..32 {
+        let send_fut = stalled_tcp.send(Channel::Control, &big_payload);
+        if tokio::time::timeout(Duration::from_millis(5), send_fut)
+            .await
+            .is_err()
+        {
+            cancelled_once = true;
+            break;
+        }
+    }
+    assert!(cancelled_once, "expected stalled RawTcp send to suspend and cancel");
+    let post_cancel = stalled_tcp.send(Channel::Control, b"must-fail-cleanly").await;
+    assert!(
+        matches!(post_cancel, Err(TransportError::Closed)),
+        "cancelled write MUST poison ctrl write half instead of corrupting framing, got {post_cancel:?}"
+    );
+    stalled_tcp.close().await.unwrap();
+    srv.abort();
+
+    // 2. Media EOF propagation sets is_media_open() == false on RawTcpTransport::recv.
+    client.close_media().await.unwrap();
+    let mut saw_eof = false;
+    for _ in 0..20 {
+        if host.recv(Channel::Media).await.is_err() {
+            saw_eof = true;
+            break;
+        }
+    }
+    assert!(saw_eof);
+    assert!(
+        !host.is_media_open(),
+        "Media EOF/error in recv() must propagate to is_media_open() == false"
+    );
+
+    host.close().await.unwrap();
+    client.close().await.unwrap();
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+
+    // 3. QuicTransport Media EOF propagation sets is_media_open() == false.
+    let (q_ep, q_addr) = build_quinn_server(&cert, None);
+    let q_srv = tokio::spawn(async move {
+        let inc = q_ep.accept().await.unwrap();
+        let conn = inc.await.unwrap();
+        while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+            tokio::spawn(async move {
+                let pkt = read_rp_from_quic(&mut recv).await;
+                match pkt.channel {
+                    Channel::Control => {
+                        let rr = RelayReply {
+                            status: RelayStatus::PeerPaired,
+                            reason: "ok".into(),
+                        }
+                        .encode()
+                        .unwrap();
+                        let _ = send.write_all(&rr).await;
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                    Channel::Media => {
+                        let rr = RelayReply {
+                            status: RelayStatus::MediaBound,
+                            reason: "bound".into(),
+                        }
+                        .encode()
+                        .unwrap();
+                        let _ = send.write_all(&rr).await;
+                        let _ = send.finish();
+                    }
+                }
+            });
+        }
+    });
+    let qt = QuicTransport::connect_control(TransportConnectConfig::new(
+        Role::Client,
+        "room-q-eof",
+        7,
+        RelayEndpointConfig {
+            wss_url: format!("wss://127.0.0.1:{}", q_addr.port()),
+            quic_addr: Some(q_addr.to_string()),
+            relay_token: "tok".into(),
+            tls_sha256: Some(cert.sha256),
+            allow_insecure_local: false,
+        },
+    ))
+    .await
+    .unwrap();
+    qt.open_media().await.unwrap();
+    assert!(qt.is_media_open());
+    assert!(qt.recv(Channel::Media).await.is_err());
+    assert!(
+        !qt.is_media_open(),
+        "QuicTransport Media EOF must clear is_media_open()"
+    );
+    qt.close().await.unwrap();
+    q_srv.abort();
+}
+
+async fn spawn_raw_relay(
+) -> (
+    relay_server::config::RelayConfig,
+    relay_server::cli::RunningRelay,
+    [u8; 32],
+) {
+    let dir = tempfile_test_dir("raw-relay");
+    let cfg_path = dir.join("relay.toml");
+    let cfg = relay_server::cli::run_init(&relay_server::cli::InitArgs {
+        out: cfg_path.clone(),
+        listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        quic_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+        admin_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+        public_host: Some("127.0.0.1".into()),
+        san: vec![],
+        allow_insecure_local: false,
+        force: true,
+    })
+    .unwrap();
+    let sha = cfg.tls_sha256_bytes().unwrap();
+    let running = relay_server::cli::start_relay_server(cfg.clone(), Some(cfg_path))
+        .await
+        .unwrap();
+    (cfg, running, sha)
+}
+
+fn tempfile_test_dir(tag: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let p = std::env::temp_dir().join(format!("rp-tr-{tag}-{}-{nanos}", std::process::id()));
+    let _ = std::fs::create_dir_all(&p);
+    p
+}
+
+#[tokio::test]
+async fn p2p_persistent_socket_multi_candidate_failover_and_lazy_relay_media_reopen() {
+    use core_transport::DirectPathKind;
+
+    let (_cfg, running, relay_sha) = spawn_raw_relay().await;
+    let endpoint = RelayEndpointConfig {
+        wss_url: format!("wss://127.0.0.1:{}/v1/connect", running.wss_addr.port()),
+        quic_addr: Some(running.quic_addr.to_string()),
+        relay_token: _cfg.relay_token.clone(),
+        tls_sha256: Some(relay_sha),
+        allow_insecure_local: false,
+    };
+
+    let mut host_cfg = TransportConnectConfig::new(Role::Host, "room-p2p-fb", 0, endpoint.clone());
+    host_cfg.mode = TransportMode::TcpRelay;
+    host_cfg.lan_listen_addr = Some("127.0.0.1:0".parse().unwrap());
+    host_cfg.lan_include_loopback = true;
+    host_cfg.lan_allow_private_self_signed = true;
+    host_cfg.lan_upgrade_control = true;
+    host_cfg.lan_probe_timeout_ms = 500;
+    host_cfg.lan_rtt_threshold_ms = 50;
+    host_cfg.stun_servers.clear();
+
+    let host_inner: Arc<dyn Transport> =
+        Arc::new(WssTransport::connect_control(host_cfg.clone()).await.unwrap());
+    let host_lan = Arc::new(LanTransport::from_connect_config(
+        Arc::clone(&host_inner),
+        &host_cfg,
+    ));
+
+    let mut client_cfg =
+        TransportConnectConfig::new(Role::Client, "room-p2p-fb", 77, endpoint.clone());
+    client_cfg.mode = TransportMode::TcpRelay;
+    client_cfg.lan_include_loopback = true;
+    client_cfg.lan_allow_private_self_signed = true;
+    client_cfg.lan_upgrade_control = true;
+    client_cfg.lan_probe_timeout_ms = 500;
+    client_cfg.lan_rtt_threshold_ms = 50;
+    client_cfg.stun_servers.clear();
+
+    let client_inner: Arc<dyn Transport> =
+        Arc::new(WssTransport::connect_control(client_cfg.clone()).await.unwrap());
+    let client_lan = Arc::new(LanTransport::from_connect_config(
+        Arc::clone(&client_inner),
+        &client_cfg,
+    ));
+
+    // Wait PeerPaired notice on Host and open relay Media on both sides.
+    let notice = host_lan.recv(Channel::Control).await.unwrap();
+    if let TransportMessage::RelayNotice(r) = notice {
+        assert_eq!(r.status, RelayStatus::PeerPaired);
+        host_lan.set_media_conn_id(r.peer_conn_id().unwrap());
+    } else {
+        panic!("expected PeerPaired notice on Host");
+    }
+    tokio::try_join!(host_lan.open_media(), client_lan.open_media()).unwrap();
+
+    // 1. Capture persistent Client punch UDP port -> fail QUIC dial against a probe-only responder
+    //    (blackholed QUIC) and verify UDP port NEVER changes, then succeed on Host's candidates
+    //    using the exact same socket/port!
+    let initial_v4_port = client_lan
+        .client_punch_ports()
+        .0
+        .expect("client must hold persistent punch v4 port");
+    let blackhole_tok = [0x61u8; 16];
+    let (bh_addr, bh_handle) =
+        LanProber::spawn_responder("127.0.0.1:0".parse().unwrap(), blackhole_tok)
+            .await
+            .unwrap();
+    let failed_cands = core_proto::LanCandidates {
+        addrs: vec![bh_addr.to_string()],
+        probe_token: blackhole_tok,
+    };
+    assert_eq!(client_lan.try_lan_upgrade(failed_cands).await.unwrap(), None);
+    assert_eq!(
+        client_lan.client_punch_ports().0,
+        Some(initial_v4_port),
+        "client punch UDP port MUST remain identical across failed QUIC dial"
+    );
+    bh_handle.shutdown();
+
+    // Now upgrade cleanly against real Host listener on the same persistent UDP port.
+    let host_cands = host_lan.local_lan_candidates().unwrap();
+    assert_eq!(
+        client_lan.try_lan_upgrade(host_cands).await.unwrap(),
+        Some(TransportKind::WssLanDirect)
+    );
+    assert_eq!(client_lan.client_punch_ports().0, Some(initial_v4_port));
+    assert_eq!(client_lan.direct_path_kind(), DirectPathKind::LanDirect);
+    assert!(client_lan.direct_control_active());
+
+    for _ in 0..50 {
+        if host_lan.direct_path_kind() == DirectPathKind::LanDirect {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(host_lan.direct_path_kind(), DirectPathKind::LanDirect);
+
+    // 2. Simulate inner relay Media dying while P2P direct is active (`close_media` on inner client)
+    //    while Host drains inner relay Media (matching HostSessionManager's active recv loop).
+    let host_recv_task = tokio::spawn({
+        let h = Arc::clone(&host_lan);
+        async move {
+            let _ = h.recv(Channel::Media).await;
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    client_inner.close_media().await.unwrap();
+    assert!(!client_inner.is_media_open());
+    for _ in 0..50 {
+        if !host_inner.is_media_open() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !host_inner.is_media_open(),
+        "Host drain_inner must observe relay Media close and mark host_inner closed"
+    );
+
+    // Reverting P2P -> relay MUST transparently reopen dead inner relay Media on both peers!
+    tokio::join!(
+        client_lan.revert_direct_to_relay(),
+        host_lan.revert_direct_to_relay()
+    );
+    assert_eq!(client_lan.direct_path_kind(), DirectPathKind::None);
+    assert!(!client_lan.direct_control_active());
+    assert!(
+        client_inner.is_media_open() && host_inner.is_media_open(),
+        "revert_direct_to_relay MUST lazily reopen dead inner relay Channel::Media"
+    );
+
+    host_lan
+        .send(Channel::Media, b"relay-media-recovered-ok")
+        .await
+        .expect("send(Media) after lazy reopen must succeed");
+    let got = tokio::time::timeout(Duration::from_secs(2), client_lan.recv(Channel::Media))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        got,
+        TransportMessage::WireRecord(Bytes::from_static(b"relay-media-recovered-ok"))
+    );
+
+    host_recv_task.abort();
+    client_lan.close().await.unwrap();
+    host_lan.close().await.unwrap();
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+}
+
+#[tokio::test]
+async fn lan_transport_revert_to_relay_media_blocks_recv_and_send_until_slow_reopen_completes() {
+    use core_transport::SendMetrics;
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::Mutex as AsyncMutex;
+
+    struct SlowOpenMockInner {
+        media_open: AtomicBool,
+        reopen_delay: Duration,
+        media_tx: mpsc::UnboundedSender<Bytes>,
+        media_rx: AsyncMutex<mpsc::UnboundedReceiver<Bytes>>,
+    }
+
+    impl SlowOpenMockInner {
+        fn new(reopen_delay: Duration) -> Self {
+            let (media_tx, media_rx) = mpsc::unbounded_channel();
+            Self {
+                media_open: AtomicBool::new(false),
+                reopen_delay,
+                media_tx,
+                media_rx: AsyncMutex::new(media_rx),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Transport for SlowOpenMockInner {
+        fn kind(&self) -> TransportKind {
+            TransportKind::Wss
+        }
+        fn conn_id(&self) -> u64 {
+            1
+        }
+        fn initial_control_status(&self) -> RelayStatus {
+            RelayStatus::PeerPaired
+        }
+        fn is_media_open(&self) -> bool {
+            self.media_open.load(Ordering::Acquire)
+        }
+        async fn send(
+            &self,
+            channel: Channel,
+            record: &[u8],
+        ) -> Result<SendMetrics, TransportError> {
+            if channel == Channel::Media {
+                if !self.is_media_open() {
+                    return Err(TransportError::MediaNotOpen);
+                }
+                let _ = self.media_tx.send(Bytes::copy_from_slice(record));
+            }
+            Ok(SendMetrics { send_stall_ms: 0 })
+        }
+        async fn recv(&self, channel: Channel) -> Result<TransportMessage, TransportError> {
+            if channel == Channel::Control {
+                return std::future::pending().await;
+            }
+            if !self.is_media_open() {
+                return Err(TransportError::MediaNotOpen);
+            }
+            let mut rx = self.media_rx.lock().await;
+            match rx.recv().await {
+                Some(b) => Ok(TransportMessage::WireRecord(b)),
+                None => Err(TransportError::Closed),
+            }
+        }
+        async fn open_media(&self) -> Result<(), TransportError> {
+            tokio::time::sleep(self.reopen_delay).await;
+            self.media_open.store(true, Ordering::Release);
+            Ok(())
+        }
+        async fn close_media(&self) -> Result<(), TransportError> {
+            self.media_open.store(false, Ordering::Release);
+            Ok(())
+        }
+        async fn close(&self) -> Result<(), TransportError> {
+            self.media_open.store(false, Ordering::Release);
+            Ok(())
+        }
+        fn stall_metrics(&self, _channel: Channel) -> core_transport::StallMetrics {
+            core_transport::StallMetrics::default()
+        }
+        fn take_media_peak_stall_ms(&self) -> u64 {
+            0
+        }
+    }
+
+    let listener = Arc::new(
+        LanDirectListener::bind("127.0.0.1:0".parse().unwrap(), true, None).unwrap(),
+    );
+    let lst_addr = listener.local_addr();
+    let lst_sha = listener.cert_sha256();
+    let lst_tok = listener.probe_token();
+    let lst_bg = Arc::clone(&listener);
+    let accept_task = tokio::spawn(async move { lst_bg.accept_direct().await });
+
+    let direct = QuicDirectMedia::connect(lst_addr, "127.0.0.1", Some(lst_sha), false)
+        .await
+        .unwrap();
+    direct.send(&lst_tok).await.unwrap();
+    let host_direct = accept_task.await.unwrap().unwrap();
+
+    let slow_inner = Arc::new(SlowOpenMockInner::new(Duration::from_millis(80)));
+    let lan = Arc::new(LanTransport::new(Arc::clone(&slow_inner) as Arc<dyn Transport>));
+    lan.upgrade_media(direct).await;
+    assert!(!slow_inner.is_media_open());
+    assert!(lan.is_lan_direct_active());
+
+    // Start `recv(Channel::Media)` while direct QUIC is active, then trigger `revert_to_relay_media()`
+    // concurrently with `send(Channel::Media)` while slow 80ms `open_media()` is mid-flight.
+    let lan_rx = Arc::clone(&lan);
+    let recv_task = tokio::spawn(async move {
+        let mut out = Vec::new();
+        for _ in 0..2 {
+            let msg = lan_rx.recv(Channel::Media).await?;
+            if let TransportMessage::WireRecord(b) = msg {
+                out.push(b);
+                if out.last().map(|v| v.as_ref()) == Some(b"after-reopen") {
+                    break;
+                }
+            }
+        }
+        Ok::<_, TransportError>(out)
+    });
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    let lan_revert = Arc::clone(&lan);
+    let revert_task = tokio::spawn(async move {
+        lan_revert.revert_to_relay_media().await;
+    });
+
+    // Wait 15ms so `teardown_direct_without_reopen()` already cleared `direct_media`, while
+    // `SlowOpenMockInner::open_media()` still has ~65ms left.
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    assert!(!lan.is_lan_direct_active());
+    assert!(!slow_inner.is_media_open());
+
+    lan.send(Channel::Media, b"after-reopen")
+        .await
+        .expect("send(Media) mid-reopen MUST wait for reopen instead of failing with MediaNotOpen");
+    revert_task.await.unwrap();
+
+    let received = tokio::time::timeout(Duration::from_secs(2), recv_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("recv(Media) mid-reopen MUST wait for reopen instead of failing with MediaNotOpen");
+    assert_eq!(received.last().unwrap().as_ref(), b"after-reopen");
+    assert!(slow_inner.is_media_open());
+
+    // Also verify `close_media()` interrupts a slow 2s reopen promptly instead of hanging!
+    host_direct.close().await;
+    let slow_cancel_inner = Arc::new(SlowOpenMockInner::new(Duration::from_secs(2)));
+    let lan2 = Arc::new(LanTransport::new(
+        Arc::clone(&slow_cancel_inner) as Arc<dyn Transport>
+    ));
+    let lan2_rev = Arc::clone(&lan2);
+    let rev2 = tokio::spawn(async move { lan2_rev.revert_to_relay_media().await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let t_close = Instant::now();
+    lan2.close_media().await.unwrap();
+    rev2.await.unwrap();
+    assert!(
+        t_close.elapsed() < Duration::from_millis(400),
+        "close_media must cancel in-flight open_media promptly, took {:?}",
+        t_close.elapsed()
+    );
+
+    lan.close().await.unwrap();
+    listener.close();
+}

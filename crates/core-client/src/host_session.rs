@@ -1,10 +1,9 @@
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use rand::Rng;
 use tokio::sync::{mpsc, oneshot, watch, Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -16,8 +15,8 @@ use core_proto::{
 };
 use core_transport::traits::{DEFAULT_P2P_PROBE_TIMEOUT_MS, DEFAULT_P2P_RTT_THRESHOLD_MS};
 use core_transport::{
-    SendMetrics, StallMetrics, Transport, TransportConnectConfig, TransportConnector,
-    TransportError, TransportKind, TransportMessage, TransportMode,
+    DirectPathKind, SendMetrics, StallMetrics, Transport, TransportConnectConfig,
+    TransportConnector, TransportError, TransportKind, TransportMessage, TransportMode,
 };
 
 use crate::config::{SessionConfig, TrustStoreRepository};
@@ -25,10 +24,12 @@ use crate::error::ClientError;
 use crate::heartbeat::HeartbeatTracker;
 use crate::pairing::{current_unix_ms, current_unix_sec, wait_for_peer_paired, HostPairingManager};
 use crate::session::{
-    decode_pre_auth_control, extract_media_wire_record, extract_wire_record, is_lan_direct_kind,
-    send_critical_event, spawn_lan_relay_keepalive_task, AeadSession, InputEvent,
-    LanUpgradeCoordinator, SessionCommand, SessionEvent, SessionHandle, SessionState, SessionStats,
-    LAN_FALLBACK_REPLAY_GRACE,
+    clear_stats_transport, decode_pre_auth_control, extract_media_wire_record,
+    extract_wire_record, handle_p2p_refresh_candidates, handle_p2p_set_enabled,
+    is_lan_direct_kind, live_ewma_rtt_ms, send_critical_event, spawn_lan_relay_keepalive_task,
+    stop_writer_task, sync_stats_direct_fields, wait_watch_true, AeadSession, InputEvent,
+    LanUpgradeCoordinator, P2pRefreshState, SessionCommand, SessionEvent, SessionHandle,
+    SessionState, SessionStats, LAN_FALLBACK_REPLAY_GRACE,
 };
 
 /// Acceptor abstraction yielding Control-registered incoming client connections for Host.
@@ -109,6 +110,28 @@ impl Transport for PairedHostTransport {
         self.inner.try_lan_upgrade(candidates).await
     }
 
+    async fn try_lan_upgrade_with_relay_rtt(
+        &self,
+        candidates: LanCandidates,
+        relay_ewma_rtt_ms: Option<u32>,
+    ) -> Result<Option<TransportKind>, TransportError> {
+        self.inner
+            .try_lan_upgrade_with_relay_rtt(candidates, relay_ewma_rtt_ms)
+            .await
+    }
+
+    fn direct_path_kind(&self) -> DirectPathKind {
+        self.inner.direct_path_kind()
+    }
+
+    fn direct_control_active(&self) -> bool {
+        self.inner.direct_control_active()
+    }
+
+    async fn revert_direct_to_relay(&self) {
+        self.inner.revert_direct_to_relay().await;
+    }
+
     fn local_lan_candidates(&self) -> Option<LanCandidates> {
         self.inner.local_lan_candidates()
     }
@@ -154,6 +177,7 @@ pub struct RelayHostAcceptor {
     lan_rtt_threshold_ms: AtomicU64,
     lan_allow_private_self_signed: std::sync::atomic::AtomicBool,
     lan_upgrade_control: std::sync::atomic::AtomicBool,
+    stun_servers: RwLock<Vec<String>>,
 }
 
 impl RelayHostAcceptor {
@@ -179,7 +203,13 @@ impl RelayHostAcceptor {
             lan_rtt_threshold_ms: AtomicU64::new(DEFAULT_P2P_RTT_THRESHOLD_MS),
             lan_allow_private_self_signed: std::sync::atomic::AtomicBool::new(true),
             lan_upgrade_control: std::sync::atomic::AtomicBool::new(true),
+            stun_servers: RwLock::new(core_transport::default_stun_servers()),
         }
+    }
+
+    pub fn with_stun_servers(self, stun_servers: Vec<String>) -> Self {
+        *self.stun_servers.write().unwrap() = stun_servers;
+        self
     }
 
     pub fn with_lan_config(
@@ -245,6 +275,7 @@ impl HostTransportAcceptor for RelayHostAcceptor {
             tcfg.lan_allow_private_self_signed =
                 self.lan_allow_private_self_signed.load(Ordering::Acquire);
             tcfg.lan_upgrade_control = self.lan_upgrade_control.load(Ordering::Acquire);
+            tcfg.stun_servers = self.stun_servers.read().unwrap().clone();
 
             let transport = match self.connector.connect_control(tcfg).await {
                 Ok(t) => t,
@@ -347,6 +378,7 @@ struct HostShared {
     state_tx: watch::Sender<SessionState>,
     stats: Arc<RwLock<SessionStats>>,
     config: SessionConfig,
+    p2p_enabled: AtomicBool,
     vps_enroll_relay_token: Option<String>,
 }
 
@@ -597,6 +629,7 @@ impl HostSessionManager {
             event_tx,
             state_tx,
             stats: Arc::clone(&stats),
+            p2p_enabled: AtomicBool::new(config.enable_lan_probe),
             config,
             vps_enroll_relay_token,
         });
@@ -640,9 +673,7 @@ async fn run_host_manager(
         loop {
             tokio::select! {
                 biased;
-                _ = router_shutdown.changed() => {
-                    if *router_shutdown.borrow() { break; }
-                }
+                _ = wait_watch_true(&mut router_shutdown) => break,
                 cmd = cmd_rx.recv() => {
                     let Some(cmd) = cmd else { break; };
                     match cmd {
@@ -660,6 +691,9 @@ async fn run_host_manager(
                             break;
                         }
                         other => {
+                            if let SessionCommand::SetP2pEnabled(enabled) = other {
+                                shared_router.p2p_enabled.store(enabled, Ordering::Release);
+                            }
                             let maybe_tx = shared_router
                                 .active_client
                                 .lock()
@@ -677,6 +711,8 @@ async fn run_host_manager(
                                             )));
                                         }
                                         SessionCommand::SwitchTransportMode(_)
+                                        | SessionCommand::SetP2pEnabled(_)
+                                        | SessionCommand::RefreshP2pCandidates
                                         | SessionCommand::Disconnect => {}
                                     },
                                     Err(mpsc::error::TrySendError::Closed(cmd)) => match cmd {
@@ -685,6 +721,8 @@ async fn run_host_manager(
                                             let _ = reply.send(Err(ClientError::Closed));
                                         }
                                         SessionCommand::SwitchTransportMode(_)
+                                        | SessionCommand::SetP2pEnabled(_)
+                                        | SessionCommand::RefreshP2pCandidates
                                         | SessionCommand::Disconnect => {}
                                     },
                                 }
@@ -695,6 +733,8 @@ async fn run_host_manager(
                                         let _ = reply.send(Err(ClientError::NotConnected));
                                     }
                                     SessionCommand::SwitchTransportMode(_)
+                                    | SessionCommand::SetP2pEnabled(_)
+                                    | SessionCommand::RefreshP2pCandidates
                                     | SessionCommand::Disconnect => {}
                                 }
                             }
@@ -716,12 +756,7 @@ async fn run_host_manager(
         }
         let accepted = tokio::select! {
             biased;
-            res = shutdown_rx.changed() => {
-                if res.is_err() || *shutdown_rx.borrow() {
-                    break;
-                }
-                continue;
-            }
+            _ = wait_watch_true(&mut shutdown_rx) => break,
             acc = acceptor.accept_control() => acc,
         };
 
@@ -785,11 +820,8 @@ async fn drain_control_for_peer_disconnect(
             _ = signal_rx.recv() => {
                 return HostLoopExit::Other;
             }
-            res = shutdown_rx.changed() => {
-                if res.is_err() || *shutdown_rx.borrow() {
-                    return HostLoopExit::Other;
-                }
-                continue;
+            _ = wait_watch_true(shutdown_rx) => {
+                return HostLoopExit::Other;
             }
             r = tokio::time::timeout(remaining, transport.recv(Channel::Control)) => {
                 match r {
@@ -822,11 +854,7 @@ async fn wait_for_promoted_peer_paired(
 ) -> Result<(), ClientError> {
     tokio::select! {
         biased;
-        res = shutdown_rx.changed() => {
-            if res.is_err() || *shutdown_rx.borrow() {
-                return Err(ClientError::Closed);
-            }
-        }
+        _ = wait_watch_true(shutdown_rx) => Err(ClientError::Closed),
         r = tokio::time::timeout(timeout, async {
             loop {
                 match transport.recv(Channel::Control).await? {
@@ -854,9 +882,8 @@ async fn wait_for_promoted_peer_paired(
                     }
                 }
             }
-        }) => return r.map_err(|_| ClientError::HandshakeTimeout)?,
+        }) => r.map_err(|_| ClientError::HandshakeTimeout)?,
     }
-    Err(ClientError::Closed)
 }
 
 async fn recv_pre_auth_control(
@@ -875,11 +902,8 @@ async fn recv_pre_auth_control(
         }
         let msg = tokio::select! {
             biased;
-            res = shutdown_rx.changed() => {
-                if res.is_err() || *shutdown_rx.borrow() {
-                    return Err(ClientError::Closed);
-                }
-                continue;
+            _ = wait_watch_true(shutdown_rx) => {
+                return Err(ClientError::Closed);
             }
             r = tokio::time::timeout(remaining, transport.recv(Channel::Control)) => {
                 r.map_err(|_| ClientError::HandshakeTimeout)??
@@ -926,7 +950,7 @@ async fn handle_pending_host_connection(
     if transport.initial_control_status() == RelayStatus::RegisteredWaiting {
         let wait_res = tokio::select! {
             biased;
-            _ = shutdown_rx.changed() => Err(ClientError::Closed),
+            _ = wait_watch_true(&mut shutdown_rx) => Err(ClientError::Closed),
             r = wait_for_peer_paired(transport.as_ref(), shared.config.peer_wait_timeout) => r,
         };
         if wait_res.is_err() {
@@ -1316,10 +1340,7 @@ async fn handle_pending_host_connection(
         }
 
         let kind = transport.kind();
-        {
-            let mut s = shared.stats.write().unwrap();
-            s.active_transport = Some(kind);
-        }
+        sync_stats_direct_fields(&shared.stats, transport.as_ref(), kind);
         let _ = shared
             .state_tx
             .send(SessionState::Connected { transport: kind });
@@ -1339,16 +1360,15 @@ async fn handle_pending_host_connection(
         .await;
 
         let mut initial_lan_cands: Option<LanCandidates> = None;
-        let mut stun_cands_rx: Option<oneshot::Receiver<Option<LanCandidates>>> = None;
-        if shared.config.enable_lan_probe && shared.config.transport_mode != TransportMode::ForceWss
+        let mut stun_cands: Option<(
+            oneshot::Receiver<Option<LanCandidates>>,
+            tokio::task::JoinHandle<()>,
+        )> = None;
+        if shared.p2p_enabled.load(Ordering::Acquire)
+            && shared.config.transport_mode != TransportMode::ForceWss
         {
             initial_lan_cands = transport.local_lan_candidates();
-            let (tx, rx) = oneshot::channel();
-            let tr_stun = Arc::clone(&transport);
-            tokio::spawn(async move {
-                let _ = tx.send(tr_stun.discover_local_lan_candidates().await);
-            });
-            stun_cands_rx = Some(rx);
+            stun_cands = Some(P2pRefreshState::spawn_discovery_task(&transport));
         }
 
         let exit = run_active_host_loop(
@@ -1360,7 +1380,7 @@ async fn handle_pending_host_connection(
             &mut signal_rx,
             &mut shutdown_rx,
             initial_lan_cands,
-            stun_cands_rx,
+            stun_cands,
         )
         .await;
 
@@ -1375,10 +1395,7 @@ async fn handle_pending_host_connection(
             }
         };
         if cleared {
-            {
-                let mut s = shared.stats.write().unwrap();
-                s.active_transport = None;
-            }
+            clear_stats_transport(&shared.stats);
             let _ = shared.state_tx.send(SessionState::Disconnected);
             send_critical_event(
                 &shared.event_tx,
@@ -1414,17 +1431,6 @@ const HOST_CTRL_BULK_QUEUE_CAP: usize = 32;
 const HOST_CTRL_WRITE_TIMEOUT: Duration = Duration::from_secs(8);
 const HOST_REVOKE_FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
 
-async fn wait_watch_true(rx: &mut watch::Receiver<bool>) {
-    loop {
-        if *rx.borrow() {
-            return;
-        }
-        if rx.changed().await.is_err() {
-            return;
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn run_active_host_loop(
     shared: &Arc<HostShared>,
@@ -1435,7 +1441,10 @@ async fn run_active_host_loop(
     signal_rx: &mut mpsc::Receiver<ActiveControlSignal>,
     shutdown_rx: &mut watch::Receiver<bool>,
     initial_lan_cands: Option<LanCandidates>,
-    mut stun_cands_rx: Option<oneshot::Receiver<Option<LanCandidates>>>,
+    stun_cands: Option<(
+        oneshot::Receiver<Option<LanCandidates>>,
+        tokio::task::JoinHandle<()>,
+    )>,
 ) -> HostLoopExit {
     let mut tracker = HeartbeatTracker::new(
         shared.config.heartbeat_interval,
@@ -1454,6 +1463,11 @@ async fn run_active_host_loop(
 
     let lan_notify = Arc::new(Notify::new());
     let mut lan_upgrader = LanUpgradeCoordinator::new();
+    let mut p2p_state = P2pRefreshState::new(
+        shared.p2p_enabled.load(Ordering::Acquire),
+        initial_lan_cands.clone(),
+        stun_cands,
+    );
     let relay_keepalive_task = spawn_lan_relay_keepalive_task(Arc::clone(&transport));
 
     type CtrlItem = (
@@ -1475,6 +1489,9 @@ async fn run_active_host_loop(
     let ctrl_writer_task = tokio::spawn(async move {
         let mut revoke_pending = true;
         loop {
+            if *ctrl_stop_rx.borrow() {
+                break;
+            }
             let next_revoke = if revoke_pending {
                 match ctrl_revoke_rx.try_recv() {
                     Ok(v) => {
@@ -1534,27 +1551,25 @@ async fn run_active_host_loop(
             };
             let enc = match ctrl_cipher.build_and_encrypt(payload) {
                 Ok(e) => e,
-                Err(e) => {
+                Err(e) if matches!(e, ClientError::Proto(core_proto::ProtoError::NonceOverflow)) => {
                     if let Some(r) = reply {
-                        let _ = r.send(Err(ClientError::Transport(e.to_string())));
+                        let _ = r.send(Err(ClientError::Proto(core_proto::ProtoError::NonceOverflow)));
                     }
                     let _ = ctrl_fatal_tx.try_send(e);
                     break;
                 }
-            };
-            let send_outcome = tokio::select! {
-                biased;
-                _ = wait_watch_true(&mut ctrl_stop_rx) => {
+                Err(e) => {
                     if let Some(r) = reply {
-                        let _ = r.send(Err(ClientError::Closed));
+                        let _ = r.send(Err(e));
                     }
-                    break;
+                    continue;
                 }
-                r = tokio::time::timeout(
-                    HOST_CTRL_WRITE_TIMEOUT,
-                    ctrl_transport.send(Channel::Control, &enc),
-                ) => r,
             };
+            let send_outcome = tokio::time::timeout(
+                HOST_CTRL_WRITE_TIMEOUT,
+                ctrl_transport.send(Channel::Control, &enc),
+            )
+            .await;
             let cur_kind = ctrl_transport.kind();
             if cur_kind != ctrl_last_kind {
                 ctrl_last_kind = cur_kind;
@@ -1665,10 +1680,14 @@ async fn run_active_host_loop(
             let is_video = matches!(payload, FramePayload::VideoFrame(_));
             let (wire_seq, enc) = match media_cipher.build_and_encrypt(payload) {
                 Ok(e) => e,
-                Err(e) => {
+                Err(e) if matches!(e, ClientError::Proto(core_proto::ProtoError::NonceOverflow)) => {
                     let _ = reply.send(Err(e));
                     let _ = media_fatal_tx.try_send(false);
                     break;
+                }
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                    continue;
                 }
             };
             let send_res = tokio::select! {
@@ -1738,10 +1757,8 @@ async fn run_active_host_loop(
                 }
             }
 
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    break HostLoopExit::Other;
-                }
+            _ = wait_watch_true(shutdown_rx) => {
+                break HostLoopExit::Other;
             }
 
             _ = lan_notify.notified() => {
@@ -1751,6 +1768,7 @@ async fn run_active_host_loop(
                     &mut last_kind,
                     aead,
                     &mut ctrl_fallback_replay_floor,
+                    &mut p2p_state,
                 )
                 .await;
             }
@@ -1762,24 +1780,47 @@ async fn run_active_host_loop(
                     &mut last_kind,
                     aead,
                     &mut ctrl_fallback_replay_floor,
+                    &mut p2p_state,
                 )
                 .await;
             }
 
             stun_res = async {
-                if let Some(rx) = stun_cands_rx.as_mut() {
+                if let Some(rx) = p2p_state.discovery_rx.as_mut() {
                     rx.await
                 } else {
                     std::future::pending().await
                 }
-            }, if stun_cands_rx.is_some() => {
-                stun_cands_rx = None;
+            }, if p2p_state.discovery_rx.is_some() => {
+                p2p_state.clear_discovery();
                 if let Ok(Some(cands)) = stun_res {
-                    if !is_lan_direct_kind(transport.kind())
-                        && initial_lan_cands.as_ref() != Some(&cands)
-                    {
-                        queue_ctrl(FramePayload::LanCandidates(cands), None);
+                    if let Some(to_send) = p2p_state.on_discovery_finished(cands) {
+                        if !is_lan_direct_kind(transport.kind()) && p2p_state.enabled {
+                            queue_ctrl(FramePayload::LanCandidates(to_send), None);
+                        }
                     }
+                }
+            }
+
+            _ = async {
+                if let Some(deadline) = p2p_state.retry_at {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if p2p_state.retry_at.is_some() => {
+                p2p_state.retry_at = None;
+                if p2p_state.enabled && !is_lan_direct_kind(transport.kind()) {
+                    p2p_state.schedule_fallback_retry(Instant::now());
+                    handle_p2p_refresh_candidates(
+                        shared.config.transport_mode != TransportMode::ForceWss,
+                        &mut p2p_state,
+                        &mut lan_upgrader,
+                        &transport,
+                        &shared.stats,
+                        &lan_notify,
+                        live_ewma_rtt_ms(tracker.ewma_rtt_ms()),
+                    );
                 }
             }
 
@@ -1808,6 +1849,41 @@ async fn run_active_host_loop(
                 match cmd {
                     SessionCommand::Disconnect => break HostLoopExit::Other,
                     SessionCommand::SwitchTransportMode(_) => {}
+                    SessionCommand::SetP2pEnabled(enabled) => {
+                        shared.p2p_enabled.store(enabled, Ordering::Release);
+                        handle_p2p_set_enabled(
+                            enabled,
+                            shared.config.transport_mode != TransportMode::ForceWss,
+                            &mut p2p_state,
+                            &mut lan_upgrader,
+                            &transport,
+                            &shared.stats,
+                            &lan_notify,
+                            live_ewma_rtt_ms(tracker.ewma_rtt_ms()),
+                            &queue_ctrl,
+                        )
+                        .await;
+                        sync_host_transport_kind(
+                            shared,
+                            transport.as_ref(),
+                            &mut last_kind,
+                            aead,
+                            &mut ctrl_fallback_replay_floor,
+                            &mut p2p_state,
+                        )
+                        .await;
+                    }
+                    SessionCommand::RefreshP2pCandidates => {
+                        handle_p2p_refresh_candidates(
+                            shared.config.transport_mode != TransportMode::ForceWss,
+                            &mut p2p_state,
+                            &mut lan_upgrader,
+                            &transport,
+                            &shared.stats,
+                            &lan_notify,
+                            live_ewma_rtt_ms(tracker.ewma_rtt_ms()),
+                        );
+                    }
                     SessionCommand::SendControl { payload, reply } => {
                         queue_ctrl(payload, Some(reply));
                     }
@@ -1851,6 +1927,7 @@ async fn run_active_host_loop(
                     &mut last_kind,
                     aead,
                     &mut ctrl_fallback_replay_floor,
+                    &mut p2p_state,
                 )
                 .await;
                 let bytes = match extract_wire_record(msg) {
@@ -1911,6 +1988,7 @@ async fn run_active_host_loop(
                     shared,
                     &mut lan_upgrader,
                     &lan_notify,
+                    &mut p2p_state,
                 )
                 .await
                 {
@@ -1922,6 +2000,7 @@ async fn run_active_host_loop(
                     &mut last_kind,
                     aead,
                     &mut ctrl_fallback_replay_floor,
+                    &mut p2p_state,
                 )
                 .await;
             }
@@ -1933,6 +2012,7 @@ async fn run_active_host_loop(
                     &mut last_kind,
                     aead,
                     &mut ctrl_fallback_replay_floor,
+                    &mut p2p_state,
                 )
                 .await;
                 let msg = match media_res {
@@ -1980,6 +2060,7 @@ async fn run_active_host_loop(
                     &mut last_kind,
                     aead,
                     &mut ctrl_fallback_replay_floor,
+                    &mut p2p_state,
                 )
                 .await;
                 let now = Instant::now();
@@ -1993,13 +2074,10 @@ async fn run_active_host_loop(
         }
     };
 
-    let _ = ctrl_stop_tx.send(true);
-    ctrl_writer_task.abort();
-    let _ = media_stop_tx.send(true);
-    media_writer_task.abort();
+    stop_writer_task(&ctrl_stop_tx, ctrl_writer_task).await;
+    stop_writer_task(&media_stop_tx, media_writer_task).await;
     relay_keepalive_task.abort();
     lan_upgrader.abort();
-    let _ = rand::thread_rng().gen::<u8>();
     exit
 }
 
@@ -2009,8 +2087,11 @@ async fn sync_host_transport_kind(
     last_kind: &mut TransportKind,
     aead: &AeadSession,
     ctrl_fallback_replay_floor: &mut Option<(u64, Instant)>,
+    p2p_state: &mut P2pRefreshState,
 ) {
     let current_kind = transport.kind();
+    let current_path = transport.direct_path_kind();
+    let current_ctrl = transport.direct_control_active();
     if current_kind != *last_kind {
         let prev_kind = *last_kind;
         *last_kind = current_kind;
@@ -2018,13 +2099,12 @@ async fn sync_host_transport_kind(
             if let Some(floor) = aead.control_last_seen_nonce() {
                 *ctrl_fallback_replay_floor = Some((floor, Instant::now() + LAN_FALLBACK_REPLAY_GRACE));
             }
+            p2p_state.schedule_fallback_retry(Instant::now());
         } else if is_lan_direct_kind(current_kind) {
             *ctrl_fallback_replay_floor = None;
+            p2p_state.on_direct_connected();
         }
-        {
-            let mut s = shared.stats.write().unwrap();
-            s.active_transport = Some(current_kind);
-        }
+        sync_stats_direct_fields(&shared.stats, transport, current_kind);
         let _ = shared
             .state_tx
             .send(SessionState::Connected {
@@ -2037,6 +2117,12 @@ async fn sync_host_transport_kind(
             }),
         )
         .await;
+    } else {
+        let mut s = shared.stats.write().unwrap();
+        if s.direct_path != current_path || s.direct_control_active != current_ctrl {
+            s.direct_path = current_path;
+            s.direct_control_active = current_ctrl;
+        }
     }
 }
 
@@ -2050,6 +2136,7 @@ async fn dispatch_host_control_frame<F>(
     shared: &Arc<HostShared>,
     lan_upgrader: &mut LanUpgradeCoordinator,
     lan_notify: &Arc<Notify>,
+    p2p_state: &mut P2pRefreshState,
 ) -> bool
 where
     F: Fn(FramePayload, Option<oneshot::Sender<Result<SendMetrics, ClientError>>>),
@@ -2065,6 +2152,9 @@ where
                     s.last_rtt_ms = rtt_ms;
                     s.ewma_rtt_ms = tracker.ewma_rtt_ms();
                     s.min_rtt_ms = tracker.min_rtt_ms();
+                    s.active_transport = Some(transport.kind());
+                    s.direct_path = transport.direct_path_kind();
+                    s.direct_control_active = transport.direct_control_active();
                     s.clone()
                 };
                 let _ = shared.event_tx.try_send(SessionEvent::StatsUpdated(snap));
@@ -2140,11 +2230,18 @@ where
             send_critical_event(&shared.event_tx, SessionEvent::SystemAction(action)).await;
         }
         FramePayload::LanCandidates(cands) => {
-            if shared.config.enable_lan_probe
+            p2p_state.last_peer_cands = Some(cands.clone());
+            if p2p_state.enabled
                 && shared.config.transport_mode != TransportMode::ForceWss
                 && !is_lan_direct_kind(transport.kind())
             {
-                lan_upgrader.submit(cands, transport, &shared.stats, lan_notify);
+                lan_upgrader.submit(
+                    cands,
+                    live_ewma_rtt_ms(tracker.ewma_rtt_ms()),
+                    transport,
+                    &shared.stats,
+                    lan_notify,
+                );
             }
         }
         _ => {

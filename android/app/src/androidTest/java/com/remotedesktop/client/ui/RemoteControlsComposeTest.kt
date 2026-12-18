@@ -25,6 +25,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import uniffi.core_client_ffi.FfiDirectPathKind
 import uniffi.core_client_ffi.FfiMouseButton
 import uniffi.core_client_ffi.FfiSessionState
 import uniffi.core_client_ffi.FfiSessionStats
@@ -49,6 +50,7 @@ class RemoteControlsComposeTest {
         var zoomScale by mutableFloatStateOf(1.0f)
         var zoomEnabled by mutableStateOf(false)
         var transportMode by mutableStateOf(FfiTransportMode.AUTO)
+        var p2pEnabled by mutableStateOf(true)
         var showHud by mutableStateOf(true)
         var showWheel by mutableStateOf(true)
         var showLeftBtns by mutableStateOf(true)
@@ -67,6 +69,8 @@ class RemoteControlsComposeTest {
             lastRttMs = 498uL,
             minRttMs = 150uL,
             activeTransport = FfiTransportKind.TCP_RELAY,
+            directPath = FfiDirectPathKind.NONE,
+            directControlActive = false,
             rxBitrateKbps = 9500u,
             rxFps = 60.0,
             rxVideoFrames = 1800uL,
@@ -139,6 +143,8 @@ class RemoteControlsComposeTest {
                         onSendQualityConfig = {},
                         onSendDisplayConfig = {},
                         onSetTransportMode = { transportMode = it },
+                        p2pEnabled = p2pEnabled,
+                        onSelectNetworkMode = { p2pEnabled = it },
                         onPushClipboard = {},
                         onRequestIdr = {},
                         onDisconnect = {},
@@ -154,19 +160,20 @@ class RemoteControlsComposeTest {
             }
         }
 
-        // Open FloatingOrb drawer -> verify pinch-zoom card -> navigate pages -> switch transport
+        // Open FloatingOrb drawer -> verify pinch-zoom card -> navigate pages -> switch network mode
         composeRule.onNodeWithContentDescription("FloatingOrb").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("极速 TCP · 162ms · 60fps").assertIsDisplayed()
+        composeRule.onNodeWithText("极速中继 · 162ms · 60fps").assertIsDisplayed()
         composeRule.onNodeWithText("双指画面放大").performScrollTo().assertIsDisplayed()
 
         composeRule.onNodeWithText("操控、解锁与网络").performScrollTo().performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithText("传统触控板指针模式").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("极速TCP").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("WSS").performScrollTo().performClick()
+        composeRule.onNodeWithText("当前链路：极速中继").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("智能直连 (推荐)").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("仅走中继").performScrollTo().performClick()
         composeRule.waitForIdle()
-        assertEquals(FfiTransportMode.FORCE_WSS, transportMode)
+        assertTrue(!p2pEnabled)
 
         composeRule.onNodeWithContentDescription("返回").performClick()
         composeRule.waitForIdle()

@@ -44,6 +44,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import uniffi.core_client_ffi.FfiDirectPathKind
 import uniffi.core_client_ffi.FfiHostLockState
 import uniffi.core_client_ffi.FfiMouseButton
 import uniffi.core_client_ffi.FfiSessionState
@@ -79,6 +80,8 @@ class V062UxAndLiquidGlassTest {
         lastRttMs = 50uL,
         minRttMs = 42uL,
         activeTransport = FfiTransportKind.TCP_RELAY,
+        directPath = FfiDirectPathKind.NONE,
+        directControlActive = false,
         rxBitrateKbps = 8000u,
         rxFps = 60.0,
         rxVideoFrames = 1200uL,

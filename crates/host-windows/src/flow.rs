@@ -4,6 +4,7 @@ use core_proto::{
     ExcessDelayDecision, ExcessDelayQos, ExcessDelayQosConfig, FlowConfig, FlowDecision, FlowTier,
     IdrReason, MediaAck, QualityConfig, VideoCodec,
 };
+use core_transport::DirectPathKind;
 use serde::{Deserialize, Serialize};
 
 use crate::error::HostError;
@@ -80,6 +81,7 @@ pub struct HostFlowBridge {
     quality_config: QualityConfig,
     user_quality_override: bool,
     is_lan_direct: bool,
+    direct_path: DirectPathKind,
 }
 
 impl HostFlowBridge {
@@ -115,6 +117,7 @@ impl HostFlowBridge {
             quality_config,
             user_quality_override: false,
             is_lan_direct: false,
+            direct_path: DirectPathKind::None,
         })
     }
 
@@ -158,6 +161,14 @@ impl HostFlowBridge {
     /// interleaved `VideoConfig` or `AudioFrame` records sharing `MediaSendCipher::next_seq`.
     pub fn in_flight_frames(&self) -> u32 {
         self.sent_video_frames.len() as u32
+    }
+
+    pub fn direct_path(&self) -> DirectPathKind {
+        self.direct_path
+    }
+
+    pub fn is_direct_link(&self) -> bool {
+        self.direct_path != DirectPathKind::None
     }
 
     pub fn set_ceiling_fps(&mut self, ceiling_fps: u8, immediate_lift: bool) {
@@ -303,62 +314,95 @@ impl HostFlowBridge {
         Ok(())
     }
 
-    /// Configures default bitrate bounds, initial target, and startup FPS cadence for LAN direct
-    /// vs WAN relay links unless the client chose a manual `QualityConfig` preset this session.
+    /// Configures default bitrate bounds, initial target, and startup FPS cadence for LAN direct,
+    /// P2P WAN (`P2pIpv6`/`P2pIpv4`), or relay (`None`) links unless the client chose a manual
+    /// `QualityConfig` preset this session.
     ///
-    /// Whenever `is_lan_direct` changes (e.g. LAN -> WAN fallback), immediately resets the RTT
-    /// baseline tracker and congestion streaks in `ExcessDelayQos` so stale 2ms LAN samples never
-    /// misclassify healthy 160ms WAN RTT as severe standing congestion (`NET-07`).
+    /// Whenever the transport/path changes (e.g. LAN/P2P -> Relay fallback or Relay -> P2P upgrade),
+    /// immediately resets the RTT baseline tracker and congestion streaks in `ExcessDelayQos` so
+    /// stale RTT samples from the previous path never misclassify the new path (`NET-07`).
     pub fn apply_transport_profile(&mut self, is_lan_direct: bool) {
-        let transport_changed = self.is_lan_direct != is_lan_direct;
+        let path = if is_lan_direct {
+            DirectPathKind::LanDirect
+        } else {
+            DirectPathKind::None
+        };
+        self.apply_direct_path_profile(path);
+    }
+
+    /// Configures the active `ExcessDelayQosConfig` profile by [`DirectPathKind`]:
+    /// - `DirectPathKind::LanDirect`: `lan_default(60)` (`8-35 Mbps`, 60 fps)
+    /// - `DirectPathKind::P2pIpv6 | DirectPathKind::P2pIpv4`: `p2p_wan_default(60)` (`1.5-20 Mbps`, 60 fps)
+    /// - `DirectPathKind::None` (relay): `wan_default(30)` (`800 kbps-12 Mbps`, 30 fps)
+    pub fn apply_direct_path_profile(&mut self, path: DirectPathKind) {
+        let path_changed = self.direct_path != path;
+        self.direct_path = path;
+        let is_lan_direct = path == DirectPathKind::LanDirect;
         self.is_lan_direct = is_lan_direct;
-        if transport_changed {
+        if path_changed {
             self.ewma_rtt_ms = 0;
             self.ewma_rtt_f64 = 0.0;
             self.raw_rtt_ms = 0;
         }
         if self.user_quality_override {
-            if is_lan_direct {
-                self.qos.set_ceiling_fps(60, true);
-            } else if transport_changed {
-                self.qos.set_ceiling_fps(30, false);
+            match path {
+                DirectPathKind::LanDirect | DirectPathKind::P2pIpv6 | DirectPathKind::P2pIpv4 => {
+                    self.qos.set_ceiling_fps(60, true);
+                }
+                DirectPathKind::None => {
+                    if path_changed {
+                        self.qos.set_ceiling_fps(30, false);
+                    }
+                }
             }
-            if transport_changed {
+            if path_changed {
                 self.qos.on_transport_changed(is_lan_direct);
                 self.state_label = FlowStateLabel::Green;
             }
             return;
         }
-        if is_lan_direct {
-            let cfg = ExcessDelayQosConfig::lan_default(60);
-            let _ = self
-                .qos
-                .set_bitrate_bounds(cfg.min_bitrate_kbps, cfg.max_bitrate_kbps);
-            if self.qos.target_bitrate_kbps() < cfg.initial_bitrate_kbps {
-                self.qos.set_target_bitrate_kbps(cfg.initial_bitrate_kbps);
+
+        let cfg = match path {
+            DirectPathKind::LanDirect => ExcessDelayQosConfig::lan_default(60),
+            DirectPathKind::P2pIpv6 | DirectPathKind::P2pIpv4 => {
+                ExcessDelayQosConfig::p2p_wan_default(60)
             }
-            self.qos.set_ceiling_fps(cfg.ceiling_fps, true);
-            self.quality_config.min_bitrate_kbps = cfg.min_bitrate_kbps;
-            self.quality_config.max_bitrate_kbps = cfg.max_bitrate_kbps;
-        } else {
-            // WAN relay: gentle RustDesk-style startup (1.5 Mbps, 15 fps ramping smoothly to 30 fps)
-            // with 800 kbps floor so cross-border proxy sessions never front-load queue bloat.
-            let cfg = ExcessDelayQosConfig::wan_default(30);
-            let prev_target = self.qos.target_bitrate_kbps();
-            let _ = self
-                .qos
-                .set_bitrate_bounds(cfg.min_bitrate_kbps, cfg.max_bitrate_kbps);
-            if self.last_media_ack_at_ms.is_none()
-                || prev_target > cfg.max_bitrate_kbps
-                || transport_changed
-            {
-                self.qos.set_target_bitrate_kbps(cfg.initial_bitrate_kbps);
+            DirectPathKind::None => ExcessDelayQosConfig::wan_default(30),
+        };
+        let prev_target = self.qos.target_bitrate_kbps();
+        let _ = self
+            .qos
+            .set_bitrate_bounds(cfg.min_bitrate_kbps, cfg.max_bitrate_kbps);
+        match path {
+            DirectPathKind::LanDirect => {
+                if prev_target < cfg.initial_bitrate_kbps {
+                    self.qos.set_target_bitrate_kbps(cfg.initial_bitrate_kbps);
+                }
+                self.qos.set_ceiling_fps(cfg.ceiling_fps, true);
             }
-            self.qos.set_ceiling_fps(cfg.ceiling_fps, false);
-            self.quality_config.min_bitrate_kbps = cfg.min_bitrate_kbps;
-            self.quality_config.max_bitrate_kbps = cfg.max_bitrate_kbps;
+            DirectPathKind::P2pIpv6 | DirectPathKind::P2pIpv4 => {
+                if self.last_media_ack_at_ms.is_none()
+                    || prev_target < cfg.initial_bitrate_kbps
+                    || prev_target > cfg.max_bitrate_kbps
+                    || path_changed
+                {
+                    self.qos.set_target_bitrate_kbps(cfg.initial_bitrate_kbps);
+                }
+                self.qos.set_ceiling_fps(cfg.ceiling_fps, true);
+            }
+            DirectPathKind::None => {
+                if self.last_media_ack_at_ms.is_none()
+                    || prev_target > cfg.max_bitrate_kbps
+                    || path_changed
+                {
+                    self.qos.set_target_bitrate_kbps(cfg.initial_bitrate_kbps);
+                }
+                self.qos.set_ceiling_fps(cfg.ceiling_fps, false);
+            }
         }
-        if transport_changed {
+        self.quality_config.min_bitrate_kbps = cfg.min_bitrate_kbps;
+        self.quality_config.max_bitrate_kbps = cfg.max_bitrate_kbps;
+        if path_changed {
             self.qos.on_transport_changed(is_lan_direct);
             self.state_label = FlowStateLabel::Green;
         }
@@ -428,6 +472,7 @@ impl HostFlowBridge {
         };
         self.user_quality_override = false;
         self.is_lan_direct = false;
+        self.direct_path = DirectPathKind::None;
         self.sent_video_frames.clear();
         self.last_sent_video_seq = 0;
         self.last_decoded_video_seq = 0;
@@ -584,5 +629,51 @@ mod tests {
         assert_eq!(bridge.quality_config().max_bitrate_kbps, 12_000);
         assert_eq!(bridge.target_bitrate_kbps(), 1_500);
         assert_eq!(bridge.target_fps(), 15);
+    }
+
+    #[test]
+    fn direct_path_profile_distinguishes_relay_p2p_wan_and_lan() {
+        let mut bridge = HostFlowBridge::new(FlowConfig::default()).unwrap();
+
+        // 1. Relay default (DirectPathKind::None)
+        bridge.apply_direct_path_profile(DirectPathKind::None);
+        assert_eq!(bridge.direct_path(), DirectPathKind::None);
+        assert!(!bridge.is_direct_link());
+        assert_eq!(bridge.quality_config().min_bitrate_kbps, 800);
+        assert_eq!(bridge.quality_config().max_bitrate_kbps, 12_000);
+        assert_eq!(bridge.target_bitrate_kbps(), 1_500);
+        assert_eq!(bridge.target_fps(), 15);
+        bridge.on_control_rtt_sample(160, 1_000);
+        assert_eq!(bridge.baseline_rtt_ms(), 160);
+
+        // 2. Relay -> P2P IPv6 WAN direct (1.5-20 Mbps, 60fps ceiling, RTT baseline reset)
+        bridge.apply_direct_path_profile(DirectPathKind::P2pIpv6);
+        assert_eq!(bridge.direct_path(), DirectPathKind::P2pIpv6);
+        assert!(bridge.is_direct_link());
+        assert_eq!(bridge.quality_config().min_bitrate_kbps, 1_500);
+        assert_eq!(bridge.quality_config().max_bitrate_kbps, 20_000);
+        assert_eq!(bridge.target_bitrate_kbps(), 4_000);
+        bridge.on_control_rtt_sample(45, 2_000);
+        assert_eq!(bridge.baseline_rtt_ms(), 45);
+
+        // 3. P2P IPv6 -> P2P IPv4 retains 1.5-20 Mbps bounds and resets RTT baseline
+        bridge.apply_direct_path_profile(DirectPathKind::P2pIpv4);
+        assert_eq!(bridge.direct_path(), DirectPathKind::P2pIpv4);
+        assert_eq!(bridge.quality_config().max_bitrate_kbps, 20_000);
+        assert_eq!(bridge.baseline_rtt_ms(), 0);
+
+        // 4. P2P WAN -> LAN direct (8-35 Mbps, 60fps)
+        bridge.apply_direct_path_profile(DirectPathKind::LanDirect);
+        assert_eq!(bridge.direct_path(), DirectPathKind::LanDirect);
+        assert_eq!(bridge.quality_config().min_bitrate_kbps, 8_000);
+        assert_eq!(bridge.quality_config().max_bitrate_kbps, 35_000);
+        assert_eq!(bridge.target_bitrate_kbps(), 16_000);
+        assert_eq!(bridge.target_fps(), 60);
+
+        // 5. Fallback LAN -> Relay restores 800-12000 kbps WAN profile cleanly
+        bridge.apply_direct_path_profile(DirectPathKind::None);
+        assert_eq!(bridge.quality_config().min_bitrate_kbps, 800);
+        assert_eq!(bridge.quality_config().max_bitrate_kbps, 12_000);
+        assert_eq!(bridge.target_bitrate_kbps(), 1_500);
     }
 }

@@ -5,9 +5,11 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use core_client::{
-    validate_endpoint_config, HostAnnounceStatus, HostHandle, TrustStoreRepository,
+    fetch_relay_geo_policy, set_relay_geo_policy, validate_endpoint_config, GeoPolicyMode,
+    HostAnnounceStatus, HostHandle, RelayGeoPolicyStatus, TrustStoreRepository,
 };
 use core_proto::{DisplayConfig, MonitorInfo, MonitorList, RelayEndpointConfig};
+use core_transport::DirectPathKind;
 use qrcode::QrCode;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -28,6 +30,7 @@ use crate::system_ops::{self, ServiceStatus};
 
 const MAX_HTTP_REQ_BYTES: usize = 128 * 1024;
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const RELAY_GEO_POLICY_TIMEOUT: Duration = Duration::from_secs(6);
 /// Maximum allowed pairing code TTL via `/host/pairing/create` (`SEC-03`: 24h cap).
 pub const MAX_PAIRING_TTL_MS: u64 = 86_400_000;
 pub const IPC_TOKEN_HEADER: &str = "X-Relay-Token";
@@ -51,6 +54,7 @@ pub struct HostIpcState {
     pub host_name: RwLock<String>,
     pub allow_vps_key_connect: AtomicBool,
     pub lan_probe: AtomicBool,
+    pub lan_listener_bound: bool,
     pub relay_cfg_uri: Option<String>,
     pub relay_config_error: Option<String>,
     pub device_audit: Arc<SharedDeviceAuditStore>,
@@ -132,6 +136,62 @@ struct UpdateConfigReq {
     allow_vps_key_connect: Option<bool>,
     #[serde(default)]
     lan_probe: Option<bool>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    transport_mode: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SetGeoPolicyReq {
+    mode: String,
+}
+
+fn parse_geo_policy_mode_req(body: &[u8]) -> Result<GeoPolicyMode, String> {
+    let parsed: SetGeoPolicyReq =
+        serde_json::from_slice(body).map_err(|err| format!("invalid JSON: {err}"))?;
+    match parsed.mode.trim() {
+        "auto" => Ok(GeoPolicyMode::Auto),
+        "block_cn" => Ok(GeoPolicyMode::BlockCn),
+        "block_non_cn" => Ok(GeoPolicyMode::BlockNonCn),
+        "allow_all" => Ok(GeoPolicyMode::AllowAll),
+        other => Err(format!(
+            "invalid geo_policy mode '{other}' (expected auto, block_cn, block_non_cn, or allow_all)"
+        )),
+    }
+}
+
+fn geo_policy_status_json(st: &RelayGeoPolicyStatus) -> serde_json::Value {
+    json!({
+        "ok": true,
+        "supported": true,
+        "configured": st.configured,
+        "effective": st.effective,
+        "vps_region": st.vps_region,
+        "blocked_count": st.blocked_count,
+        "cn_v4_ranges": st.cn_v4_ranges,
+        "cn_v6_ranges": st.cn_v6_ranges,
+    })
+}
+
+fn geo_policy_unconfigured_json() -> serde_json::Value {
+    json!({
+        "ok": false,
+        "supported": false,
+        "error": "尚未配置个人 VPS 中继",
+    })
+}
+
+fn geo_policy_error_json(msg: &str, force_unsupported: bool) -> serde_json::Value {
+    let lower = msg.to_ascii_lowercase();
+    let unsupported = force_unsupported
+        || lower.contains("unknown")
+        || lower.contains("unsupported")
+        || lower.contains("unrecognized");
+    json!({
+        "ok": false,
+        "supported": !unsupported,
+        "error": msg,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -164,6 +224,8 @@ pub struct HostStateSnapshot {
     pub allow_vps_key_connect: bool,
     pub lan_probe: bool,
     pub active_transport: Option<String>,
+    pub direct_path: Option<String>,
+    pub direct_control_active: bool,
     pub active_client: Option<ActiveClientJson>,
     pub ui_shell_alive: bool,
     pub ui_shell_pid: Option<u32>,
@@ -286,6 +348,14 @@ impl HostIpcState {
     }
 
     pub fn snapshot(&self) -> HostStateSnapshot {
+        self.snapshot_with_opts(false)
+    }
+
+    pub fn snapshot_lite(&self) -> HostStateSnapshot {
+        self.snapshot_with_opts(true)
+    }
+
+    fn snapshot_with_opts(&self, lite: bool) -> HostStateSnapshot {
         let (forced_idr_count, flow_state, bitrate_kbps, qc) = {
             let flow = self.flow.lock().unwrap();
             (
@@ -303,11 +373,16 @@ impl HostIpcState {
                 device_id,
                 device_name,
             });
-        let active_transport = self
-            .host_handle
+        let stats = self.host_handle.as_ref().map(|h| h.stats());
+        let active_transport = stats
             .as_ref()
-            .and_then(|h| h.stats().active_transport)
+            .and_then(|s| s.active_transport)
             .map(|k| format!("{k:?}"));
+        let direct_path = stats
+            .as_ref()
+            .filter(|s| s.direct_path != DirectPathKind::None)
+            .map(|s| format!("{:?}", s.direct_path));
+        let direct_control_active = stats.as_ref().is_some_and(|s| s.direct_control_active);
         let mon_list = self.current_monitor_list();
         HostStateSnapshot {
             room_id: self.room_id.clone(),
@@ -323,6 +398,8 @@ impl HostIpcState {
             allow_vps_key_connect: self.allow_vps_key_connect.load(Ordering::Acquire),
             lan_probe: self.lan_probe.load(Ordering::Acquire),
             active_transport,
+            direct_path,
+            direct_control_active,
             active_client,
             ui_shell_alive: self.ui_shell_alive.load(Ordering::Acquire),
             ui_shell_pid: *self.tray_pid.lock().unwrap(),
@@ -340,8 +417,16 @@ impl HostIpcState {
                 min_bitrate_kbps: qc.min_bitrate_kbps,
                 prefer_codec: qc.prefer_codec as u8,
             },
-            clipboard_text: self.dispatcher.clipboard_text(),
-            received_inputs: self.dispatcher.received_inputs(),
+            clipboard_text: if lite {
+                String::new()
+            } else {
+                self.dispatcher.clipboard_text()
+            },
+            received_inputs: if lite {
+                Vec::new()
+            } else {
+                self.dispatcher.received_inputs()
+            },
         }
     }
 }
@@ -456,6 +541,7 @@ pub async fn run_ipc_server(
 struct ParsedHttpRequest {
     method: String,
     path: String,
+    query: Option<String>,
     host: Option<String>,
     origin: Option<String>,
     sec_fetch_site: Option<String>,
@@ -506,7 +592,10 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<ParsedHttpRe
     let raw_path = req
         .path
         .ok_or_else(|| HostError::Ipc("missing HTTP path".into()))?;
-    let path = raw_path.split('?').next().unwrap_or(raw_path).to_string();
+    let (path, query) = match raw_path.split_once('?') {
+        Some((p, q)) => (p.to_string(), Some(q.to_string())),
+        None => (raw_path.to_string(), None),
+    };
 
     let mut content_length: usize = 0;
     let mut host: Option<String> = None;
@@ -563,6 +652,7 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<ParsedHttpRe
     Ok(Some(ParsedHttpRequest {
         method,
         path,
+        query,
         host,
         origin,
         sec_fetch_site,
@@ -713,7 +803,15 @@ async fn handle_http_conn(
         }
         ("GET", "/health") => write_json(&mut stream, 200, "OK", &json!({"ok": true})).await,
         ("GET", "/host/state") => {
-            let snap = state.snapshot();
+            let is_lite = req
+                .query
+                .as_deref()
+                .is_some_and(|q| q.split('&').any(|kv| kv == "lite=1"));
+            let snap = if is_lite {
+                state.snapshot_lite()
+            } else {
+                state.snapshot()
+            };
             let val = serde_json::to_value(snap)
                 .map_err(|e| HostError::Ipc(format!("serialize snapshot failed: {e}")))?;
             write_json(&mut stream, 200, "OK", &val).await
@@ -1070,6 +1168,7 @@ async fn handle_http_conn(
                         virtual_display: cur.virtual_display,
                     };
                     if let Ok(next) = state.display_mgr.apply_config(cfg) {
+                        state.flow.lock().unwrap().set_ceiling_fps(next.fps, true);
                         state.media_epoch.fetch_add(1, Ordering::AcqRel);
                         state.need_video_config_flag.store(true, Ordering::Release);
                         let cur_mon = state.active_monitor_index.load(Ordering::Acquire);
@@ -1098,10 +1197,18 @@ async fn handle_http_conn(
             }
 
             if let Some(lan) = parsed.lan_probe {
-                if settings.lan_probe != lan {
+                let cur_lan = state.lan_probe.load(Ordering::Acquire);
+                if settings.lan_probe != lan || cur_lan != lan {
                     settings.lan_probe = lan;
                     state.lan_probe.store(lan, Ordering::Release);
-                    needs_restart = true;
+                    if let Some(ref handle) = state.host_handle {
+                        let _ = handle.session().set_p2p_enabled(lan).await;
+                        if lan && !state.lan_listener_bound {
+                            needs_restart = true;
+                        }
+                    } else {
+                        needs_restart = true;
+                    }
                 }
             }
 
@@ -1256,6 +1363,7 @@ async fn handle_http_conn(
             let res = tokio::task::spawn_blocking(system_ops::prompt_install_service)
                 .await
                 .unwrap_or_else(|e| Err(format!("service install failed: {e}")));
+            system_ops::invalidate_service_status_cache();
             match res {
                 Ok(()) => {
                     write_json(
@@ -1281,6 +1389,7 @@ async fn handle_http_conn(
             let res = tokio::task::spawn_blocking(system_ops::prompt_uninstall_service)
                 .await
                 .unwrap_or_else(|e| Err(format!("service uninstall failed: {e}")));
+            system_ops::invalidate_service_status_cache();
             match res {
                 Ok(()) => {
                     write_json(
@@ -1442,6 +1551,9 @@ async fn handle_http_conn(
                 } else {
                     (prev_target.width, prev_target.height, prev_target.scale_to_target)
                 };
+                if next.fps != cur.fps {
+                    state.flow.lock().unwrap().set_ceiling_fps(next.fps, true);
+                }
                 state.media_epoch.fetch_add(1, Ordering::AcqRel);
                 state.need_video_config_flag.store(true, Ordering::Release);
                 let _ = state.capture_reconfigure_tx.send(CaptureTarget {
@@ -1473,6 +1585,52 @@ async fn handle_http_conn(
                 }),
             )
             .await
+        }
+        ("GET", "/host/relay/geo-policy") => {
+            let Some(ref endpoint) = state.relay_config else {
+                return write_json(&mut stream, 200, "OK", &geo_policy_unconfigured_json()).await;
+            };
+            match fetch_relay_geo_policy(endpoint, RELAY_GEO_POLICY_TIMEOUT).await {
+                Ok(st) => write_json(&mut stream, 200, "OK", &geo_policy_status_json(&st)).await,
+                Err(err) => {
+                    write_json(
+                        &mut stream,
+                        200,
+                        "OK",
+                        &geo_policy_error_json(&err.to_string(), true),
+                    )
+                    .await
+                }
+            }
+        }
+        ("POST", "/host/relay/geo-policy") => {
+            let mode = match parse_geo_policy_mode_req(&req.body) {
+                Ok(m) => m,
+                Err(msg) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &json!({"ok": false, "error": msg}),
+                    )
+                    .await;
+                }
+            };
+            let Some(ref endpoint) = state.relay_config else {
+                return write_json(&mut stream, 200, "OK", &geo_policy_unconfigured_json()).await;
+            };
+            match set_relay_geo_policy(endpoint, mode, RELAY_GEO_POLICY_TIMEOUT).await {
+                Ok(st) => write_json(&mut stream, 200, "OK", &geo_policy_status_json(&st)).await,
+                Err(err) => {
+                    write_json(
+                        &mut stream,
+                        200,
+                        "OK",
+                        &geo_policy_error_json(&err.to_string(), false),
+                    )
+                    .await
+                }
+            }
         }
         ("POST", "/host/capture") => {
             let parsed: UpdateCaptureReq = match serde_json::from_slice(&req.body) {
@@ -1511,3 +1669,69 @@ async fn handle_http_conn(
 }
 
 const WEBUI_HTML: &str = include_str!("webui.html");
+
+#[cfg(test)]
+mod tests {
+    use core_client::VpsRegion;
+
+    use super::*;
+
+    #[test]
+    fn parse_geo_policy_mode_req_accepts_valid_and_rejects_invalid() {
+        assert_eq!(
+            parse_geo_policy_mode_req(br#"{"mode":"auto"}"#).unwrap(),
+            GeoPolicyMode::Auto
+        );
+        assert_eq!(
+            parse_geo_policy_mode_req(br#"{"mode":"block_cn"}"#).unwrap(),
+            GeoPolicyMode::BlockCn
+        );
+        assert_eq!(
+            parse_geo_policy_mode_req(br#"{"mode":"block_non_cn"}"#).unwrap(),
+            GeoPolicyMode::BlockNonCn
+        );
+        assert_eq!(
+            parse_geo_policy_mode_req(br#"{"mode":"allow_all"}"#).unwrap(),
+            GeoPolicyMode::AllowAll
+        );
+
+        assert!(parse_geo_policy_mode_req(br#"{"mode":"unknown"}"#).is_err());
+        assert!(parse_geo_policy_mode_req(br#"{"mode":""}"#).is_err());
+        assert!(parse_geo_policy_mode_req(br#"{}"#).is_err());
+        assert!(parse_geo_policy_mode_req(br#"{bad_json"#).is_err());
+    }
+
+    #[test]
+    fn geo_policy_json_builders_emit_expected_schema() {
+        let st = RelayGeoPolicyStatus {
+            configured: GeoPolicyMode::Auto,
+            effective: GeoPolicyMode::BlockCn,
+            vps_region: VpsRegion::Overseas,
+            blocked_count: 17,
+            cn_v4_ranges: 8421,
+            cn_v6_ranges: 3210,
+        };
+        let v = geo_policy_status_json(&st);
+        assert_eq!(v["ok"], json!(true));
+        assert_eq!(v["supported"], json!(true));
+        assert_eq!(v["configured"], json!("auto"));
+        assert_eq!(v["effective"], json!("block_cn"));
+        assert_eq!(v["vps_region"], json!("overseas"));
+        assert_eq!(v["blocked_count"], json!(17));
+        assert_eq!(v["cn_v4_ranges"], json!(8421));
+        assert_eq!(v["cn_v6_ranges"], json!(3210));
+
+        let uncfg = geo_policy_unconfigured_json();
+        assert_eq!(uncfg["ok"], json!(false));
+        assert_eq!(uncfg["supported"], json!(false));
+        assert_eq!(uncfg["error"], json!("尚未配置个人 VPS 中继"));
+
+        let old_relay = geo_policy_error_json("unknown action: set_geo_policy", false);
+        assert_eq!(old_relay["ok"], json!(false));
+        assert_eq!(old_relay["supported"], json!(false));
+
+        let transient = geo_policy_error_json("connection timed out", false);
+        assert_eq!(transient["ok"], json!(false));
+        assert_eq!(transient["supported"], json!(true));
+    }
+}

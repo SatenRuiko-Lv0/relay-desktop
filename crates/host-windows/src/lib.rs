@@ -12,7 +12,7 @@ pub mod system_ops;
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle as ThreadJoinHandle;
 use std::time::{Duration, Instant};
 
@@ -25,7 +25,9 @@ use core_proto::{
     CursorState, FlowConfig, HostLockState, IdrReason, MonitorInfo, RelayEndpointConfig,
     SystemAction, VideoCodec, VideoConfig, VideoFrame,
 };
-use core_transport::{DefaultTransportConnector, NetworkRouteCache, TransportKind, TransportMode};
+use core_transport::{
+    DefaultTransportConnector, DirectPathKind, NetworkRouteCache, TransportKind, TransportMode,
+};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinHandle;
@@ -44,7 +46,9 @@ use crate::encode::{MfH264Encoder, VideoEncoder};
 use crate::error::HostError;
 use crate::flow::HostFlowBridge;
 use crate::ipc::{run_ipc_server, CaptureTarget, HostIpcState};
-use crate::pipeline::{BoundedDropOldestChannel, StaticFrameFilter, PIPELINE_CHANNEL_CAP};
+use crate::pipeline::{
+    BlockingPop, BoundedDropOldestChannel, StaticFrameFilter, PIPELINE_CHANNEL_CAP,
+};
 
 /// Capacity for encoded H.264/HEVC packets awaiting socket transmission.
 /// Backpressure gates *before* encoding at `PRE_ENCODE_BACKPRESSURE_DEPTH = 1` (RustDesk-style
@@ -224,6 +228,16 @@ fn is_lan_direct_kind(kind: TransportKind) -> bool {
     )
 }
 
+fn effective_direct_path(transport: TransportKind, direct_path: DirectPathKind) -> DirectPathKind {
+    if direct_path != DirectPathKind::None {
+        direct_path
+    } else if is_lan_direct_kind(transport) {
+        DirectPathKind::LanDirect
+    } else {
+        DirectPathKind::None
+    }
+}
+
 fn codec_to_u8(codec: VideoCodec) -> u8 {
     match codec {
         VideoCodec::Hevc => 1,
@@ -286,6 +300,35 @@ pub fn resolve_encode_dimensions(
     }
 }
 
+struct CaptureWakeSignal {
+    ready: Mutex<bool>,
+    cvar: Condvar,
+}
+
+impl CaptureWakeSignal {
+    fn new() -> Self {
+        Self {
+            ready: Mutex::new(false),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn notify(&self) {
+        if let Ok(mut g) = self.ready.lock() {
+            *g = true;
+        }
+        self.cvar.notify_all();
+    }
+
+    fn wait_while_idle(&self, connected: &AtomicBool, shutdown: &AtomicBool) {
+        let mut g = self.ready.lock().unwrap();
+        while !connected.load(Ordering::Acquire) && !shutdown.load(Ordering::Acquire) {
+            *g = false;
+            g = self.cvar.wait(g).unwrap();
+        }
+    }
+}
+
 /// Complete headless Windows host runtime owning capture, Media Foundation H.264 encode,
 /// bounded drop-oldest queues, active frame-dropping flow control, session management,
 /// control/clipboard/cursor/display/privacy dispatch, and localhost HTTP/IPC.
@@ -297,6 +340,9 @@ pub struct HostRuntime {
     display_mgr: Arc<dyn DisplayManager>,
     cap_to_enc: Arc<BoundedDropOldestChannel<CapturedFrame>>,
     enc_to_tx: Arc<BoundedDropOldestChannel<MediaPacket>>,
+    session_connected: Arc<AtomicBool>,
+    shutdown_flag: Arc<AtomicBool>,
+    capture_wake: Arc<CaptureWakeSignal>,
     shutdown_tx: watch::Sender<bool>,
     os_threads: Vec<ThreadJoinHandle<()>>,
     async_tasks: Vec<JoinHandle<()>>,
@@ -470,6 +516,8 @@ impl HostRuntime {
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let capture_wake = Arc::new(CaptureWakeSignal::new());
         let (capture_reconfigure_tx, capture_reconfigure_rx) = watch::channel(init_target);
         let encode_reconfigure_rx = capture_reconfigure_tx.subscribe();
 
@@ -571,6 +619,8 @@ impl HostRuntime {
             host_name: RwLock::new(config.host_name.clone()),
             allow_vps_key_connect: AtomicBool::new(config.allow_vps_key_connect),
             lan_probe: AtomicBool::new(config.lan_probe),
+            lan_listener_bound: config.lan_probe
+                && config.transport_mode != TransportMode::ForceWss,
             relay_cfg_uri,
             relay_config_error,
             device_audit: Arc::clone(&device_audit),
@@ -632,6 +682,8 @@ impl HostRuntime {
             let cap_pacing_us = Arc::clone(&pacing_interval_us);
             let mut reconf_rx = capture_reconfigure_rx;
             let shut_rx = shutdown_rx.clone();
+            let shut_flag = Arc::clone(&shutdown_flag);
+            let wake_sig = Arc::clone(&capture_wake);
             let t = std::thread::Builder::new()
                 .name("host-capture".into())
                 .spawn(move || {
@@ -654,6 +706,8 @@ impl HostRuntime {
                         cap_pacing_us,
                         &mut reconf_rx,
                         shut_rx,
+                        shut_flag,
+                        wake_sig,
                     );
                 })
                 .map_err(|e| HostError::Capture(format!("failed to spawn capture thread: {e}")))?;
@@ -942,9 +996,11 @@ impl HostRuntime {
             let reconf_tx = ipc.capture_reconfigure_tx.clone();
             let start_instant = session_clock_epoch;
             let mut shut_rx = shutdown_rx.clone();
+            let wake_ev = Arc::clone(&capture_wake);
 
             async_tasks.push(tokio::spawn(async move {
                 let mut last_connected_transport: Option<TransportKind> = None;
+                let mut last_direct_path: DirectPathKind = DirectPathKind::None;
                 let mut last_recovery_idr_at: Option<Instant> = None;
                 loop {
                     let ev = tokio::select! {
@@ -973,6 +1029,7 @@ impl HostRuntime {
                             supports_monitors_ev.store(false, Ordering::Release);
                             supports_lock_ev.store(false, Ordering::Release);
                             last_connected_transport = None;
+                            last_direct_path = DirectPathKind::None;
                             last_recovery_idr_at = None;
                             sess_gen.fetch_add(1, Ordering::AcqRel);
                             media_epoch_ref.fetch_add(1, Ordering::AcqRel);
@@ -987,22 +1044,29 @@ impl HostRuntime {
                             });
                         }
                         SessionEvent::StateChanged(SessionState::Connected { transport }) => {
-                            let is_lan = is_lan_direct_kind(transport);
+                            let cur_stats = handle.stats();
+                            let direct_path =
+                                effective_direct_path(transport, cur_stats.direct_path);
+                            let is_lan = direct_path == DirectPathKind::LanDirect;
                             lan_direct_ev.store(is_lan, Ordering::Release);
                             {
                                 let mut f = flow_ref.lock().unwrap();
-                                f.apply_transport_profile(is_lan);
+                                f.apply_direct_path_profile(direct_path);
                                 bitrate_atomic.store(f.target_bitrate_kbps(), Ordering::Release);
                                 let pacing = f.pre_encode_pacing(240, is_lan);
                                 ev_pacing_us.store(pacing.min_interval_us, Ordering::Release);
                             }
-                            if connected.load(Ordering::Acquire)
-                                && last_connected_transport.is_some_and(|prev| prev != transport)
-                            {
+                            let path_or_transport_changed = last_connected_transport
+                                .is_some_and(|prev| prev != transport)
+                                || (last_connected_transport.is_some()
+                                    && last_direct_path != direct_path);
+                            if connected.load(Ordering::Acquire) && path_or_transport_changed {
                                 info!(
                                     prev = ?last_connected_transport,
                                     next = ?transport,
-                                    "active transport transitioned; triggering fresh VideoConfig + IDR"
+                                    prev_path = ?last_direct_path,
+                                    next_path = ?direct_path,
+                                    "active transport/path transitioned; triggering fresh VideoConfig + IDR"
                                 );
                                 last_recovery_idr_at = None;
                                 media_epoch_ref.fetch_add(1, Ordering::AcqRel);
@@ -1010,6 +1074,7 @@ impl HostRuntime {
                                 bump_vcfg_and_idr(&ev_vcfg_gen, &need_vcfg, &idr_flag);
                             }
                             last_connected_transport = Some(transport);
+                            last_direct_path = direct_path;
                         }
                         SessionEvent::PeerAuthenticated {
                             device_id,
@@ -1036,9 +1101,13 @@ impl HostRuntime {
                             supports_monitors_ev.store(false, Ordering::Release);
                             supports_lock_ev.store(false, Ordering::Release);
                             manual_disp_ev.store(false, Ordering::Release);
-                            last_connected_transport = handle.stats().active_transport;
+                            let st = handle.stats();
+                            last_connected_transport = st.active_transport;
+                            last_direct_path = st
+                                .active_transport
+                                .map_or(st.direct_path, |t| effective_direct_path(t, st.direct_path));
                             last_recovery_idr_at = None;
-                            let initial_lan = last_connected_transport.is_some_and(is_lan_direct_kind);
+                            let initial_lan = last_direct_path == DirectPathKind::LanDirect;
                             lan_direct_ev.store(initial_lan, Ordering::Release);
                             sess_gen.fetch_add(1, Ordering::AcqRel);
                             media_epoch_ref.fetch_add(1, Ordering::AcqRel);
@@ -1047,7 +1116,7 @@ impl HostRuntime {
                             {
                                 let mut f = flow_ref.lock().unwrap();
                                 f.reset_for_new_session();
-                                f.apply_transport_profile(initial_lan);
+                                f.apply_direct_path_profile(last_direct_path);
                                 bitrate_atomic.store(f.target_bitrate_kbps(), Ordering::Release);
                                 let pacing = f.pre_encode_pacing(240, initial_lan);
                                 ev_pacing_us.store(pacing.min_interval_us, Ordering::Release);
@@ -1057,6 +1126,7 @@ impl HostRuntime {
                             drop_p_gate.store(false, Ordering::Release);
                             bump_vcfg_and_idr(&ev_vcfg_gen, &need_vcfg, &idr_flag);
                             connected.store(true, Ordering::Release);
+                            wake_ev.notify();
                             ipc.active_sessions.store(1, Ordering::Release);
                             ipc.announce_status_tx.send_modify(|st| {
                                 st.in_session = true;
@@ -1073,6 +1143,7 @@ impl HostRuntime {
                             lan_direct_ev.store(false, Ordering::Release);
                             manual_disp_ev.store(false, Ordering::Release);
                             last_connected_transport = None;
+                            last_direct_path = DirectPathKind::None;
                             last_recovery_idr_at = None;
                             sess_gen.fetch_add(1, Ordering::AcqRel);
                             media_epoch_ref.fetch_add(1, Ordering::AcqRel);
@@ -1409,8 +1480,28 @@ impl HostRuntime {
                         }
                         SessionEvent::StatsUpdated(stats) => {
                             let now_ms = start_instant.elapsed().as_millis() as u64;
-                            let is_lan = lan_direct_ev.load(Ordering::Acquire);
+                            let current_path = stats
+                                .active_transport
+                                .map_or(stats.direct_path, |t| effective_direct_path(t, stats.direct_path));
+                            let path_changed = connected.load(Ordering::Acquire)
+                                && current_path != last_direct_path;
+                            let is_lan = if path_changed {
+                                let lan = current_path == DirectPathKind::LanDirect;
+                                lan_direct_ev.store(lan, Ordering::Release);
+                                lan
+                            } else {
+                                lan_direct_ev.load(Ordering::Acquire)
+                            };
                             let mut f = flow_ref.lock().unwrap();
+                            if path_changed {
+                                info!(
+                                    prev = ?last_direct_path,
+                                    next = ?current_path,
+                                    "direct_path transitioned; updating QoS profile"
+                                );
+                                last_direct_path = current_path;
+                                f.apply_direct_path_profile(current_path);
+                            }
                             let decision = f.on_control_rtt_sample(stats.last_rtt_ms, now_ms);
                             rtt_atomic.store(f.ewma_rtt_ms(), Ordering::Release);
                             bitrate_atomic.store(decision.target_bitrate_kbps, Ordering::Release);
@@ -1540,6 +1631,9 @@ impl HostRuntime {
             display_mgr,
             cap_to_enc,
             enc_to_tx,
+            session_connected,
+            shutdown_flag,
+            capture_wake,
             shutdown_tx,
             os_threads,
             async_tasks,
@@ -1579,7 +1673,10 @@ impl HostRuntime {
     }
 
     pub async fn shutdown(mut self) {
+        self.session_connected.store(false, Ordering::Release);
+        self.shutdown_flag.store(true, Ordering::Release);
         let _ = self.shutdown_tx.send(true);
+        self.capture_wake.notify();
         self.cap_to_enc.close();
         self.enc_to_tx.close();
         self.ipc_state.dispatcher.reset_session_caches();
@@ -1618,6 +1715,8 @@ fn run_capture_thread(
     pacing_interval_us: Arc<AtomicU64>,
     reconf_rx: &mut watch::Receiver<CaptureTarget>,
     shutdown_rx: watch::Receiver<bool>,
+    shutdown_flag: Arc<AtomicBool>,
+    capture_wake: Arc<CaptureWakeSignal>,
 ) {
     const INITIAL_FRAME_REINIT_TIMEOUT: Duration = Duration::from_millis(400);
     os_timing::elevate_capture_thread();
@@ -1643,7 +1742,7 @@ fn run_capture_thread(
     let mut seen_vcfg_gen = 0u64;
     let mut resend_seq: u64 = 0;
 
-    while !*shutdown_rx.borrow() {
+    while !shutdown_flag.load(Ordering::Acquire) && !*shutdown_rx.borrow() {
         if reconf_rx.has_changed().unwrap_or(false) {
             let next_raw = *reconf_rx.borrow_and_update();
             let next = CaptureTarget {
@@ -1686,7 +1785,7 @@ fn run_capture_thread(
                 capturer = None;
                 last_frame = None;
             }
-            std::thread::sleep(Duration::from_millis(15));
+            capture_wake.wait_while_idle(&connected, &shutdown_flag);
             continue;
         }
         if boost_guard.is_none() && mode != crate::config::CaptureMode::Mock {
@@ -1899,7 +1998,21 @@ fn run_encode_thread(
     let mut last_encode_start_at: Option<Instant> = None;
     let mut last_pushed_extradata: Option<Vec<u8>> = None;
 
-    while let Some(frame) = cap_rx.pop_blocking() {
+    loop {
+        let frame = match cap_rx.pop_blocking_or_idle(|| {
+            encoder.is_some() && !connected.load(Ordering::Acquire)
+        }) {
+            BlockingPop::Item(f) => f,
+            BlockingPop::Idle => {
+                encoder = None;
+                last_enc_params = None;
+                last_pushed_extradata = None;
+                last_encode_start_at = None;
+                filter.reset();
+                continue;
+            }
+            BlockingPop::Closed => break,
+        };
         if reconf_rx.has_changed().unwrap_or(false) {
             let next = *reconf_rx.borrow_and_update();
             target_w = next.width;
@@ -1909,6 +2022,11 @@ fn run_encode_thread(
         }
 
         if !connected.load(Ordering::Acquire) {
+            encoder = None;
+            last_enc_params = None;
+            last_pushed_extradata = None;
+            last_encode_start_at = None;
+            filter.reset();
             continue;
         }
 
@@ -1943,8 +2061,8 @@ fn run_encode_thread(
 
         let lan_direct = is_lan_direct.load(Ordering::Acquire);
         let manual_disp = user_display_override.load(Ordering::Acquire);
-        // Smart WAN Relay profile + explicit DisplayConfig target scaling (`WIN-06`).
-        let (enc_w, enc_h, nominal_fps) = resolve_encode_dimensions(
+        // Smart WAN Relay profile + P2P WAN 60fps + explicit DisplayConfig target scaling (`WIN-06`).
+        let (enc_w, enc_h, base_nominal_fps) = resolve_encode_dimensions(
             frame.width,
             frame.height,
             target_w,
@@ -1954,6 +2072,16 @@ fn run_encode_thread(
             manual_disp,
             scale_to_target,
         );
+        let (nominal_fps, pacing, paced_fps) = {
+            let f = flow.lock().unwrap();
+            let fps = if f.is_direct_link() && !manual_disp {
+                base_nominal_fps.max(target_fps.min(60))
+            } else {
+                base_nominal_fps
+            };
+            (fps, f.pre_encode_pacing(fps, lan_direct), f.target_fps())
+        };
+        pacing_interval_us.store(pacing.min_interval_us, Ordering::Release);
 
         let cur_vcfg_gen = vcfg_req_gen.load(Ordering::Acquire);
         let wants_vcfg_gen = cur_vcfg_gen != encoded_vcfg_gen;
@@ -2008,12 +2136,6 @@ fn run_encode_thread(
             force_idr = true;
         }
 
-        let (pacing, paced_fps) = {
-            let f = flow.lock().unwrap();
-            (f.pre_encode_pacing(nominal_fps, lan_direct), f.target_fps())
-        };
-        pacing_interval_us.store(pacing.min_interval_us, Ordering::Release);
-
         // Enforce depth-1 encode-to-send dequeue gating for both P-frames and duplicate same-epoch
         // IDRs so a stalled WAN write can never spin the encoder into an IDR eviction storm.
         let queued_len = enc_tx.len();
@@ -2043,12 +2165,13 @@ fn run_encode_thread(
             }
         }
 
-        let should_enc = filter.should_encode(frame.frame_hash, enc_w, enc_h, force_idr);
-        encoded_frames.store(filter.encoded_count(), Ordering::Release);
-        skipped_frames.store(filter.skipped_count(), Ordering::Release);
-        if !should_enc {
+        let Some(filter_decision) =
+            filter.check_encode(frame.frame_hash, enc_w, enc_h, force_idr)
+        else {
+            filter.record_skipped();
+            skipped_frames.store(filter.skipped_count(), Ordering::Release);
             continue;
-        }
+        };
 
         let Some(ref mut enc) = encoder else {
             if explicit_idr {
@@ -2103,6 +2226,8 @@ fn run_encode_thread(
         let encode_started = Instant::now();
         match enc.encode_to_size(&frame, enc_w, enc_h, force_idr) {
             Ok(encoded) => {
+                filter.commit_encoded(filter_decision);
+                encoded_frames.store(filter.encoded_count(), Ordering::Release);
                 last_encode_start_at = Some(encode_started);
                 if !connected.load(Ordering::Acquire)
                     || session_gen.load(Ordering::Acquire) != cur_gen

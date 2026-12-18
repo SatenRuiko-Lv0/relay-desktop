@@ -2553,3 +2553,159 @@ fn audit_win_unit_regressions_inp01_inp07_inp08_win02_win06_win07_net07() {
     assert_eq!(flow.baseline_rtt_ms(), 300);
     assert_eq!(flow.excess_rtt_ms(), 0);
 }
+
+#[tokio::test]
+async fn ipc_relay_geo_policy_routes_and_config_compat() {
+    // 1. Unconfigured host returns HTTP 200 { ok: false, supported: false, error: ... }
+    let tmp_uncfg = TempDir::new().unwrap();
+    let host_uncfg = HostRuntime::start(HostConfig {
+        ipc_listen: "127.0.0.1:0".parse().unwrap(),
+        relay_cfg: None,
+        data_dir: tmp_uncfg.path().to_path_buf(),
+        mock_capture: true,
+        capture_mode: CaptureMode::Mock,
+        encoder_preference: EncoderPreference::Software,
+        input_mode: InputMode::DryRun,
+        ..HostConfig::default()
+    })
+    .await
+    .unwrap();
+    let (code, body) = http_json(
+        host_uncfg.ipc_addr(),
+        host_uncfg.ipc_token(),
+        "GET",
+        "/host/relay/geo-policy",
+        None,
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(body["ok"], json!(false));
+    assert_eq!(body["supported"], json!(false));
+    assert_eq!(body["error"], json!("尚未配置个人 VPS 中继"));
+
+    // Invalid POST mode -> 400 Bad Request
+    let (code, bad_body) = http_json(
+        host_uncfg.ipc_addr(),
+        host_uncfg.ipc_token(),
+        "POST",
+        "/host/relay/geo-policy",
+        Some(&json!({"mode": "invalid_mode"})),
+    )
+    .await;
+    assert_eq!(code, 400);
+    assert_eq!(bad_body["ok"], json!(false));
+    host_uncfg.shutdown().await;
+
+    // 2. Configured host talking to a real RunningTestRelay
+    let relay = RunningTestRelay::start().await;
+    let relay_uri = relay.endpoint_config().to_uri().unwrap();
+    let tmp = TempDir::new().unwrap();
+    let host = HostRuntime::start(HostConfig {
+        ipc_listen: "127.0.0.1:0".parse().unwrap(),
+        relay_cfg: Some(relay_uri),
+        data_dir: tmp.path().to_path_buf(),
+        mock_capture: true,
+        capture_mode: CaptureMode::Mock,
+        encoder_preference: EncoderPreference::Software,
+        input_mode: InputMode::DryRun,
+        ..HostConfig::default()
+    })
+    .await
+    .unwrap();
+
+    let (code, st) = http_json(
+        host.ipc_addr(),
+        host.ipc_token(),
+        "GET",
+        "/host/relay/geo-policy",
+        None,
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(st["ok"], json!(true));
+    assert_eq!(st["supported"], json!(true));
+    assert_eq!(st["configured"], json!("auto"));
+    assert_eq!(st["vps_region"], json!("local"));
+    assert_eq!(st["effective"], json!("allow_all"));
+    assert!(st["cn_v4_ranges"].as_u64().unwrap_or(0) > 0);
+    assert!(st["cn_v6_ranges"].as_u64().unwrap_or(0) > 0);
+
+    let (code, updated) = http_json(
+        host.ipc_addr(),
+        host.ipc_token(),
+        "POST",
+        "/host/relay/geo-policy",
+        Some(&json!({"mode": "block_cn"})),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(updated["ok"], json!(true));
+    assert_eq!(updated["supported"], json!(true));
+    assert_eq!(updated["configured"], json!("block_cn"));
+    assert_eq!(updated["effective"], json!("block_cn"));
+
+    // Backwards-compatible /host/config accepts lan_probe + optional transport_mode
+    let (code, cfg_resp) = http_json(
+        host.ipc_addr(),
+        host.ipc_token(),
+        "POST",
+        "/host/config",
+        Some(&json!({"lan_probe": false, "transport_mode": "tcp_relay"})),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(cfg_resp["ok"], json!(true));
+    assert_eq!(cfg_resp["restarting"], json!(false));
+
+    let (code, state_json) =
+        http_json(host.ipc_addr(), host.ipc_token(), "GET", "/host/state?lite=1", None).await;
+    assert_eq!(code, 200);
+    assert!(state_json["direct_path"].is_null());
+    assert_eq!(state_json["direct_control_active"], json!(false));
+
+    // Re-enabling lan_probe when listener was already bound stays live without restart
+    let (code, cfg_live) = http_json(
+        host.ipc_addr(),
+        host.ipc_token(),
+        "POST",
+        "/host/config",
+        Some(&json!({"lan_probe": true})),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(cfg_live["ok"], json!(true));
+    assert_eq!(cfg_live["restarting"], json!(false));
+
+    host.shutdown().await;
+
+    // 3. Host booted relay-only (lan_probe = false -> lan_listener_bound = false) must restart
+    // when enabling P2P so LanDirectListener binds properly.
+    let tmp_relay_only = TempDir::new().unwrap();
+    let host_relay_only = HostRuntime::start(HostConfig {
+        ipc_listen: "127.0.0.1:0".parse().unwrap(),
+        relay_cfg: Some(relay.endpoint_config().to_uri().unwrap()),
+        data_dir: tmp_relay_only.path().to_path_buf(),
+        mock_capture: true,
+        capture_mode: CaptureMode::Mock,
+        encoder_preference: EncoderPreference::Software,
+        input_mode: InputMode::DryRun,
+        lan_probe: false,
+        ..HostConfig::default()
+    })
+    .await
+    .unwrap();
+    let (code, cfg_restart) = http_json(
+        host_relay_only.ipc_addr(),
+        host_relay_only.ipc_token(),
+        "POST",
+        "/host/config",
+        Some(&json!({"lan_probe": true})),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(cfg_restart["ok"], json!(true));
+    assert_eq!(cfg_restart["restarting"], json!(true));
+
+    host_relay_only.shutdown().await;
+    relay.shutdown().await;
+}

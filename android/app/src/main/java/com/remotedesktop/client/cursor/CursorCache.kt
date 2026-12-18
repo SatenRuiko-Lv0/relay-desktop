@@ -210,6 +210,7 @@ class CursorStateModel(
         visible = true
         cursorHash = 0u
         lastLocalMoveMs = 0L
+        ewmaRttMs = 0.0
         onInvalidate?.invoke()
     }
 

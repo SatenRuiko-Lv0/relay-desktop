@@ -26,24 +26,19 @@ core-proto = { workspace = true }
 core-transport = { workspace = true }
 core-client = { workspace = true }
 anyhow = { workspace = true }
-async-trait = { workspace = true }
-base64 = { workspace = true }
-bytes = { workspace = true }
 clap = { version = "4.5", features = ["derive", "env"] }
 hex = { workspace = true }
 httparse = "1.10"
-postcard = { workspace = true }
 qrcode = { version = "0.15", default-features = false }
 rand = { workspace = true }
 serde = { workspace = true }
 serde_json = "1.0"
-sha2 = { workspace = true }
 subtle = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
-url = { workspace = true }
+zeroize = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 tao = "0.33"
@@ -100,7 +95,5 @@ windows = { version = "0.61.3", features = [
 relay-server = { path = "../relay-server" }
 sim-net = { path = "../sim-net" }
 quinn = { workspace = true }
-rcgen = { workspace = true }
-rustls = { workspace = true }
 rustls-pki-types = "1.11"
 tempfile = "3.14"

@@ -4,7 +4,6 @@ use core_proto::frame::MAX_CURSOR_DIM;
 use core_proto::{CursorImage, CursorState};
 
 use crate::capture::CaptureBounds;
-use crate::pipeline::hash_frame_bytes;
 
 #[derive(Debug, Clone)]
 pub struct CapturedCursor {
@@ -20,7 +19,7 @@ pub enum CursorSample {
 }
 
 /// Computes a collision-resistant cursor cache hash covering RGBA pixels, dimensions, and hotspot
-/// coordinates (`INP-07`) so cursors with identical pixels but different hotspots never collide.
+/// coordinates (`INP-07`) directly over `(meta, rgba)` with zero extra heap allocation.
 pub fn compute_cursor_hash(
     rgba: &[u8],
     width: u16,
@@ -28,15 +27,49 @@ pub fn compute_cursor_hash(
     hotspot_x: u16,
     hotspot_y: u16,
 ) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+
     let mut meta = [0u8; 8];
     meta[0..2].copy_from_slice(&width.to_le_bytes());
     meta[2..4].copy_from_slice(&height.to_le_bytes());
     meta[4..6].copy_from_slice(&hotspot_x.to_le_bytes());
     meta[6..8].copy_from_slice(&hotspot_y.to_le_bytes());
-    let mut buf = Vec::with_capacity(meta.len() + rgba.len());
-    buf.extend_from_slice(&meta);
-    buf.extend_from_slice(rgba);
-    hash_frame_bytes(&buf).max(1)
+
+    let mut h0: u64 = (OFFSET ^ u64::from_le_bytes(meta)).wrapping_mul(PRIME);
+    let mut h1: u64 = OFFSET ^ 0x9e37_79b9_7f4a_7c15;
+    let mut h2: u64 = OFFSET ^ 0xc2b2_ae3d_27d4_eb4f;
+    let mut h3: u64 = OFFSET ^ 0x1656_67b1_9e37_79f9;
+
+    let chunks32 = rgba.chunks_exact(32);
+    let rem = chunks32.remainder();
+    for chunk in chunks32 {
+        let v0 = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+        let v1 = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+        let v2 = u64::from_le_bytes(chunk[16..24].try_into().unwrap());
+        let v3 = u64::from_le_bytes(chunk[24..32].try_into().unwrap());
+        h0 = (h0 ^ v0).wrapping_mul(PRIME);
+        h1 = (h1 ^ v1).wrapping_mul(PRIME);
+        h2 = (h2 ^ v2).wrapping_mul(PRIME);
+        h3 = (h3 ^ v3).wrapping_mul(PRIME);
+    }
+
+    let mut hash = h0
+        ^ h1.rotate_left(13)
+        ^ h2.rotate_left(29)
+        ^ h3.rotate_left(47);
+    hash = hash.wrapping_mul(PRIME);
+
+    let chunks8 = rem.chunks_exact(8);
+    let tail = chunks8.remainder();
+    for chunk in chunks8 {
+        let v = u64::from_le_bytes(chunk.try_into().unwrap());
+        hash = (hash ^ v).wrapping_mul(PRIME);
+    }
+    for &b in tail {
+        hash = (hash ^ b as u64).wrapping_mul(PRIME);
+    }
+    hash.max(1)
 }
 
 /// Repairs non-alpha 24bpp/indexed Win32 color cursors whose 32bpp `GetDIBits` readout yields
@@ -146,6 +179,10 @@ pub struct CursorShapeWatcher {
     dry_run: bool,
     last_hash: Option<u64>,
     last_visible: Option<bool>,
+    last_hcursor: isize,
+    last_flags: u32,
+    has_os_cursor_cache: bool,
+    last_pos: Option<(u16, u16)>,
     capture_bounds: Arc<RwLock<CaptureBounds>>,
 }
 
@@ -162,6 +199,10 @@ impl CursorShapeWatcher {
             dry_run,
             last_hash: None,
             last_visible: None,
+            last_hcursor: 0,
+            last_flags: 0,
+            has_os_cursor_cache: false,
+            last_pos: None,
             capture_bounds,
         }
     }
@@ -169,6 +210,10 @@ impl CursorShapeWatcher {
     pub fn reset_session_cache(&mut self) {
         self.last_hash = None;
         self.last_visible = None;
+        self.last_hcursor = 0;
+        self.last_flags = 0;
+        self.has_os_cursor_cache = false;
+        self.last_pos = None;
     }
 
     pub fn last_visible(&self) -> Option<bool> {
@@ -182,11 +227,13 @@ impl CursorShapeWatcher {
             CursorSample::Visible { state, image } => {
                 let hash_changed = self.last_hash != Some(image.cursor_hash);
                 let vis_changed = self.last_visible != Some(true);
-                if !hash_changed && !vis_changed {
+                let pos_changed = self.last_pos != Some((state.x, state.y));
+                if !hash_changed && !vis_changed && !pos_changed {
                     return None;
                 }
                 self.last_hash = Some(image.cursor_hash);
                 self.last_visible = Some(true);
+                self.last_pos = Some((state.x, state.y));
                 Some(CapturedCursor {
                     state,
                     image: if hash_changed { Some(image) } else { None },
@@ -197,6 +244,7 @@ impl CursorShapeWatcher {
                     return None;
                 }
                 self.last_visible = Some(false);
+                self.last_pos = Some((x, y));
                 Some(CapturedCursor {
                     state: CursorState {
                         visible: false,
@@ -217,8 +265,43 @@ impl CursorShapeWatcher {
         #[cfg(windows)]
         {
             let bounds = *self.capture_bounds.read().unwrap();
-            match win_impl::capture_os_cursor(bounds) {
-                Ok(sample) => self.process_sample(sample),
+            let (ci, nx, ny, visible) = win_impl::query_cursor_info(bounds)?;
+            if !visible {
+                self.has_os_cursor_cache = false;
+                return self.process_sample(CursorSample::Hidden { x: nx, y: ny });
+            }
+            let hcur = ci.hCursor.0 as isize;
+            let flags = ci.flags.0;
+            if self.has_os_cursor_cache
+                && self.last_hcursor == hcur
+                && self.last_flags == flags
+            {
+                if let Some(cached_hash) = self.last_hash {
+                    let vis_changed = self.last_visible != Some(true);
+                    let pos_changed = self.last_pos != Some((nx, ny));
+                    if !vis_changed && !pos_changed {
+                        return None;
+                    }
+                    self.last_visible = Some(true);
+                    self.last_pos = Some((nx, ny));
+                    return Some(CapturedCursor {
+                        state: CursorState {
+                            visible: true,
+                            x: nx,
+                            y: ny,
+                            cursor_hash: cached_hash,
+                        },
+                        image: None,
+                    });
+                }
+            }
+            match win_impl::capture_os_cursor_bitmap(ci, nx, ny) {
+                Ok(sample) => {
+                    self.last_hcursor = hcur;
+                    self.last_flags = flags;
+                    self.has_os_cursor_cache = true;
+                    self.process_sample(sample)
+                }
                 Err(_) => None,
             }
         }
@@ -293,21 +376,27 @@ mod win_impl {
         }
     }
 
-    pub fn capture_os_cursor(bounds: CaptureBounds) -> Result<CursorSample, ()> {
+    pub fn query_cursor_info(bounds: CaptureBounds) -> Option<(CURSORINFO, u16, u16, bool)> {
         unsafe {
             let mut ci = CURSORINFO {
                 cbSize: std::mem::size_of::<CURSORINFO>() as u32,
                 ..Default::default()
             };
             if GetCursorInfo(&mut ci).is_err() {
-                return Err(());
+                return None;
             }
             let (nx, ny) = bounds.pixel_to_normalized(ci.ptScreenPos.x, ci.ptScreenPos.y);
-            let visible = (ci.flags.0 & CURSOR_SHOWING.0) != 0;
-            if !visible || ci.hCursor.is_invalid() {
-                return Ok(CursorSample::Hidden { x: nx, y: ny });
-            }
+            let visible = (ci.flags.0 & CURSOR_SHOWING.0) != 0 && !ci.hCursor.is_invalid();
+            Some((ci, nx, ny, visible))
+        }
+    }
 
+    pub fn capture_os_cursor_bitmap(
+        ci: CURSORINFO,
+        nx: u16,
+        ny: u16,
+    ) -> Result<CursorSample, ()> {
+        unsafe {
             let mut ii = ICONINFO::default();
             if GetIconInfo(ci.hCursor.into(), &mut ii).is_err() {
                 return Err(());
@@ -570,5 +659,21 @@ mod tests {
         assert_eq!((w, h), (MAX_CURSOR_DIM, MAX_CURSOR_DIM));
         assert_eq!(out.len(), (w as usize) * (h as usize) * 4);
         assert!(hx < w && hy < h);
+    }
+
+    #[test]
+    fn compute_cursor_hash_distinguishes_hotspot_dims_and_pixels() {
+        let rgba_a = vec![0x11u8; 32 * 32 * 4];
+        let mut rgba_b = rgba_a.clone();
+        rgba_b[127] ^= 0x01;
+
+        let h1 = compute_cursor_hash(&rgba_a, 32, 32, 0, 0);
+        let h2 = compute_cursor_hash(&rgba_a, 32, 32, 4, 4);
+        let h3 = compute_cursor_hash(&rgba_b, 32, 32, 0, 0);
+        let h4 = compute_cursor_hash(&rgba_a, 16, 64, 0, 0);
+        assert_ne!(h1, 0);
+        assert_ne!(h1, h2);
+        assert_ne!(h1, h3);
+        assert_ne!(h1, h4);
     }
 }

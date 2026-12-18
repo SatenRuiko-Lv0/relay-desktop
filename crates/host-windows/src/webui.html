@@ -154,6 +154,32 @@
   .pill.warn { background: var(--warn-soft); color: var(--warn); }
   .pill.danger { background: var(--danger-soft); color: var(--danger); }
   .pill.accent { background: var(--accent-soft); color: var(--accent); }
+  .pill.emerald { background: rgba(16, 185, 129, 0.14); color: #059669; }
+  .pill.sky { background: rgba(14, 165, 233, 0.14); color: #0284c7; }
+  @media (prefers-color-scheme: dark) {
+    .pill.emerald { background: rgba(16, 185, 129, 0.18); color: #34d399; }
+    .pill.sky { background: rgba(56, 189, 248, 0.18); color: #38bdf8; }
+  }
+  .btn:disabled, .seg-btn:disabled { opacity: 0.52; cursor: not-allowed; }
+  .btn:focus-visible, .seg-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .seg-group {
+    display: inline-flex; flex-wrap: wrap; gap: 6px; padding: 4px;
+    border-radius: 12px; background: var(--input-bg); border: 1px solid var(--card-border);
+  }
+  .seg-btn {
+    border: 0; background: transparent; color: var(--sub);
+    padding: 7px 12px; border-radius: 9px; font-size: 12.5px; font-weight: 600;
+    cursor: pointer; transition: all 0.15s ease; white-space: nowrap;
+  }
+  .seg-btn:hover:not(:disabled) { color: var(--text); background: var(--accent-soft); }
+  .seg-btn.active {
+    background: var(--accent); color: #fff;
+    box-shadow: 0 3px 10px rgba(0, 122, 255, 0.25);
+  }
+  .soft-note {
+    padding: 10px 13px; border-radius: 12px; font-size: 12.5px; line-height: 1.5;
+    background: var(--input-bg); border: 1px solid var(--card-border); color: var(--sub);
+  }
   .dev-list { display: flex; flex-direction: column; gap: 10px; }
   .dev-item {
     display: flex; align-items: center; justify-content: space-between; gap: 12px;
@@ -274,7 +300,10 @@
             <h2 class="card-title">本机在线状态</h2>
             <p class="card-desc" id="relayNodeText">尚未绑定私有 VPS 节点</p>
           </div>
-          <span class="pill warn" id="onlineBadge">未配置节点</span>
+          <div class="row" style="gap:8px;justify-content:flex-end;">
+            <span class="pill sky" id="transportBadge" style="display:none;">极速中继</span>
+            <span class="pill warn" id="onlineBadge">未配置节点</span>
+          </div>
         </div>
         <div class="stats-grid">
           <div class="stat-box">
@@ -306,6 +335,53 @@
           <button class="btn primary" onclick="saveVpsConfig()">保存并上线</button>
           <button class="btn soft" onclick="copyCurrentUri()">复制当前接入码</button>
           <button class="btn ghost" onclick="clearVpsConfig()">断开节点</button>
+        </div>
+      </div>
+
+      <div class="card" id="geoPolicyCard">
+        <div class="row-between" style="align-items:flex-start;">
+          <div>
+            <h2 class="card-title">
+              <span>🛡️ 中继地域访问策略 (GeoIP)</span>
+              <span class="pill accent" id="geoStatusPill">检测中</span>
+            </h2>
+            <p class="card-desc" style="margin-bottom:10px;">
+              仅中国大陆 IP 归类为 CN（港澳台按海外处理）；被拦截连接在 TLS/QUIC 握手前静默丢弃
+            </p>
+          </div>
+          <button type="button" class="btn ghost" id="btnGeoRefresh" onclick="refreshGeoPolicy()">刷新</button>
+        </div>
+
+        <div id="geoUnsupportedNote" class="soft-note" style="display:none;">
+          当前中继未配置或版本较旧，升级至 v1.0.0 中继后可在此实时管理
+        </div>
+
+        <div id="geoStatsGrid" class="stats-grid" style="margin-top:0;">
+          <div class="stat-box">
+            <div class="stat-k">VPS 所在区域</div>
+            <div class="stat-v" id="geoVpsRegion">-</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-k">当前生效规则</div>
+            <div class="stat-v" id="geoEffectiveRule">-</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-k">已拦截次数</div>
+            <div class="stat-v" id="geoBlockedCount">0</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-k">APNIC 规则库条数</div>
+            <div class="stat-v" id="geoRangesCount" style="font-size:13px;">-</div>
+          </div>
+        </div>
+
+        <div class="row" style="margin-top:12px;">
+          <div class="seg-group" id="geoPolicyGroup" role="group" aria-label="中继地域访问策略">
+            <button type="button" class="seg-btn" data-geo-mode="auto" aria-pressed="false" onclick="setGeoPolicy('auto')">智能默认</button>
+            <button type="button" class="seg-btn" data-geo-mode="block_cn" aria-pressed="false" onclick="setGeoPolicy('block_cn')">仅限海外 (拦CN)</button>
+            <button type="button" class="seg-btn" data-geo-mode="block_non_cn" aria-pressed="false" onclick="setGeoPolicy('block_non_cn')">仅限大陆 (拦海外)</button>
+            <button type="button" class="seg-btn" data-geo-mode="allow_all" aria-pressed="false" onclick="setGeoPolicy('allow_all')">全部放行</button>
+          </div>
         </div>
       </div>
     </section>
@@ -387,17 +463,26 @@
           </label>
         </div>
 
-        <div class="switch-row">
-          <div>
-            <div style="font-weight:700;font-size:14px;">局域网自动直连加速</div>
-            <div style="font-size:12px;color:var(--sub);margin-top:2px;">
-              同一 Wi-Fi / 内网时自动切换低延迟局域网通道
+        <div class="switch-row" style="flex-direction:column;align-items:stretch;gap:10px;">
+          <div class="row-between">
+            <div>
+              <label for="chkLanProbe" style="font-weight:700;font-size:14px;cursor:pointer;display:inline-block;">P2P 自动直连加速（局域网 / IPv6 / IPv4，失败自动回退中继）</label>
+              <div id="p2pModeDesc" style="font-size:12px;color:var(--sub);margin-top:2px;">
+                网络传输策略：极速中继 + 自动 P2P 直连 (推荐) — 优先尝试局域网与 P2P 打洞直连，失败自动无缝回退个人中继
+              </div>
             </div>
+            <label class="switch">
+              <input type="checkbox" id="chkLanProbe" aria-describedby="p2pModeDesc" onchange="setP2pMode(this.checked)" />
+              <span class="slider"></span>
+            </label>
           </div>
-          <label class="switch">
-            <input type="checkbox" id="chkLanProbe" onchange="toggleConfigBool('lan_probe', this.checked)" />
-            <span class="slider"></span>
-          </label>
+          <div class="row" style="justify-content:space-between;">
+            <div class="seg-group" role="group" aria-label="网络传输策略">
+              <button type="button" class="seg-btn active" id="btnNetSmart" aria-pressed="true" onclick="setP2pMode(true)">智能直连（自动 P2P，失败无缝回退中继）</button>
+              <button type="button" class="seg-btn" id="btnNetRelayOnly" aria-pressed="false" onclick="setP2pMode(false)">仅走中继（跳过 P2P 探测）</button>
+            </div>
+            <span style="font-size:11.5px;color:var(--sub);" id="netModeSummary">极速中继 + 自动 P2P 直连 (推荐)</span>
+          </div>
         </div>
 
         <div class="switch-row">
@@ -447,6 +532,9 @@
 
 <script>
 let currentState = null;
+let geoPolicyState = null;
+let geoLoading = false;
+let geoLoadedOnce = false;
 let vpsInputDirty = false;
 let hostNameDirty = false;
 let relayIpcToken = '';
@@ -469,6 +557,9 @@ window.__setRelayToken = (tok) => {
   if (typeof tok === 'string' && tok) {
     relayIpcToken = tok;
     refresh();
+    if (!geoLoadedOnce) {
+      refreshGeoPolicy();
+    }
   }
 };
 
@@ -505,9 +596,202 @@ function fmtTime(sec) {
   return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+function resolveTransportBadge(st) {
+  const dpRaw = st && st.direct_path ? String(st.direct_path).trim() : '';
+  const dp = (dpRaw && dpRaw !== 'None' && dpRaw !== 'none') ? dpRaw : '';
+  const raw = dp || String((st && st.active_transport) || '').trim();
+  if (!raw || raw === 'None' || raw === 'none') return null;
+  if (raw === 'LanDirect' || raw === 'TcpLanDirect' || raw === 'QuicLanDirect' || raw === 'WssLanDirect') {
+    return { label: 'LAN 直连', cls: 'pill ok' };
+  }
+  if (raw === 'P2pIpv6') {
+    return { label: 'P2P IPv6 直连', cls: 'pill emerald' };
+  }
+  if (raw === 'P2pIpv4') {
+    return { label: 'P2P IPv4 直连', cls: 'pill emerald' };
+  }
+  if (raw === 'TcpRelay' || raw === 'Quic' || raw === 'Wss') {
+    return { label: '极速中继', cls: 'pill sky' };
+  }
+  return { label: raw, cls: 'pill accent' };
+}
+
+function syncNetworkModeUi(lanProbeEnabled) {
+  const enabled = !!lanProbeEnabled;
+  const chk = document.getElementById('chkLanProbe');
+  if (chk) chk.checked = enabled;
+  const smartBtn = document.getElementById('btnNetSmart');
+  const relayBtn = document.getElementById('btnNetRelayOnly');
+  const summary = document.getElementById('netModeSummary');
+  if (smartBtn) {
+    smartBtn.classList.toggle('active', enabled);
+    smartBtn.setAttribute('aria-pressed', enabled ? 'true' : 'false');
+  }
+  if (relayBtn) {
+    relayBtn.classList.toggle('active', !enabled);
+    relayBtn.setAttribute('aria-pressed', !enabled ? 'true' : 'false');
+  }
+  if (summary) {
+    summary.textContent = enabled ? '极速中继 + 自动 P2P 直连 (推荐)' : '仅走中继（跳过 P2P 探测）';
+  }
+}
+
+function fmtVpsRegion(region) {
+  if (region === 'overseas') return '海外节点';
+  if (region === 'cn') return '中国大陆节点';
+  if (region === 'local') return '本地节点';
+  return '-';
+}
+
+function fmtEffectiveRule(mode) {
+  if (mode === 'block_cn') return '拦截中国大陆 IP';
+  if (mode === 'block_non_cn') return '拦截海外 IP';
+  if (mode === 'allow_all') return '全部放行';
+  return '-';
+}
+
+function fmtConfiguredRule(mode) {
+  if (mode === 'auto') return '智能默认';
+  if (mode === 'block_cn') return '仅限海外';
+  if (mode === 'block_non_cn') return '仅限大陆';
+  if (mode === 'allow_all') return '全部放行';
+  return '未启用';
+}
+
+function renderGeoPolicy(data) {
+  const pill = document.getElementById('geoStatusPill');
+  const note = document.getElementById('geoUnsupportedNote');
+  const stats = document.getElementById('geoStatsGrid');
+  const btns = document.querySelectorAll('#geoPolicyGroup .seg-btn');
+  const refreshBtn = document.getElementById('btnGeoRefresh');
+  if (refreshBtn) refreshBtn.disabled = geoLoading;
+
+  if (!data || !data.supported) {
+    geoPolicyState = data && data.supported === false ? data : null;
+    if (pill) {
+      pill.className = 'pill accent';
+      pill.textContent = '未支持/离线';
+    }
+    if (note) {
+      note.textContent = '当前中继未配置或版本较旧，升级至 v1.0.0 中继后可在此实时管理';
+      note.style.display = 'block';
+    }
+    if (stats) stats.style.display = 'none';
+    btns.forEach(b => {
+      b.classList.remove('active');
+      b.setAttribute('aria-pressed', 'false');
+      b.disabled = true;
+    });
+    return;
+  }
+
+  geoPolicyState = data;
+  if (note) note.style.display = 'none';
+  if (stats) stats.style.display = 'grid';
+
+  if (pill) {
+    pill.className = data.effective === 'allow_all' ? 'pill accent' : 'pill ok';
+    pill.textContent = `${fmtConfiguredRule(data.configured)} · ${fmtEffectiveRule(data.effective)}`;
+  }
+  const regEl = document.getElementById('geoVpsRegion');
+  const effEl = document.getElementById('geoEffectiveRule');
+  const blkEl = document.getElementById('geoBlockedCount');
+  const rngEl = document.getElementById('geoRangesCount');
+  if (regEl) regEl.textContent = fmtVpsRegion(data.vps_region);
+  if (effEl) effEl.textContent = fmtEffectiveRule(data.effective);
+  if (blkEl) blkEl.textContent = String(Number(data.blocked_count || 0));
+  if (rngEl) {
+    const rangesText = `${Number(data.cn_v4_ranges || 0)} IPv4 + ${Number(data.cn_v6_ranges || 0)} IPv6`;
+    rngEl.textContent = rangesText;
+    rngEl.title = rangesText;
+  }
+
+  btns.forEach(b => {
+    const active = b.dataset.geoMode === data.configured;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-pressed', active ? 'true' : 'false');
+    b.disabled = geoLoading;
+  });
+}
+
+async function refreshGeoPolicy() {
+  if (!relayIpcToken || geoLoading) return;
+  geoLoading = true;
+  geoLoadedOnce = true;
+  const refreshBtn = document.getElementById('btnGeoRefresh');
+  if (refreshBtn) refreshBtn.disabled = true;
+  try {
+    const r = await apiFetch('/host/relay/geo-policy');
+    if (!r.ok) {
+      renderGeoPolicy({ ok: false, supported: false });
+      return;
+    }
+    const j = await r.json();
+    if (j && j.ok && j.supported) {
+      renderGeoPolicy(j);
+    } else if (j && j.supported === false) {
+      renderGeoPolicy(j);
+    } else {
+      renderGeoPolicy({ ok: false, supported: false });
+    }
+  } catch (_) {
+    renderGeoPolicy({ ok: false, supported: false });
+  } finally {
+    geoLoading = false;
+    const rb = document.getElementById('btnGeoRefresh');
+    if (rb) rb.disabled = false;
+    document.querySelectorAll('#geoPolicyGroup .seg-btn').forEach(b => {
+      b.disabled = !(geoPolicyState && geoPolicyState.supported);
+    });
+  }
+}
+
+async function setGeoPolicy(mode) {
+  if (geoLoading || !geoPolicyState || !geoPolicyState.supported) return;
+  const curCfg = geoPolicyState.configured;
+  const curEffective = geoPolicyState.effective;
+  if (curCfg === mode) return;
+
+  const targetEffective = mode === 'auto'
+    ? (geoPolicyState.vps_region === 'overseas' ? 'block_cn'
+      : (geoPolicyState.vps_region === 'cn' ? 'block_non_cn' : 'allow_all'))
+    : mode;
+  if ((targetEffective === 'block_cn' || targetEffective === 'block_non_cn') && targetEffective !== curEffective) {
+    const ok = window.confirm('警告：切换该严格拦截策略可能导致当前处于被拦截区域的设备立即断开连接，是否确认应用？');
+    if (!ok) return;
+  }
+
+  geoLoading = true;
+  document.querySelectorAll('#geoPolicyGroup .seg-btn').forEach(b => { b.disabled = true; });
+  const rb = document.getElementById('btnGeoRefresh');
+  if (rb) rb.disabled = true;
+  try {
+    const r = await apiFetch('/host/relay/geo-policy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode })
+    });
+    const j = await r.json();
+    if (j && j.ok && j.supported) {
+      renderGeoPolicy(j);
+      showToast(`中继地域策略已更新：${fmtEffectiveRule(j.effective)}`);
+    } else if (j && j.supported === false) {
+      renderGeoPolicy(j);
+      showToast(j.error || '当前中继版本暂不支持在线修改 GeoIP 策略');
+    } else {
+      showToast((j && j.error) || '更新 GeoIP 策略失败');
+    }
+  } catch (_) {
+    showToast('连接 VPS 中继失败，请稍后重试');
+  } finally {
+    geoLoading = false;
+    renderGeoPolicy(geoPolicyState);
+  }
+}
+
 async function refresh() {
   try {
-    const [stRes, devRes] = await Promise.all([apiFetch('/host/state'), apiFetch('/host/devices')]);
+    const [stRes, devRes] = await Promise.all([apiFetch('/host/state?lite=1'), apiFetch('/host/devices')]);
     if (!stRes.ok || !devRes.ok) return;
     const st = await stRes.json();
     const dv = await devRes.json();
@@ -559,7 +843,7 @@ async function refresh() {
     }
 
     const svcSt = st.service || { installed: false, running: false, pipe_ready: false };
-    window._svcInstalled = !!svcSt.installed;
+    window._svcPipeReady = !!svcSt.pipe_ready;
     const svcBadge = document.getElementById('serviceBadge');
     const svcBtn = document.getElementById('btnServiceToggle');
     const svcDesc = document.getElementById('serviceDesc');
@@ -575,6 +859,7 @@ async function refresh() {
         svcBadge.textContent = '已安装(未就绪)';
         svcBtn.className = 'btn primary';
         svcBtn.textContent = '重新启用';
+        svcDesc.textContent = '服务已安装但当前未就绪，点击「重新启用」修复并启动系统增强服务（一次性管理员授权）';
       } else {
         svcBadge.className = 'pill accent';
         svcBadge.textContent = '未开启';
@@ -585,10 +870,22 @@ async function refresh() {
     }
 
     const activeBanner = document.getElementById('activeSessionBanner');
+    const linkInfo = resolveTransportBadge(st);
+    const linkBadge = document.getElementById('transportBadge');
+    if (linkBadge) {
+      if (st.active_sessions > 0 && linkInfo) {
+        linkBadge.className = linkInfo.cls;
+        linkBadge.textContent = linkInfo.label;
+        linkBadge.style.display = 'inline-flex';
+      } else {
+        linkBadge.style.display = 'none';
+      }
+    }
     if (st.active_client) {
       activeBanner.style.display = 'flex';
       document.getElementById('activeClientTitle').textContent = `📱 正在被 ${st.active_client.device_name} 控制`;
-      document.getElementById('activeClientSub').textContent = `设备 ID: ${st.active_client.device_id} · 实时码率 ${st.bitrate_kbps} kbps`;
+      const pathText = linkInfo ? ` · ${linkInfo.label}` : '';
+      document.getElementById('activeClientSub').textContent = `设备 ID: ${st.active_client.device_id} · 实时码率 ${st.bitrate_kbps} kbps${pathText}`;
     } else {
       activeBanner.style.display = 'none';
     }
@@ -604,7 +901,7 @@ async function refresh() {
     flowPill.className = 'pill ' + (st.active_sessions > 0 ? 'ok' : (st.relay_configured ? 'accent' : 'warn'));
 
     document.getElementById('chkVpsAuto').checked = !!st.allow_vps_key_connect;
-    document.getElementById('chkLanProbe').checked = !!st.lan_probe;
+    syncNetworkModeUi(st.lan_probe);
     document.getElementById('chkPrivacy').checked = !!dc.privacy_screen;
     document.getElementById('fps30Btn').className = 'btn ' + (dc.fps <= 30 ? 'primary' : 'ghost');
     document.getElementById('fps60Btn').className = 'btn ' + (dc.fps > 30 ? 'primary' : 'ghost');
@@ -686,6 +983,7 @@ async function saveVpsConfig() {
   vpsInputDirty = false;
   showToast(j.restarting ? 'VPS 接入码已保存，正在重连上线...' : 'VPS 接入码已更新');
   setTimeout(refresh, 700);
+  setTimeout(refreshGeoPolicy, 1200);
 }
 
 async function clearVpsConfig() {
@@ -698,6 +996,7 @@ async function clearVpsConfig() {
     vpsInputDirty = false;
     document.getElementById('vpsUriInput').value = '';
     showToast('已断开 VPS 节点');
+    renderGeoPolicy({ ok: false, supported: false });
     setTimeout(refresh, 700);
   }
 }
@@ -724,6 +1023,23 @@ async function saveHostName() {
   if (j.ok) {
     hostNameDirty = false;
     showToast('主机名称已更新');
+    refresh();
+  }
+}
+
+async function setP2pMode(enabled) {
+  const val = !!enabled;
+  syncNetworkModeUi(val);
+  const r = await apiFetch('/host/config', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ lan_probe: val, transport_mode: 'tcp_relay' })
+  });
+  const j = await r.json();
+  if (j.ok) {
+    showToast(val ? '已启用智能直连（自动 P2P + 极速中继）' : '已切换为仅走中继模式');
+    setTimeout(refresh, 700);
+  } else {
+    showToast(j.error || '更新网络传输策略失败');
     refresh();
   }
 }
@@ -796,15 +1112,15 @@ async function setAutostart(enabled) {
 }
 
 async function toggleSystemService() {
-  const installed = !!window._svcInstalled;
-  const endpoint = installed ? '/host/service/uninstall' : '/host/service/install';
+  const pipeReady = !!window._svcPipeReady;
+  const endpoint = pipeReady ? '/host/service/uninstall' : '/host/service/install';
   const r = await apiFetch(endpoint, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}' });
   const j = await r.json();
   if (!j.ok) {
     showToast(j.error || '操作系统增强服务失败');
     return;
   }
-  showToast(installed ? '请在弹出的系统授权框中确认卸载服务' : '请在弹出的系统授权框中确认启用服务');
+  showToast(pipeReady ? '请在弹出的系统授权框中确认卸载服务' : '请在弹出的系统授权框中确认启用服务');
   setTimeout(refresh, 1800);
   setTimeout(refresh, 3800);
 }
@@ -825,8 +1141,36 @@ async function createLegacyPair() {
   box.replaceChildren(info, pre);
 }
 
-refresh();
-setInterval(refresh, 1500);
+let pollTimer = null;
+function startPolling() {
+  if (pollTimer) return;
+  pollTimer = setInterval(() => {
+    if (!document.hidden) refresh();
+  }, 1500);
+}
+function stopPolling() {
+  if (!pollTimer) return;
+  clearInterval(pollTimer);
+  pollTimer = null;
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    stopPolling();
+  } else {
+    refresh();
+    startPolling();
+    if (relayIpcToken && !geoLoadedOnce) {
+      refreshGeoPolicy();
+    }
+  }
+});
+if (!document.hidden) {
+  refresh();
+  startPolling();
+  if (relayIpcToken && !geoLoadedOnce) {
+    refreshGeoPolicy();
+  }
+}
 </script>
 </body>
 </html>

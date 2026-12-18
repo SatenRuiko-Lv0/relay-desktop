@@ -20,8 +20,8 @@ use core_proto::{
 use crate::error::TransportError;
 use crate::tls::{build_rustls_client_config, is_local_host_str, is_local_ip};
 use crate::traits::{
-    SendMetrics, StallMetrics, StallTracker, Transport, TransportConnectConfig, TransportKind,
-    TransportMessage, RP_QUIC_ALPN,
+    wait_epoch_changed, wait_watch_true, ActiveWriteGuard, SendMetrics, StallMetrics, StallTracker,
+    Transport, TransportConnectConfig, TransportKind, TransportMessage, RP_QUIC_ALPN,
 };
 
 const QUIC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -256,28 +256,6 @@ pub(crate) struct DialedQuicControl {
     pub(crate) connection: quinn::Connection,
     send: quinn::SendStream,
     recv: quinn::RecvStream,
-}
-
-async fn wait_ctrl_closed(rx: &mut watch::Receiver<bool>) {
-    loop {
-        if *rx.borrow() {
-            return;
-        }
-        if rx.changed().await.is_err() {
-            return;
-        }
-    }
-}
-
-async fn wait_epoch_changed(rx: &mut watch::Receiver<u64>, start_epoch: u64) {
-    loop {
-        if *rx.borrow() != start_epoch {
-            return;
-        }
-        if rx.changed().await.is_err() {
-            return;
-        }
-    }
 }
 
 async fn connect_single_quic_addr(
@@ -575,6 +553,12 @@ impl QuicTransport {
     }
 }
 
+impl Drop for QuicTransport {
+    fn drop(&mut self) {
+        self.connection.close(0u32.into(), b"drop");
+    }
+}
+
 #[async_trait]
 impl Transport for QuicTransport {
     fn kind(&self) -> TransportKind {
@@ -648,30 +632,29 @@ impl Transport for QuicTransport {
             return Err(closed_err());
         }
 
-        let mut guard = loop {
-            tokio::select! {
-                biased;
-                res = closed_rx.changed() => {
-                    if res.is_err() || *closed_rx.borrow() {
-                        return Err(closed_err());
-                    }
-                    continue;
-                }
-                g = tx_lock.lock() => break g,
-            }
+        let guard = tokio::select! {
+            biased;
+            _ = wait_watch_true(&mut closed_rx) => return Err(closed_err()),
+            g = tx_lock.lock() => g,
         };
-        if *closed_rx.borrow() {
+        if *closed_rx.borrow() || guard.is_none() {
             return Err(closed_err());
         }
-        let send = guard.as_mut().ok_or_else(closed_err)?;
 
         let started = Instant::now();
+        let mut active_guard = ActiveWriteGuard::new(guard, |taken| {
+            if let Some(mut s) = taken {
+                let _ = s.reset(0u32.into());
+            }
+            if channel == Channel::Media {
+                self.media_open.store(false, Ordering::Release);
+            }
+            let _ = closed_tx.send(true);
+        });
+        let send = active_guard.get_mut().ok_or_else(closed_err)?;
         let write_outcome: Result<(), TransportError> = tokio::select! {
             biased;
-            res = closed_rx.changed() => {
-                let _ = res;
-                Err(closed_err())
-            }
+            _ = wait_watch_true(&mut closed_rx) => Err(closed_err()),
             timed = tokio::time::timeout(write_timeout, send.write_all(&framed)) => {
                 match timed {
                     Ok(Ok(())) => Ok(()),
@@ -684,15 +667,10 @@ impl Transport for QuicTransport {
             }
         };
         if let Err(err) = write_outcome {
-            if let Some(mut s) = guard.take() {
-                let _ = s.reset(0u32.into());
-            }
-            if channel == Channel::Media {
-                self.media_open.store(false, Ordering::Release);
-            }
-            let _ = closed_tx.send(true);
+            drop(active_guard);
             return Err(err);
         }
+        active_guard.disarm();
         let elapsed_ms = started.elapsed().as_millis() as u64;
         tracker.record(elapsed_ms);
 
@@ -711,38 +689,46 @@ impl Transport for QuicTransport {
                 (&self.media_rx, self.media_closed_tx.subscribe())
             }
         };
-
-        if *closed_rx.borrow() {
-            return Err(match channel {
-                Channel::Control => TransportError::Closed,
-                Channel::Media => TransportError::MediaNotOpen,
-            });
-        }
-
-        let mut guard = rx_lock.lock().await;
-        let recv = guard.as_mut().ok_or(match channel {
+        let closed_err = || match channel {
             Channel::Control => TransportError::Closed,
             Channel::Media => TransportError::MediaNotOpen,
-        })?;
+        };
 
-        let buf = loop {
-            tokio::select! {
-                biased;
-                res = closed_rx.changed() => {
-                    if res.is_err() || *closed_rx.borrow() {
-                        return Err(match channel {
-                            Channel::Control => TransportError::Closed,
-                            Channel::Media => TransportError::MediaNotOpen,
-                        });
+        if *closed_rx.borrow() {
+            return Err(closed_err());
+        }
+
+        let mut guard = tokio::select! {
+            biased;
+            _ = wait_watch_true(&mut closed_rx) => return Err(closed_err()),
+            g = rx_lock.lock() => g,
+        };
+        if *closed_rx.borrow() {
+            return Err(closed_err());
+        }
+        let recv = guard.as_mut().ok_or_else(closed_err)?;
+
+        let buf = tokio::select! {
+            biased;
+            _ = wait_watch_true(&mut closed_rx) => return Err(closed_err()),
+            r = recv.read_record() => match r {
+                Ok(rec) => rec,
+                Err(err) => {
+                    if channel == Channel::Media {
+                        *guard = None;
+                        self.media_open.store(false, Ordering::Release);
+                        let _ = self.media_closed_tx.send(true);
                     }
-                    continue;
+                    return Err(err);
                 }
-                r = recv.read_record() => break r?,
-            }
+            },
         };
 
         if buf.starts_with(&RELAY_REPLY_MAGIC) {
             if channel != Channel::Control {
+                *guard = None;
+                self.media_open.store(false, Ordering::Release);
+                let _ = self.media_closed_tx.send(true);
                 return Err(core_proto::ProtoError::InvalidMagic.into());
             }
             let reply = RelayReply::decode(&buf)?;
@@ -766,7 +752,7 @@ impl Transport for QuicTransport {
 
         let _init_guard = tokio::select! {
             biased;
-            _ = wait_ctrl_closed(&mut ctrl_closed_rx) => return Err(TransportError::Closed),
+            _ = wait_watch_true(&mut ctrl_closed_rx) => return Err(TransportError::Closed),
             _ = wait_epoch_changed(&mut media_cancel_rx, start_epoch) => {
                 return Err(TransportError::MediaNotOpen);
             }
@@ -804,7 +790,7 @@ impl Transport for QuicTransport {
 
         let (mut send, mut recv, reply) = tokio::select! {
             biased;
-            _ = wait_ctrl_closed(&mut ctrl_closed_rx) => return Err(TransportError::Closed),
+            _ = wait_watch_true(&mut ctrl_closed_rx) => return Err(TransportError::Closed),
             _ = wait_epoch_changed(&mut media_cancel_rx, start_epoch) => {
                 return Err(TransportError::MediaNotOpen);
             }

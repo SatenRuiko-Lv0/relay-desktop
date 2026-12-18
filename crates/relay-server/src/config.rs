@@ -9,6 +9,8 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
+use crate::geo::{parse_cidr_list, GeoPolicyMode};
+
 pub const DEFAULT_WSS_PATH: &str = "/v1/connect";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -30,6 +32,12 @@ pub struct RelayConfig {
     pub allow_non_loopback_admin: bool,
     #[serde(default = "generate_room_id")]
     pub default_room_id: String,
+    #[serde(default)]
+    pub geo_policy: GeoPolicyMode,
+    #[serde(default)]
+    pub geo_allow_cidrs: Vec<String>,
+    #[serde(default)]
+    pub cn_cidr_path: Option<String>,
 }
 
 fn default_wss_path() -> String {
@@ -92,6 +100,12 @@ impl RelayConfig {
             .context("tls_sha256_hex must be valid hex")?;
         if sha_bytes.len() != 32 {
             anyhow::bail!("tls_sha256_hex must decode to 32 bytes");
+        }
+        parse_cidr_list(&self.geo_allow_cidrs).context("invalid geo_allow_cidrs entry")?;
+        if let Some(ref cidr_path) = self.cn_cidr_path {
+            if cidr_path.trim().is_empty() {
+                anyhow::bail!("cn_cidr_path must not be empty when set");
+            }
         }
         Ok(())
     }

@@ -23,6 +23,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import uniffi.core_client_ffi.FfiAuthRejectCode
+import uniffi.core_client_ffi.FfiDirectPathKind
 import uniffi.core_client_ffi.FfiDisplayConfig
 import uniffi.core_client_ffi.FfiException
 import uniffi.core_client_ffi.FfiIdrReason
@@ -724,6 +725,8 @@ class RustBridgeTest {
                 lastRttMs = 515u,
                 minRttMs = 156u,
                 activeTransport = FfiTransportKind.TCP_RELAY,
+                directPath = FfiDirectPathKind.NONE,
+                directControlActive = false,
                 rxBitrateKbps = 6400u,
                 rxFps = 59.8,
                 rxVideoFrames = 1200u,

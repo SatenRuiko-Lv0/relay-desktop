@@ -65,6 +65,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowLooper
 import java.util.concurrent.TimeUnit
 import uniffi.core_client_ffi.FfiCursorState
+import uniffi.core_client_ffi.FfiDirectPathKind
 import uniffi.core_client_ffi.FfiMouseButton
 import uniffi.core_client_ffi.FfiRelayConfig
 import uniffi.core_client_ffi.FfiSessionState
@@ -111,6 +112,8 @@ class AuditUiAndLifecycleFixesTest {
         lastRttMs = 44uL,
         minRttMs = 35uL,
         activeTransport = FfiTransportKind.TCP_RELAY,
+        directPath = FfiDirectPathKind.NONE,
+        directControlActive = false,
         rxBitrateKbps = 8000u,
         rxFps = 60.0,
         rxVideoFrames = 1200uL,

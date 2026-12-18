@@ -365,6 +365,18 @@ impl ExcessDelayQosConfig {
         }
     }
 
+    pub fn p2p_wan_default(ceiling_fps: u8) -> Self {
+        let cap = ceiling_fps.clamp(15, 60);
+        Self {
+            min_bitrate_kbps: 1_500,
+            max_bitrate_kbps: 20_000,
+            initial_bitrate_kbps: 4_000,
+            ceiling_fps: cap,
+            startup_fps: ExcessDelayQos::WAN_STARTUP_FPS.min(cap),
+            is_lan_direct: false,
+        }
+    }
+
     pub fn lan_default(ceiling_fps: u8) -> Self {
         let cap = ceiling_fps.max(ExcessDelayQos::MIN_AUTO_FPS);
         Self {
@@ -455,6 +467,7 @@ impl ExcessDelayQos {
     pub const DYNAMIC_SCREEN_MIN_FRAMES: u32 = 6;
     pub const DECODER_HIGH_DEPTH: u16 = 4;
     pub const DECODER_LOW_DEPTH: u16 = 2;
+    pub const REBASELINE_AFTER_CONGESTED_EVALS: u8 = 12;
 
     pub fn new(cfg: ExcessDelayQosConfig) -> Self {
         let min_br = cfg.min_bitrate_kbps.max(MIN_BITRATE_KBPS);
@@ -744,17 +757,19 @@ impl ExcessDelayQos {
         self.stall_reference_fps = None;
         self.last_stall_check_ms = None;
 
-        // Suppress baseline upward drift whenever the link is congested (excess >= 150ms or
-        // currently inside a congestion streak above baseline) so standing bufferbloat queues can
-        // never be absorbed into the RTT baseline after 20s and cause sawtooth oscillation.
+        // Suppress baseline upward drift during transient congestion spikes (< 12 consecutive
+        // congested evals) or active probe stalls so short standing bufferbloat queues cannot be
+        // absorbed into the RTT baseline, while allowing genuine sustained upward route shifts
+        // (e.g. Wi-Fi -> cellular +150ms handoff) to re-baseline instead of freezing permanently.
         let prev_baseline = self.baseline.baseline_ms();
         let prev_excess = prev_baseline
             .map(|base| sample_rtt_ms.saturating_sub(base))
             .unwrap_or(0);
         let suppress_baseline_rise = was_stalled
-            || prev_excess >= Self::EXCESS_CONGESTION_MS
-            || (self.consecutive_bad > 0
-                && prev_baseline.is_some_and(|base| sample_rtt_ms > base));
+            || (self.consecutive_bad < Self::REBASELINE_AFTER_CONGESTED_EVALS
+                && (prev_excess >= Self::EXCESS_CONGESTION_MS
+                    || (self.consecutive_bad > 0
+                        && prev_baseline.is_some_and(|base| sample_rtt_ms > base))));
 
         let baseline_ms = self.baseline.record(sample_rtt_ms, suppress_baseline_rise);
         let excess_ms = sample_rtt_ms.saturating_sub(baseline_ms);
@@ -1034,5 +1049,53 @@ mod excess_delay_tests {
             qos.on_rtt_sample(550, base_t);
         }
         assert!(qos.target_bitrate_kbps() < 3_000);
+    }
+
+    #[test]
+    fn sustained_upward_route_shift_rebaselines_and_recovers_green() {
+        let mut qos = ExcessDelayQos::new(ExcessDelayQosConfig {
+            min_bitrate_kbps: 800,
+            max_bitrate_kbps: 12_000,
+            initial_bitrate_kbps: 4_000,
+            ceiling_fps: 30,
+            startup_fps: 30,
+            is_lan_direct: false,
+        });
+        for i in 0..10u64 {
+            let d = qos.on_rtt_sample(40, i * 1_100);
+            assert_eq!(d.tier, FlowTier::Green);
+        }
+        assert_eq!(qos.baseline_rtt_ms(), 40);
+
+        // Permanent Wi-Fi -> cellular +160ms handoff (200ms with modest jitter).
+        let shifted = [200u64, 204, 198, 202];
+        let mut last = qos.snapshot();
+        for i in 0..45u64 {
+            for _ in 0..8 {
+                qos.record_dynamic_frame();
+            }
+            let rtt = shifted[(i as usize) % shifted.len()];
+            last = qos.on_rtt_sample(rtt, 15_000 + i * 1_100);
+        }
+        assert!(
+            last.baseline_rtt_ms >= 190,
+            "expected sustained +160ms route shift to re-baseline near 200ms, got {}",
+            last.baseline_rtt_ms
+        );
+        assert_eq!(last.tier, FlowTier::Green);
+        assert_eq!(last.target_fps, 30);
+    }
+
+    #[test]
+    fn p2p_wan_default_bounds_and_bitrates() {
+        let low = ExcessDelayQosConfig::p2p_wan_default(5);
+        assert_eq!(low.min_bitrate_kbps, 1_500);
+        assert_eq!(low.initial_bitrate_kbps, 4_000);
+        assert_eq!(low.max_bitrate_kbps, 20_000);
+        assert_eq!(low.ceiling_fps, 15);
+        assert!(!low.is_lan_direct);
+
+        let high = ExcessDelayQosConfig::p2p_wan_default(120);
+        assert_eq!(high.ceiling_fps, 60);
     }
 }

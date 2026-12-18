@@ -18,8 +18,11 @@ use crate::cert::{
 use crate::config::{
     generate_hex_token_256, generate_room_id, write_file_atomic, RelayConfig, DEFAULT_WSS_PATH,
 };
+use crate::geo::{GeoAccessGuard, GeoPolicyMode};
 use crate::hub::RelayHub;
-use crate::quic::{bind_quic_endpoint_with_stun, run_quic_listener};
+use crate::quic::{
+    bind_companion_ipv6_quic_endpoint_with_stun, bind_quic_endpoint_with_stun, run_quic_listener,
+};
 use crate::wss::run_wss_listener;
 
 #[derive(Debug, Parser)]
@@ -164,6 +167,9 @@ pub fn run_init(args: &InitArgs) -> Result<RelayConfig> {
         allow_insecure_local: args.allow_insecure_local,
         allow_non_loopback_admin: false,
         default_room_id: generate_room_id(),
+        geo_policy: GeoPolicyMode::Auto,
+        geo_allow_cidrs: Vec::new(),
+        cn_cidr_path: None,
     };
 
     cfg.write_atomic(&args.out)?;
@@ -244,13 +250,40 @@ pub async fn start_relay_server(
     let wss_tls = build_rustls_server_config(wss_certs, wss_key, vec![])?;
     let quic_cfg = build_quinn_server_config(quic_certs, quic_key)?;
 
+    let shared_cfg = std::sync::Arc::new(std::sync::Mutex::new(cfg.clone()));
+    let geo_guard = std::sync::Arc::new(
+        GeoAccessGuard::from_config(&cfg, config_path.as_deref())?
+            .with_persister(std::sync::Arc::clone(&shared_cfg), config_path.clone()),
+    );
+    let geo_status = geo_guard.status();
+
     let wss_listener = TcpListener::bind(cfg.wss_listen)
         .await
         .with_context(|| format!("failed to bind wss_listen {}", cfg.wss_listen))?;
     let wss_addr = wss_listener.local_addr()?;
 
-    let quic_endpoint = bind_quic_endpoint_with_stun(quic_cfg, cfg.quic_listen)?;
+    let quic_endpoint = bind_quic_endpoint_with_stun(
+        quic_cfg.clone(),
+        cfg.quic_listen,
+        std::sync::Arc::clone(&geo_guard),
+    )?;
     let quic_addr = quic_endpoint.local_addr()?;
+    let quic_v6_endpoint = if quic_addr.is_ipv4() && quic_addr.ip().is_unspecified() {
+        let v6 = bind_companion_ipv6_quic_endpoint_with_stun(
+            quic_cfg,
+            quic_addr.port(),
+            std::sync::Arc::clone(&geo_guard),
+        );
+        if v6.is_none() {
+            info!(
+                port = quic_addr.port(),
+                "companion IPv6 QUIC+STUN socket unavailable on this host; continuing IPv4-only"
+            );
+        }
+        v6
+    } else {
+        None
+    };
 
     let admin_listener = TcpListener::bind(cfg.admin_listen)
         .await
@@ -260,11 +293,17 @@ pub async fn start_relay_server(
     cfg.wss_listen = wss_addr;
     cfg.quic_listen = quic_addr;
     cfg.admin_listen = admin_addr;
+    {
+        let mut locked = shared_cfg.lock().unwrap();
+        let persisted_policy = locked.geo_policy;
+        *locked = cfg.clone();
+        locked.geo_policy = persisted_policy;
+    }
 
-    let hub = RelayHub::new(cfg.relay_token.clone());
+    let hub = RelayHub::with_geo_guard(cfg.relay_token.clone(), geo_guard);
     let admin_state = std::sync::Arc::new(AdminState {
         hub: std::sync::Arc::clone(&hub),
-        config: std::sync::Mutex::new(cfg.clone()),
+        config: shared_cfg,
         config_path,
     });
 
@@ -287,6 +326,17 @@ pub async fn start_relay_server(
         }
     });
 
+    let quic_v6_addr = quic_v6_endpoint.as_ref().and_then(|ep| ep.local_addr().ok());
+    let quic_v6_task = quic_v6_endpoint.map(|ep| {
+        let v6_hub = std::sync::Arc::clone(&hub);
+        let v6_rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            if let Err(err) = run_quic_listener(ep, v6_hub, v6_rx).await {
+                tracing::error!(error = %err, "ipv6 quic listener exited with error");
+            }
+        })
+    });
+
     let admin_rx = shutdown_rx;
     let admin_task = tokio::spawn(async move {
         if let Err(err) = run_admin_server(admin_listener, admin_state, admin_rx).await {
@@ -295,13 +345,23 @@ pub async fn start_relay_server(
     });
 
     let join_handle = tokio::spawn(async move {
-        let _ = tokio::join!(wss_task, quic_task, admin_task);
+        if let Some(v6_task) = quic_v6_task {
+            let _ = tokio::join!(wss_task, quic_task, v6_task, admin_task);
+        } else {
+            let _ = tokio::join!(wss_task, quic_task, admin_task);
+        }
     });
 
     info!(
         wss = %wss_addr,
         quic = %quic_addr,
+        quic_v6 = ?quic_v6_addr,
         admin = %admin_addr,
+        vps_region = %geo_status.vps_region,
+        geo_policy_configured = %geo_status.configured,
+        geo_policy_effective = %geo_status.effective,
+        cn_v4_ranges = geo_status.cn_v4_ranges,
+        cn_v6_ranges = geo_status.cn_v6_ranges,
         "relay-server listening"
     );
 

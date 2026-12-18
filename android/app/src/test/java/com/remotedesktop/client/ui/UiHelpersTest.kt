@@ -9,6 +9,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import uniffi.core_client_ffi.FfiAuthRejectCode
+import uniffi.core_client_ffi.FfiDirectPathKind
 import uniffi.core_client_ffi.FfiMouseButton
 import uniffi.core_client_ffi.FfiSessionState
 import uniffi.core_client_ffi.FfiSessionStats
@@ -491,6 +492,8 @@ class UiHelpersTest {
             lastRttMs = 537uL,
             minRttMs = 152uL,
             activeTransport = FfiTransportKind.TCP_RELAY,
+            directPath = FfiDirectPathKind.NONE,
+            directControlActive = false,
             rxBitrateKbps = 8000u,
             rxFps = 60.0,
             rxVideoFrames = 1200uL,

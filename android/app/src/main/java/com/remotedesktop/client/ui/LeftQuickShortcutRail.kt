@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -61,6 +62,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -252,6 +254,7 @@ fun LeftQuickShortcutEdgeAndRail(
     onShutdownHost: () -> Unit,
     onUpdateItems: (List<QuickShortcutItem>) -> Unit,
     modifier: Modifier = Modifier,
+    leftMouseTriggersVisible: Boolean = false,
 ) {
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
@@ -262,9 +265,9 @@ fun LeftQuickShortcutEdgeAndRail(
     var showCustomizeDialog by remember { mutableStateOf(false) }
 
     Box(modifier = modifier.fillMaxSize()) {
-        // Subtle upper-left edge swipe handle (visible when collapsed)
+        // Subtle upper-left edge swipe handle (hidden when rail is expanded or left virtual mouse triggers are shown)
         AnimatedVisibility(
-            visible = !expanded,
+            visible = !expanded && !leftMouseTriggersVisible,
             enter = fadeIn(tween(140)),
             exit = fadeOut(tween(100)),
             modifier = Modifier
@@ -316,7 +319,11 @@ fun LeftQuickShortcutEdgeAndRail(
         }
 
         // Scrim tap-to-dismiss while rail is expanded
-        if (expanded) {
+        AnimatedVisibility(
+            visible = expanded,
+            enter = fadeIn(tween(150)),
+            exit = fadeOut(tween(120)),
+        ) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -687,80 +694,101 @@ private fun QuickShortcutCustomizeDialog(
 
                 // Existing items enable / reorder / delete list
                 working.forEachIndexed { idx, item ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(ContinuousRoundedRectangle(12.dp))
-                            .background(Color.White.copy(alpha = 0.05f))
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Icon(
-                            imageVector = QuickShortcutDefaults.iconFor(item),
-                            contentDescription = null,
-                            tint = Color(0xFF93C5FD),
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Text(
-                            text = item.label,
-                            color = Color.White,
-                            fontSize = 12.5.sp,
-                            modifier = Modifier.weight(1f),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        if (idx > 0) {
+                    key(item.id) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(ContinuousRoundedRectangle(12.dp))
+                                .background(Color.White.copy(alpha = 0.05f))
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
                             Icon(
-                                imageVector = Icons.Rounded.ArrowUpward,
-                                contentDescription = "上移",
-                                tint = Color(0xFF94A3B8),
-                                modifier = Modifier
-                                    .size(20.dp)
-                                    .clickable {
-                                        val m = working.toMutableList()
-                                        val prev = m[idx - 1]
-                                        m[idx - 1] = m[idx]
-                                        m[idx] = prev
-                                        working = m
-                                    },
+                                imageVector = QuickShortcutDefaults.iconFor(item),
+                                contentDescription = null,
+                                tint = Color(0xFF93C5FD),
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = item.label,
+                                color = Color.White,
+                                fontSize = 12.5.sp,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (idx > 0) {
+                                Box(
+                                    modifier = Modifier
+                                        .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+                                        .clip(CircleShape)
+                                        .clickable {
+                                            val m = working.toMutableList()
+                                            val prev = m[idx - 1]
+                                            m[idx - 1] = m[idx]
+                                            m[idx] = prev
+                                            working = m
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ArrowUpward,
+                                        contentDescription = "上移",
+                                        tint = Color(0xFF94A3B8),
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                            if (idx < working.lastIndex) {
+                                Box(
+                                    modifier = Modifier
+                                        .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+                                        .clip(CircleShape)
+                                        .clickable {
+                                            val m = working.toMutableList()
+                                            val next = m[idx + 1]
+                                            m[idx + 1] = m[idx]
+                                            m[idx] = next
+                                            working = m
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ArrowDownward,
+                                        contentDescription = "下移",
+                                        tint = Color(0xFF94A3B8),
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                            if (item.isCustom) {
+                                Box(
+                                    modifier = Modifier
+                                        .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+                                        .clip(CircleShape)
+                                        .clickable {
+                                            working = working.filterNot { it.id == item.id }
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.DeleteOutline,
+                                        contentDescription = "删除",
+                                        tint = Color(0xFFF87171),
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                            LiquidGlassSwitch(
+                                checked = item.enabled,
+                                onCheckedChange = { on ->
+                                    working = working.map { if (it.id == item.id) it.copy(enabled = on) else it }
+                                },
+                                darkGlass = true,
                             )
                         }
-                        if (idx < working.lastIndex) {
-                            Icon(
-                                imageVector = Icons.Rounded.ArrowDownward,
-                                contentDescription = "下移",
-                                tint = Color(0xFF94A3B8),
-                                modifier = Modifier
-                                    .size(20.dp)
-                                    .clickable {
-                                        val m = working.toMutableList()
-                                        val next = m[idx + 1]
-                                        m[idx + 1] = m[idx]
-                                        m[idx] = next
-                                        working = m
-                                    },
-                            )
-                        }
-                        if (item.isCustom) {
-                            Icon(
-                                imageVector = Icons.Rounded.DeleteOutline,
-                                contentDescription = "删除",
-                                tint = Color(0xFFF87171),
-                                modifier = Modifier
-                                    .size(20.dp)
-                                    .clickable {
-                                        working = working.filterNot { it.id == item.id }
-                                    },
-                            )
-                        }
-                        LiquidGlassSwitch(
-                            checked = item.enabled,
-                            onCheckedChange = { on ->
-                                working = working.map { if (it.id == item.id) it.copy(enabled = on) else it }
-                            },
-                            darkGlass = true,
-                        )
                     }
                 }
             }

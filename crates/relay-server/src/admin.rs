@@ -20,7 +20,7 @@ const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct AdminState {
     pub hub: Arc<RelayHub>,
-    pub config: Mutex<RelayConfig>,
+    pub config: Arc<Mutex<RelayConfig>>,
     pub config_path: Option<PathBuf>,
 }
 
@@ -212,7 +212,20 @@ async fn handle_admin_conn(mut stream: TcpStream, state: Arc<AdminState>) -> Res
     };
 
     if req.method == "GET" && req.path == "/health" {
-        return write_json_response(&mut stream, 200, "OK", &json!({"ok": true})).await;
+        let geo = state.hub.geo_policy_status();
+        return write_json_response(
+            &mut stream,
+            200,
+            "OK",
+            &json!({
+                "ok": true,
+                "geo_policy_configured": geo.configured,
+                "geo_policy_effective": geo.effective,
+                "vps_region": geo.vps_region,
+                "geo_blocked_total": geo.blocked_count,
+            }),
+        )
+        .await;
     }
 
     let expected_secret = {

@@ -8,18 +8,28 @@
 //! By default, `relay-host-app.exe` installs and runs completely non-elevated (zero UAC).
 //! Users may optionally enable `RelayDesktopService` once via standard Windows UAC consent.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 pub const SERVICE_NAME: &str = "RelayDesktopService";
 pub const SERVICE_DISPLAY_NAME: &str = "Relay Desktop Enhancement Service";
 pub const SERVICE_PIPE_NAME: &str = r"\\.\pipe\RelayDesktopSvc";
 
+pub(crate) const MAX_LINE_BYTES: usize = 2048;
+/// Restricts Named Pipe to LocalSystem (SY), Built-in Admins (BA), and Interactive User (IU),
+/// with Medium mandatory integrity label (No-Write-Up) to block Low/AppContainer callers.
+pub(crate) const PIPE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)S:(ML;;NW;;;ME)";
+
 const SERVICE_STATUS_CACHE_TTL: Duration = Duration::from_secs(5);
 const UNLOCK_RATE_LIMIT: Duration = Duration::from_millis(2500);
+const UIPI_PIPE_TIMEOUT: Duration = Duration::from_millis(200);
+const DEFAULT_PIPE_TIMEOUT: Duration = Duration::from_millis(1200);
+const UIPI_QUEUE_CAP: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ServiceStatus {
@@ -108,16 +118,96 @@ impl ServiceResponse {
     }
 }
 
+/// Returns the protected service executable path under `%ProgramData%\RelayDesktop\service\`.
+pub fn service_binary_path() -> PathBuf {
+    let base = std::env::var_os("ProgramData")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    base.join("RelayDesktop")
+        .join("service")
+        .join("relay-host-app.exe")
+}
+
 /// Zeroes a sensitive UTF-8 credential string's backing bytes in place before dropping.
 pub fn zeroize_string(s: &mut String) {
-    // SAFETY: writing zeros to every byte produces valid UTF-8 (all NULs) before `clear()`.
+    // SAFETY: `zeroize()` replaces every byte in `Vec<u8>`/`String` (including length -> 0).
+    // Manually zeroing the active slice via `Zeroize` guarantees volatile zeroing without UB.
     unsafe {
-        let bytes = s.as_bytes_mut();
-        for b in bytes.iter_mut() {
-            std::ptr::write_volatile(b, 0);
-        }
+        s.as_bytes_mut().zeroize();
     }
     s.clear();
+}
+
+/// Parses a single bounded JSON-line [`ServiceRequest`] from a fixed stack buffer slice
+/// (stripping at most one trailing `\r\n` or `\n`).
+pub(crate) fn parse_bounded_pipe_request(raw: &[u8]) -> Result<ServiceRequest, &'static str> {
+    if raw.len() > MAX_LINE_BYTES {
+        return Err("request exceeds max line length");
+    }
+    let line_end = raw.iter().position(|&b| b == b'\n').unwrap_or(raw.len());
+    let text = std::str::from_utf8(&raw[..line_end]).map_err(|_| "non-utf8 request")?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("empty request");
+    }
+    serde_json::from_str::<ServiceRequest>(trimmed).map_err(|_| "malformed request")
+}
+
+/// Reads a single `\n`-terminated line into a fixed stack buffer `[u8; MAX_LINE_BYTES]`,
+/// preventing unbounded heap growth (`BufReader::read_line` OOM/DoS).
+#[allow(dead_code)]
+pub(crate) fn read_bounded_line_sync<R: std::io::Read>(
+    reader: &mut R,
+    buf: &mut [u8; MAX_LINE_BYTES],
+) -> Result<usize, &'static str> {
+    let mut total = 0usize;
+    while total < MAX_LINE_BYTES {
+        let mut byte = [0u8; 1];
+        match reader.read(&mut byte) {
+            Ok(0) => {
+                if total == 0 {
+                    return Err("eof before request");
+                }
+                return Ok(total);
+            }
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    return Ok(total);
+                }
+                buf[total] = byte[0];
+                total += 1;
+            }
+            Err(_) => return Err("pipe read error"),
+        }
+    }
+    Err("line exceeds MAX_LINE_BYTES")
+}
+
+/// Returns `true` when `GetKeyState(VK_CAPITAL)` indicates CapsLock toggle bit (`& 1`) is ON.
+pub(crate) const fn should_toggle_capslock(key_state: i16) -> bool {
+    (key_state & 1) != 0
+}
+
+/// Decodes a Win32 `VkKeyScanExW` return value into `(vk, need_shift, need_ctrl, need_alt)`,
+/// returning `None` when the character is unmapped (`-1`) or carries unsupported IME shift bits.
+pub(crate) const fn decode_vk_key_scan_result(
+    vk_and_shift: i16,
+) -> Option<(u16, bool, bool, bool)> {
+    if vk_and_shift == -1 {
+        return None;
+    }
+    let vk = (vk_and_shift & 0xFF) as u16;
+    let shift_state = ((vk_and_shift >> 8) & 0xFF) as u16;
+    if vk == 0 || (shift_state & !0x07) != 0 {
+        return None;
+    }
+    Some((
+        vk,
+        (shift_state & 1) != 0,
+        (shift_state & 2) != 0,
+        (shift_state & 4) != 0,
+    ))
 }
 
 static SVC_CACHE: OnceLock<Mutex<Option<(Instant, ServiceStatus)>>> = OnceLock::new();
@@ -132,6 +222,13 @@ fn store_svc_cache(status: ServiceStatus) -> ServiceStatus {
         *guard = Some((Instant::now(), status.clone()));
     }
     status
+}
+
+/// Clears the cached service status so the next status poll re-queries Win32 SCM immediately.
+pub fn invalidate_service_status_cache() {
+    if let Ok(mut guard) = svc_cache_cell().lock() {
+        *guard = None;
+    }
 }
 
 /// Non-blocking cached service status for hot IPC `/host/state` polls.
@@ -212,16 +309,16 @@ pub fn is_session_locked() -> bool {
     }
 }
 
-/// Returns `true` when the current host process is non-elevated AND the target window
-/// (at `screen_pt` or the foreground window) runs at High/System integrity (UIPI protected),
+/// Returns `true` when the current host process is non-elevated AND the pointer target window
+/// (at `screen_pt` or under the cursor) runs at High/System integrity (UIPI protected),
 /// such as Task Manager (`Taskmgr.exe`) or an elevated terminal/IDE.
-pub fn is_target_window_elevated(screen_pt: Option<(i32, i32)>) -> bool {
+pub fn is_pointer_target_elevated(screen_pt: Option<(i32, i32)>) -> bool {
     #[cfg(windows)]
     {
         if crate::control::is_process_elevated() {
             return false;
         }
-        win_impl::is_target_window_elevated(screen_pt)
+        win_impl::is_pointer_target_elevated(screen_pt)
     }
     #[cfg(not(windows))]
     {
@@ -230,11 +327,32 @@ pub fn is_target_window_elevated(screen_pt: Option<(i32, i32)>) -> bool {
     }
 }
 
+/// Returns `true` when the current host process is non-elevated AND the active foreground window
+/// (`GetForegroundWindow`) runs at High/System integrity (UIPI protected), used for keyboard/IME.
+pub fn is_foreground_window_elevated() -> bool {
+    #[cfg(windows)]
+    {
+        if crate::control::is_process_elevated() {
+            return false;
+        }
+        win_impl::is_foreground_window_elevated()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Backwards-compatible pointer-target elevation check (`is_pointer_target_elevated`).
+pub fn is_target_window_elevated(screen_pt: Option<(i32, i32)>) -> bool {
+    is_pointer_target_elevated(screen_pt)
+}
+
 /// Returns `true` if `RelayDesktopService` is reachable over its local Named Pipe.
 pub fn ping_service() -> bool {
     #[cfg(windows)]
     {
-        win_impl::send_pipe_request(&ServiceRequest::Ping)
+        win_impl::send_pipe_request_with_timeout(&ServiceRequest::Ping, DEFAULT_PIPE_TIMEOUT)
             .map(|r| r.ok)
             .unwrap_or(false)
     }
@@ -254,12 +372,27 @@ pub fn request_service_unlock(credential: &str) -> Result<(), String> {
         let mut req = ServiceRequest::Unlock {
             credential: credential.to_owned(),
         };
-        let res = win_impl::send_pipe_request(&req);
+        let res = win_impl::send_pipe_request_with_timeout(&req, DEFAULT_PIPE_TIMEOUT);
         if let ServiceRequest::Unlock { ref mut credential } = req {
             zeroize_string(credential);
         }
         match res {
-            Ok(resp) if resp.ok => Ok(()),
+            Ok(resp) if resp.ok => {
+                // Pipe returned immediate acknowledgement after launching the Winlogon unlock
+                // background thread; poll locally until LogonUI finishes unlocking.
+                let deadline = Instant::now() + Duration::from_millis(5500);
+                while Instant::now() < deadline {
+                    if !win_impl::is_session_locked(None) {
+                        return Ok(());
+                    }
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+                if !win_impl::is_session_locked(None) {
+                    Ok(())
+                } else {
+                    Err("解锁未成功，请核对 Windows 密码或 PIN 后重试".into())
+                }
+            }
             Ok(resp) => Err(resp.message.unwrap_or_else(|| "解锁失败，请重试".into())),
             Err(_) => Err("请先在电脑端开启「系统增强服务」后再一键解锁".into()),
         }
@@ -271,16 +404,16 @@ pub fn request_service_unlock(credential: &str) -> Result<(), String> {
     }
 }
 
-/// Forwards a UIPI-protected input event through `RelayDesktopService` (`< 0.2 ms` local pipe).
+/// Non-blocking UIPI input forwarder: gates on `cached_service_status().pipe_ready` and dispatches
+/// onto a dedicated background pipe worker (`sync_channel(64)`, `200ms` pipe timeout) so Tokio's
+/// session event loop is never stalled by `WaitNamedPipeW`.
 pub fn forward_service_input(req: &ServiceRequest) -> Result<(), String> {
+    if !cached_service_status().pipe_ready {
+        return Err("service pipe not ready".into());
+    }
     #[cfg(windows)]
     {
-        let resp = win_impl::send_pipe_request(req)?;
-        if resp.ok {
-            Ok(())
-        } else {
-            Err(resp.message.unwrap_or_else(|| "service rejected input".into()))
-        }
+        win_impl::enqueue_uipi_service_input(req)
     }
     #[cfg(not(windows))]
     {
@@ -388,33 +521,44 @@ pub fn run_uipi_input_worker() -> Result<(), String> {
 #[cfg(windows)]
 mod win_impl {
     use std::ffi::OsStr;
-    use std::fs::{File, OpenOptions};
+    use std::fs::File;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use std::os::windows::fs::MetadataExt;
+    use std::os::windows::io::FromRawHandle;
     use std::os::windows::process::CommandExt;
+    use std::path::Path;
     use std::process::Command;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::sync::mpsc::{self, SyncSender, TrySendError};
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
-        CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_PIPE_CONNECTED, HANDLE,
-        HLOCAL, HWND, INVALID_HANDLE_VALUE, POINT,
+        CloseHandle, LocalFree, ERROR_ACCESS_DENIED, ERROR_IO_PENDING,
+        ERROR_MORE_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_SERVICE_DOES_NOT_EXIST,
+        GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, HWND, INVALID_HANDLE_VALUE, LPARAM, POINT,
+        WAIT_OBJECT_0, WPARAM,
     };
     use windows::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW,
+        SDDL_REVISION_1, SE_FILE_OBJECT,
     };
     use windows::Win32::Security::{
-        DuplicateTokenEx, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
-        SecurityImpersonation, SetTokenInformation, TokenIntegrityLevel, TokenPrimary,
-        TokenSessionId, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_ALL_ACCESS,
-        TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+        DuplicateTokenEx, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
+        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, SecurityImpersonation,
+        SetTokenInformation, TokenIntegrityLevel, TokenPrimary, TokenSessionId, ACL,
+        DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_ALL_ACCESS, TOKEN_MANDATORY_LABEL,
+        TOKEN_QUERY,
     };
     use windows::Win32::Storage::FileSystem::{
-        FlushFileBuffers, PIPE_ACCESS_DUPLEX,
+        CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, OPEN_EXISTING,
+        PIPE_ACCESS_DUPLEX,
     };
+    use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, CreatePipe, DisconnectNamedPipe,
         GetNamedPipeClientProcessId, WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
@@ -429,11 +573,15 @@ mod win_impl {
         WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK,
     };
     use windows::Win32::System::Services::{
-        RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW,
-        SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_CONTROL_INTERROGATE,
-        SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_START_PENDING,
-        SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING,
-        SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+        ChangeServiceConfig2W, CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW,
+        QueryServiceStatusEx, RegisterServiceCtrlHandlerExW, SetServiceStatus,
+        StartServiceCtrlDispatcherW, SC_ACTION, SC_ACTION_NONE, SC_ACTION_RESTART, SC_HANDLE,
+        SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP,
+        SERVICE_CHANGE_CONFIG, SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_INTERROGATE,
+        SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_FAILURE_ACTIONSW,
+        SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING,
+        SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STATUS_PROCESS, SERVICE_STOP,
+        SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
     };
     use windows::Win32::System::Shutdown::LockWorkStation;
     use windows::Win32::System::StationsAndDesktops::{
@@ -441,24 +589,26 @@ mod win_impl {
         DESKTOP_READOBJECTS, UOI_NAME,
     };
     use windows::Win32::System::Threading::{
-        CreateProcessAsUserW, GetCurrentProcess, OpenProcess, OpenProcessToken, TerminateProcess,
-        WaitForSingleObject, CREATE_NO_WINDOW, PROCESS_INFORMATION,
-        PROCESS_QUERY_LIMITED_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
+        CreateEventW, CreateProcessAsUserW, GetCurrentProcess, OpenProcess, OpenProcessToken,
+        ResetEvent, SetEvent, TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
+        CREATE_NO_WINDOW, INFINITE, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+        STARTF_USESTDHANDLES, STARTUPINFOW,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, VkKeyScanW, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-        KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
-        KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
-        MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
-        MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY, VK_A,
-        VK_BACK, VK_CONTROL, VK_MENU, VK_RETURN, VK_SHIFT, VK_SPACE,
+        GetKeyState, GetKeyboardLayout, SendInput, VkKeyScanExW, INPUT, INPUT_0, INPUT_KEYBOARD,
+        INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+        KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+        MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+        MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MOUSE_EVENT_FLAGS,
+        VIRTUAL_KEY, VK_A, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_MENU, VK_RETURN, VK_SHIFT,
     };
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetAncestor, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, WindowFromPoint,
-        GA_ROOT, SW_HIDE,
+        GetAncestor, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, PostMessageW,
+        WindowFromPoint, GA_ROOT, SC_MONITORPOWER, SW_HIDE, WM_SYSCOMMAND,
     };
+    use zeroize::Zeroizing;
 
     use super::*;
     use crate::autostart::decode_command_text;
@@ -466,14 +616,79 @@ mod win_impl {
 
     const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
     const HIGH_INTEGRITY_RID: u32 = 0x3000;
-    /// Restricts Named Pipe to LocalSystem (SY), Built-in Admins (BA), and Interactive User (IU).
-    const PIPE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
+    const PID_ELEVATION_CACHE_TTL: Duration = Duration::from_millis(250);
+    const SERVICE_STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+    const PIPE_READ_DEADLINE: Duration = Duration::from_millis(1500);
+    const PIPE_WRITE_DEADLINE: Duration = Duration::from_millis(1000);
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         OsStr::new(s)
             .encode_wide()
             .chain(std::iter::once(0))
             .collect()
+    }
+
+    struct HandleGuard(HANDLE);
+    impl HandleGuard {
+        fn into_raw(mut self) -> HANDLE {
+            let h = self.0;
+            self.0 = INVALID_HANDLE_VALUE;
+            h
+        }
+    }
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() && self.0 != INVALID_HANDLE_VALUE {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct ScHandleGuard(SC_HANDLE);
+    impl Drop for ScHandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseServiceHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct SecurityDescGuard(PSECURITY_DESCRIPTOR);
+    impl Drop for SecurityDescGuard {
+        fn drop(&mut self) {
+            if !self.0 .0.is_null() {
+                unsafe {
+                    let _ = LocalFree(Some(HLOCAL(self.0 .0)));
+                }
+            }
+        }
+    }
+
+    struct StackZeroizeBuf<const N: usize>([u8; N]);
+    impl<const N: usize> Drop for StackZeroizeBuf<N> {
+        fn drop(&mut self) {
+            self.0.zeroize();
+        }
+    }
+
+    struct CapsLockRestoreGuard(bool);
+    impl Drop for CapsLockRestoreGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                tap_vk(VK_CAPITAL.0);
+            }
+        }
+    }
+
+    struct UnlockInFlightGuard;
+    impl Drop for UnlockInFlightGuard {
+        fn drop(&mut self) {
+            UNLOCK_IN_FLIGHT.store(false, Ordering::Release);
+        }
     }
 
     pub fn lock_workstation() -> Result<(), String> {
@@ -556,36 +771,78 @@ mod win_impl {
         }
     }
 
-    pub fn is_target_window_elevated(screen_pt: Option<(i32, i32)>) -> bool {
+    pub fn is_pointer_target_elevated(screen_pt: Option<(i32, i32)>) -> bool {
         unsafe {
             let hwnd: HWND = match screen_pt {
                 Some((x, y)) => WindowFromPoint(POINT { x, y }),
                 None => {
                     let mut pt = POINT::default();
                     if GetCursorPos(&mut pt).is_ok() {
-                        let h = WindowFromPoint(pt);
-                        if !h.0.is_null() {
-                            h
-                        } else {
-                            GetForegroundWindow()
-                        }
+                        WindowFromPoint(pt)
                     } else {
-                        GetForegroundWindow()
+                        HWND::default()
                     }
                 }
             };
-            if hwnd.0.is_null() {
-                return false;
-            }
-            let root = GetAncestor(hwnd, GA_ROOT);
-            let target = if root.0.is_null() { hwnd } else { root };
-            let mut pid: u32 = 0;
-            GetWindowThreadProcessId(target, Some(&mut pid));
-            if pid == 0 {
-                return false;
-            }
-            is_pid_elevated(pid)
+            is_hwnd_elevated(hwnd)
         }
+    }
+
+    pub fn is_foreground_window_elevated() -> bool {
+        unsafe { is_hwnd_elevated(GetForegroundWindow()) }
+    }
+
+    unsafe fn is_hwnd_elevated(hwnd: HWND) -> bool {
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let target = if root.0.is_null() { hwnd } else { root };
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(target, Some(&mut pid));
+        if pid == 0 {
+            return false;
+        }
+        is_pid_elevated_cached(pid)
+    }
+
+    unsafe fn is_pid_elevated_cached(pid: u32) -> bool {
+        struct PidCache {
+            slots: [Option<(u32, bool, Instant)>; 8],
+            next_evict: usize,
+        }
+        static PID_CACHE: OnceLock<Mutex<PidCache>> = OnceLock::new();
+        let cache = PID_CACHE.get_or_init(|| {
+            Mutex::new(PidCache {
+                slots: [None; 8],
+                next_evict: 0,
+            })
+        });
+        if let Ok(guard) = cache.lock() {
+            for slot in guard.slots.iter().flatten() {
+                if slot.0 == pid && slot.2.elapsed() < PID_ELEVATION_CACHE_TTL {
+                    return slot.1;
+                }
+            }
+        }
+        let elevated = is_pid_elevated(pid);
+        if let Ok(mut guard) = cache.lock() {
+            let now = Instant::now();
+            if let Some(existing) = guard
+                .slots
+                .iter_mut()
+                .find(|s| s.is_some_and(|e| e.0 == pid))
+            {
+                *existing = Some((pid, elevated, now));
+            } else if let Some(empty) = guard.slots.iter_mut().find(|s| s.is_none()) {
+                *empty = Some((pid, elevated, now));
+            } else {
+                let idx = guard.next_evict % guard.slots.len();
+                guard.slots[idx] = Some((pid, elevated, now));
+                guard.next_evict = guard.next_evict.wrapping_add(1);
+            }
+        }
+        elevated
     }
 
     unsafe fn is_pid_elevated(pid: u32) -> bool {
@@ -602,56 +859,63 @@ mod win_impl {
         if tok_ok.is_err() {
             return true;
         }
+        let _tok_guard = HandleGuard(token);
+
+        let mut buf = [0u8; 128];
         let mut needed: u32 = 0;
-        let _ = GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut needed);
-        if needed == 0 || needed > 4096 {
-            let _ = CloseHandle(token);
-            return false;
-        }
-        let mut buf = vec![0u8; needed as usize];
-        let elevated = if GetTokenInformation(
+        if GetTokenInformation(
             token,
             TokenIntegrityLevel,
             Some(buf.as_mut_ptr() as *mut _),
-            needed,
+            buf.len() as u32,
             &mut needed,
         )
-        .is_ok()
+        .is_err()
         {
-            let label = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
-            if label.Label.Sid.is_invalid() {
-                false
-            } else {
-                let count = *GetSidSubAuthorityCount(label.Label.Sid);
-                if count > 0 {
-                    let rid = *GetSidSubAuthority(label.Label.Sid, (count - 1) as u32);
-                    rid >= HIGH_INTEGRITY_RID
-                } else {
-                    false
-                }
-            }
+            return false;
+        }
+        let label = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
+        if label.Label.Sid.is_invalid() {
+            return false;
+        }
+        let count = *GetSidSubAuthorityCount(label.Label.Sid);
+        if count > 0 {
+            let rid = *GetSidSubAuthority(label.Label.Sid, (count - 1) as u32);
+            rid >= HIGH_INTEGRITY_RID
         } else {
             false
-        };
-        let _ = CloseHandle(token);
-        elevated
+        }
+    }
+
+    fn query_scm_state() -> (bool, bool) {
+        let svc_wide = to_wide_null(SERVICE_NAME);
+        unsafe {
+            let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) else {
+                return (false, false);
+            };
+            let _scm_guard = ScHandleGuard(scm);
+            let Ok(svc) = OpenServiceW(scm, PCWSTR(svc_wide.as_ptr()), SERVICE_QUERY_STATUS) else {
+                return (false, false);
+            };
+            let _svc_guard = ScHandleGuard(svc);
+            let mut ssp = SERVICE_STATUS_PROCESS::default();
+            let mut needed = 0u32;
+            let buf = std::slice::from_raw_parts_mut(
+                (&mut ssp as *mut SERVICE_STATUS_PROCESS).cast::<u8>(),
+                std::mem::size_of::<SERVICE_STATUS_PROCESS>(),
+            );
+            if QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, Some(buf), &mut needed).is_ok() {
+                (true, ssp.dwCurrentState == SERVICE_RUNNING)
+            } else {
+                (true, false)
+            }
+        }
     }
 
     pub fn query_service_status_uncached() -> ServiceStatus {
-        let out = Command::new("sc.exe")
-            .args(["query", SERVICE_NAME])
-            .creation_flags(CREATE_NO_WINDOW_FLAG)
-            .output();
-        let (installed, running) = match out {
-            Ok(o) if o.status.success() => {
-                let text = decode_command_text(&o.stdout);
-                let is_running = text.contains("RUNNING") || text.contains("4  ");
-                (true, is_running)
-            }
-            _ => (false, false),
-        };
+        let (installed, running) = query_scm_state();
         let pipe_ready = if running {
-            send_pipe_request(&ServiceRequest::Ping)
+            send_pipe_request_with_timeout(&ServiceRequest::Ping, UIPI_PIPE_TIMEOUT)
                 .map(|r| r.ok)
                 .unwrap_or(false)
         } else {
@@ -661,6 +925,37 @@ mod win_impl {
             installed,
             running,
             pipe_ready,
+        }
+    }
+
+    pub fn enqueue_uipi_service_input(req: &ServiceRequest) -> Result<(), String> {
+        static UIPI_TX: OnceLock<SyncSender<ServiceRequest>> = OnceLock::new();
+        let tx = UIPI_TX.get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<ServiceRequest>(UIPI_QUEUE_CAP);
+            let _ = std::thread::Builder::new()
+                .name("relay-uipi-fwd".into())
+                .spawn(move || {
+                    let mut last_err_log: Option<Instant> = None;
+                    while let Ok(item) = rx.recv() {
+                        if let Err(err) =
+                            send_pipe_request_with_timeout(&item, UIPI_PIPE_TIMEOUT)
+                        {
+                            if last_err_log
+                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
+                            {
+                                last_err_log = Some(Instant::now());
+                                tracing::debug!(%err, "UIPI pipe forward failed");
+                            }
+                            invalidate_service_status_cache();
+                        }
+                    }
+                });
+            tx
+        });
+        match tx.try_send(req.clone()) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => Err("uipi input queue full".into()),
+            Err(TrySendError::Disconnected(_)) => Err("uipi forwarder stopped".into()),
         }
     }
 
@@ -685,25 +980,302 @@ mod win_impl {
         Ok(())
     }
 
-    pub fn run_install_service_cli() -> Result<(), String> {
-        let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
-        let bin_path = format!("\"{}\" --service", exe.display());
-        let _ = Command::new("sc.exe")
-            .args(["stop", SERVICE_NAME])
+    fn stop_and_wait_service_stopped(timeout: Duration) -> Result<(), String> {
+        let svc_wide = to_wide_null(SERVICE_NAME);
+        unsafe {
+            let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) else {
+                return Ok(());
+            };
+            let _scm_guard = ScHandleGuard(scm);
+            let svc = match OpenServiceW(
+                scm,
+                PCWSTR(svc_wide.as_ptr()),
+                SERVICE_STOP | SERVICE_QUERY_STATUS,
+            ) {
+                Ok(h) => h,
+                Err(e) if e.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() => return Ok(()),
+                Err(_) => return Ok(()),
+            };
+            let _svc_guard = ScHandleGuard(svc);
+
+            let mut status = SERVICE_STATUS::default();
+            let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut status);
+
+            let deadline = Instant::now() + timeout;
+            loop {
+                let mut ssp = SERVICE_STATUS_PROCESS::default();
+                let mut needed = 0u32;
+                let buf = std::slice::from_raw_parts_mut(
+                    (&mut ssp as *mut SERVICE_STATUS_PROCESS).cast::<u8>(),
+                    std::mem::size_of::<SERVICE_STATUS_PROCESS>(),
+                );
+                if QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, Some(buf), &mut needed).is_ok()
+                {
+                    if ssp.dwCurrentState == SERVICE_STOPPED {
+                        return Ok(());
+                    }
+                } else {
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    return Err("timed out waiting for RelayDesktopService to stop".into());
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+
+    fn wait_for_service_deleted(timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if !query_scm_state().0 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn ensure_not_reparse_point(path: &Path) -> Result<(), String> {
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+                return Err(format!(
+                    "refusing unsafe reparse point at {}",
+                    path.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_hardened_acl(path: &Path, is_dir: bool) -> Result<(), String> {
+        let sddl = if is_dir {
+            "O:BAD:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GRGX;;;AU)(A;OICI;GRGX;;;BU)"
+        } else {
+            "O:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;AU)(A;;GRGX;;;BU)"
+        };
+        let sddl_w = to_wide_null(sddl);
+        let path_w = to_wide_null(&path.to_string_lossy());
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let sd_ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl_w.as_ptr()),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+        };
+        if sd_ok.is_ok() {
+            let _sd_guard = SecurityDescGuard(sd);
+            let mut dacl_present = false.into();
+            let mut dacl_defaulted = false.into();
+            let mut dacl: *mut ACL = std::ptr::null_mut();
+            let mut owner: PSID = PSID::default();
+            let mut owner_defaulted = false.into();
+            let dacl_ok = unsafe {
+                GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
+                    .is_ok()
+            };
+            let owner_ok = unsafe {
+                GetSecurityDescriptorOwner(sd, &mut owner, &mut owner_defaulted).is_ok()
+            };
+            if dacl_ok && dacl_present.as_bool() {
+                let info = if owner_ok && !owner.is_invalid() {
+                    OWNER_SECURITY_INFORMATION
+                        | DACL_SECURITY_INFORMATION
+                        | PROTECTED_DACL_SECURITY_INFORMATION
+                } else {
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+                };
+                let status = unsafe {
+                    SetNamedSecurityInfoW(
+                        PCWSTR(path_w.as_ptr()),
+                        SE_FILE_OBJECT,
+                        info,
+                        if owner_ok && !owner.is_invalid() {
+                            Some(owner)
+                        } else {
+                            None
+                        },
+                        None,
+                        Some(dacl),
+                        None,
+                    )
+                };
+                if status.0 == 0 {
+                    return Ok(());
+                }
+            }
+        }
+        // Fallback via icacls using locale-independent well-known SIDs.
+        let path_str = path.to_string_lossy().to_string();
+        let _ = Command::new("icacls.exe")
+            .args([&path_str, "/setowner", "*S-1-5-32-544"])
             .creation_flags(CREATE_NO_WINDOW_FLAG)
             .output();
-        std::thread::sleep(Duration::from_millis(300));
+        let grant_args: [&str; 4] = if is_dir {
+            [
+                "*S-1-5-18:(OI)(CI)F",
+                "*S-1-5-32-544:(OI)(CI)F",
+                "*S-1-5-11:(OI)(CI)RX",
+                "*S-1-5-32-545:(OI)(CI)RX",
+            ]
+        } else {
+            [
+                "*S-1-5-18:F",
+                "*S-1-5-32-544:F",
+                "*S-1-5-11:RX",
+                "*S-1-5-32-545:RX",
+            ]
+        };
+        let out = Command::new("icacls.exe")
+            .args([
+                path_str.as_str(),
+                "/inheritance:r",
+                "/grant:r",
+                grant_args[0],
+                grant_args[1],
+                grant_args[2],
+                grant_args[3],
+            ])
+            .creation_flags(CREATE_NO_WINDOW_FLAG)
+            .output()
+            .map_err(|e| format!("icacls failed: {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "failed to harden ACL on {}: {} {}",
+                path.display(),
+                decode_command_text(&out.stdout).trim(),
+                decode_command_text(&out.stderr).trim()
+            ))
+        }
+    }
+
+    fn configure_service_failure_recovery() {
+        let svc_wide = to_wide_null(SERVICE_NAME);
+        let native_ok = unsafe {
+            if let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) {
+                let _scm_guard = ScHandleGuard(scm);
+                if let Ok(svc) = OpenServiceW(
+                    scm,
+                    PCWSTR(svc_wide.as_ptr()),
+                    SERVICE_CHANGE_CONFIG | SERVICE_START,
+                ) {
+                    let _svc_guard = ScHandleGuard(svc);
+                    let mut actions = [
+                        SC_ACTION {
+                            Type: SC_ACTION_RESTART,
+                            Delay: 3000,
+                        },
+                        SC_ACTION {
+                            Type: SC_ACTION_RESTART,
+                            Delay: 5000,
+                        },
+                        SC_ACTION {
+                            Type: SC_ACTION_NONE,
+                            Delay: 0,
+                        },
+                    ];
+                    let fa = SERVICE_FAILURE_ACTIONSW {
+                        dwResetPeriod: 86_400,
+                        lpRebootMsg: PWSTR::null(),
+                        lpCommand: PWSTR::null(),
+                        cActions: actions.len() as u32,
+                        lpsaActions: actions.as_mut_ptr(),
+                    };
+                    ChangeServiceConfig2W(
+                        svc,
+                        SERVICE_CONFIG_FAILURE_ACTIONS,
+                        Some((&fa as *const SERVICE_FAILURE_ACTIONSW).cast()),
+                    )
+                    .is_ok()
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if !native_ok {
+            let _ = Command::new("sc.exe")
+                .args([
+                    "failure",
+                    SERVICE_NAME,
+                    "reset=",
+                    "86400",
+                    "actions=",
+                    "restart/3000/restart/5000//0",
+                ])
+                .creation_flags(CREATE_NO_WINDOW_FLAG)
+                .output();
+        }
+    }
+
+    fn paths_equal_case_insensitive(a: &Path, b: &Path) -> bool {
+        let sa = std::fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
+        let sb = std::fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
+        sa.to_string_lossy()
+            .eq_ignore_ascii_case(&sb.to_string_lossy())
+    }
+
+    pub fn run_install_service_cli() -> Result<(), String> {
+        let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+        let dst_exe = service_binary_path();
+        let svc_dir = dst_exe
+            .parent()
+            .ok_or_else(|| "invalid service binary path".to_string())?;
+        let base_dir = svc_dir
+            .parent()
+            .ok_or_else(|| "invalid service base directory".to_string())?;
+
+        // Stop cleanly and wait for SERVICE_STOPPED before removing/recreating or replacing exe.
+        let _ = stop_and_wait_service_stopped(SERVICE_STOP_WAIT_TIMEOUT);
         let _ = Command::new("sc.exe")
             .args(["delete", SERVICE_NAME])
             .creation_flags(CREATE_NO_WINDOW_FLAG)
             .output();
-        std::thread::sleep(Duration::from_millis(300));
+        wait_for_service_deleted(Duration::from_secs(3));
 
+        ensure_not_reparse_point(base_dir)?;
+        ensure_not_reparse_point(svc_dir)?;
+        std::fs::create_dir_all(svc_dir)
+            .map_err(|e| format!("create service dir {} failed: {e}", svc_dir.display()))?;
+        ensure_not_reparse_point(base_dir)?;
+        ensure_not_reparse_point(svc_dir)?;
+        apply_hardened_acl(base_dir, true)?;
+        apply_hardened_acl(svc_dir, true)?;
+
+        if !paths_equal_case_insensitive(&exe, &dst_exe) {
+            let tmp_exe = svc_dir.join("relay-host-app.exe.new");
+            let _ = std::fs::remove_file(&tmp_exe);
+            std::fs::copy(&exe, &tmp_exe).map_err(|e| {
+                format!(
+                    "failed to copy service binary to {}: {e}",
+                    tmp_exe.display()
+                )
+            })?;
+            if let Err(err) = apply_hardened_acl(&tmp_exe, false) {
+                let _ = std::fs::remove_file(&tmp_exe);
+                return Err(err);
+            }
+            if let Err(err) = std::fs::rename(&tmp_exe, &dst_exe) {
+                let _ = std::fs::remove_file(&tmp_exe);
+                return Err(format!(
+                    "failed to install protected service binary {}: {err}",
+                    dst_exe.display()
+                ));
+            }
+        }
+        apply_hardened_acl(&dst_exe, false)?;
+
+        let bin_path = format!("\"{}\" --service", dst_exe.display());
         let create = Command::new("sc.exe")
             .args([
                 "create",
                 SERVICE_NAME,
-                &format!("binPath= {bin_path}"),
+                "binPath=",
+                &bin_path,
                 "start=",
                 "auto",
                 "DisplayName=",
@@ -729,6 +1301,8 @@ mod win_impl {
             .creation_flags(CREATE_NO_WINDOW_FLAG)
             .output();
 
+        configure_service_failure_recovery();
+
         let start = Command::new("sc.exe")
             .args(["start", SERVICE_NAME])
             .creation_flags(CREATE_NO_WINDOW_FLAG)
@@ -744,59 +1318,250 @@ mod win_impl {
                 ));
             }
         }
+        invalidate_service_status_cache();
         Ok(())
     }
 
     pub fn run_uninstall_service_cli() -> Result<(), String> {
-        let _ = Command::new("sc.exe")
-            .args(["stop", SERVICE_NAME])
-            .creation_flags(CREATE_NO_WINDOW_FLAG)
-            .output();
-        std::thread::sleep(Duration::from_millis(350));
+        let _ = stop_and_wait_service_stopped(SERVICE_STOP_WAIT_TIMEOUT);
         let del = Command::new("sc.exe")
             .args(["delete", SERVICE_NAME])
             .creation_flags(CREATE_NO_WINDOW_FLAG)
             .output()
             .map_err(|e| format!("sc delete failed: {e}"))?;
-        if del.status.success() {
-            Ok(())
-        } else {
+        if !del.status.success() {
             let msg = decode_command_text(&del.stdout);
-            if msg.contains("1060") {
-                Ok(())
-            } else {
-                Err(format!("sc delete failed: {}", msg.trim()))
+            if !msg.contains("1060") {
+                return Err(format!("sc delete failed: {}", msg.trim()));
             }
         }
+        wait_for_service_deleted(Duration::from_secs(3));
+
+        let dst_exe = service_binary_path();
+        if dst_exe.exists() {
+            let mut removed = false;
+            for _ in 0..15 {
+                match std::fs::remove_file(&dst_exe) {
+                    Ok(()) => {
+                        removed = true;
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        removed = true;
+                        break;
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(100)),
+                }
+            }
+            if !removed {
+                let _ = std::fs::remove_file(&dst_exe);
+            }
+        }
+        if let Some(svc_dir) = dst_exe.parent() {
+            let _ = std::fs::remove_dir(svc_dir);
+            if let Some(base_dir) = svc_dir.parent() {
+                let _ = std::fs::remove_dir(base_dir);
+            }
+        }
+        invalidate_service_status_cache();
+        Ok(())
+    }
+
+    fn pipe_read_bounded_line(
+        pipe: HANDLE,
+        buf: &mut [u8; MAX_LINE_BYTES],
+        stop_event: Option<HANDLE>,
+        timeout: Duration,
+    ) -> Result<usize, &'static str> {
+        let io_event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+            .map_err(|_| "CreateEventW failed")?;
+        let _ev_guard = HandleGuard(io_event);
+
+        let deadline = Instant::now() + timeout;
+        let mut total = 0usize;
+        while total < MAX_LINE_BYTES {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("pipe read deadline exceeded");
+            }
+            unsafe {
+                let _ = ResetEvent(io_event);
+            }
+            let mut ov = OVERLAPPED {
+                hEvent: io_event,
+                ..Default::default()
+            };
+            let mut n_now = 0u32;
+            let read_res = unsafe {
+                ReadFile(
+                    pipe,
+                    Some(&mut buf[total..]),
+                    Some(&mut n_now),
+                    Some(&mut ov),
+                )
+            };
+            let got = match read_res {
+                Ok(()) => n_now as usize,
+                Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
+                    let wait_ms = (remaining.as_millis() as u32).max(1);
+                    let signaled = unsafe {
+                        if let Some(stop_ev) = stop_event {
+                            let handles = [io_event, stop_ev];
+                            WaitForMultipleObjects(&handles, false, wait_ms) == WAIT_OBJECT_0
+                        } else {
+                            WaitForSingleObject(io_event, wait_ms) == WAIT_OBJECT_0
+                        }
+                    };
+                    if !signaled {
+                        unsafe {
+                            let _ = CancelIoEx(pipe, Some(&ov));
+                            let mut completed = 0u32;
+                            let _ = GetOverlappedResult(pipe, &ov, &mut completed, true);
+                        }
+                        return Err("pipe read timeout or stopped");
+                    }
+                    let mut transferred = 0u32;
+                    let res = unsafe { GetOverlappedResult(pipe, &ov, &mut transferred, true) };
+                    match res {
+                        Ok(()) => transferred as usize,
+                        Err(err) if err.code() == ERROR_MORE_DATA.to_hresult() => {
+                            transferred as usize
+                        }
+                        Err(_) => return Err("pipe read failed"),
+                    }
+                }
+                Err(e) if e.code() == ERROR_MORE_DATA.to_hresult() => n_now as usize,
+                Err(_) => return Err("pipe read failed"),
+            };
+
+            if got == 0 {
+                if total == 0 {
+                    return Err("eof before request");
+                }
+                return Ok(total);
+            }
+            let prev_total = total;
+            total += got;
+            if let Some(pos) = buf[prev_total..total].iter().position(|&b| b == b'\n') {
+                return Ok(prev_total + pos);
+            }
+        }
+        Err("line exceeds MAX_LINE_BYTES")
+    }
+
+    fn pipe_write_all_timeout(
+        pipe: HANDLE,
+        data: &[u8],
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let io_event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+            .map_err(|e| format!("CreateEventW failed: {e}"))?;
+        let _ev_guard = HandleGuard(io_event);
+        let deadline = Instant::now() + timeout;
+        let mut written = 0usize;
+
+        while written < data.len() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("pipe write timeout".into());
+            }
+            unsafe {
+                let _ = ResetEvent(io_event);
+            }
+            let mut ov = OVERLAPPED {
+                hEvent: io_event,
+                ..Default::default()
+            };
+            let mut n_now = 0u32;
+            let res = unsafe {
+                WriteFile(
+                    pipe,
+                    Some(&data[written..]),
+                    Some(&mut n_now),
+                    Some(&mut ov),
+                )
+            };
+            let step = match res {
+                Ok(()) => n_now as usize,
+                Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
+                    let wait_ms = (remaining.as_millis() as u32).max(1);
+                    let ok = unsafe { WaitForSingleObject(io_event, wait_ms) == WAIT_OBJECT_0 };
+                    if !ok {
+                        unsafe {
+                            let _ = CancelIoEx(pipe, Some(&ov));
+                            let mut completed = 0u32;
+                            let _ = GetOverlappedResult(pipe, &ov, &mut completed, true);
+                        }
+                        return Err("pipe write timeout".into());
+                    }
+                    let mut transferred = 0u32;
+                    unsafe { GetOverlappedResult(pipe, &ov, &mut transferred, true) }
+                        .map_err(|e| format!("pipe write failed: {e}"))?;
+                    transferred as usize
+                }
+                Err(e) => return Err(format!("pipe write failed: {e}")),
+            };
+            if step == 0 {
+                return Err("pipe write made zero progress".into());
+            }
+            written += step;
+        }
+        Ok(())
     }
 
     /// Sends one JSON-line request over the hardened local Named Pipe with bounded wait.
-    pub fn send_pipe_request(req: &ServiceRequest) -> Result<ServiceResponse, String> {
-        let mut line = serde_json::to_string(req).map_err(|e| e.to_string())?;
-        line.push('\n');
+    pub fn send_pipe_request_with_timeout(
+        req: &ServiceRequest,
+        timeout: Duration,
+    ) -> Result<ServiceResponse, String> {
+        let mut line = Zeroizing::new(Vec::with_capacity(256));
+        serde_json::to_writer(&mut *line, req).map_err(|e| e.to_string())?;
+        line.push(b'\n');
 
         let pipe_wide = to_wide_null(SERVICE_PIPE_NAME);
-        let _ = unsafe { WaitNamedPipeW(PCWSTR(pipe_wide.as_ptr()), 1200) };
+        let deadline = Instant::now() + timeout;
+        let pipe_handle = loop {
+            let open_res = unsafe {
+                CreateFileW(
+                    PCWSTR(pipe_wide.as_ptr()),
+                    GENERIC_READ.0 | GENERIC_WRITE.0,
+                    FILE_SHARE_NONE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    None,
+                )
+            };
+            match open_res {
+                Ok(h) if !h.is_invalid() && h != INVALID_HANDLE_VALUE => break h,
+                Ok(_) => return Err("service pipe invalid handle".into()),
+                Err(e) if e.code() == ERROR_PIPE_BUSY.to_hresult() => {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Err("service pipe busy timeout".into());
+                    }
+                    let wait_ms = (rem.as_millis() as u32).clamp(1, 200);
+                    let _ = unsafe { WaitNamedPipeW(PCWSTR(pipe_wide.as_ptr()), wait_ms) };
+                }
+                Err(e) => return Err(format!("service pipe unavailable: {e}")),
+            }
+        };
+        let _pipe_guard = HandleGuard(pipe_handle);
 
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(SERVICE_PIPE_NAME)
-            .map_err(|e| format!("service pipe unavailable: {e}"))?;
+        let rem_write = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1));
+        pipe_write_all_timeout(pipe_handle, &line, rem_write)?;
 
-        let write_res = file.write_all(line.as_bytes()).and_then(|_| file.flush());
-        if matches!(req, ServiceRequest::Unlock { .. }) {
-            zeroize_string(&mut line);
-        }
-        write_res.map_err(|e| format!("pipe write failed: {e}"))?;
-
-        let mut reader = BufReader::new(file);
-        let mut resp_line = String::new();
-        reader
-            .read_line(&mut resp_line)
+        let rem_read = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1));
+        let mut resp_buf = StackZeroizeBuf([0u8; MAX_LINE_BYTES]);
+        let line_len = pipe_read_bounded_line(pipe_handle, &mut resp_buf.0, None, rem_read)
             .map_err(|e| format!("pipe read failed: {e}"))?;
-        serde_json::from_str(resp_line.trim())
-            .map_err(|e| format!("invalid service response: {e}"))
+        let text = std::str::from_utf8(&resp_buf.0[..line_len])
+            .map_err(|e| format!("invalid utf8 service response: {e}"))?;
+        serde_json::from_str(text.trim()).map_err(|e| format!("invalid service response: {e}"))
     }
 
     // -------------------------------------------------------------------------
@@ -804,10 +1569,17 @@ mod win_impl {
     // -------------------------------------------------------------------------
 
     static SVC_STOP: AtomicBool = AtomicBool::new(false);
+    static UNLOCK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
     static SVC_STATUS_HANDLE: OnceLock<Mutex<Option<isize>>> = OnceLock::new();
+    static SVC_STOP_EVENT: OnceLock<Mutex<Option<isize>>> = OnceLock::new();
+    static SVC_ACTIVE_PIPE: AtomicIsize = AtomicIsize::new(0);
 
     fn status_handle_cell() -> &'static Mutex<Option<isize>> {
         SVC_STATUS_HANDLE.get_or_init(|| Mutex::new(None))
+    }
+
+    fn stop_event_cell() -> &'static Mutex<Option<isize>> {
+        SVC_STOP_EVENT.get_or_init(|| Mutex::new(None))
     }
 
     fn report_service_status(current_state: u32, exit_code: u32, wait_hint_ms: u32) {
@@ -844,8 +1616,13 @@ mod win_impl {
             SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
                 SVC_STOP.store(true, Ordering::Release);
                 report_service_status(SERVICE_STOP_PENDING.0, 0, 3000);
-                // Unblock ConnectNamedPipe by briefly touching the pipe.
-                let _ = OpenOptions::new().read(true).write(true).open(SERVICE_PIPE_NAME);
+                if let Some(ev_raw) = stop_event_cell().lock().ok().and_then(|g| *g) {
+                    let _ = SetEvent(HANDLE(ev_raw as *mut _));
+                }
+                let pipe_raw = SVC_ACTIVE_PIPE.load(Ordering::Acquire);
+                if pipe_raw != 0 {
+                    let _ = CancelIoEx(HANDLE(pipe_raw as *mut _), None);
+                }
                 0
             }
             SERVICE_CONTROL_INTERROGATE => 0,
@@ -867,11 +1644,21 @@ mod win_impl {
         if let Ok(mut g) = status_handle_cell().lock() {
             *g = Some(handle.0 as isize);
         }
+        let stop_ev = CreateEventW(None, true, false, PCWSTR::null()).ok();
+        if let Ok(mut g) = stop_event_cell().lock() {
+            *g = stop_ev.map(|h| h.0 as isize);
+        }
         report_service_status(SERVICE_START_PENDING.0, 0, 3000);
         report_service_status(SERVICE_RUNNING.0, 0, 0);
 
-        run_service_pipe_loop();
+        run_service_pipe_loop(stop_ev);
 
+        if let Ok(mut g) = stop_event_cell().lock() {
+            *g = None;
+        }
+        if let Some(ev) = stop_ev {
+            let _ = CloseHandle(ev);
+        }
         report_service_status(SERVICE_STOPPED.0, 0, 0);
     }
 
@@ -904,7 +1691,13 @@ mod win_impl {
         fn spawn(session_id: u32) -> Result<Self, String> {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             let (stdin_read, stdin_write) = create_inheritable_pipe(true)?;
+            let _stdin_read_guard = HandleGuard(stdin_read);
+            let stdin_write_guard = HandleGuard(stdin_write);
+
             let (stdout_read, stdout_write) = create_inheritable_pipe(false)?;
+            let stdout_read_guard = HandleGuard(stdout_read);
+            let _stdout_write_guard = HandleGuard(stdout_write);
+
             let proc_handle = spawn_system_in_session(
                 session_id,
                 "winsta0\\Default",
@@ -913,12 +1706,8 @@ mod win_impl {
                 stdin_read,
                 Some(stdout_write),
             )?;
-            unsafe {
-                let _ = CloseHandle(stdin_read);
-                let _ = CloseHandle(stdout_write);
-            }
-            let stdin_file = unsafe { File::from_raw_handle(stdin_write.0) };
-            let stdout_file = unsafe { File::from_raw_handle(stdout_read.0) };
+            let stdin_file = unsafe { File::from_raw_handle(stdin_write_guard.into_raw().0) };
+            let stdout_file = unsafe { File::from_raw_handle(stdout_read_guard.into_raw().0) };
             Ok(Self {
                 session_id,
                 process_handle: proc_handle,
@@ -955,102 +1744,172 @@ mod win_impl {
         }
     }
 
-    fn run_service_pipe_loop() {
-        let pipe_wide = to_wide_null(SERVICE_PIPE_NAME);
+    fn precompute_pipe_security_descriptor() -> Option<SecurityDescGuard> {
         let sddl_wide = to_wide_null(PIPE_SDDL);
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl_wide.as_ptr()),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+            .is_ok()
+        };
+        if ok && !sd.0.is_null() {
+            Some(SecurityDescGuard(sd))
+        } else {
+            None
+        }
+    }
+
+    fn run_service_pipe_loop(stop_event: Option<HANDLE>) {
+        let pipe_wide = to_wide_null(SERVICE_PIPE_NAME);
+        let mut sd_guard: Option<SecurityDescGuard> = None;
+        while !SVC_STOP.load(Ordering::Acquire) {
+            if let Some(g) = precompute_pipe_security_descriptor() {
+                sd_guard = Some(g);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let Some(sd_guard) = sd_guard else {
+            return;
+        };
+
+        let conn_event = match unsafe { CreateEventW(None, true, false, PCWSTR::null()) } {
+            Ok(h) => h,
+            Err(_) => return,
+        };
+        let _conn_ev_guard = HandleGuard(conn_event);
+
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd_guard.0 .0,
+            bInheritHandle: false.into(),
+        };
+
         let mut last_unlock_at: Option<Instant> = None;
         let mut uipi_worker: Option<UipiWorkerBridge> = None;
+        let mut pipe_handle: Option<HANDLE> = None;
+        let mut first_instance = true;
 
         while !SVC_STOP.load(Ordering::Acquire) {
-            let mut sd = PSECURITY_DESCRIPTOR::default();
-            let sd_ok = unsafe {
-                ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                    PCWSTR(sddl_wide.as_ptr()),
-                    SDDL_REVISION_1,
-                    &mut sd,
-                    None,
-                )
-                .is_ok()
+            let pipe = if let Some(h) = pipe_handle {
+                h
+            } else {
+                let open_mode = if first_instance {
+                    PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE
+                } else {
+                    PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED
+                };
+                let created = unsafe {
+                    CreateNamedPipeW(
+                        PCWSTR(pipe_wide.as_ptr()),
+                        open_mode,
+                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                        1,
+                        4096,
+                        4096,
+                        0,
+                        Some(&sa),
+                    )
+                };
+                if created == INVALID_HANDLE_VALUE || created.is_invalid() {
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
+                first_instance = false;
+                SVC_ACTIVE_PIPE.store(created.0 as isize, Ordering::Release);
+                pipe_handle = Some(created);
+                created
             };
-            if !sd_ok {
-                std::thread::sleep(Duration::from_millis(500));
-                continue;
-            }
-            let sa = SECURITY_ATTRIBUTES {
-                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: sd.0,
-                bInheritHandle: false.into(),
-            };
-            let pipe = unsafe {
-                CreateNamedPipeW(
-                    PCWSTR(pipe_wide.as_ptr()),
-                    PIPE_ACCESS_DUPLEX,
-                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                    4,
-                    4096,
-                    4096,
-                    0,
-                    Some(&sa),
-                )
-            };
-            unsafe {
-                let _ = LocalFree(Some(HLOCAL(sd.0)));
-            }
-            if pipe == INVALID_HANDLE_VALUE || pipe.is_invalid() {
-                std::thread::sleep(Duration::from_millis(250));
-                continue;
-            }
 
+            unsafe {
+                let _ = ResetEvent(conn_event);
+            }
+            let mut ov_conn = OVERLAPPED {
+                hEvent: conn_event,
+                ..Default::default()
+            };
             let connected = unsafe {
-                match ConnectNamedPipe(pipe, None) {
+                match ConnectNamedPipe(pipe, Some(&mut ov_conn)) {
                     Ok(()) => true,
-                    Err(_) => GetLastError() == ERROR_PIPE_CONNECTED,
+                    Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => true,
+                    Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
+                        let signaled = if let Some(stop_ev) = stop_event {
+                            let handles = [conn_event, stop_ev];
+                            WaitForMultipleObjects(&handles, false, INFINITE) == WAIT_OBJECT_0
+                        } else {
+                            WaitForSingleObject(conn_event, INFINITE) == WAIT_OBJECT_0
+                        };
+                        if !signaled || SVC_STOP.load(Ordering::Acquire) {
+                            let _ = CancelIoEx(pipe, Some(&ov_conn));
+                            let mut transferred = 0u32;
+                            let _ = GetOverlappedResult(pipe, &ov_conn, &mut transferred, true);
+                            false
+                        } else {
+                            let mut transferred = 0u32;
+                            GetOverlappedResult(pipe, &ov_conn, &mut transferred, true).is_ok()
+                        }
+                    }
+                    Err(_) => {
+                        // Broken pipe handle: close and recreate.
+                        SVC_ACTIVE_PIPE.store(0, Ordering::Release);
+                        let _ = CloseHandle(pipe);
+                        pipe_handle = None;
+                        false
+                    }
                 }
             };
-            if !connected || SVC_STOP.load(Ordering::Acquire) {
-                unsafe {
-                    let _ = CloseHandle(pipe);
-                }
+            if SVC_STOP.load(Ordering::Acquire) {
+                break;
+            }
+            if !connected {
                 continue;
             }
 
             // Verify caller belongs to the active console session.
             let active_sid = unsafe { WTSGetActiveConsoleSessionId() };
             let caller_ok = verify_pipe_caller_session(pipe, active_sid);
-            let mut pipe_file = unsafe { File::from_raw_handle(pipe.0) };
 
-            if !caller_ok {
-                let _ = write_json_line(&mut pipe_file, &ServiceResponse::err("unauthorized session"));
-                unsafe {
-                    let _ = DisconnectNamedPipe(HANDLE(pipe_file.as_raw_handle()));
-                }
-                continue;
-            }
-
-            let mut raw_line = String::new();
-            let read_ok = {
-                let mut reader = BufReader::new(&pipe_file);
-                reader.read_line(&mut raw_line).is_ok()
-            };
-            let resp = if !read_ok || raw_line.len() > 2048 {
-                ServiceResponse::err("invalid request")
+            let resp = if !caller_ok {
+                ServiceResponse::err("unauthorized session")
             } else {
-                match serde_json::from_str::<ServiceRequest>(raw_line.trim()) {
-                    Ok(ServiceRequest::Ping) => ServiceResponse::ok(),
-                    Ok(ServiceRequest::Unlock { mut credential }) => {
-                        let r = handle_service_unlock(active_sid, &credential, &mut last_unlock_at);
-                        zeroize_string(&mut credential);
-                        r
-                    }
-                    Ok(input_req) => handle_service_uipi_input(active_sid, &input_req, &mut uipi_worker),
-                    Err(_) => ServiceResponse::err("malformed request"),
+                let mut req_buf = StackZeroizeBuf([0u8; MAX_LINE_BYTES]);
+                match pipe_read_bounded_line(pipe, &mut req_buf.0, stop_event, PIPE_READ_DEADLINE)
+                {
+                    Ok(line_len) => match parse_bounded_pipe_request(&req_buf.0[..line_len]) {
+                        Ok(ServiceRequest::Ping) => ServiceResponse::ok(),
+                        Ok(ServiceRequest::Unlock { credential }) => {
+                            let cred = Zeroizing::new(credential);
+                            spawn_service_unlock(active_sid, cred, &mut last_unlock_at)
+                        }
+                        Ok(input_req) => {
+                            handle_service_uipi_input(active_sid, &input_req, &mut uipi_worker)
+                        }
+                        Err(msg) => ServiceResponse::err(msg),
+                    },
+                    Err(msg) => ServiceResponse::err(msg),
                 }
             };
-            zeroize_string(&mut raw_line);
-            let _ = write_json_line(&mut pipe_file, &resp);
+
+            let _ = write_json_line_pipe(pipe, &resp);
             unsafe {
-                let _ = FlushFileBuffers(HANDLE(pipe_file.as_raw_handle()));
-                let _ = DisconnectNamedPipe(HANDLE(pipe_file.as_raw_handle()));
+                let _ = FlushFileBuffers(pipe);
+                if DisconnectNamedPipe(pipe).is_err() {
+                    SVC_ACTIVE_PIPE.store(0, Ordering::Release);
+                    let _ = CloseHandle(pipe);
+                    pipe_handle = None;
+                }
+            }
+        }
+
+        SVC_ACTIVE_PIPE.store(0, Ordering::Release);
+        if let Some(h) = pipe_handle.take() {
+            unsafe {
+                let _ = DisconnectNamedPipe(h);
+                let _ = CloseHandle(h);
             }
         }
     }
@@ -1072,16 +1931,15 @@ mod win_impl {
         }
     }
 
-    fn write_json_line(file: &mut File, resp: &ServiceResponse) -> std::io::Result<()> {
+    fn write_json_line_pipe(pipe: HANDLE, resp: &ServiceResponse) -> Result<(), String> {
         let mut s = serde_json::to_string(resp).unwrap_or_else(|_| "{\"ok\":false}".into());
         s.push('\n');
-        file.write_all(s.as_bytes())?;
-        file.flush()
+        pipe_write_all_timeout(pipe, s.as_bytes(), PIPE_WRITE_DEADLINE)
     }
 
-    fn handle_service_unlock(
+    fn spawn_service_unlock(
         active_sid: u32,
-        credential: &str,
+        credential: Zeroizing<String>,
         last_unlock_at: &mut Option<Instant>,
     ) -> ServiceResponse {
         if active_sid == u32::MAX {
@@ -1095,16 +1953,32 @@ mod win_impl {
                 return ServiceResponse::err("解锁请求过于频繁，请稍候重试");
             }
         }
+        if UNLOCK_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return ServiceResponse::err("解锁正在进行中，请稍候重试");
+        }
         *last_unlock_at = Some(Instant::now());
 
-        let exe = match std::env::current_exe() {
-            Ok(p) => p,
-            Err(e) => return ServiceResponse::err(format!("cannot locate exe: {e}")),
-        };
-        let (stdin_read, stdin_write) = match create_inheritable_pipe(true) {
-            Ok(p) => p,
-            Err(e) => return ServiceResponse::err(e),
-        };
+        let spawned = std::thread::Builder::new()
+            .name("relay-svc-unlock".into())
+            .spawn(move || {
+                let _guard = UnlockInFlightGuard;
+                let _ = run_unlock_job(active_sid, credential);
+            });
+        match spawned {
+            Ok(_) => ServiceResponse::ok(),
+            Err(e) => {
+                UNLOCK_IN_FLIGHT.store(false, Ordering::Release);
+                ServiceResponse::err(format!("启动解锁线程失败: {e}"))
+            }
+        }
+    }
+
+    fn run_unlock_job(active_sid: u32, credential: Zeroizing<String>) -> Result<(), String> {
+        let exe = std::env::current_exe().map_err(|e| format!("cannot locate exe: {e}"))?;
+        let (stdin_read, stdin_write) = create_inheritable_pipe(true)?;
         let proc = match spawn_system_in_session(
             active_sid,
             "winsta0\\Winlogon",
@@ -1119,7 +1993,7 @@ mod win_impl {
                     let _ = CloseHandle(stdin_read);
                     let _ = CloseHandle(stdin_write);
                 }
-                return ServiceResponse::err(format!("启动锁屏解锁进程失败: {e}"));
+                return Err(format!("启动锁屏解锁进程失败: {e}"));
             }
         };
         unsafe {
@@ -1127,30 +2001,18 @@ mod win_impl {
         }
         {
             let mut stdin_file = unsafe { File::from_raw_handle(stdin_write.0) };
-            let mut payload = format!("{credential}\n");
-            let _ = stdin_file.write_all(payload.as_bytes());
+            let mut payload = Zeroizing::new(Vec::with_capacity(credential.len() + 2));
+            payload.extend_from_slice(credential.as_bytes());
+            payload.push(b'\n');
+            let _ = stdin_file.write_all(&payload);
             let _ = stdin_file.flush();
-            zeroize_string(&mut payload);
         }
 
         unsafe {
             let _ = WaitForSingleObject(proc, 6000);
             let _ = CloseHandle(proc);
         }
-
-        // Poll up to 2.2 s for Windows LogonUI to finish unlocking.
-        let deadline = Instant::now() + Duration::from_millis(2200);
-        while Instant::now() < deadline {
-            if !is_session_locked(Some(active_sid)) {
-                return ServiceResponse::ok();
-            }
-            std::thread::sleep(Duration::from_millis(120));
-        }
-        if !is_session_locked(Some(active_sid)) {
-            ServiceResponse::ok()
-        } else {
-            ServiceResponse::err("解锁未成功，请核对 Windows 密码或 PIN 后重试")
-        }
+        Ok(())
     }
 
     fn handle_service_uipi_input(
@@ -1176,9 +2038,7 @@ mod win_impl {
         // Retry once after respawning in case the previous worker died on desktop switch.
         *worker_slot = UipiWorkerBridge::spawn(active_sid).ok();
         match worker_slot {
-            Some(ref mut w) => w
-                .send(req)
-                .unwrap_or_else(ServiceResponse::err),
+            Some(ref mut w) => w.send(req).unwrap_or_else(ServiceResponse::err),
             None => ServiceResponse::err("failed to start UIPI input worker"),
         }
     }
@@ -1276,14 +2136,27 @@ mod win_impl {
     // -------------------------------------------------------------------------
 
     pub fn run_unlock_winlogon_worker() -> Result<(), String> {
-        let mut credential = String::new();
-        std::io::stdin()
-            .read_to_string(&mut credential)
-            .map_err(|e| e.to_string())?;
-        let trimmed_len = credential.trim_end_matches(&['\r', '\n'][..]).len();
-        credential.truncate(trimmed_len);
-        if credential.is_empty() {
+        const MAX_CRED_STDIN_BUF: usize = core_proto::MAX_UNLOCK_CREDENTIAL_LEN + 32;
+        let mut cred_buf = StackZeroizeBuf([0u8; MAX_CRED_STDIN_BUF]);
+        let mut len = 0usize;
+        {
+            let mut stdin = std::io::stdin().lock();
+            while len < MAX_CRED_STDIN_BUF {
+                match stdin.read(&mut cred_buf.0[len..]) {
+                    Ok(0) => break,
+                    Ok(n) => len += n,
+                    Err(e) => return Err(format!("stdin read failed: {e}")),
+                }
+            }
+        }
+        while len > 0 && matches!(cred_buf.0[len - 1], b'\r' | b'\n') {
+            len -= 1;
+        }
+        if len == 0 {
             return Ok(());
+        }
+        if len > core_proto::MAX_UNLOCK_CREDENTIAL_LEN {
+            return Err("unlock credential exceeds maximum length".into());
         }
 
         let _ = sync_thread_desktop();
@@ -1291,28 +2164,58 @@ mod win_impl {
             let _ = SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
         }
 
-        // Wake monitor + dismiss Windows 10/11 Lock Screen spotlight curtain.
+        // Wake monitor + dismiss Windows 10/11 Lock Screen spotlight curtain safely
+        // (WM_SYSCOMMAND + gentle mouse nudge + VK_SHIFT instead of VK_SPACE which clicks buttons).
         send_rel_nudge();
+        unsafe {
+            let fg = GetForegroundWindow();
+            if !fg.0.is_null() {
+                let _ = PostMessageW(
+                    Some(fg),
+                    WM_SYSCOMMAND,
+                    WPARAM(SC_MONITORPOWER as usize),
+                    LPARAM(-1),
+                );
+            }
+        }
         std::thread::sleep(Duration::from_millis(80));
-        tap_vk(VK_SPACE.0);
-        std::thread::sleep(Duration::from_millis(450));
+        tap_vk(VK_SHIFT.0);
+        std::thread::sleep(Duration::from_millis(600));
 
-        // Clear any stray space if the password/PIN box was already focused before Space.
+        // Clear any stray characters if the password/PIN box was already focused.
         send_ctrl_a();
         std::thread::sleep(Duration::from_millis(40));
         tap_vk(VK_BACK.0);
         std::thread::sleep(Duration::from_millis(80));
 
-        // Type credential character by character so LogonUI never drops keystrokes.
-        for ch in credential.chars() {
-            type_credential_char(ch);
-            std::thread::sleep(Duration::from_millis(14));
-        }
-        zeroize_string(&mut credential);
+        {
+            let credential = std::str::from_utf8(&cred_buf.0[..len])
+                .map_err(|_| "invalid UTF-8 credential".to_string())?;
+            let fg_hkl = unsafe {
+                let fg_hwnd = GetForegroundWindow();
+                let fg_tid = if !fg_hwnd.0.is_null() {
+                    GetWindowThreadProcessId(fg_hwnd, None)
+                } else {
+                    0
+                };
+                GetKeyboardLayout(fg_tid)
+            };
+            let capslock_was_on = unsafe { should_toggle_capslock(GetKeyState(VK_CAPITAL.0 as i32)) };
+            if capslock_was_on {
+                tap_vk(VK_CAPITAL.0);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let _caps_restore = CapsLockRestoreGuard(capslock_was_on);
 
-        // Wait briefly to see if Windows Hello PIN auto-submitted and unlocked the session!
-        // Only press Enter if Windows is STILL locked (regular password login).
-        std::thread::sleep(Duration::from_millis(380));
+            for ch in credential.chars() {
+                type_credential_char(ch, fg_hkl);
+                std::thread::sleep(Duration::from_millis(14));
+            }
+        }
+        drop(cred_buf);
+
+        // Allow Windows Hello PIN auto-submit to begin, and only press Enter if STILL locked.
+        std::thread::sleep(Duration::from_millis(700));
         if is_session_locked(None) {
             tap_vk(VK_RETURN.0);
         }
@@ -1341,6 +2244,19 @@ mod win_impl {
         Ok(())
     }
 
+    fn send_input_checked(inputs: &[INPUT]) -> ServiceResponse {
+        if inputs.is_empty() {
+            return ServiceResponse::ok();
+        }
+        let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+        if sent > 0 {
+            ServiceResponse::ok()
+        } else {
+            let err = std::io::Error::last_os_error();
+            ServiceResponse::err(format!("SendInput returned 0: {err}"))
+        }
+    }
+
     fn execute_uipi_input(req: &ServiceRequest) -> ServiceResponse {
         match req {
             ServiceRequest::MouseMoveAbs { vdx, vdy } => {
@@ -1359,10 +2275,7 @@ mod win_impl {
                         },
                     },
                 };
-                unsafe {
-                    SendInput(&[inp], std::mem::size_of::<INPUT>() as i32);
-                }
-                ServiceResponse::ok()
+                send_input_checked(&[inp])
             }
             ServiceRequest::MouseMoveRel { dx, dy } => {
                 let inp = INPUT {
@@ -1378,10 +2291,7 @@ mod win_impl {
                         },
                     },
                 };
-                unsafe {
-                    SendInput(&[inp], std::mem::size_of::<INPUT>() as i32);
-                }
-                ServiceResponse::ok()
+                send_input_checked(&[inp])
             }
             ServiceRequest::MouseButton { button, pressed } => {
                 let (flags, data) = button_flags(*button, *pressed);
@@ -1398,10 +2308,7 @@ mod win_impl {
                         },
                     },
                 };
-                unsafe {
-                    SendInput(&[inp], std::mem::size_of::<INPUT>() as i32);
-                }
-                ServiceResponse::ok()
+                send_input_checked(&[inp])
             }
             ServiceRequest::ClickAbs { vdx, vdy, button } => {
                 let (down_flags, down_data) = button_flags(*button, true);
@@ -1449,10 +2356,7 @@ mod win_impl {
                         },
                     },
                 ];
-                unsafe {
-                    SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-                }
-                ServiceResponse::ok()
+                send_input_checked(&inputs)
             }
             ServiceRequest::MouseWheel { dx, dy } => {
                 let mut inputs = Vec::with_capacity(2);
@@ -1486,12 +2390,7 @@ mod win_impl {
                         },
                     });
                 }
-                if !inputs.is_empty() {
-                    unsafe {
-                        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-                    }
-                }
-                ServiceResponse::ok()
+                send_input_checked(&inputs)
             }
             ServiceRequest::KeyEvent {
                 scancode,
@@ -1526,10 +2425,7 @@ mod win_impl {
                         },
                     },
                 };
-                unsafe {
-                    SendInput(&[inp], std::mem::size_of::<INPUT>() as i32);
-                }
-                ServiceResponse::ok()
+                send_input_checked(&[inp])
             }
             ServiceRequest::UnicodeText { text } => {
                 let mut inputs = Vec::with_capacity(text.len() * 2);
@@ -1559,12 +2455,7 @@ mod win_impl {
                         },
                     });
                 }
-                if !inputs.is_empty() {
-                    unsafe {
-                        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-                    }
-                }
-                ServiceResponse::ok()
+                send_input_checked(&inputs)
             }
             _ => ServiceResponse::err("unsupported worker command"),
         }
@@ -1643,15 +2534,15 @@ mod win_impl {
         }
     }
 
-    fn type_credential_char(ch: char) {
-        if ch.is_ascii() {
-            let vk_and_shift = unsafe { VkKeyScanW(ch as u16) };
-            if vk_and_shift != -1 {
-                let vk = (vk_and_shift & 0xFF) as u16;
-                let shift_state = ((vk_and_shift >> 8) & 0xFF) as u16;
-                let need_shift = (shift_state & 1) != 0;
-                let need_ctrl = (shift_state & 2) != 0;
-                let need_alt = (shift_state & 4) != 0;
+    fn type_credential_char(
+        ch: char,
+        fg_hkl: windows::Win32::UI::Input::KeyboardAndMouse::HKL,
+    ) {
+        if let Ok(code_unit) = u16::try_from(ch as u32) {
+            let vk_and_shift = unsafe { VkKeyScanExW(code_unit, fg_hkl) };
+            if let Some((vk, need_shift, need_ctrl, need_alt)) =
+                decode_vk_key_scan_result(vk_and_shift)
+            {
                 let mut inputs = Vec::with_capacity(8);
                 if need_shift {
                     inputs.push(vk_input(VK_SHIFT.0, false));
@@ -1716,6 +2607,8 @@ mod win_impl {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
     use super::*;
 
     #[test]
@@ -1750,5 +2643,77 @@ mod tests {
             }
             other => panic!("unexpected variant: {other:?}"),
         }
+    }
+
+    #[test]
+    fn pipe_sddl_includes_medium_integrity_no_write_up() {
+        assert_eq!(
+            PIPE_SDDL,
+            "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)S:(ML;;NW;;;ME)"
+        );
+        #[cfg(windows)]
+        {
+            use windows::core::PCWSTR;
+            use windows::Win32::Foundation::{LocalFree, HLOCAL};
+            use windows::Win32::Security::Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+            };
+            use windows::Win32::Security::PSECURITY_DESCRIPTOR;
+
+            let wide: Vec<u16> = PIPE_SDDL.encode_utf16().chain(Some(0)).collect();
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    PCWSTR(wide.as_ptr()),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    None,
+                )
+                .expect("PIPE_SDDL must parse cleanly on Windows");
+                assert!(!sd.0.is_null());
+                let _ = LocalFree(Some(HLOCAL(sd.0)));
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_pipe_parser_enforces_max_line_and_zeroizes_stack_buf() {
+        let valid = b"{\"cmd\":\"ping\"}\n";
+        let mut buf = [0u8; MAX_LINE_BYTES];
+        let mut cur = Cursor::new(&valid[..]);
+        let n = read_bounded_line_sync(&mut cur, &mut buf).unwrap();
+        assert!(matches!(
+            parse_bounded_pipe_request(&buf[..n]),
+            Ok(ServiceRequest::Ping)
+        ));
+        buf.zeroize();
+        assert!(buf.iter().all(|&b| b == 0));
+
+        // Oversized line without newline must fail cleanly at MAX_LINE_BYTES.
+        let oversized = vec![b'a'; MAX_LINE_BYTES + 16];
+        let mut cur_over = Cursor::new(&oversized[..]);
+        assert!(read_bounded_line_sync(&mut cur_over, &mut buf).is_err());
+        buf.zeroize();
+        assert!(buf.iter().all(|&b| b == 0));
+
+        // Direct slice > MAX_LINE_BYTES rejected.
+        assert!(parse_bounded_pipe_request(&oversized).is_err());
+        assert!(parse_bounded_pipe_request(b"   \r\n").is_err());
+        assert!(parse_bounded_pipe_request(b"{not-json}\n").is_err());
+    }
+
+    #[test]
+    fn capslock_and_vk_key_scan_helpers_decode_cleanly() {
+        assert!(!should_toggle_capslock(0));
+        assert!(!should_toggle_capslock(-128i16)); // only high bit (key down), toggle bit 0 is off
+        assert!(should_toggle_capslock(1));
+        assert!(should_toggle_capslock(-127i16)); // down + toggled
+
+        assert_eq!(decode_vk_key_scan_result(-1), None);
+        assert_eq!(decode_vk_key_scan_result(0x0041), Some((0x41, false, false, false))); // 'a'
+        assert_eq!(decode_vk_key_scan_result(0x0141), Some((0x41, true, false, false))); // 'A'
+        assert_eq!(decode_vk_key_scan_result(0x0632), Some((0x32, false, true, true))); // AltGr+'2'
+        assert_eq!(decode_vk_key_scan_result(0x0841), None); // unsupported Hankaku bit
+        assert_eq!(decode_vk_key_scan_result(0x0100), None); // vk == 0 invalid
     }
 }

@@ -1,5 +1,6 @@
 package com.remotedesktop.client.bridge
 
+import android.content.SharedPreferences
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
@@ -31,8 +32,10 @@ import uniffi.core_client_ffi.FfiAuthRejectCode
 import uniffi.core_client_ffi.FfiClientCapabilities
 import uniffi.core_client_ffi.FfiCursorImage
 import uniffi.core_client_ffi.FfiCursorState
+import uniffi.core_client_ffi.FfiDirectPathKind
 import uniffi.core_client_ffi.FfiDisplayConfig
 import uniffi.core_client_ffi.FfiException
+import uniffi.core_client_ffi.FfiGeoPolicyMode
 import uniffi.core_client_ffi.FfiHostLockState
 import uniffi.core_client_ffi.FfiIdrReason
 import uniffi.core_client_ffi.FfiMonitorList
@@ -42,6 +45,7 @@ import uniffi.core_client_ffi.FfiPairedHost
 import uniffi.core_client_ffi.FfiPairingBundle
 import uniffi.core_client_ffi.FfiQualityConfig
 import uniffi.core_client_ffi.FfiRelayConfig
+import uniffi.core_client_ffi.FfiRelayGeoPolicyStatus
 import uniffi.core_client_ffi.FfiSessionState
 import uniffi.core_client_ffi.FfiSessionStats
 import uniffi.core_client_ffi.FfiSystemAction
@@ -112,6 +116,13 @@ data class DeepLinkPreview(
     val summary: String,
 )
 
+data class RelayGeoPolicyUiState(
+    val loading: Boolean = false,
+    val supported: Boolean = true,
+    val status: FfiRelayGeoPolicyStatus? = null,
+    val error: String? = null,
+)
+
 /**
  * Single bridge between Android UI/Media/Input components and the Rust core (`uniffi.core_client_ffi`).
  *
@@ -125,6 +136,7 @@ class RustBridge internal constructor(
     private val uriParser: UriParser,
     private val ioDispatcher: CoroutineDispatcher,
     private val cleanupExecutor: Executor,
+    private val prefs: SharedPreferences? = null,
 ) : AutoCloseable {
 
     constructor(
@@ -133,22 +145,40 @@ class RustBridge internal constructor(
         },
         uriParser: UriParser = DefaultUriParser,
         ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        prefs: SharedPreferences? = null,
     ) : this(
         controllerFactory = controllerFactory,
         uriParser = uriParser,
         ioDispatcher = ioDispatcher,
         cleanupExecutor = defaultCleanupExecutor(ioDispatcher),
+        prefs = prefs,
     )
 
     companion object {
         private const val TAG = "RustBridge"
+        private const val KEY_P2P_ENABLED = "p2p_enabled"
+        private const val NETWORK_CHANGED_DEBOUNCE_MS = 400L
         private const val DROPPABLE_INPUT_QUEUE_CAPACITY = 64
-        private const val ACK_QUEUE_CAPACITY = 16
         private const val DEEP_LINK_MAX_ATTEMPTS = 3
         private const val DEEP_LINK_RETRY_DELAY_MS = 400L
 
         internal fun isSupersededConnectError(t: Throwable): Boolean =
             t.message?.contains("connect superseded", ignoreCase = true) == true
+
+        private fun isUnsupportedGeoPolicyError(t: Throwable): Boolean {
+            val msg = t.message?.lowercase().orEmpty()
+            return msg.contains("unknown action") ||
+                msg.contains("unsupported") ||
+                msg.contains("missing configured field") ||
+                msg.contains("unimplemented")
+        }
+
+        private fun formatGeoPolicyEffectiveLabel(mode: FfiGeoPolicyMode): String = when (mode) {
+            FfiGeoPolicyMode.AUTO -> "智能默认"
+            FfiGeoPolicyMode.BLOCK_CN -> "拦截中国大陆 IP"
+            FfiGeoPolicyMode.BLOCK_NON_CN -> "拦截海外 IP"
+            FfiGeoPolicyMode.ALLOW_ALL -> "全部放行"
+        }
 
         private fun sanitizeEndpointForPreview(wssUrl: String): String {
             val trimmed = wssUrl.trim()
@@ -173,6 +203,8 @@ class RustBridge internal constructor(
             lastRttMs = 0u,
             minRttMs = 0u,
             activeTransport = null,
+            directPath = FfiDirectPathKind.NONE,
+            directControlActive = false,
             rxBitrateKbps = 0u,
             rxFps = 0.0,
             rxVideoFrames = 0u,
@@ -266,6 +298,16 @@ class RustBridge internal constructor(
 
     private val _transportMode = MutableStateFlow(FfiTransportMode.TCP_RELAY)
     val transportMode: StateFlow<FfiTransportMode> = _transportMode.asStateFlow()
+
+    private val _p2pEnabled = MutableStateFlow(prefs?.getBoolean(KEY_P2P_ENABLED, true) ?: true)
+    val p2pEnabled: StateFlow<Boolean> = _p2pEnabled.asStateFlow()
+
+    private val _relayGeoPolicy = MutableStateFlow(RelayGeoPolicyUiState())
+    val relayGeoPolicy: StateFlow<RelayGeoPolicyUiState> = _relayGeoPolicy.asStateFlow()
+
+    private val networkChangedLock = Any()
+    private var networkChangedJob: Job? = null
+    private val geoPolicyGen = AtomicLong(0L)
 
     private val _videoConfig = MutableStateFlow<FfiVideoConfig?>(null)
     val videoConfig: StateFlow<FfiVideoConfig?> = _videoConfig.asStateFlow()
@@ -366,6 +408,7 @@ class RustBridge internal constructor(
                         _lastError.value = state.reason
                     }
                 } else if (state is FfiSessionState.AuthRejected) {
+                    val capturedGen = sessionOpGen.get()
                     val hostToRetry = lastAutoEnrollHost
                     val activeRoom = _activeRoomId.value
                     if (state.code == FfiAuthRejectCode.UNKNOWN_DEVICE &&
@@ -375,7 +418,7 @@ class RustBridge internal constructor(
                         autoReEnrollAttemptedForRoom != hostToRetry.roomId
                     ) {
                         autoReEnrollAttemptedForRoom = hostToRetry.roomId
-                        connectOnlineHost(hostToRetry, forceEnroll = true)
+                        retryAutoEnrollIfCurrentGen(hostToRetry, capturedGen)
                     } else {
                         _lastError.value = when (state.code) {
                             FfiAuthRejectCode.DEVICE_REVOKED -> "该设备已被主机拉黑，请在电脑端解除拉黑后再试"
@@ -466,14 +509,26 @@ class RustBridge internal constructor(
                     if (sampleMs > 0L) {
                         if (rttWindow.size >= 20) rttWindow.removeFirst()
                         rttWindow.addLast(sampleMs)
-                        val minSample = rttWindow.minOrNull() ?: sampleMs
+                        var minSample = sampleMs
+                        for (i in 0 until rttWindow.size) {
+                            val v = rttWindow[i]
+                            if (v < minSample) minSample = v
+                        }
                         baselineRttMs = when {
                             baselineRttMs == 0L || minSample < baselineRttMs -> minSample
                             minSample > baselineRttMs && rttWindow.size >= 10 -> {
                                 val mid = rttWindow.size / 2
-                                val olderMin = rttWindow.take(mid).minOrNull() ?: baselineRttMs
-                                val recentMin = rttWindow.drop(mid).minOrNull() ?: baselineRttMs
-                                if (recentMin <= olderMin + 10L) {
+                                var olderSum = 0L
+                                for (i in 0 until mid) {
+                                    olderSum += rttWindow[i]
+                                }
+                                var recentSum = 0L
+                                for (i in mid until rttWindow.size) {
+                                    recentSum += rttWindow[i]
+                                }
+                                val olderAvg = olderSum / mid
+                                val recentAvg = recentSum / (rttWindow.size - mid)
+                                if (recentAvg <= olderAvg + 10L) {
                                     baselineRttMs + ((minSample - baselineRttMs) / 2L).coerceIn(1L, 50L)
                                 } else {
                                     baselineRttMs
@@ -625,6 +680,7 @@ class RustBridge internal constructor(
                             return@withLock null
                         }
                         created.setCapabilities(capabilities)
+                        runCatching { created.setP2pEnabled(_p2pEnabled.value) }
                         _deviceId.value = created.deviceId()
                         _pairedHosts.value = created.listPairedHosts()
                         _transportMode.value = created.transportMode()
@@ -817,6 +873,8 @@ class RustBridge internal constructor(
                             runCatching { ctrl.saveRelayConfigUri(uri) }
                             _savedRelayUri.value = uri
                             _importedRelayConfig.value = relayCfg
+                            geoPolicyGen.incrementAndGet()
+                            _relayGeoPolicy.value = RelayGeoPolicyUiState()
                             _statusMessage.value = "已保存个人 VPS 接入码"
                             _lastError.value = null
                         }
@@ -891,6 +949,8 @@ class RustBridge internal constructor(
                             ctrl.saveRelayConfigUri(trimmed)
                             _savedRelayUri.value = trimmed
                             _importedRelayConfig.value = relayCfg
+                            geoPolicyGen.incrementAndGet()
+                            _relayGeoPolicy.value = RelayGeoPolicyUiState()
                             _statusMessage.value = "已保存个人 VPS 接入码，正在发现主机..."
                             _lastError.value = null
                         }
@@ -931,6 +991,8 @@ class RustBridge internal constructor(
                     val savedCfg = ctrl.saveRelayConfigUri(trimmed)
                     _savedRelayUri.value = trimmed
                     _importedRelayConfig.value = savedCfg
+                    geoPolicyGen.incrementAndGet()
+                    _relayGeoPolicy.value = RelayGeoPolicyUiState()
                     _lastError.value = null
                     _statusMessage.value = "已绑定 VPS 节点，正在扫描在线主机..."
                     savedCfg
@@ -945,6 +1007,7 @@ class RustBridge internal constructor(
     }
 
     fun clearSavedRelayConfig() {
+        sessionOpGen.incrementAndGet()
         scope.launch {
             sessionOpMutex.withLock {
                 if (closed.get()) return@withLock
@@ -956,6 +1019,13 @@ class RustBridge internal constructor(
                     _savedRelayUri.value = null
                     _importedRelayConfig.value = null
                     _onlineHosts.value = emptyList()
+                    geoPolicyGen.incrementAndGet()
+                    _relayGeoPolicy.value = RelayGeoPolicyUiState(
+                        loading = false,
+                        supported = false,
+                        status = null,
+                        error = "尚未配置个人 VPS 密钥",
+                    )
                     _statusMessage.value = "已清除 VPS 接入码"
                     _lastError.value = null
                 } catch (t: CancellationException) {
@@ -997,6 +1067,64 @@ class RustBridge internal constructor(
         }
     }
 
+    private fun executeConnectOnlineHostLocked(
+        ctrl: SessionControllerInterface,
+        cfg: FfiRelayConfig,
+        host: FfiOnlineHost,
+        deviceName: String,
+        forceEnroll: Boolean,
+    ) {
+        try {
+            lastAutoEnrollHost = host
+            if (!forceEnroll) {
+                autoReEnrollAttemptedForRoom = null
+            }
+            _lastError.value = null
+            _activeRoomId.value = host.roomId
+            _activeHostName.value = host.hostName
+            _statusMessage.value = "正在连接 ${host.hostName}..."
+            ctrl.connectOnlineHost(
+                relayConfig = cfg,
+                roomId = host.roomId,
+                hostIdPubHex = host.hostIdPubHex,
+                deviceName = deviceName,
+                forceEnroll = forceEnroll,
+            )
+            _pairedHosts.value = ctrl.listPairedHosts()
+        } catch (t: CancellationException) {
+            throw t
+        } catch (t: Throwable) {
+            if (!isSupersededConnectError(t)) {
+                _lastError.value = t.message ?: "连接 ${host.hostName} 失败"
+            }
+        }
+    }
+
+    private fun retryAutoEnrollIfCurrentGen(
+        host: FfiOnlineHost,
+        expectedGen: Long,
+        deviceName: String = defaultDeviceName,
+    ) {
+        scope.launch {
+            sessionOpMutex.withLock {
+                if (closed.get() || sessionOpGen.get() != expectedGen) {
+                    Log.d(TAG, "Ignoring stale AuthRejected auto-re-enroll for ${host.roomId}")
+                    return@withLock
+                }
+                val ctrl = controller
+                val cfg = _importedRelayConfig.value
+                if (ctrl == null ||
+                    cfg == null ||
+                    lastAutoEnrollHost?.roomId != host.roomId ||
+                    _activeRoomId.value != host.roomId
+                ) {
+                    return@withLock
+                }
+                executeConnectOnlineHostLocked(ctrl, cfg, host, deviceName, forceEnroll = true)
+            }
+        }
+    }
+
     fun connectOnlineHost(
         host: FfiOnlineHost,
         deviceName: String = defaultDeviceName,
@@ -1012,30 +1140,7 @@ class RustBridge internal constructor(
                     _lastError.value = "请先配置个人 VPS 接入码"
                     return@withLock
                 }
-                try {
-                    lastAutoEnrollHost = host
-                    if (!forceEnroll) {
-                        autoReEnrollAttemptedForRoom = null
-                    }
-                    _lastError.value = null
-                    _activeRoomId.value = host.roomId
-                    _activeHostName.value = host.hostName
-                    _statusMessage.value = "正在连接 ${host.hostName}..."
-                    ctrl.connectOnlineHost(
-                        relayConfig = cfg,
-                        roomId = host.roomId,
-                        hostIdPubHex = host.hostIdPubHex,
-                        deviceName = deviceName,
-                        forceEnroll = forceEnroll,
-                    )
-                    _pairedHosts.value = ctrl.listPairedHosts()
-                } catch (t: CancellationException) {
-                    throw t
-                } catch (t: Throwable) {
-                    if (!isSupersededConnectError(t)) {
-                        _lastError.value = t.message ?: "连接 ${host.hostName} 失败"
-                    }
-                }
+                executeConnectOnlineHostLocked(ctrl, cfg, host, deviceName, forceEnroll)
             }
         }
     }
@@ -1187,6 +1292,165 @@ class RustBridge internal constructor(
                 _lastError.value = null
             } catch (t: Throwable) {
                 _lastError.value = t.message ?: "Failed to set transport mode"
+            }
+        }
+    }
+
+    fun setP2pEnabled(enabled: Boolean) {
+        _p2pEnabled.value = enabled
+        prefs?.edit()?.putBoolean(KEY_P2P_ENABLED, enabled)?.apply()
+        if (closed.get()) return
+        scope.launch {
+            try {
+                controller?.setP2pEnabled(enabled)
+                _lastError.value = null
+            } catch (t: Throwable) {
+                Log.w(TAG, "setP2pEnabled($enabled) failed: ${t.message}")
+                _lastError.value = t.message ?: "切换 P2P 直连失败"
+            }
+        }
+    }
+
+    fun selectSimplifiedNetworkMode(p2pDirect: Boolean) {
+        _p2pEnabled.value = p2pDirect
+        prefs?.edit()?.putBoolean(KEY_P2P_ENABLED, p2pDirect)?.apply()
+        _transportMode.value = FfiTransportMode.TCP_RELAY
+        if (closed.get()) return
+        scope.launch {
+            val ctrl = controller ?: return@launch
+            try {
+                if (ctrl.transportMode() != FfiTransportMode.TCP_RELAY) {
+                    ctrl.setTransportMode(FfiTransportMode.TCP_RELAY)
+                }
+                _transportMode.value = ctrl.transportMode()
+                ctrl.setP2pEnabled(p2pDirect)
+                _lastError.value = null
+            } catch (t: Throwable) {
+                Log.w(TAG, "selectSimplifiedNetworkMode($p2pDirect) failed: ${t.message}")
+                _lastError.value = t.message ?: "切换网络模式失败"
+            }
+        }
+    }
+
+    fun onNetworkChanged() {
+        if (closed.get()) return
+        synchronized(networkChangedLock) {
+            networkChangedJob?.cancel()
+            networkChangedJob = scope.launch {
+                delay(NETWORK_CHANGED_DEBOUNCE_MS)
+                if (closed.get()) return@launch
+                try {
+                    controller?.notifyNetworkChanged()
+                } catch (t: Throwable) {
+                    if (t !is FfiException.NotConnected) {
+                        Log.w(TAG, "notifyNetworkChanged failed: ${t.message}")
+                    }
+                }
+            }
+        }
+    }
+
+    fun refreshRelayGeoPolicy() {
+        val cfg = _importedRelayConfig.value
+        val ctrl = controller
+        if (cfg == null) {
+            geoPolicyGen.incrementAndGet()
+            _relayGeoPolicy.value = RelayGeoPolicyUiState(
+                loading = false,
+                supported = false,
+                status = null,
+                error = "尚未配置个人 VPS 密钥",
+            )
+            return
+        }
+        if (ctrl == null || closed.get()) {
+            _relayGeoPolicy.value = _relayGeoPolicy.value.copy(
+                loading = false,
+                error = "核心服务尚未就绪",
+            )
+            return
+        }
+        val gen = geoPolicyGen.incrementAndGet()
+        _relayGeoPolicy.value = _relayGeoPolicy.value.copy(loading = true, error = null)
+        scope.launch {
+            try {
+                val status = ctrl.fetchRelayGeoPolicy(cfg)
+                if (geoPolicyGen.get() == gen && !closed.get()) {
+                    _relayGeoPolicy.value = RelayGeoPolicyUiState(
+                        loading = false,
+                        supported = true,
+                        status = status,
+                        error = null,
+                    )
+                }
+            } catch (t: CancellationException) {
+                throw t
+            } catch (t: Throwable) {
+                if (geoPolicyGen.get() != gen || closed.get()) return@launch
+                if (isUnsupportedGeoPolicyError(t)) {
+                    _relayGeoPolicy.value = RelayGeoPolicyUiState(
+                        loading = false,
+                        supported = false,
+                        status = null,
+                        error = null,
+                    )
+                } else {
+                    Log.w(TAG, "fetchRelayGeoPolicy failed: ${t.message}")
+                    _relayGeoPolicy.value = _relayGeoPolicy.value.copy(
+                        loading = false,
+                        error = t.message ?: "当前中继暂不可达",
+                    )
+                }
+            }
+        }
+    }
+
+    fun updateRelayGeoPolicy(mode: FfiGeoPolicyMode) {
+        val cfg = _importedRelayConfig.value
+        val ctrl = controller
+        if (cfg == null || ctrl == null || closed.get()) {
+            geoPolicyGen.incrementAndGet()
+            _relayGeoPolicy.value = RelayGeoPolicyUiState(
+                loading = false,
+                supported = false,
+                status = null,
+                error = "尚未配置个人 VPS 密钥",
+            )
+            return
+        }
+        val gen = geoPolicyGen.incrementAndGet()
+        _relayGeoPolicy.value = _relayGeoPolicy.value.copy(loading = true, error = null)
+        scope.launch {
+            try {
+                val updated = ctrl.setRelayGeoPolicy(cfg, mode)
+                if (geoPolicyGen.get() == gen && !closed.get()) {
+                    _relayGeoPolicy.value = RelayGeoPolicyUiState(
+                        loading = false,
+                        supported = true,
+                        status = updated,
+                        error = null,
+                    )
+                    _statusMessage.value = "已应用地域策略：${formatGeoPolicyEffectiveLabel(updated.effective)}"
+                }
+            } catch (t: CancellationException) {
+                throw t
+            } catch (t: Throwable) {
+                if (geoPolicyGen.get() != gen || closed.get()) return@launch
+                if (isUnsupportedGeoPolicyError(t)) {
+                    _relayGeoPolicy.value = RelayGeoPolicyUiState(
+                        loading = false,
+                        supported = false,
+                        status = null,
+                        error = null,
+                    )
+                } else {
+                    Log.w(TAG, "setRelayGeoPolicy($mode) failed: ${t.message}")
+                    val errMsg = t.message ?: "更新地域策略失败"
+                    _relayGeoPolicy.value = _relayGeoPolicy.value.copy(
+                        loading = false,
+                        error = errMsg,
+                    )
+                }
             }
         }
     }
@@ -1436,11 +1700,12 @@ class RustBridge internal constructor(
         }
     }
 
-    fun sendClipboard(seqHash: ULong, text: String) {
-        if (closed.get()) return
-        clipboardChannel.trySend {
-            controller?.sendClipboard(seqHash, text)
-        }
+    fun sendClipboard(seqHash: ULong, text: String): Boolean {
+        if (closed.get() || _sessionState.value !is FfiSessionState.Connected) return false
+        val ctrl = controller ?: return false
+        return clipboardChannel.trySend {
+            ctrl.sendClipboard(seqHash, text)
+        }.isSuccess
     }
 
     fun sendDisplayConfig(config: FfiDisplayConfig) {
@@ -1463,6 +1728,10 @@ class RustBridge internal constructor(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
+        synchronized(networkChangedLock) {
+            networkChangedJob?.cancel()
+            networkChangedJob = null
+        }
         val ctrl = controllerRef.getAndSet(null)
         synchronized(inputQueueLock) {
             for (pending in pendingClickUps.values) {
@@ -1529,8 +1798,9 @@ class RustBridge internal constructor(
         height: Int = 1080,
         refreshHz: Int = 60,
         dpi: Int = 320,
+        supportedCodecs: List<FfiVideoCodec>? = null,
     ): FfiClientCapabilities {
-        val codecs = if (detectHardwareHevcSupport()) {
+        val codecs = supportedCodecs ?: if (detectHardwareHevcSupport()) {
             listOf(FfiVideoCodec.HEVC, FfiVideoCodec.H264)
         } else {
             listOf(FfiVideoCodec.H264)

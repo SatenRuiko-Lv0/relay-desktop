@@ -1,5 +1,5 @@
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::WebPkiServerVerifier;
@@ -87,11 +87,26 @@ pub fn is_local_server_name(server_name: &ServerName<'_>) -> bool {
 ///
 /// Always delegates TLS 1.2 / 1.3 handshake signature verification to `ring` so proof-of-possession
 /// of the leaf certificate private key is strictly enforced in all modes.
+fn default_webpki_verifier() -> Result<&'static Arc<WebPkiServerVerifier>, TransportError> {
+    static VERIFIER: OnceLock<Result<Arc<WebPkiServerVerifier>, String>> = OnceLock::new();
+    VERIFIER
+        .get_or_init(|| {
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let mut roots = RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(|e| TransportError::TlsVerification(e.clone()))
+}
+
 #[derive(Debug)]
 pub struct PinnedOrLocalVerifier {
     tls_sha256: Option<[u8; 32]>,
     allow_insecure_local: bool,
-    webpki_verifier: Arc<WebPkiServerVerifier>,
+    webpki_verifier: Option<Arc<WebPkiServerVerifier>>,
     sig_algs: WebPkiSupportedAlgorithms,
 }
 
@@ -101,13 +116,13 @@ impl PinnedOrLocalVerifier {
         tls_sha256: Option<[u8; 32]>,
         allow_insecure_local: bool,
     ) -> Result<Self, TransportError> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = rustls::crypto::ring::default_provider();
         let sig_algs = provider.signature_verification_algorithms;
-        let mut roots = RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let webpki_verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
-            .build()
-            .map_err(|e| TransportError::TlsVerification(e.to_string()))?;
+        let webpki_verifier = if tls_sha256.is_none() && !allow_insecure_local {
+            Some(Arc::clone(default_webpki_verifier()?))
+        } else {
+            None
+        };
 
         Ok(Self {
             tls_sha256,
@@ -146,7 +161,11 @@ impl ServerCertVerifier for PinnedOrLocalVerifier {
             ));
         }
 
-        self.webpki_verifier.verify_server_cert(
+        let verifier = self
+            .webpki_verifier
+            .as_ref()
+            .ok_or_else(|| RustlsError::General("missing WebPKI verifier".into()))?;
+        verifier.verify_server_cert(
             end_entity,
             intermediates,
             server_name,
@@ -277,4 +296,25 @@ pub fn build_private_lan_rustls_client_config(
     }
 
     Ok(Arc::new(cfg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinned_or_local_verifier_lazily_skips_webpki_when_pinned_or_local() {
+        let pinned = PinnedOrLocalVerifier::new(Some([0x11; 32]), false).unwrap();
+        assert!(pinned.webpki_verifier.is_none());
+
+        let local = PinnedOrLocalVerifier::new(None, true).unwrap();
+        assert!(local.webpki_verifier.is_none());
+
+        let webpki_a = PinnedOrLocalVerifier::new(None, false).unwrap();
+        let webpki_b = PinnedOrLocalVerifier::new(None, false).unwrap();
+        assert!(Arc::ptr_eq(
+            webpki_a.webpki_verifier.as_ref().unwrap(),
+            webpki_b.webpki_verifier.as_ref().unwrap(),
+        ));
+    }
 }

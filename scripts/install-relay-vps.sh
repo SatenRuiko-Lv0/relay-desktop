@@ -11,6 +11,8 @@ ADMIN_PORT="9445"
 WSS_PORT_SET=0
 QUIC_PORT_SET=0
 ADMIN_PORT_SET=0
+GEO_POLICY="auto"
+GEO_POLICY_SET=0
 CONFIG_DIR="/etc/relay-server"
 RELAY_USER="relay"
 UPDATE_ONLY=0
@@ -44,6 +46,8 @@ Options:
   --config-dir <DIR>    Config & cert directory (default: /etc/relay-server)
   --user <USER>         Dedicated system user (default: relay)
   --san <HOST_OR_IP>    Additional TLS SAN (repeatable)
+  --geo-policy <MODE>   GeoIP access guard: auto, block_cn, block_non_cn, or
+                        allow_all (default: auto; live editable via clients)
   --force-init          Regenerate relay.toml and TLS certificate even if present
   --no-verify-sha256    Skip SHA256SUMS.txt verification when downloading
   --root <DIR>          Optional installation root prefix (default: /)
@@ -62,6 +66,16 @@ require_arg() {
   fi
 }
 
+validate_geo_policy() {
+  case "$1" in
+    auto|block_cn|block_non_cn|allow_all) return 0 ;;
+    *)
+      echo "Error: invalid --geo-policy '$1' (expected: auto, block_cn, block_non_cn, or allow_all)." >&2
+      exit 2
+      ;;
+  esac
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --repo)             require_arg "$@"; REPO="$2"; shift 2 ;;
@@ -75,6 +89,7 @@ while [[ $# -gt 0 ]]; do
     --config-dir)       require_arg "$@"; CONFIG_DIR="$2"; shift 2 ;;
     --user)             require_arg "$@"; RELAY_USER="$2"; shift 2 ;;
     --san)              require_arg "$@"; EXTRA_SANS+=("$2"); shift 2 ;;
+    --geo-policy)       require_arg "$@"; validate_geo_policy "$2"; GEO_POLICY="$2"; GEO_POLICY_SET=1; shift 2 ;;
     --force-init)       FORCE_INIT=1; shift ;;
     --no-verify-sha256) VERIFY_SHA256=0; shift ;;
     --root)             require_arg "$@"; ROOT_PREFIX="${2%/}"; shift 2 ;;
@@ -533,6 +548,51 @@ else
   install -d -m 0700 "$EFFECTIVE_CONFIG_DIR"
 fi
 
+set_toml_geo_policy() {
+  local file="$1"
+  local policy="$2"
+  local add_comment="${3:-0}"
+  local tmp_cfg="${file}.tmp.$$"
+  if ! (
+    umask 077
+    awk -v pol="$policy" -v add_comment="$add_comment" '
+      BEGIN {
+        done = 0
+        in_table = 0
+        comment = "# GeoIP access guard: auto = overseas VPS blocks Mainland CN; CN VPS blocks overseas (HK/MO/TW treated as overseas); live editable from Windows & Android clients."
+      }
+      /^[[:space:]]*\[/ {
+        if (!in_table && !done) {
+          if (add_comment == "1") print comment
+          print "geo_policy = \"" pol "\""
+          done = 1
+        }
+        in_table = 1
+      }
+      !in_table && $0 ~ /^[[:space:]]*geo_policy[[:space:]]*=/ {
+        if (!done) {
+          if (add_comment == "1") print comment
+          print "geo_policy = \"" pol "\""
+          done = 1
+        }
+        next
+      }
+      { print }
+      END {
+        if (!done) {
+          if (add_comment == "1") print comment
+          print "geo_policy = \"" pol "\""
+        }
+      }
+    ' "$file" > "$tmp_cfg"
+  ); then
+    rm -f "$tmp_cfg"
+    return 1
+  fi
+  chmod 0600 "$tmp_cfg"
+  mv -f "$tmp_cfg" "$file"
+}
+
 if [[ "$NEEDS_INIT" -eq 1 ]]; then
   INIT_ARGS=(
     init
@@ -551,6 +611,11 @@ if [[ "$NEEDS_INIT" -eq 1 ]]; then
     INIT_ARGS+=(--force)
   fi
   "$INSTALL_BIN" "${INIT_ARGS[@]}"
+  set_toml_geo_policy "$CONFIG_FILE" "$GEO_POLICY" 1
+  echo "[install] Configured geo_policy = \"${GEO_POLICY}\" in ${CONFIG_FILE}."
+elif [[ "$GEO_POLICY_SET" -eq 1 ]]; then
+  set_toml_geo_policy "$CONFIG_FILE" "$GEO_POLICY" 0
+  echo "[install] Updated geo_policy = \"${GEO_POLICY}\" in ${CONFIG_FILE} (other settings & certs preserved)."
 else
   echo "[install] Preserving existing config at ${CONFIG_FILE} (pass --force-init to regenerate)."
 fi

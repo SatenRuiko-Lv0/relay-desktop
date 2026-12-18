@@ -6,9 +6,10 @@ use std::time::Duration;
 use tokio::task::JoinHandle;
 
 use core_client::{
-    clear_relay_config_uri, discover_online_hosts, enroll_with_vps_key, load_relay_config_uri,
-    save_relay_config_uri, ClientCredential, ClientError, ClientSession, CredentialStore,
-    FileCredentialStore, InMemoryCredentialStore, SessionConfig, SessionHandle, SessionState,
+    clear_relay_config_uri, discover_online_hosts, enroll_with_vps_key, fetch_relay_geo_policy,
+    load_relay_config_uri, save_relay_config_uri, set_relay_geo_policy, ClientCredential,
+    ClientError, ClientSession, CredentialStore, FileCredentialStore, InMemoryCredentialStore,
+    SessionConfig, SessionHandle, SessionState,
 };
 use core_proto::frame::MAX_UNICODE_TEXT_LEN;
 use core_proto::{
@@ -26,10 +27,10 @@ use crate::pairing::{
     validate_ffi_relay_config,
 };
 use crate::types::{
-    FfiClientCapabilities, FfiDisplayConfig, FfiHostLockState, FfiIdrReason, FfiMonitorList,
-    FfiMouseButton, FfiOnlineHost, FfiPairedHost, FfiQualityConfig, FfiRelayConfig,
-    FfiSavedRelayConfig, FfiSessionState, FfiSessionStats, FfiSystemAction, FfiTouchPoint,
-    FfiTransportMode,
+    FfiClientCapabilities, FfiDisplayConfig, FfiGeoPolicyMode, FfiHostLockState, FfiIdrReason,
+    FfiMonitorList, FfiMouseButton, FfiOnlineHost, FfiPairedHost, FfiQualityConfig, FfiRelayConfig,
+    FfiRelayGeoPolicyStatus, FfiSavedRelayConfig, FfiSessionState, FfiSessionStats,
+    FfiSystemAction, FfiTouchPoint, FfiTransportMode,
 };
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -253,6 +254,14 @@ impl SessionController {
         Ok(())
     }
 
+    fn active_session_handle(&self) -> Option<SessionHandle> {
+        self.active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|a| a.handle.clone())
+    }
+
     fn require_connected_handle(&self) -> Result<SessionHandle, FfiError> {
         let guard = self.active.lock().unwrap();
         let Some(active) = guard.as_ref() else {
@@ -438,6 +447,34 @@ impl SessionController {
         Ok(hosts.into_iter().map(FfiOnlineHost::from).collect())
     }
 
+    /// Queries the VPS `/v1/directory` for the active GeoIP access-guard policy & statistics.
+    pub fn fetch_relay_geo_policy(
+        &self,
+        relay_config: FfiRelayConfig,
+    ) -> Result<FfiRelayGeoPolicyStatus, FfiError> {
+        let allow_empty = self.config.read().unwrap().allow_empty_token_for_test;
+        let endpoint = validate_ffi_relay_config(relay_config, allow_empty)?;
+        let status = bridge::block_on(async move {
+            fetch_relay_geo_policy(&endpoint, Duration::from_secs(8)).await
+        })??;
+        Ok(status.into())
+    }
+
+    /// Updates the live VPS GeoIP access-guard policy (`Auto`, `BlockCn`, `BlockNonCn`, or `AllowAll`)
+    /// over `/v1/directory` and returns the updated status snapshot.
+    pub fn set_relay_geo_policy(
+        &self,
+        relay_config: FfiRelayConfig,
+        mode: FfiGeoPolicyMode,
+    ) -> Result<FfiRelayGeoPolicyStatus, FfiError> {
+        let allow_empty = self.config.read().unwrap().allow_empty_token_for_test;
+        let endpoint = validate_ffi_relay_config(relay_config, allow_empty)?;
+        let status = bridge::block_on(async move {
+            set_relay_geo_policy(&endpoint, mode.into(), Duration::from_secs(8)).await
+        })??;
+        Ok(status.into())
+    }
+
     /// Connects to an online host discovered on the personal VPS.
     ///
     /// If no valid cached credential exists (or `force_enroll` is true), transparently performs
@@ -534,14 +571,7 @@ impl SessionController {
         let transport_mode: core_transport::TransportMode = mode.into();
         self.config.write().unwrap().transport_mode = transport_mode;
 
-        let active_handle = self
-            .active
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|a| a.handle.clone());
-
-        if let Some(handle) = active_handle {
+        if let Some(handle) = self.active_session_handle() {
             let _ = bridge::block_on(async move {
                 let _ = tokio::time::timeout(
                     SEND_TIMEOUT,
@@ -563,6 +593,34 @@ impl SessionController {
     /// such as Wi-Fi <-> 5G or before an explicit user reconnect.
     pub fn clear_route_cache(&self) {
         self.connector.clear_route_cache();
+    }
+
+    /// Enables or disables P2P/LAN auto-direct upgrade in controller config (for future sessions)
+    /// and applies immediately to any active session without disconnecting.
+    pub fn set_p2p_enabled(&self, enabled: bool) {
+        self.config.write().unwrap().enable_lan_probe = enabled;
+        if let Some(handle) = self.active_session_handle() {
+            let _ = bridge::block_on(async move {
+                let _ = tokio::time::timeout(SEND_TIMEOUT, handle.set_p2p_enabled(enabled)).await;
+            });
+        }
+    }
+
+    /// Returns whether P2P/LAN auto-direct upgrade is enabled in controller config.
+    pub fn p2p_enabled(&self) -> bool {
+        self.config.read().unwrap().enable_lan_probe
+    }
+
+    /// Notifies the controller of a network change (e.g. Wi-Fi <-> 5G handover): clears cached
+    /// relay route decisions and immediately refreshes P2P/STUN candidates on any active session.
+    pub fn notify_network_changed(&self) {
+        self.connector.clear_route_cache();
+        if let Some(handle) = self.active_session_handle() {
+            let _ = bridge::block_on(async move {
+                let _ =
+                    tokio::time::timeout(SEND_TIMEOUT, handle.refresh_p2p_candidates()).await;
+            });
+        }
     }
 
     /// Returns the currently configured transport mode.

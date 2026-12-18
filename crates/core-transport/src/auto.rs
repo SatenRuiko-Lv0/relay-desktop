@@ -37,12 +37,49 @@ impl RouteCacheKey {
 /// Default TTL (seconds) for cached `TcpRelay -> WSS` fallback decisions (`60s`),
 /// kept strictly separate from `Auto` mode's `prefer_wss_until` QUIC cache.
 pub const DEFAULT_TCP_FALLBACK_CACHE_TTL_SECS: u64 = 60;
+const MAX_ROUTE_CACHE_ENTRIES: usize = 128;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct CachedRoute {
     prefer_wss_until: Option<Instant>,
     prefer_wss_for_tcp_until: Option<Instant>,
     raw_tcp_fallback_reason: Option<String>,
+    last_updated: Instant,
+}
+
+impl CachedRoute {
+    fn new(now: Instant) -> Self {
+        Self {
+            prefer_wss_until: None,
+            prefer_wss_for_tcp_until: None,
+            raw_tcp_fallback_reason: None,
+            last_updated: now,
+        }
+    }
+
+    fn is_expired(&self, now: Instant) -> bool {
+        self.prefer_wss_until.is_none_or(|exp| now >= exp)
+            && self.prefer_wss_for_tcp_until.is_none_or(|exp| now >= exp)
+    }
+}
+
+fn evict_route_cache_if_full(
+    map: &mut HashMap<RouteCacheKey, CachedRoute>,
+    key: &RouteCacheKey,
+    now: Instant,
+) {
+    if map.len() >= MAX_ROUTE_CACHE_ENTRIES && !map.contains_key(key) {
+        map.retain(|_, v| !v.is_expired(now));
+        if map.len() >= MAX_ROUTE_CACHE_ENTRIES {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, v)| v.last_updated)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
+    }
 }
 
 /// Thread-safe network route cache remembering:
@@ -83,8 +120,12 @@ impl NetworkRouteCache {
     pub fn record_quic_blocked(&self, key: &RouteCacheKey, now: Instant) {
         let expires_at = now + self.ttl;
         let mut guard = self.entries.lock().unwrap();
-        let entry = guard.entry(key.clone()).or_default();
+        evict_route_cache_if_full(&mut guard, key, now);
+        let entry = guard
+            .entry(key.clone())
+            .or_insert_with(|| CachedRoute::new(now));
         entry.prefer_wss_until = Some(expires_at);
+        entry.last_updated = now;
     }
 
     /// Clears any cached `PreferWss` entry for `key` after a healthy QUIC connect.
@@ -122,9 +163,13 @@ impl NetworkRouteCache {
     pub fn record_raw_tcp_fallback(&self, key: &RouteCacheKey, reason: &str, now: Instant) {
         let expires_at = now + self.tcp_fallback_ttl;
         let mut guard = self.entries.lock().unwrap();
-        let entry = guard.entry(key.clone()).or_default();
+        evict_route_cache_if_full(&mut guard, key, now);
+        let entry = guard
+            .entry(key.clone())
+            .or_insert_with(|| CachedRoute::new(now));
         entry.prefer_wss_for_tcp_until = Some(expires_at);
         entry.raw_tcp_fallback_reason = Some(reason.to_owned());
+        entry.last_updated = now;
     }
 
     /// Clears any cached `TcpRelay -> WSS` fallback entry for `key` after a healthy `RPT1` connect.
@@ -739,7 +784,9 @@ impl AutoTransport {
                     }
                 }
                 _ = &mut budget_sleep => {
-                    quic_state.abort();
+                    if quic_state.is_dialing() {
+                        quic_state.abort();
+                    }
                     if let Some(dialed_w) = ready_wss.take() {
                         return Self::commit_host_wss(
                             dialed_w,
@@ -851,5 +898,41 @@ impl TransportConnector for DefaultTransportConnector {
 
     fn clear_route_cache(&self) {
         self.cache.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_route_cache_caps_entries_at_128_and_evicts_oldest() {
+        let cache = NetworkRouteCache::new(Duration::from_secs(600));
+        let t0 = Instant::now();
+        for i in 0..(MAX_ROUTE_CACHE_ENTRIES + 10) {
+            let key = RouteCacheKey {
+                wss_url: format!("wss://relay-{i}.example.com:8443/v1/connect"),
+                quic_addr: Some(format!("relay-{i}.example.com:8444")),
+            };
+            cache.record_quic_blocked(&key, t0 + Duration::from_millis(i as u64));
+        }
+        assert_eq!(cache.len(), MAX_ROUTE_CACHE_ENTRIES);
+
+        let oldest = RouteCacheKey {
+            wss_url: "wss://relay-0.example.com:8443/v1/connect".into(),
+            quic_addr: Some("relay-0.example.com:8444".into()),
+        };
+        let newest = RouteCacheKey {
+            wss_url: format!(
+                "wss://relay-{}.example.com:8443/v1/connect",
+                MAX_ROUTE_CACHE_ENTRIES + 9
+            ),
+            quic_addr: Some(format!(
+                "relay-{}.example.com:8444",
+                MAX_ROUTE_CACHE_ENTRIES + 9
+            )),
+        };
+        assert!(!cache.should_skip_quic(&oldest, t0 + Duration::from_secs(1)));
+        assert!(cache.should_skip_quic(&newest, t0 + Duration::from_secs(1)));
     }
 }

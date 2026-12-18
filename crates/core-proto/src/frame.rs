@@ -1,6 +1,7 @@
 use serde::de::{SeqAccess, Visitor};
 use serde::ser::SerializeTuple;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use zeroize::Zeroize;
 
 pub use crate::error::AuthRejectCode;
 use crate::error::ProtoError;
@@ -1261,6 +1262,14 @@ impl SystemAction {
     }
 }
 
+impl Zeroize for SystemAction {
+    fn zeroize(&mut self) {
+        if let Self::UnlockScreen { credential } = self {
+            credential.zeroize();
+        }
+    }
+}
+
 /// `HOST_LOCK_STATE` (`0x46`) payload (Host -> Client, authenticated E2EE Control channel only).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct HostLockState {
@@ -1413,44 +1422,9 @@ impl FramePayload {
 
     /// Encodes this payload to raw wire bytes (without the 20-byte `FrameHeader`).
     pub fn encode_bytes(&self) -> Result<Vec<u8>, ProtoError> {
-        self.validate()?;
-        let bytes = match self {
-            Self::VideoConfig(v) => postcard::to_allocvec(v)?,
-            Self::VideoFrame(v) => v.data.clone(),
-            Self::AudioConfig(v) => postcard::to_allocvec(v)?,
-            Self::AudioFrame(v) => v.data.clone(),
-            Self::AuthHello(v) => postcard::to_allocvec(v)?,
-            Self::AuthChallenge(v) => postcard::to_allocvec(v)?,
-            Self::AuthConfirm(v) => postcard::to_allocvec(v)?,
-            Self::AuthReject(v) => postcard::to_allocvec(v)?,
-            Self::PairRequest(v) => postcard::to_allocvec(v)?,
-            Self::PairResponse(v) => postcard::to_allocvec(v)?,
-            Self::PingPong(v) => postcard::to_allocvec(&PingPongWire {
-                timestamp_us: v.timestamp_us,
-            })?,
-            Self::MediaAck(v) => postcard::to_allocvec(v)?,
-            Self::RequestIdr(v) => postcard::to_allocvec(v)?,
-            Self::LanCandidates(v) => postcard::to_allocvec(v)?,
-            Self::LanProbe(v) => postcard::to_allocvec(v)?,
-            Self::LanProbeAck(v) => postcard::to_allocvec(v)?,
-            Self::MouseMoveRel(v) => postcard::to_allocvec(v)?,
-            Self::MouseMoveAbs(v) => postcard::to_allocvec(v)?,
-            Self::MouseButton(v) => postcard::to_allocvec(v)?,
-            Self::MouseWheel(v) => postcard::to_allocvec(v)?,
-            Self::TouchEvent(v) => postcard::to_allocvec(v)?,
-            Self::KeyEvent(v) => postcard::to_allocvec(v)?,
-            Self::UnicodeText(v) => postcard::to_allocvec(v)?,
-            Self::CursorState(v) => postcard::to_allocvec(v)?,
-            Self::CursorImage(v) => postcard::to_allocvec(v)?,
-            Self::ClipboardSync(v) => postcard::to_allocvec(v)?,
-            Self::DisplayConfig(v) => postcard::to_allocvec(v)?,
-            Self::QualityConfig(v) => postcard::to_allocvec(v)?,
-            Self::MonitorList(v) => postcard::to_allocvec(v)?,
-            Self::SwitchMonitor(v) => postcard::to_allocvec(v)?,
-            Self::RequestMonitors(v) => postcard::to_allocvec(v)?,
-            Self::SystemAction(v) => postcard::to_allocvec(v)?,
-            Self::HostLockState(v) => postcard::to_allocvec(v)?,
-        };
+        let len = self.encoded_len()?;
+        let mut bytes = Vec::with_capacity(len);
+        self.encode_into(&mut bytes)?;
         let max_len = self.frame_type().max_payload_len();
         if bytes.len() > max_len {
             return Err(ProtoError::OversizedPayload {
@@ -1459,6 +1433,176 @@ impl FramePayload {
             });
         }
         Ok(bytes)
+    }
+
+    /// Computes the exact serialized byte length of this payload without allocating or cloning
+    /// large media/cursor/clipboard buffers.
+    pub fn encoded_len(&self) -> Result<usize, ProtoError> {
+        self.validate()?;
+        let len = match self {
+            Self::VideoFrame(v) => v.data.len(),
+            Self::AudioFrame(v) => v.data.len(),
+            Self::VideoConfig(v) => {
+                1 + postcard_varint_u64_len(v.width as u64)
+                    + postcard_varint_u64_len(v.height as u64)
+                    + 1
+                    + postcard_varint_u64_len(v.extradata.len() as u64)
+                    + v.extradata.len()
+            }
+            Self::CursorImage(v) => {
+                postcard_varint_u64_len(v.cursor_hash)
+                    + postcard_varint_u64_len(v.width as u64)
+                    + postcard_varint_u64_len(v.height as u64)
+                    + postcard_varint_u64_len(v.hotspot_x as u64)
+                    + postcard_varint_u64_len(v.hotspot_y as u64)
+                    + postcard_varint_u64_len(v.rgba.len() as u64)
+                    + v.rgba.len()
+            }
+            Self::ClipboardSync(v) => {
+                postcard_varint_u64_len(v.seq_hash)
+                    + postcard_varint_u64_len(v.text.len() as u64)
+                    + v.text.len()
+            }
+            Self::UnicodeText(v) => postcard_varint_u64_len(v.text.len() as u64) + v.text.len(),
+            Self::AudioConfig(v) => postcard::experimental::serialized_size(v)?,
+            Self::AuthHello(v) => postcard::experimental::serialized_size(v)?,
+            Self::AuthChallenge(v) => postcard::experimental::serialized_size(v)?,
+            Self::AuthConfirm(v) => postcard::experimental::serialized_size(v)?,
+            Self::AuthReject(v) => postcard::experimental::serialized_size(v)?,
+            Self::PairRequest(v) => postcard::experimental::serialized_size(v)?,
+            Self::PairResponse(v) => postcard::experimental::serialized_size(v)?,
+            Self::PingPong(v) => postcard_varint_u64_len(v.timestamp_us),
+            Self::MediaAck(v) => postcard::experimental::serialized_size(v)?,
+            Self::RequestIdr(v) => postcard::experimental::serialized_size(v)?,
+            Self::LanCandidates(v) => postcard::experimental::serialized_size(v)?,
+            Self::LanProbe(v) => postcard::experimental::serialized_size(v)?,
+            Self::LanProbeAck(v) => postcard::experimental::serialized_size(v)?,
+            Self::MouseMoveRel(v) => postcard::experimental::serialized_size(v)?,
+            Self::MouseMoveAbs(v) => postcard::experimental::serialized_size(v)?,
+            Self::MouseButton(v) => postcard::experimental::serialized_size(v)?,
+            Self::MouseWheel(v) => postcard::experimental::serialized_size(v)?,
+            Self::TouchEvent(v) => postcard::experimental::serialized_size(v)?,
+            Self::KeyEvent(v) => postcard::experimental::serialized_size(v)?,
+            Self::CursorState(v) => postcard::experimental::serialized_size(v)?,
+            Self::DisplayConfig(v) => postcard::experimental::serialized_size(v)?,
+            Self::QualityConfig(v) => postcard::experimental::serialized_size(v)?,
+            Self::MonitorList(v) => postcard::experimental::serialized_size(v)?,
+            Self::SwitchMonitor(v) => postcard::experimental::serialized_size(v)?,
+            Self::RequestMonitors(v) => postcard::experimental::serialized_size(v)?,
+            Self::SystemAction(v) => postcard::experimental::serialized_size(v)?,
+            Self::HostLockState(v) => postcard::experimental::serialized_size(v)?,
+        };
+        let max_len = self.frame_type().max_payload_len();
+        if len > max_len {
+            return Err(ProtoError::OversizedPayload { len, max: max_len });
+        }
+        Ok(len)
+    }
+
+    pub(crate) fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        match self {
+            Self::VideoConfig(v) => {
+                postcard::to_io(v, out)?;
+            }
+            Self::VideoFrame(v) => out.extend_from_slice(&v.data),
+            Self::AudioConfig(v) => {
+                postcard::to_io(v, out)?;
+            }
+            Self::AudioFrame(v) => out.extend_from_slice(&v.data),
+            Self::AuthHello(v) => {
+                postcard::to_io(v, out)?;
+            }
+            Self::AuthChallenge(v) => {
+                postcard::to_io(v, out)?;
+            }
+            Self::AuthConfirm(v) => {
+                postcard::to_io(v, out)?;
+            }
+            Self::AuthReject(v) => {
+                postcard::to_io(v, out)?;
+            }
+            Self::PairRequest(v) => {
+                postcard::to_io(v, out)?;
+            }
+            Self::PairResponse(v) => {
+                postcard::to_io(v, out)?;
+            }
+            Self::PingPong(v) => {
+                postcard::to_io(
+                    &PingPongWire {
+                        timestamp_us: v.timestamp_us,
+                    },
+                    out,
+                )?;
+            }
+            Self::MediaAck(v) => {
+                postcard::to_io(v, out)?;
+            }
+            Self::RequestIdr(v) => {
+                postcard::to_io(v, out)?;
+            }
+            Self::LanCandidates(v) => {
+                postcard::to_io(v, out)?;
+            }
+            Self::LanProbe(v) => {
+                postcard::to_io(v, out)?;
+            }
+            Self::LanProbeAck(v) => {
+                postcard::to_io(v, out)?;
+            }
+            Self::MouseMoveRel(v) => {
+                postcard::to_io(v, out)?;
+            }
+            Self::MouseMoveAbs(v) => {
+                postcard::to_io(v, out)?;
+            }
+            Self::MouseButton(v) => {
+                postcard::to_io(v, out)?;
+            }
+            Self::MouseWheel(v) => {
+                postcard::to_io(v, out)?;
+            }
+            Self::TouchEvent(v) => {
+                postcard::to_io(v, out)?;
+            }
+            Self::KeyEvent(v) => {
+                postcard::to_io(v, out)?;
+            }
+            Self::UnicodeText(v) => {
+                postcard::to_io(v, out)?;
+            }
+            Self::CursorState(v) => {
+                postcard::to_io(v, out)?;
+            }
+            Self::CursorImage(v) => {
+                postcard::to_io(v, out)?;
+            }
+            Self::ClipboardSync(v) => {
+                postcard::to_io(v, out)?;
+            }
+            Self::DisplayConfig(v) => {
+                postcard::to_io(v, out)?;
+            }
+            Self::QualityConfig(v) => {
+                postcard::to_io(v, out)?;
+            }
+            Self::MonitorList(v) => {
+                postcard::to_io(v, out)?;
+            }
+            Self::SwitchMonitor(v) => {
+                postcard::to_io(v, out)?;
+            }
+            Self::RequestMonitors(v) => {
+                postcard::to_io(v, out)?;
+            }
+            Self::SystemAction(v) => {
+                postcard::to_io(v, out)?;
+            }
+            Self::HostLockState(v) => {
+                postcard::to_io(v, out)?;
+            }
+        }
+        Ok(())
     }
 
     /// Decodes a payload given a parsed `FrameHeader` and exact payload slice.
@@ -1521,6 +1665,24 @@ impl FramePayload {
     }
 }
 
+impl Zeroize for FramePayload {
+    fn zeroize(&mut self) {
+        if let Self::SystemAction(action) = self {
+            action.zeroize();
+        }
+    }
+}
+
+#[inline]
+const fn postcard_varint_u64_len(mut n: u64) -> usize {
+    let mut len = 1;
+    while n >= 0x80 {
+        n >>= 7;
+        len += 1;
+    }
+    len
+}
+
 fn decode_exact_postcard<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, ProtoError> {
     let (val, rest) = postcard::take_from_bytes::<T>(bytes)?;
     if !rest.is_empty() {
@@ -1542,10 +1704,10 @@ pub struct Frame {
 impl Frame {
     /// Constructs a `Frame` with canonical `frame_type`, `flags`, `reserved = 0`, and `payload_length`.
     pub fn new(seq_id: u32, timestamp_us: u64, payload: FramePayload) -> Result<Self, ProtoError> {
-        let encoded = payload.encode_bytes()?;
+        let len = payload.encoded_len()?;
         let payload_length =
-            u32::try_from(encoded.len()).map_err(|_| ProtoError::OversizedPayload {
-                len: encoded.len(),
+            u32::try_from(len).map_err(|_| ProtoError::OversizedPayload {
+                len,
                 max: MAX_FRAME_PAYLOAD_LEN,
             })?;
         let header = FrameHeader {
@@ -1559,25 +1721,45 @@ impl Frame {
         Ok(Self { header, payload })
     }
 
-    /// Encodes `[20B FrameHeader || Payload Bytes]`.
-    pub fn encode_plaintext(&self) -> Result<Vec<u8>, ProtoError> {
+    pub(crate) fn validated_plaintext_len(&self) -> Result<usize, ProtoError> {
         if self.header.frame_type != self.payload.frame_type() {
             return Err(ProtoError::InvalidPayload(
                 "header frame_type does not match payload variant".into(),
             ));
         }
-        let payload_bytes = self.payload.encode_bytes()?;
+        let payload_len = self.payload.encoded_len()?;
+        let _ = u32::try_from(payload_len).map_err(|_| ProtoError::OversizedPayload {
+            len: payload_len,
+            max: MAX_FRAME_PAYLOAD_LEN,
+        })?;
+        Ok(FRAME_HEADER_LEN + payload_len)
+    }
+
+    pub(crate) fn encode_plaintext_into(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        if self.header.frame_type != self.payload.frame_type() {
+            return Err(ProtoError::InvalidPayload(
+                "header frame_type does not match payload variant".into(),
+            ));
+        }
+        let payload_len = self.payload.encoded_len()?;
         let mut header = self.header;
         header.flags = self.payload.default_flags();
         header.payload_length =
-            u32::try_from(payload_bytes.len()).map_err(|_| ProtoError::OversizedPayload {
-                len: payload_bytes.len(),
+            u32::try_from(payload_len).map_err(|_| ProtoError::OversizedPayload {
+                len: payload_len,
                 max: MAX_FRAME_PAYLOAD_LEN,
             })?;
 
-        let mut out = Vec::with_capacity(FRAME_HEADER_LEN + payload_bytes.len());
+        out.reserve(FRAME_HEADER_LEN + payload_len);
         out.extend_from_slice(&header.to_bytes());
-        out.extend_from_slice(&payload_bytes);
+        self.payload.encode_into(out)
+    }
+
+    /// Encodes `[20B FrameHeader || Payload Bytes]`.
+    pub fn encode_plaintext(&self) -> Result<Vec<u8>, ProtoError> {
+        let total = self.validated_plaintext_len()?;
+        let mut out = Vec::with_capacity(total);
+        self.encode_plaintext_into(&mut out)?;
         Ok(out)
     }
 
@@ -1593,5 +1775,208 @@ impl Frame {
         }
         let payload = FramePayload::decode_bytes(&header, &buf[FRAME_HEADER_LEN..])?;
         Ok(Self { header, payload })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::FramePayload::*;
+
+    #[test]
+    fn frame_payload_encoded_len_matches_encode_bytes_across_all_variants() {
+        let samples: Vec<FramePayload> = vec![
+            VideoConfig(super::VideoConfig {
+                codec: VideoCodec::Hevc,
+                width: 3840,
+                height: 2160,
+                fps: 120,
+                extradata: vec![0xAA; 200],
+            }),
+            VideoFrame(super::VideoFrame {
+                is_idr: true,
+                data: vec![0x55; 1024],
+            }),
+            AudioConfig(super::AudioConfig {
+                codec: AudioCodec::Opus,
+                sample_rate: 48_000,
+                channels: 2,
+            }),
+            AudioFrame(super::AudioFrame {
+                data: vec![0x77; 320],
+            }),
+            AuthHello(super::AuthHello {
+                client_device_id: "dev-1".into(),
+                client_id_pub: [1u8; 32],
+                e_c_pub: [2u8; 32],
+                nonce_c: [3u8; 32],
+                capabilities: ClientCapabilities {
+                    supported_codecs: vec![VideoCodec::H264, VideoCodec::Hevc],
+                    screen_width: 1920,
+                    screen_height: 1080,
+                    refresh_hz: 60,
+                    dpi: 320,
+                },
+                sig_c: [4u8; 64],
+            }),
+            AuthChallenge(super::AuthChallenge {
+                e_h_pub: [5u8; 32],
+                nonce_h: [6u8; 32],
+                host_id_pub: [7u8; 32],
+                mac_h: [8u8; 32],
+                sig_h: [9u8; 64],
+            }),
+            AuthConfirm(super::AuthConfirm { mac_c: [10u8; 32] }),
+            AuthReject(super::AuthReject {
+                code: AuthRejectCode::ProtocolError,
+                reason: "bad".into(),
+            }),
+            PairRequest(super::PairRequest {
+                client_device_id: "dev-2".into(),
+                client_id_pub: [11u8; 32],
+                device_name: "Pixel".into(),
+                e_c_pub: [12u8; 32],
+                nonce_c: [13u8; 32],
+                proof_c: [14u8; 32],
+                sig_c: [15u8; 64],
+            }),
+            PairResponse(super::PairResponse {
+                accepted: true,
+                host_id_pub: [16u8; 32],
+                e_h_pub: [17u8; 32],
+                nonce_h: [18u8; 32],
+                proof_h: [19u8; 32],
+                sig_h: [20u8; 64],
+                reject_reason: Some("none".into()),
+            }),
+            PingPong(super::PingPong {
+                is_pong: true,
+                timestamp_us: 123_456_789_012,
+            }),
+            MediaAck(super::MediaAck {
+                last_decoded_seq: 42,
+                decode_ms: 8,
+                recv_queue_depth: 2,
+            }),
+            RequestIdr(super::RequestIdr {
+                reason: IdrReason::Recovery,
+            }),
+            LanCandidates(super::LanCandidates {
+                addrs: vec!["192.168.1.10:5000".into()],
+                probe_token: [21u8; 16],
+            }),
+            LanProbe(super::LanProbe {
+                probe_nonce: 99,
+                probe_token: [22u8; 16],
+            }),
+            LanProbeAck(super::LanProbeAck {
+                probe_nonce: 99,
+                probe_token: [23u8; 16],
+            }),
+            MouseMoveRel(super::MouseMoveRel { dx: -15, dy: 25 }),
+            MouseMoveAbs(super::MouseMoveAbs { x: 32768, y: 1234 }),
+            MouseButton(super::MouseButtonEvent {
+                button: super::MouseButton::Left,
+                pressed: true,
+            }),
+            MouseWheel(super::MouseWheel { dx: 0, dy: -120 }),
+            TouchEvent(super::TouchEvent {
+                points: vec![TouchPoint {
+                    id: 1,
+                    phase: TouchPhase::Move,
+                    x: 1000,
+                    y: 2000,
+                }],
+            }),
+            KeyEvent(super::KeyEvent {
+                scancode: 30,
+                vk: 65,
+                pressed: true,
+                modifiers: 1,
+            }),
+            UnicodeText(super::UnicodeText {
+                text: "hello 世界".into(),
+            }),
+            CursorState(super::CursorState {
+                visible: true,
+                x: 500,
+                y: 600,
+                cursor_hash: u64::MAX,
+            }),
+            CursorImage(super::CursorImage {
+                cursor_hash: 0xDEADBEEF_CAFECAFE,
+                width: 16,
+                height: 16,
+                hotspot_x: 4,
+                hotspot_y: 8,
+                rgba: vec![0xFF; 16 * 16 * 4],
+            }),
+            ClipboardSync(super::ClipboardSync {
+                seq_hash: 0x1234_5678_9ABC_DEF0,
+                text: "x".repeat(300),
+            }),
+            DisplayConfig(super::DisplayConfig {
+                target_width: 2560,
+                target_height: 1440,
+                fps: 60,
+                privacy_screen: true,
+                virtual_display: false,
+            }),
+            QualityConfig(super::QualityConfig {
+                max_bitrate_kbps: 30_000,
+                min_bitrate_kbps: 1_500,
+                prefer_codec: VideoCodec::Hevc,
+            }),
+            MonitorList(super::MonitorList {
+                monitors: vec![MonitorInfo {
+                    index: 0,
+                    name: "Primary".into(),
+                    left: 0,
+                    top: 0,
+                    width: 1920,
+                    height: 1080,
+                    is_primary: true,
+                }],
+                active_index: 0,
+            }),
+            SwitchMonitor(super::SwitchMonitor { monitor_index: 1 }),
+            RequestMonitors(super::RequestMonitors {}),
+            SystemAction(super::SystemAction::UnlockScreen {
+                credential: "s3cr3t-pin".into(),
+            }),
+            HostLockState(super::HostLockState {
+                locked: true,
+                service_ready: true,
+                status_hint: Some("ok".into()),
+                uipi_blocked_seq: 3,
+            }),
+        ];
+
+        assert_eq!(samples.len(), 33);
+        for (idx, payload) in samples.into_iter().enumerate() {
+            let expected = payload.encode_bytes().unwrap();
+            let computed_len = payload.encoded_len().unwrap();
+            assert_eq!(computed_len, expected.len(), "mismatch at variant {idx}");
+            let frame = Frame::new(idx as u32 + 1, 999, payload).unwrap();
+            assert_eq!(frame.header.payload_length as usize, expected.len());
+            let pt = frame.encode_plaintext().unwrap();
+            assert_eq!(pt.len(), FRAME_HEADER_LEN + expected.len());
+            let decoded = Frame::decode_plaintext(&pt).unwrap();
+            assert_eq!(decoded, frame);
+        }
+    }
+
+    #[test]
+    fn system_action_zeroize_clears_unlock_credential() {
+        let mut action = crate::frame::SystemAction::UnlockScreen {
+            credential: "TopSecret123!".to_string(),
+        };
+        action.zeroize();
+        match action {
+            crate::frame::SystemAction::UnlockScreen { credential } => {
+                assert!(credential.is_empty());
+            }
+            _ => unreachable!(),
+        }
     }
 }

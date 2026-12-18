@@ -1,10 +1,13 @@
-use core_client::{ClientCredential, OnlineHostEntry, SessionState, SessionStats};
+use core_client::{
+    ClientCredential, GeoPolicyMode, OnlineHostEntry, RelayGeoPolicyStatus, SessionState,
+    SessionStats, VpsRegion,
+};
 use core_proto::{
     AudioCodec, AudioConfig, ClientCapabilities, CursorImage, CursorState, DisplayConfig,
     HostLockState, IdrReason, MonitorInfo, MonitorList, MouseButton, PairingBundle, QualityConfig,
     RelayEndpointConfig, SystemAction, TouchPhase, TouchPoint, VideoCodec, VideoConfig,
 };
-use core_transport::{TransportKind, TransportMode};
+use core_transport::{DirectPathKind, TransportKind, TransportMode};
 
 use crate::error::{FfiAuthRejectCode, FfiError};
 
@@ -35,6 +38,26 @@ impl From<FfiTransportMode> for TransportMode {
             FfiTransportMode::ForceWss => Self::ForceWss,
             FfiTransportMode::ForceQuic => Self::ForceQuic,
             FfiTransportMode::TcpRelay => Self::TcpRelay,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, uniffi::Enum)]
+pub enum FfiDirectPathKind {
+    #[default]
+    None,
+    LanDirect,
+    P2pIpv6,
+    P2pIpv4,
+}
+
+impl From<DirectPathKind> for FfiDirectPathKind {
+    fn from(value: DirectPathKind) -> Self {
+        match value {
+            DirectPathKind::None => Self::None,
+            DirectPathKind::LanDirect => Self::LanDirect,
+            DirectPathKind::P2pIpv6 => Self::P2pIpv6,
+            DirectPathKind::P2pIpv4 => Self::P2pIpv4,
         }
     }
 }
@@ -643,12 +666,85 @@ impl TryFrom<FfiQualityConfig> for QualityConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, uniffi::Enum)]
+pub enum FfiGeoPolicyMode {
+    #[default]
+    Auto,
+    BlockCn,
+    BlockNonCn,
+    AllowAll,
+}
+
+impl From<GeoPolicyMode> for FfiGeoPolicyMode {
+    fn from(value: GeoPolicyMode) -> Self {
+        match value {
+            GeoPolicyMode::Auto => Self::Auto,
+            GeoPolicyMode::BlockCn => Self::BlockCn,
+            GeoPolicyMode::BlockNonCn => Self::BlockNonCn,
+            GeoPolicyMode::AllowAll => Self::AllowAll,
+        }
+    }
+}
+
+impl From<FfiGeoPolicyMode> for GeoPolicyMode {
+    fn from(value: FfiGeoPolicyMode) -> Self {
+        match value {
+            FfiGeoPolicyMode::Auto => Self::Auto,
+            FfiGeoPolicyMode::BlockCn => Self::BlockCn,
+            FfiGeoPolicyMode::BlockNonCn => Self::BlockNonCn,
+            FfiGeoPolicyMode::AllowAll => Self::AllowAll,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum FfiVpsRegion {
+    Cn,
+    Overseas,
+    Local,
+}
+
+impl From<VpsRegion> for FfiVpsRegion {
+    fn from(value: VpsRegion) -> Self {
+        match value {
+            VpsRegion::Cn => Self::Cn,
+            VpsRegion::Overseas => Self::Overseas,
+            VpsRegion::Local => Self::Local,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiRelayGeoPolicyStatus {
+    pub configured: FfiGeoPolicyMode,
+    pub effective: FfiGeoPolicyMode,
+    pub vps_region: FfiVpsRegion,
+    pub blocked_count: u64,
+    pub cn_v4_ranges: u64,
+    pub cn_v6_ranges: u64,
+}
+
+impl From<RelayGeoPolicyStatus> for FfiRelayGeoPolicyStatus {
+    fn from(value: RelayGeoPolicyStatus) -> Self {
+        Self {
+            configured: value.configured.into(),
+            effective: value.effective.into(),
+            vps_region: value.vps_region.into(),
+            blocked_count: value.blocked_count,
+            cn_v4_ranges: value.cn_v4_ranges,
+            cn_v6_ranges: value.cn_v6_ranges,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default, uniffi::Record)]
 pub struct FfiSessionStats {
     pub ewma_rtt_ms: f64,
     pub last_rtt_ms: u64,
     pub min_rtt_ms: u64,
     pub active_transport: Option<FfiTransportKind>,
+    pub direct_path: FfiDirectPathKind,
+    pub direct_control_active: bool,
     pub rx_bitrate_kbps: u32,
     pub rx_fps: f64,
     pub rx_video_frames: u64,
@@ -664,6 +760,8 @@ impl FfiSessionStats {
             last_rtt_ms: raw.last_rtt_ms,
             min_rtt_ms: raw.min_rtt_ms,
             active_transport: raw.active_transport.map(Into::into),
+            direct_path: raw.direct_path.into(),
+            direct_control_active: raw.direct_control_active,
             rx_bitrate_kbps,
             rx_fps,
             rx_video_frames: raw.rx_video_frames,

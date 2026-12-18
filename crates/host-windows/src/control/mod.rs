@@ -105,7 +105,7 @@ impl ControlDispatcher {
                 Arc::clone(&capture_bounds),
                 Arc::clone(&uipi_blocked_seq),
             )),
-            unicode: UnicodeImeHandler::new(dry_run),
+            unicode: UnicodeImeHandler::with_uipi(dry_run, Arc::clone(&uipi_blocked_seq)),
             clipboard: Mutex::new(ClipboardHandler::new(dry_run)),
             cursor: Mutex::new(CursorShapeWatcher::with_capture_bounds(
                 dry_run,
@@ -143,6 +143,7 @@ impl ControlDispatcher {
         self.mouse_key
             .blocked_input_count()
             .saturating_add(self.touch.lock().unwrap().error_count())
+            .saturating_add(self.unicode.blocked_input_count())
     }
 
     pub fn refresh_active_touches(&self) {

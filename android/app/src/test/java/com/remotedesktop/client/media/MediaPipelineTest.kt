@@ -1043,7 +1043,7 @@ class MediaPipelineTest {
     }
 
     @Test
-    fun `MED-07 post-drain-window unrendered input triggers 1500ms renderStalledFlow and later drains output`() {
+    fun `MED-07 slow within-drain-window unrendered input triggers 1500ms renderStalledFlow and later drains output`() {
         val nowMs = AtomicLong(1_000L)
         val feedback = RecordingFeedback()
         val adapters = CopyOnWriteArrayList<FakeCodecAdapter>()
@@ -1069,7 +1069,7 @@ class MediaPipelineTest {
             },
             surfaceValidator = { true },
             clockMs = { nowMs.get() },
-            outputDrainWindowMs = 50L,
+            outputDrainWindowMs = 2_000L,
         )
 
         try {
@@ -1086,12 +1086,12 @@ class MediaPipelineTest {
             pipeline.onVideoFrame(FfiVideoFrame(1u, 100uL, true, idrPayload))
             waitUntil { pipeline.firstFrameRenderedFlow.value }
 
-            // Queue P-frame whose output is delayed well past outputDrainWindowMs (50ms) and 1500ms stall threshold.
+            // Queue P-frame whose output is delayed past 1500ms stall indicator threshold while still inside 2000ms drain window.
             nowMs.set(1_050L)
             pipeline.onVideoFrame(FfiVideoFrame(2u, 200uL, false, pPayload))
             waitUntil { adapters[0].queuedFrames.size == 2 }
 
-            // Past 50ms drain window, still under 1500ms stall threshold -> not stalled yet.
+            // Under 1500ms stall threshold -> not stalled yet.
             nowMs.set(1_200L)
             Thread.sleep(150)
             assertFalse(pipeline.renderStalledFlow.value)
@@ -1100,7 +1100,7 @@ class MediaPipelineTest {
             nowMs.set(2_600L)
             waitUntil { pipeline.renderStalledFlow.value }
 
-            // When MediaCodec finally produces the delayed output (without any new input frame),
+            // When MediaCodec finally produces the delayed output inside drain window (without any new input frame),
             // bounded poll MUST drain & render output 2 and clear renderStalledFlow!
             allowSecondOutput.set(true)
             waitUntil { adapters[0].renderedOutputs.contains(2 to true) && !pipeline.renderStalledFlow.value }

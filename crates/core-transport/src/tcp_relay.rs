@@ -24,8 +24,8 @@ use core_proto::{
 
 use crate::error::TransportError;
 use crate::traits::{
-    SendMetrics, StallMetrics, StallTracker, Transport, TransportConnectConfig, TransportKind,
-    TransportMessage,
+    wait_epoch_changed, wait_watch_true, ActiveWriteGuard, SendMetrics, StallMetrics, StallTracker,
+    Transport, TransportConnectConfig, TransportKind, TransportMessage,
 };
 use crate::wss::{connect_tcp_verified_addrs, normalize_and_validate_ws_url, resolve_ws_addrs};
 
@@ -43,32 +43,18 @@ pub(crate) fn configure_raw_tcp_client_socket(stream: &TcpStream) {
     // Leave OS TCP SO_SNDBUF / SO_RCVBUF autotuning enabled; pinning 1 MiB disables autotuning
     // and builds multi-second kernel bufferbloat on congested cross-border links.
     let sock = SockRef::from(stream);
-    let keepalive = TcpKeepalive::new()
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "android", target_os = "macos")),
+        allow(unused_mut)
+    )]
+    let mut keepalive = TcpKeepalive::new()
         .with_time(Duration::from_secs(20))
         .with_interval(Duration::from_secs(5));
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    {
+        keepalive = keepalive.with_retries(3);
+    }
     let _ = sock.set_tcp_keepalive(&keepalive);
-}
-
-async fn wait_ctrl_closed(rx: &mut watch::Receiver<bool>) {
-    loop {
-        if *rx.borrow() {
-            return;
-        }
-        if rx.changed().await.is_err() {
-            return;
-        }
-    }
-}
-
-async fn wait_epoch_changed(rx: &mut watch::Receiver<u64>, start_epoch: u64) {
-    loop {
-        if *rx.borrow() != start_epoch {
-            return;
-        }
-        if rx.changed().await.is_err() {
-            return;
-        }
-    }
 }
 
 /// Cancellation-safe progressive `[u32 BE len][body]` reader over a raw TCP half-stream.
@@ -331,7 +317,7 @@ impl RawTcpTransport {
 
         let (read_half, write_half) = tcp.into_split();
         let (ctrl_closed_tx, _ctrl_closed_rx) = watch::channel(false);
-        let (media_closed_tx, _media_closed_rx) = watch::channel(false);
+        let (media_closed_tx, _media_closed_rx) = watch::channel(true);
         let (media_cancel_tx, _media_cancel_rx) = watch::channel(0u64);
 
         Ok(Self {
@@ -427,34 +413,31 @@ impl Transport for RawTcpTransport {
         if *closed_rx.borrow() {
             return Err(closed_err());
         }
-        let mut guard = loop {
-            tokio::select! {
-                biased;
-                res = closed_rx.changed() => {
-                    if res.is_err() || *closed_rx.borrow() {
-                        return Err(closed_err());
-                    }
-                    continue;
-                }
-                g = tx_mutex.lock() => break g,
-            }
+        let guard = tokio::select! {
+            biased;
+            _ = wait_watch_true(&mut closed_rx) => return Err(closed_err()),
+            g = tx_mutex.lock() => g,
         };
-        if *closed_rx.borrow() {
+        if *closed_rx.borrow() || guard.is_none() {
             return Err(closed_err());
         }
-        let write_half = guard.as_mut().ok_or_else(closed_err)?;
 
         let started = Instant::now();
         let (write_timeout, stage) = match channel {
             Channel::Control => (RAW_TCP_CONTROL_WRITE_TIMEOUT, "raw_tcp_control_write"),
             Channel::Media => (RAW_TCP_MEDIA_WRITE_TIMEOUT, "raw_tcp_media_write"),
         };
+        let mut active_guard = ActiveWriteGuard::new(guard, |taken| {
+            drop(taken);
+            if channel == Channel::Media {
+                self.media_open.store(false, Ordering::Release);
+            }
+            let _ = closed_tx.send(true);
+        });
+        let write_half = active_guard.get_mut().ok_or_else(closed_err)?;
         let write_outcome: Result<(), TransportError> = tokio::select! {
             biased;
-            res = closed_rx.changed() => {
-                let _ = res;
-                Err(closed_err())
-            }
+            _ = wait_watch_true(&mut closed_rx) => Err(closed_err()),
             timed = tokio::time::timeout(write_timeout, write_half.write_all(&framed)) => {
                 match timed {
                     Ok(Ok(())) => Ok(()),
@@ -467,15 +450,10 @@ impl Transport for RawTcpTransport {
             }
         };
         if let Err(err) = write_outcome {
-            // Drop the write half after any cancellation, I/O error, or write timeout so a
-            // partially written length-prefixed record can never corrupt subsequent framing.
-            *guard = None;
-            if channel == Channel::Media {
-                self.media_open.store(false, Ordering::Release);
-            }
-            let _ = closed_tx.send(true);
+            drop(active_guard);
             return Err(err);
         }
+        active_guard.disarm();
         let elapsed_ms = started.elapsed().as_millis() as u64;
         stall.record(elapsed_ms);
         Ok(SendMetrics {
@@ -486,7 +464,12 @@ impl Transport for RawTcpTransport {
     async fn recv(&self, channel: Channel) -> Result<TransportMessage, TransportError> {
         let (rx_mutex, closed_tx) = match channel {
             Channel::Control => (&self.ctrl_rx, &self.ctrl_closed_tx),
-            Channel::Media => (&self.media_rx, &self.media_closed_tx),
+            Channel::Media => {
+                if !self.is_media_open() {
+                    return Err(TransportError::MediaNotOpen);
+                }
+                (&self.media_rx, &self.media_closed_tx)
+            }
         };
         let mut closed_rx = closed_tx.subscribe();
         let closed_err = || match channel {
@@ -496,17 +479,10 @@ impl Transport for RawTcpTransport {
         if *closed_rx.borrow() {
             return Err(closed_err());
         }
-        let mut guard = loop {
-            tokio::select! {
-                biased;
-                res = closed_rx.changed() => {
-                    if res.is_err() || *closed_rx.borrow() {
-                        return Err(closed_err());
-                    }
-                    continue;
-                }
-                g = rx_mutex.lock() => break g,
-            }
+        let mut guard = tokio::select! {
+            biased;
+            _ = wait_watch_true(&mut closed_rx) => return Err(closed_err()),
+            g = rx_mutex.lock() => g,
         };
         if *closed_rx.borrow() {
             return Err(closed_err());
@@ -514,17 +490,20 @@ impl Transport for RawTcpTransport {
         let state = guard.as_mut().ok_or_else(closed_err)?;
 
         let buf = loop {
-            let rec = loop {
-                tokio::select! {
-                    biased;
-                    res = closed_rx.changed() => {
-                        if res.is_err() || *closed_rx.borrow() {
-                            return Err(closed_err());
+            let rec = tokio::select! {
+                biased;
+                _ = wait_watch_true(&mut closed_rx) => return Err(closed_err()),
+                r = state.read_record() => match r {
+                    Ok(rec) => rec,
+                    Err(err) => {
+                        if channel == Channel::Media {
+                            *guard = None;
+                            self.media_open.store(false, Ordering::Release);
+                            let _ = self.media_closed_tx.send(true);
                         }
-                        continue;
+                        return Err(err);
                     }
-                    r = state.read_record() => break r?,
-                }
+                },
             };
             if rec.is_empty() && channel == Channel::Control {
                 // Ignore any 0-byte keepalive record on Control.
@@ -534,6 +513,11 @@ impl Transport for RawTcpTransport {
         };
 
         if buf.len() > MAX_WIRE_RECORD_LEN {
+            if channel == Channel::Media {
+                *guard = None;
+                self.media_open.store(false, Ordering::Release);
+                let _ = self.media_closed_tx.send(true);
+            }
             return Err(core_proto::ProtoError::OversizedPayload {
                 len: buf.len(),
                 max: MAX_WIRE_RECORD_LEN,
@@ -545,6 +529,9 @@ impl Transport for RawTcpTransport {
                 let reply = RelayReply::decode(&buf)?;
                 return Ok(TransportMessage::RelayNotice(reply));
             }
+            *guard = None;
+            self.media_open.store(false, Ordering::Release);
+            let _ = self.media_closed_tx.send(true);
             return Err(core_proto::ProtoError::InvalidMagic.into());
         }
         Ok(TransportMessage::WireRecord(Bytes::from(buf)))
@@ -572,7 +559,7 @@ impl Transport for RawTcpTransport {
         };
         let dial_res = tokio::select! {
             biased;
-            _ = wait_ctrl_closed(&mut ctrl_closed_rx) => return Err(TransportError::Closed),
+            _ = wait_watch_true(&mut ctrl_closed_rx) => return Err(TransportError::Closed),
             _ = wait_epoch_changed(&mut cancel_rx, start_epoch) => return Err(TransportError::MediaNotOpen),
             res = dial_and_register_raw_tcp(&self.url, &self.config, Channel::Media, eff_conn_id, dial_timeout) => res,
         };
@@ -632,28 +619,22 @@ impl Transport for RawTcpTransport {
         if *closed_rx.borrow() {
             return Err(TransportError::Closed);
         }
-        let mut guard = loop {
-            tokio::select! {
-                biased;
-                res = closed_rx.changed() => {
-                    if res.is_err() || *closed_rx.borrow() {
-                        return Err(TransportError::Closed);
-                    }
-                    continue;
-                }
-                g = self.ctrl_tx.lock() => break g,
-            }
+        let guard = tokio::select! {
+            biased;
+            _ = wait_watch_true(&mut closed_rx) => return Err(TransportError::Closed),
+            g = self.ctrl_tx.lock() => g,
         };
-        if *closed_rx.borrow() {
+        if *closed_rx.borrow() || guard.is_none() {
             return Err(TransportError::Closed);
         }
-        let write_half = guard.as_mut().ok_or(TransportError::Closed)?;
+        let mut active_guard = ActiveWriteGuard::new(guard, |taken| {
+            drop(taken);
+            let _ = self.ctrl_closed_tx.send(true);
+        });
+        let write_half = active_guard.get_mut().ok_or(TransportError::Closed)?;
         let write_outcome: Result<(), TransportError> = tokio::select! {
             biased;
-            res = closed_rx.changed() => {
-                let _ = res;
-                Err(TransportError::Closed)
-            }
+            _ = wait_watch_true(&mut closed_rx) => Err(TransportError::Closed),
             timed = tokio::time::timeout(RAW_TCP_CONTROL_WRITE_TIMEOUT, write_half.write_all(&[0u8; 4])) => {
                 match timed {
                     Ok(Ok(())) => Ok(()),
@@ -666,10 +647,10 @@ impl Transport for RawTcpTransport {
             }
         };
         if let Err(err) = write_outcome {
-            *guard = None;
-            let _ = self.ctrl_closed_tx.send(true);
+            drop(active_guard);
             return Err(err);
         }
+        active_guard.disarm();
         Ok(())
     }
 

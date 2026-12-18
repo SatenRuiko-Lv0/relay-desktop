@@ -28,6 +28,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
@@ -35,6 +36,7 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -52,9 +54,7 @@ data class PillNavTab(
 )
 
 /**
- * Apple iOS 26 Liquid Glass Floating Capsule Navigation Bar backed by a sibling [LayerBackdrop]
- * (real AGSL blur + optical refraction lens + chromatic dispersion + gravity specular bloom)
- * while tracking `pagerState.currentPage + currentPageOffsetFraction` directly with zero flicker.
+ * Compatibility overload accepting a plain [pagePosition] float.
  */
 @Composable
 fun FloatingPillNavBar(
@@ -67,14 +67,37 @@ fun FloatingPillNavBar(
     modifier: Modifier = Modifier,
     backdrop: LayerBackdrop? = null,
 ) {
+    FloatingPillNavBar(
+        tabs = tabs,
+        selectedIndex = selectedIndex,
+        pagePositionProvider = { pagePosition },
+        accentColor = accentColor,
+        isDark = isDark,
+        onSelectTab = onSelectTab,
+        modifier = modifier,
+        backdrop = backdrop,
+    )
+}
+
+/**
+ * Apple iOS 26 Liquid Glass Floating Capsule Navigation Bar backed by a sibling [LayerBackdrop]
+ * (real AGSL blur + optical refraction lens + chromatic dispersion + gravity specular bloom)
+ * while reading [pagePositionProvider] inside `Modifier.offset { ... }` so pager swipes avoid layout churn.
+ */
+@Composable
+fun FloatingPillNavBar(
+    tabs: List<PillNavTab>,
+    selectedIndex: Int,
+    pagePositionProvider: () -> Float,
+    accentColor: Color,
+    isDark: Boolean,
+    onSelectTab: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    backdrop: LayerBackdrop? = null,
+) {
     if (tabs.isEmpty()) return
     val count = tabs.size
     val liquid = LocalEnableLiquidGlass.current
-    val clampedPos = if (pagePosition.isFinite()) {
-        pagePosition.coerceIn(0f, (count - 1).toFloat())
-    } else {
-        selectedIndex.coerceIn(0, count - 1).toFloat()
-    }
 
     val pillBrush = remember(isDark, accentColor, liquid) {
         if (liquid) {
@@ -105,6 +128,15 @@ fun FloatingPillNavBar(
     }
     val inactiveColor = MaterialTheme.colorScheme.onSurfaceVariant
 
+    fun clampedPos(): Float {
+        val raw = pagePositionProvider()
+        return if (raw.isFinite()) {
+            raw.coerceIn(0f, (count - 1).toFloat())
+        } else {
+            selectedIndex.coerceIn(0, count - 1).toFloat()
+        }
+    }
+
     RefractiveGlassContainer(
         backdrop = backdrop,
         shape = ContinuousCapsule,
@@ -125,11 +157,11 @@ fun FloatingPillNavBar(
             val density = LocalDensity.current
             val innerWidthDp = maxWidth.coerceAtLeast((count * 76).dp)
             val slotWidthDp = innerWidthDp / count
-            val indicatorOffsetPx = with(density) { (slotWidthDp * clampedPos).toPx().roundToInt() }
+            val slotWidthPx = with(density) { slotWidthDp.toPx() }
 
             Box(
                 modifier = Modifier
-                    .offset { IntOffset(indicatorOffsetPx, 0) }
+                    .offset { IntOffset((slotWidthPx * clampedPos()).roundToInt(), 0) }
                     .width(slotWidthDp)
                     .fillMaxHeight()
                     .clip(ContinuousCapsule)
@@ -144,42 +176,64 @@ fun FloatingPillNavBar(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 tabs.forEachIndexed { index, tab ->
-                    val proximity = (1f - abs(clampedPos - index)).coerceIn(0f, 1f)
-                    val isSelected = selectedIndex == index
-                    val tint = androidx.compose.ui.graphics.lerp(inactiveColor, accentColor, proximity)
-                    Column(
-                        modifier = Modifier
-                            .width(slotWidthDp)
-                            .fillMaxHeight()
-                            .clip(ContinuousCapsule)
-                            .semantics { selected = isSelected }
-                            .clickable(
-                                role = Role.Tab,
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                onClick = { onSelectTab(index) },
-                            ),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center,
-                    ) {
-                        Icon(
-                            imageVector = tab.icon,
-                            contentDescription = tab.label,
-                            tint = tint,
-                            modifier = Modifier.size(22.dp),
-                        )
-                        Text(
-                            text = tab.label,
-                            color = tint,
-                            fontSize = 11.sp,
-                            fontWeight = if (proximity > 0.5f) FontWeight.SemiBold else FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(top = 1.dp),
-                        )
-                    }
+                    PillNavTabItem(
+                        tab = tab,
+                        index = index,
+                        isSelected = selectedIndex == index,
+                        slotWidthDp = slotWidthDp,
+                        inactiveColor = inactiveColor,
+                        accentColor = accentColor,
+                        clampedPosProvider = ::clampedPos,
+                        onSelect = { onSelectTab(index) },
+                    )
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun PillNavTabItem(
+    tab: PillNavTab,
+    index: Int,
+    isSelected: Boolean,
+    slotWidthDp: Dp,
+    inactiveColor: Color,
+    accentColor: Color,
+    clampedPosProvider: () -> Float,
+    onSelect: () -> Unit,
+) {
+    val proximity = (1f - abs(clampedPosProvider() - index)).coerceIn(0f, 1f)
+    val tint = lerp(inactiveColor, accentColor, proximity)
+    Column(
+        modifier = Modifier
+            .width(slotWidthDp)
+            .fillMaxHeight()
+            .clip(ContinuousCapsule)
+            .semantics { selected = isSelected }
+            .clickable(
+                role = Role.Tab,
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onSelect,
+            ),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Icon(
+            imageVector = tab.icon,
+            contentDescription = tab.label,
+            tint = tint,
+            modifier = Modifier.size(22.dp),
+        )
+        Text(
+            text = tab.label,
+            color = tint,
+            fontSize = 11.sp,
+            fontWeight = if (proximity > 0.5f) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(top = 1.dp),
+        )
     }
 }

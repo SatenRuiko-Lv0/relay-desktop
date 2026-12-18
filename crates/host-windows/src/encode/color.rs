@@ -1,4 +1,222 @@
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
 use crate::error::HostError;
+
+const POOL_WORKERS: usize = 3;
+
+#[derive(Clone, Copy)]
+enum BandKind {
+    Unscaled {
+        min_stride: usize,
+    },
+    Scaled {
+        src_h: usize,
+        dst_h: usize,
+        x_map_ptr: usize,
+        x_map_len: usize,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct BandJob {
+    kind: BandKind,
+    bgra_ptr: usize,
+    bgra_len: usize,
+    width: usize,
+    stride: usize,
+    start_pair: usize,
+    band_pairs: usize,
+    y_ptr: usize,
+    y_len: usize,
+    uv_ptr: usize,
+    uv_len: usize,
+}
+
+struct WorkerSlot {
+    job: Mutex<Option<BandJob>>,
+    cvar: Condvar,
+}
+
+struct CompletionState {
+    remaining: Mutex<usize>,
+    cvar: Condvar,
+}
+
+struct CachedXMap {
+    src_w: usize,
+    dst_w: usize,
+    map: Vec<(usize, usize)>,
+}
+
+struct ColorPool {
+    workers: Vec<Arc<WorkerSlot>>,
+    completion: Arc<CompletionState>,
+    cached_x_map: Option<CachedXMap>,
+}
+
+struct CompletionWaitGuard<'a> {
+    completion: &'a CompletionState,
+    active: bool,
+}
+
+impl Drop for CompletionWaitGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut rem = match self.completion.remaining.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        while *rem > 0 {
+            rem = match self.completion.cvar.wait(rem) {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        }
+        self.active = false;
+    }
+}
+
+impl ColorPool {
+    fn new() -> Self {
+        let completion = Arc::new(CompletionState {
+            remaining: Mutex::new(0),
+            cvar: Condvar::new(),
+        });
+        let mut workers = Vec::with_capacity(POOL_WORKERS);
+        for idx in 0..POOL_WORKERS {
+            let slot = Arc::new(WorkerSlot {
+                job: Mutex::new(None),
+                cvar: Condvar::new(),
+            });
+            let slot_w = Arc::clone(&slot);
+            let comp_w = Arc::clone(&completion);
+            if std::thread::Builder::new()
+                .name(format!("relay-nv12-{idx}"))
+                .spawn(move || loop {
+                    let job = {
+                        let mut g = slot_w.job.lock().unwrap();
+                        while g.is_none() {
+                            g = slot_w.cvar.wait(g).unwrap();
+                        }
+                        g.take().unwrap()
+                    };
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        unsafe { execute_band_job(job) };
+                    }));
+                    let mut rem = comp_w.remaining.lock().unwrap();
+                    *rem -= 1;
+                    if *rem == 0 {
+                        comp_w.cvar.notify_one();
+                    }
+                })
+                .is_ok()
+            {
+                workers.push(slot);
+            }
+        }
+        Self {
+            workers,
+            completion,
+            cached_x_map: None,
+        }
+    }
+
+    fn x_map_for(&mut self, src_w: usize, dst_w: usize) -> &[(usize, usize)] {
+        let needs_rebuild = !matches!(
+            self.cached_x_map,
+            Some(ref c) if c.src_w == src_w && c.dst_w == dst_w
+        );
+        if needs_rebuild {
+            let mut map = Vec::with_capacity(dst_w);
+            for dx in 0..dst_w {
+                let sx0 = (dx * src_w) / dst_w;
+                let sx1 = (sx0 + 1).min(src_w - 1);
+                map.push((sx0 * 4, sx1 * 4));
+            }
+            self.cached_x_map = Some(CachedXMap { src_w, dst_w, map });
+        }
+        &self.cached_x_map.as_ref().unwrap().map
+    }
+
+    fn dispatch_bands(&self, jobs: &[BandJob]) {
+        if jobs.is_empty() {
+            return;
+        }
+        let worker_count = (jobs.len() - 1).min(self.workers.len());
+        if worker_count == 0 {
+            for &job in jobs {
+                unsafe {
+                    execute_band_job(job);
+                }
+            }
+            return;
+        }
+
+        *self.completion.remaining.lock().unwrap() = worker_count;
+        let _wait_guard = CompletionWaitGuard {
+            completion: &self.completion,
+            active: true,
+        };
+        for i in 0..worker_count {
+            let slot = &self.workers[i];
+            *slot.job.lock().unwrap() = Some(jobs[i + 1]);
+            slot.cvar.notify_one();
+        }
+        unsafe {
+            execute_band_job(jobs[0]);
+            for &extra in &jobs[1 + worker_count..] {
+                execute_band_job(extra);
+            }
+        }
+    }
+}
+
+fn color_pool() -> &'static Mutex<ColorPool> {
+    static POOL: OnceLock<Mutex<ColorPool>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(ColorPool::new()))
+}
+
+unsafe fn execute_band_job(job: BandJob) {
+    let bgra = std::slice::from_raw_parts(job.bgra_ptr as *const u8, job.bgra_len);
+    let y_chunk = std::slice::from_raw_parts_mut(job.y_ptr as *mut u8, job.y_len);
+    let uv_chunk = std::slice::from_raw_parts_mut(job.uv_ptr as *mut u8, job.uv_len);
+    match job.kind {
+        BandKind::Unscaled { min_stride } => {
+            convert_bgra_band(
+                bgra,
+                job.width,
+                job.stride,
+                min_stride,
+                job.start_pair,
+                job.band_pairs,
+                y_chunk,
+                uv_chunk,
+            );
+        }
+        BandKind::Scaled {
+            src_h,
+            dst_h,
+            x_map_ptr,
+            x_map_len,
+        } => {
+            let x_map = std::slice::from_raw_parts(x_map_ptr as *const (usize, usize), x_map_len);
+            convert_bgra_scaled_band(
+                bgra,
+                src_h,
+                job.stride,
+                job.width,
+                dst_h,
+                x_map,
+                job.start_pair,
+                job.band_pairs,
+                y_chunk,
+                uv_chunk,
+            );
+        }
+    }
+}
 
 /// Converts a BGRA8 image (even dimensions) into tightly packed NV12 (`Y` plane `w*h` followed
 /// by interleaved `UV` plane `w*h/2`) using BT.709 limited-range integer arithmetic (HD standard).
@@ -37,41 +255,43 @@ pub fn bgra_to_nv12(
     out_nv12.resize(total_len, 0);
     let (y_plane, uv_plane) = out_nv12.split_at_mut(y_len);
 
-    // Parallelize across 4 horizontal row-pair bands for HD/1600p/4K frames (~4x faster on multi-core CPUs).
+    // Parallelize across 4 bands (caller + 3 persistent workers) for HD/1600p/4K frames.
     let total_pairs = height / 2;
     let num_bands = if total_pairs >= 128 { 4 } else { 1 };
     if num_bands == 1 {
         convert_bgra_band(bgra, width, stride, min_stride, 0, total_pairs, y_plane, uv_plane);
     } else {
         let pairs_per_band = total_pairs.div_ceil(num_bands);
-        std::thread::scope(|s| {
-            let mut y_rem = y_plane;
-            let mut uv_rem = uv_plane;
-            for band in 0..num_bands {
-                let start_pair = band * pairs_per_band;
-                if start_pair >= total_pairs {
-                    break;
-                }
-                let end_pair = (start_pair + pairs_per_band).min(total_pairs);
-                let band_pairs = end_pair - start_pair;
-                let (y_chunk, y_next) = y_rem.split_at_mut(band_pairs * 2 * width);
-                let (uv_chunk, uv_next) = uv_rem.split_at_mut(band_pairs * width);
-                y_rem = y_next;
-                uv_rem = uv_next;
-                s.spawn(move || {
-                    convert_bgra_band(
-                        bgra,
-                        width,
-                        stride,
-                        min_stride,
-                        start_pair,
-                        band_pairs,
-                        y_chunk,
-                        uv_chunk,
-                    );
-                });
+        let mut jobs = Vec::with_capacity(num_bands);
+        let mut y_rem = y_plane;
+        let mut uv_rem = uv_plane;
+        for band in 0..num_bands {
+            let start_pair = band * pairs_per_band;
+            if start_pair >= total_pairs {
+                break;
             }
-        });
+            let end_pair = (start_pair + pairs_per_band).min(total_pairs);
+            let band_pairs = end_pair - start_pair;
+            let (y_chunk, y_next) = y_rem.split_at_mut(band_pairs * 2 * width);
+            let (uv_chunk, uv_next) = uv_rem.split_at_mut(band_pairs * width);
+            y_rem = y_next;
+            uv_rem = uv_next;
+            jobs.push(BandJob {
+                kind: BandKind::Unscaled { min_stride },
+                bgra_ptr: bgra.as_ptr() as usize,
+                bgra_len: bgra.len(),
+                width,
+                stride,
+                start_pair,
+                band_pairs,
+                y_ptr: y_chunk.as_mut_ptr() as usize,
+                y_len: y_chunk.len(),
+                uv_ptr: uv_chunk.as_mut_ptr() as usize,
+                uv_len: uv_chunk.len(),
+            });
+        }
+        let pool = color_pool().lock().unwrap();
+        pool.dispatch_bands(&jobs);
     }
 
     Ok(())
@@ -95,7 +315,8 @@ pub fn compute_wan_encode_dims(src_w: u16, src_h: u16, max_w: u16, max_h: u16) -
 }
 
 /// Converts and downscales (or copies 1:1) a BGRA8 image directly into tightly packed BT.709
-/// limited-range NV12 across 4 parallel CPU threads with zero intermediate BGRA buffer allocation.
+/// limited-range NV12 across 4 parallel CPU threads (caller + persistent 3-worker pool) with
+/// cached `x_map` and zero per-frame thread spawn or intermediate BGRA buffer allocation.
 pub fn bgra_to_nv12_scaled(
     bgra: &[u8],
     src_w: usize,
@@ -136,62 +357,63 @@ pub fn bgra_to_nv12_scaled(
     out_nv12.resize(total_len, 0);
     let (y_plane, uv_plane) = out_nv12.split_at_mut(y_len);
 
-    // Precompute source X byte offsets (2-tap midpoint sampling for crisp desktop text downscaling).
-    let mut x_map: Vec<(usize, usize)> = Vec::with_capacity(dst_w);
-    for dx in 0..dst_w {
-        let sx0 = (dx * src_w) / dst_w;
-        let sx1 = (sx0 + 1).min(src_w - 1);
-        x_map.push((sx0 * 4, sx1 * 4));
-    }
-    let x_map_ref = &x_map[..];
-
+    let mut pool = color_pool().lock().unwrap();
     let total_pairs = dst_h / 2;
     let num_bands = if total_pairs >= 64 { 4 } else { 1 };
     if num_bands == 1 {
+        let x_map = pool.x_map_for(src_w, dst_w);
         convert_bgra_scaled_band(
             bgra,
             src_h,
             src_stride,
             dst_w,
             dst_h,
-            x_map_ref,
+            x_map,
             0,
             total_pairs,
             y_plane,
             uv_plane,
         );
     } else {
+        let (x_map_ptr, x_map_len) = {
+            let xm = pool.x_map_for(src_w, dst_w);
+            (xm.as_ptr() as usize, xm.len())
+        };
         let pairs_per_band = total_pairs.div_ceil(num_bands);
-        std::thread::scope(|s| {
-            let mut y_rem = y_plane;
-            let mut uv_rem = uv_plane;
-            for band in 0..num_bands {
-                let start_pair = band * pairs_per_band;
-                if start_pair >= total_pairs {
-                    break;
-                }
-                let end_pair = (start_pair + pairs_per_band).min(total_pairs);
-                let band_pairs = end_pair - start_pair;
-                let (y_chunk, y_next) = y_rem.split_at_mut(band_pairs * 2 * dst_w);
-                let (uv_chunk, uv_next) = uv_rem.split_at_mut(band_pairs * dst_w);
-                y_rem = y_next;
-                uv_rem = uv_next;
-                s.spawn(move || {
-                    convert_bgra_scaled_band(
-                        bgra,
-                        src_h,
-                        src_stride,
-                        dst_w,
-                        dst_h,
-                        x_map_ref,
-                        start_pair,
-                        band_pairs,
-                        y_chunk,
-                        uv_chunk,
-                    );
-                });
+        let mut jobs = Vec::with_capacity(num_bands);
+        let mut y_rem = y_plane;
+        let mut uv_rem = uv_plane;
+        for band in 0..num_bands {
+            let start_pair = band * pairs_per_band;
+            if start_pair >= total_pairs {
+                break;
             }
-        });
+            let end_pair = (start_pair + pairs_per_band).min(total_pairs);
+            let band_pairs = end_pair - start_pair;
+            let (y_chunk, y_next) = y_rem.split_at_mut(band_pairs * 2 * dst_w);
+            let (uv_chunk, uv_next) = uv_rem.split_at_mut(band_pairs * dst_w);
+            y_rem = y_next;
+            uv_rem = uv_next;
+            jobs.push(BandJob {
+                kind: BandKind::Scaled {
+                    src_h,
+                    dst_h,
+                    x_map_ptr,
+                    x_map_len,
+                },
+                bgra_ptr: bgra.as_ptr() as usize,
+                bgra_len: bgra.len(),
+                width: dst_w,
+                stride: src_stride,
+                start_pair,
+                band_pairs,
+                y_ptr: y_chunk.as_mut_ptr() as usize,
+                y_len: y_chunk.len(),
+                uv_ptr: uv_chunk.as_mut_ptr() as usize,
+                uv_len: uv_chunk.len(),
+            });
+        }
+        pool.dispatch_bands(&jobs);
     }
 
     Ok(())
@@ -365,5 +587,61 @@ mod tests {
         assert_eq!(out[0], 235);
         assert_eq!(out[16], 128);
         assert_eq!(out[17], 128);
+    }
+
+    #[test]
+    fn persistent_pool_nv12_matches_single_threaded_bit_for_bit_across_resolutions() {
+        fn make_pattern(w: usize, h: usize, stride: usize, seed: u8) -> Vec<u8> {
+            let mut bgra = vec![0xAAu8; stride * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let i = y * stride + x * 4;
+                    bgra[i] = ((x * 7 + y * 3 + seed as usize) & 0xFF) as u8;
+                    bgra[i + 1] = ((x * 3 + y * 11 + seed as usize) & 0xFF) as u8;
+                    bgra[i + 2] = ((x * 13 + y * 5 + seed as usize) & 0xFF) as u8;
+                    bgra[i + 3] = 255;
+                }
+            }
+            bgra
+        }
+
+        // Unscaled parallel path (height >= 256 -> total_pairs >= 128), non-divisible-by-4 pairs + padded stride
+        for &(w, h, seed) in &[(320usize, 258usize, 1u8), (640, 360, 2), (512, 260, 3)] {
+            let stride = w * 4 + 16;
+            let bgra = make_pattern(w, h, stride, seed);
+            let mut got = Vec::new();
+            bgra_to_nv12(&bgra, w, h, stride, &mut got).unwrap();
+
+            let y_len = w * h;
+            let mut expected = vec![0u8; y_len + y_len / 2];
+            let (ey, euv) = expected.split_at_mut(y_len);
+            convert_bgra_band(&bgra, w, stride, w * 4, 0, h / 2, ey, euv);
+            assert_eq!(got, expected, "unscaled mismatch at {w}x{h}");
+        }
+
+        // Scaled parallel path (dst_h >= 128 -> total_pairs >= 64) across multiple resolutions & cached x_map switches
+        for &(sw, sh, dw, dh, seed) in &[
+            (1920usize, 1080usize, 960usize, 540usize, 4u8),
+            (1280, 800, 640, 400, 5),
+            (1920, 1080, 960, 540, 6), // repeat dims to exercise cached x_map reuse
+            (800, 600, 400, 262, 7),   // odd pair count 131
+        ] {
+            let stride = sw * 4 + 8;
+            let bgra = make_pattern(sw, sh, stride, seed);
+            let mut got = Vec::new();
+            bgra_to_nv12_scaled(&bgra, sw, sh, stride, dw, dh, &mut got).unwrap();
+
+            let mut x_map = Vec::with_capacity(dw);
+            for dx in 0..dw {
+                let sx0 = (dx * sw) / dw;
+                let sx1 = (sx0 + 1).min(sw - 1);
+                x_map.push((sx0 * 4, sx1 * 4));
+            }
+            let y_len = dw * dh;
+            let mut expected = vec![0u8; y_len + y_len / 2];
+            let (ey, euv) = expected.split_at_mut(y_len);
+            convert_bgra_scaled_band(&bgra, sh, stride, dw, dh, &x_map, 0, dh / 2, ey, euv);
+            assert_eq!(got, expected, "scaled mismatch at {sw}x{sh}->{dw}x{dh}");
+        }
     }
 }

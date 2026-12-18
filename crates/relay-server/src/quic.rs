@@ -1,5 +1,5 @@
 use std::io::{self, IoSliceMut};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -9,29 +9,25 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use core_proto::{
-    encode_quic_record, Channel, RelayRegisterPacket, RelayReply, RelayStatus,
-    MAX_CONTROL_WIRE_RECORD_LEN, MAX_RELAY_REGISTER_LEN, MAX_WIRE_RECORD_LEN,
-    RELAY_REGISTER_HEADER_LEN, RELAY_REPLY_MAGIC,
+    Channel, RelayRegisterPacket, RelayReply, RelayStatus, MAX_CONTROL_WIRE_RECORD_LEN,
+    MAX_RELAY_REGISTER_LEN, MAX_WIRE_RECORD_LEN, RELAY_REGISTER_HEADER_LEN, RELAY_REPLY_MAGIC,
 };
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
-use tokio::sync::watch;
+use socket2::{Domain, Protocol, Socket, Type};
+use tokio::sync::{watch, Notify};
 use tracing::{debug, warn};
 
+use crate::geo::GeoAccessGuard;
 use crate::hub::{PeerRegistrationGuard, RelayHub, RelayOutbound};
+use crate::tcp_relay::{write_length_prefixed_vectored, AbortOnDrop, WRITER_DRAIN_TIMEOUT};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const QUIC_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BI_STREAMS_PER_QUIC_CONN: usize = 32;
-const INITIAL_RECORD_BUF_CAP: usize = 8 * 1024;
+const INITIAL_CONTROL_RECORD_BUF_CAP: usize = 8 * 1024;
+const INITIAL_MEDIA_RECORD_BUF_CAP: usize = 64 * 1024;
 const RECORD_READ_CHUNK_BYTES: usize = 16 * 1024;
-
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
 
 struct QuicConnGuard {
     hub: Arc<RelayHub>,
@@ -79,13 +75,25 @@ fn encode_stun_reply(txid: &[u8], peer: SocketAddr) -> Vec<u8> {
 
 /// Multiplexes private self-hosted STUN reflection packets (`STUN_REQ_MAGIC`) alongside QUIC
 /// traffic on the exact same UDP port so zero extra VPS firewall ports are needed.
-#[derive(Debug)]
 struct StunMuxUdpSocket {
     inner: Arc<dyn AsyncUdpSocket>,
+    geo_guard: Arc<GeoAccessGuard>,
+}
+
+impl std::fmt::Debug for StunMuxUdpSocket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StunMuxUdpSocket")
+            .field("inner", &self.inner)
+            .finish_non_exhaustive()
+    }
 }
 
 impl StunMuxUdpSocket {
     fn handle_stun_request(&self, slice: &[u8], peer: SocketAddr, dst_ip: Option<IpAddr>) {
+        if !self.geo_guard.is_allowed(peer.ip()) {
+            debug!(%peer, "silently dropping private STUN probe blocked by GeoIP policy");
+            return;
+        }
         let reply = encode_stun_reply(&slice[4..12], peer);
         let res = self.inner.try_send(&Transmit {
             destination: peer,
@@ -173,26 +181,59 @@ impl AsyncUdpSocket for StunMuxUdpSocket {
 }
 
 /// Binds a QUIC server `quinn::Endpoint` whose UDP socket also reflects private STUN probes
-/// (`STUN_REQ_MAGIC` -> `STUN_RESP_MAGIC`) with zero extra VPS ports.
+/// (`STUN_REQ_MAGIC` -> `STUN_RESP_MAGIC`) with zero extra VPS ports, respecting `geo_guard`.
 pub fn bind_quic_endpoint_with_stun(
     server_cfg: quinn::ServerConfig,
     listen_addr: SocketAddr,
+    geo_guard: Arc<GeoAccessGuard>,
 ) -> Result<quinn::Endpoint> {
     let std_sock = std::net::UdpSocket::bind(listen_addr)
         .with_context(|| format!("failed to bind quic_listen {listen_addr}"))?;
+    bind_quic_endpoint_from_std_socket(server_cfg, std_sock, listen_addr, geo_guard)
+}
+
+/// Binds a companion IPv6-only (`IPV6_V6ONLY`) QUIC + STUN endpoint on `[::]:port` when the
+/// primary `quic_listen` bound wildcard IPv4 (`0.0.0.0:port`). Returns `None` gracefully on
+/// IPv4-only hosts.
+pub fn bind_companion_ipv6_quic_endpoint_with_stun(
+    server_cfg: quinn::ServerConfig,
+    port: u16,
+    geo_guard: Arc<GeoAccessGuard>,
+) -> Option<quinn::Endpoint> {
+    let v6_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
+    let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).ok()?;
+    if sock.set_only_v6(true).is_err() {
+        return None;
+    }
+    if sock.set_nonblocking(true).is_err() {
+        return None;
+    }
+    if sock.bind(&v6_addr.into()).is_err() {
+        return None;
+    }
+    let std_sock: std::net::UdpSocket = sock.into();
+    bind_quic_endpoint_from_std_socket(server_cfg, std_sock, v6_addr, geo_guard).ok()
+}
+
+fn bind_quic_endpoint_from_std_socket(
+    server_cfg: quinn::ServerConfig,
+    std_sock: std::net::UdpSocket,
+    label_addr: SocketAddr,
+    geo_guard: Arc<GeoAccessGuard>,
+) -> Result<quinn::Endpoint> {
     let runtime = quinn::default_runtime()
         .ok_or_else(|| anyhow::anyhow!("no active tokio runtime for QUIC endpoint"))?;
     let wrapped = runtime
         .wrap_udp_socket(std_sock)
-        .with_context(|| format!("failed to wrap quic UDP socket {listen_addr}"))?;
-    let mux = Arc::new(StunMuxUdpSocket { inner: wrapped });
-    quinn::Endpoint::new_with_abstract_socket(
-        quinn::EndpointConfig::default(),
-        Some(server_cfg),
-        mux,
-        runtime,
-    )
-    .with_context(|| format!("failed to create QUIC+STUN endpoint on {listen_addr}"))
+        .with_context(|| format!("failed to wrap quic UDP socket {label_addr}"))?;
+    let mux = Arc::new(StunMuxUdpSocket {
+        inner: wrapped,
+        geo_guard,
+    });
+    let mut ep_cfg = quinn::EndpointConfig::default();
+    ep_cfg.grease_quic_bit(false);
+    quinn::Endpoint::new_with_abstract_socket(ep_cfg, Some(server_cfg), mux, runtime)
+        .with_context(|| format!("failed to create QUIC+STUN endpoint on {label_addr}"))
 }
 
 pub async fn run_quic_listener(
@@ -214,6 +255,11 @@ pub async fn run_quic_listener(
                     break;
                 };
                 let peer_ip = incoming.remote_address().ip();
+                if !hub.geo_guard().is_allowed(peer_ip) {
+                    debug!(peer = %incoming.remote_address(), "silently ignoring quic connection blocked by GeoIP policy");
+                    incoming.ignore();
+                    continue;
+                }
                 let Some(conn_permit) = hub.try_acquire_connection(peer_ip) else {
                     debug!(peer = %incoming.remote_address(), "refusing quic connection due to concurrency or rate limit");
                     incoming.refuse();
@@ -245,6 +291,30 @@ pub async fn run_quic_listener(
     Ok(())
 }
 
+#[derive(Clone)]
+struct QuicAuthSignal {
+    authenticated: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl QuicAuthSignal {
+    fn new() -> Self {
+        Self {
+            authenticated: Arc::new(AtomicBool::new(false)),
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
+    fn is_authenticated(&self) -> bool {
+        self.authenticated.load(Ordering::Acquire)
+    }
+
+    fn mark_authenticated(&self) {
+        self.authenticated.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+}
+
 async fn handle_quic_connection(
     conn: quinn::Connection,
     peer_ip: IpAddr,
@@ -252,20 +322,34 @@ async fn handle_quic_connection(
     quic_conn_id: u64,
 ) {
     let remote = conn.remote_address();
-    let authenticated = Arc::new(AtomicBool::new(false));
+    let auth = QuicAuthSignal::new();
     let auth_deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
     let mut accepted_streams = 0usize;
     loop {
-        let is_authed = authenticated.load(Ordering::Acquire);
-        let accepted = if is_authed {
+        let accepted = if auth.is_authenticated() {
             conn.accept_bi().await
         } else {
-            match tokio::time::timeout_at(auth_deadline, conn.accept_bi()).await {
-                Ok(res) => res,
-                Err(_) => {
-                    hub.record_rejected_auth_for_ip(peer_ip);
-                    conn.close(0u32.into(), b"handshake_timeout");
-                    break;
+            let notified = auth.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if auth.is_authenticated() {
+                continue;
+            }
+            tokio::select! {
+                biased;
+                _ = &mut notified => continue,
+                res = tokio::time::timeout_at(auth_deadline, conn.accept_bi()) => {
+                    match res {
+                        Ok(acc) => acc,
+                        Err(_) => {
+                            if auth.is_authenticated() {
+                                continue;
+                            }
+                            hub.record_rejected_auth_for_ip(peer_ip);
+                            conn.close(0u32.into(), b"handshake_timeout");
+                            break;
+                        }
+                    }
                 }
             }
         };
@@ -273,7 +357,7 @@ async fn handle_quic_connection(
         match accepted {
             Ok((send, recv)) => {
                 accepted_streams += 1;
-                if (!authenticated.load(Ordering::Acquire) && accepted_streams > 2)
+                if (!auth.is_authenticated() && accepted_streams > 2)
                     || accepted_streams > MAX_BI_STREAMS_PER_QUIC_CONN
                 {
                     hub.record_rejected_auth_for_ip(peer_ip);
@@ -282,12 +366,12 @@ async fn handle_quic_connection(
                 }
                 let hub = Arc::clone(&hub);
                 let conn_clone = conn.clone();
-                let authed_clone = Arc::clone(&authenticated);
+                let auth_clone = auth.clone();
                 tokio::spawn(async move {
                     if let Err(err) = handle_quic_stream(
                         conn_clone,
                         peer_ip,
-                        authed_clone,
+                        auth_clone,
                         send,
                         recv,
                         hub,
@@ -335,7 +419,7 @@ async fn read_register_packet(recv: &mut quinn::RecvStream) -> Result<RelayRegis
 async fn handle_quic_stream(
     conn: quinn::Connection,
     peer_ip: IpAddr,
-    authenticated: Arc<AtomicBool>,
+    auth: QuicAuthSignal,
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
     hub: Arc<RelayHub>,
@@ -381,14 +465,14 @@ async fn handle_quic_stream(
             let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, send.write_all(&init_bytes)).await;
         }
         let _ = send.finish();
-        if !authenticated.load(Ordering::Acquire) {
+        if !auth.is_authenticated() {
             let _ = tokio::time::timeout(Duration::from_millis(250), send.stopped()).await;
             conn.close(0u32.into(), b"auth_rejected");
         }
         return Ok(());
     }
 
-    authenticated.store(true, Ordering::Release);
+    auth.mark_authenticated();
     let peer_id = reg.peer_id;
     let _peer_guard = PeerRegistrationGuard::new(Arc::clone(&hub), peer_id);
 
@@ -405,7 +489,7 @@ async fn handle_quic_stream(
     let target_slot = reg.target_slot;
     let (close_tx, mut close_rx) = watch::channel(false);
 
-    let _writer_guard = AbortOnDrop(tokio::spawn(async move {
+    let mut writer_guard = AbortOnDrop::new(tokio::spawn(async move {
         while let Some(outbound) = rx.recv().await {
             match outbound {
                 RelayOutbound::InitialReply(rr) => {
@@ -421,42 +505,40 @@ async fn handle_quic_stream(
                 RelayOutbound::NoticeReply(rr) => {
                     if channel == Channel::Control {
                         if let Ok(encoded) = rr.encode() {
-                            if let Ok(framed) = encode_quic_record(&encoded) {
-                                if !matches!(
-                                    tokio::time::timeout(
-                                        QUIC_WRITE_TIMEOUT,
-                                        send.write_all(&framed),
-                                    )
-                                    .await,
-                                    Ok(Ok(()))
-                                ) {
-                                    break;
-                                }
+                            if !matches!(
+                                tokio::time::timeout(
+                                    QUIC_WRITE_TIMEOUT,
+                                    write_length_prefixed_vectored(&mut send, &encoded),
+                                )
+                                .await,
+                                Ok(Ok(()))
+                            ) {
+                                break;
                             }
                         }
                     }
                 }
                 RelayOutbound::Data(bytes) => {
-                    if let Ok(framed) = encode_quic_record(&bytes) {
-                        if !matches!(
-                            tokio::time::timeout(QUIC_WRITE_TIMEOUT, send.write_all(&framed)).await,
-                            Ok(Ok(()))
-                        ) {
-                            break;
-                        }
+                    if !matches!(
+                        tokio::time::timeout(
+                            QUIC_WRITE_TIMEOUT,
+                            write_length_prefixed_vectored(&mut send, &bytes),
+                        )
+                        .await,
+                        Ok(Ok(()))
+                    ) {
+                        break;
                     }
                 }
                 RelayOutbound::Close(maybe_rr) => {
                     if channel == Channel::Control {
                         if let Some(rr) = maybe_rr {
                             if let Ok(encoded) = rr.encode() {
-                                if let Ok(framed) = encode_quic_record(&encoded) {
-                                    let _ = tokio::time::timeout(
-                                        HANDSHAKE_TIMEOUT,
-                                        send.write_all(&framed),
-                                    )
-                                    .await;
-                                }
+                                let _ = tokio::time::timeout(
+                                    HANDSHAKE_TIMEOUT,
+                                    write_length_prefixed_vectored(&mut send, &encoded),
+                                )
+                                .await;
                             }
                         }
                     }
@@ -468,9 +550,9 @@ async fn handle_quic_stream(
         let _ = close_tx.send(true);
     }));
 
-    let max_record_len = match channel {
-        Channel::Control => MAX_CONTROL_WIRE_RECORD_LEN,
-        Channel::Media => MAX_WIRE_RECORD_LEN,
+    let (max_record_len, initial_buf_cap) = match channel {
+        Channel::Control => (MAX_CONTROL_WIRE_RECORD_LEN, INITIAL_CONTROL_RECORD_BUF_CAP),
+        Channel::Media => (MAX_WIRE_RECORD_LEN, INITIAL_MEDIA_RECORD_BUF_CAP),
     };
     let mut chunk = [0u8; RECORD_READ_CHUNK_BYTES];
     loop {
@@ -492,7 +574,7 @@ async fn handle_quic_stream(
         if record_len > max_record_len {
             break;
         }
-        let mut buf = Vec::with_capacity(record_len.min(INITIAL_RECORD_BUF_CAP));
+        let mut buf = Vec::with_capacity(record_len.min(initial_buf_cap));
         let mut body_ok = true;
         while buf.len() < record_len {
             let remaining = record_len - buf.len();
@@ -540,5 +622,126 @@ async fn handle_quic_stream(
         }
     }
 
+    drop(_peer_guard);
+    writer_guard.finish_or_abort(WRITER_DRAIN_TIMEOUT).await;
+
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Mutex as StdMutex;
+    use std::task::Waker;
+
+    use crate::geo::{CnIpTable, GeoPolicyMode, VpsRegion};
+
+    #[derive(Debug)]
+    struct DummyPoller;
+    impl UdpPoller for DummyPoller {
+        fn poll_writable(self: Pin<&mut Self>, _cx: &mut TaskContext) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[derive(Debug)]
+    struct MockStunUdpSocket {
+        inbound: StdMutex<VecDeque<(SocketAddr, Vec<u8>)>>,
+        sent: StdMutex<Vec<(SocketAddr, Vec<u8>)>>,
+    }
+
+    impl AsyncUdpSocket for MockStunUdpSocket {
+        fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+            Box::pin(DummyPoller)
+        }
+        fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
+            self.sent
+                .lock()
+                .unwrap()
+                .push((transmit.destination, transmit.contents.to_vec()));
+            Ok(())
+        }
+        fn poll_recv(
+            &self,
+            _cx: &mut TaskContext,
+            bufs: &mut [IoSliceMut<'_>],
+            meta: &mut [RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            let mut q = self.inbound.lock().unwrap();
+            let mut n = 0usize;
+            while n < bufs.len() {
+                let Some((addr, pkt)) = q.pop_front() else {
+                    break;
+                };
+                let len = pkt.len().min(bufs[n].len());
+                bufs[n][..len].copy_from_slice(&pkt[..len]);
+                meta[n] = RecvMeta {
+                    addr,
+                    len,
+                    stride: len,
+                    ..Default::default()
+                };
+                n += 1;
+            }
+            if n == 0 {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(n))
+            }
+        }
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok("0.0.0.0:9444".parse().unwrap())
+        }
+    }
+
+    #[test]
+    fn stun_mux_udp_socket_silently_drops_blocked_geo_ips() {
+        let geo_guard = Arc::new(
+            GeoAccessGuard::new(
+                GeoPolicyMode::BlockCn,
+                VpsRegion::Overseas,
+                CnIpTable::embedded(),
+                &[],
+            )
+            .unwrap(),
+        );
+        let cn_peer: SocketAddr = "223.5.5.5:40001".parse().unwrap();
+        let overseas_peer: SocketAddr = "8.8.8.8:40002".parse().unwrap();
+
+        let mut cn_req = [0u8; STUN_REQ_LEN];
+        cn_req[0..4].copy_from_slice(&STUN_REQ_MAGIC);
+        cn_req[4..12].copy_from_slice(&[0x11; 8]);
+
+        let mut overseas_req = [0u8; STUN_REQ_LEN];
+        overseas_req[0..4].copy_from_slice(&STUN_REQ_MAGIC);
+        overseas_req[4..12].copy_from_slice(&[0x22; 8]);
+
+        let mock = Arc::new(MockStunUdpSocket {
+            inbound: StdMutex::new(VecDeque::from([
+                (cn_peer, cn_req.to_vec()),
+                (overseas_peer, overseas_req.to_vec()),
+            ])),
+            sent: StdMutex::new(Vec::new()),
+        });
+        let mux = StunMuxUdpSocket {
+            inner: Arc::clone(&mock) as Arc<dyn AsyncUdpSocket>,
+            geo_guard: Arc::clone(&geo_guard),
+        };
+
+        let mut b0 = [0u8; 256];
+        let mut b1 = [0u8; 256];
+        let mut bufs = [IoSliceMut::new(&mut b0), IoSliceMut::new(&mut b1)];
+        let mut metas = [RecvMeta::default(); 2];
+        let mut cx = TaskContext::from_waker(Waker::noop());
+        let poll = mux.poll_recv(&mut cx, &mut bufs, &mut metas);
+        assert!(matches!(poll, Poll::Pending), "both STUN packets are consumed from QUIC recv");
+
+        let sent = mock.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1, "blocked CN IP MUST receive zero STUN reflection");
+        assert_eq!(sent[0].0, overseas_peer);
+        assert_eq!(&sent[0].1[..4], &STUN_RESP_MAGIC);
+        assert_eq!(&sent[0].1[4..12], &[0x22; 8]);
+        assert_eq!(geo_guard.blocked_count(), 1);
+    }
 }

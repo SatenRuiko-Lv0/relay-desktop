@@ -5,7 +5,71 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use core_proto::{Channel, LanCandidates, RelayEndpointConfig, RelayReply, RelayStatus, Role};
 
+use tokio::sync::{watch, MutexGuard};
+
 use crate::error::TransportError;
+
+pub(crate) async fn wait_watch_true(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+pub(crate) async fn wait_epoch_changed(rx: &mut watch::Receiver<u64>, start_epoch: u64) {
+    loop {
+        if *rx.borrow() != start_epoch {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Cancellation-safe drop guard protecting split write halves (`Tcp`/`WSS`/`QUIC`) during
+/// `tokio::select!` / `timeout` / caller cancellation. If dropped while still armed (on error,
+/// timeout, or task cancellation), takes the write half out of the mutex (`*guard = None`) and
+/// runs `on_abort` so no half-written record can ever corrupt subsequent framing.
+pub(crate) struct ActiveWriteGuard<'a, T, F: FnOnce(Option<T>)> {
+    guard: MutexGuard<'a, Option<T>>,
+    armed: bool,
+    on_abort: Option<F>,
+}
+
+impl<'a, T, F: FnOnce(Option<T>)> ActiveWriteGuard<'a, T, F> {
+    pub(crate) fn new(guard: MutexGuard<'a, Option<T>>, on_abort: F) -> Self {
+        Self {
+            guard,
+            armed: true,
+            on_abort: Some(on_abort),
+        }
+    }
+
+    pub(crate) fn get_mut(&mut self) -> Option<&mut T> {
+        self.guard.as_mut()
+    }
+
+    pub(crate) fn disarm(mut self) {
+        self.armed = false;
+        self.on_abort = None;
+    }
+}
+
+impl<T, F: FnOnce(Option<T>)> Drop for ActiveWriteGuard<'_, T, F> {
+    fn drop(&mut self) {
+        if self.armed {
+            let taken = self.guard.take();
+            if let Some(f) = self.on_abort.take() {
+                f(taken);
+            }
+        }
+    }
+}
 
 /// Canonical ALPN negotiated on QUIC connections with `relay-server`.
 pub const RP_QUIC_ALPN: &[u8] = b"rp-quic-v1";
@@ -43,6 +107,16 @@ pub const DEFAULT_P2P_RTT_THRESHOLD_MS: u64 = 100;
 
 /// Default TTL (seconds) for cached `PreferWss` route decisions (10 minutes).
 pub const DEFAULT_ROUTE_CACHE_TTL_SECS: u64 = 600;
+
+/// Active direct P2P/LAN sub-path classification reported to UI and adaptive QoS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DirectPathKind {
+    #[default]
+    None,
+    LanDirect,
+    P2pIpv6,
+    P2pIpv4,
+}
 
 /// Transport selection mode exposed to users and tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -159,6 +233,8 @@ pub struct TransportConnectConfig {
     /// Upgrades `Channel::Control` alongside `Channel::Media` onto a second bi-stream on the
     /// direct LAN QUIC connection for ~1–3ms LAN touch/mouse/RTT latency.
     pub lan_upgrade_control: bool,
+    /// RFC 5389 public UDP STUN servers queried in parallel with self-hosted relay STUN.
+    pub stun_servers: Vec<String>,
 }
 
 impl TransportConnectConfig {
@@ -188,6 +264,7 @@ impl TransportConnectConfig {
             lan_direct_server_name: None,
             lan_allow_private_self_signed: false,
             lan_upgrade_control: false,
+            stun_servers: crate::stun::default_stun_servers(),
         }
     }
 }
@@ -245,6 +322,29 @@ pub trait Transport: Send + Sync {
     ) -> Result<Option<TransportKind>, TransportError> {
         Ok(None)
     }
+
+    /// Optionally upgrades `Channel::Media` to a direct LAN/P2P path using live relay EWMA RTT (ms)
+    /// as an adaptive eligibility bound for WAN P2P candidates.
+    async fn try_lan_upgrade_with_relay_rtt(
+        &self,
+        candidates: LanCandidates,
+        _relay_ewma_rtt_ms: Option<u32>,
+    ) -> Result<Option<TransportKind>, TransportError> {
+        self.try_lan_upgrade(candidates).await
+    }
+
+    /// Returns the active direct P2P/LAN path class (`None` when flowing exclusively over relay).
+    fn direct_path_kind(&self) -> DirectPathKind {
+        DirectPathKind::None
+    }
+
+    /// Returns `true` when `Channel::Control` is currently active over a direct P2P/LAN bi-stream.
+    fn direct_control_active(&self) -> bool {
+        false
+    }
+
+    /// Tears down any active direct P2P/LAN channel cleanly and reverts back to inner relay.
+    async fn revert_direct_to_relay(&self) {}
 
     /// Returns local `LanCandidates` to advertise over the encrypted Control channel, if any.
     fn local_lan_candidates(&self) -> Option<LanCandidates> {

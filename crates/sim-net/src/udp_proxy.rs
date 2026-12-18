@@ -26,6 +26,7 @@ fn now_secs() -> u64 {
 struct ClientUdpSession {
     upstream_sock: Arc<UdpSocket>,
     last_active_sec: AtomicU64,
+    stop_tx: watch::Sender<bool>,
 }
 
 pub async fn run_udp_proxy(
@@ -52,8 +53,18 @@ pub async fn run_udp_proxy(
                 }
                 _ = interval.tick() => {
                     let cutoff = now_secs().saturating_sub(UDP_SESSION_IDLE_SECS);
-                    let mut map = sweep_sessions.lock().unwrap();
-                    map.retain(|_, s| s.last_active_sec.load(Ordering::Relaxed) >= cutoff);
+                    let evicted: Vec<Arc<ClientUdpSession>> = {
+                        let mut map = sweep_sessions.lock().unwrap();
+                        let stale: Vec<SocketAddr> = map
+                            .iter()
+                            .filter(|(_, s)| s.last_active_sec.load(Ordering::Relaxed) < cutoff)
+                            .map(|(k, _)| *k)
+                            .collect();
+                        stale.into_iter().filter_map(|k| map.remove(&k)).collect()
+                    };
+                    for sess in evicted {
+                        let _ = sess.stop_tx.send(true);
+                    }
                 }
             }
         }
@@ -145,9 +156,11 @@ async fn get_or_create_session(
     let upstream_sock = Arc::new(UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?);
     upstream_sock.connect(upstream_addr).await?;
 
+    let (stop_tx, mut stop_rx) = watch::channel(false);
     let session = Arc::new(ClientUdpSession {
         upstream_sock: Arc::clone(&upstream_sock),
         last_active_sec: AtomicU64::new(now_secs()),
+        stop_tx,
     });
 
     {
@@ -171,6 +184,11 @@ async fn get_or_create_session(
                 biased;
                 res = shutdown.changed() => {
                     if res.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+                res = stop_rx.changed() => {
+                    if res.is_err() || *stop_rx.borrow() {
                         break;
                     }
                 }
@@ -206,7 +224,13 @@ async fn get_or_create_session(
                 }
             }
         }
-        sessions_map.lock().unwrap().remove(&client_addr);
+        let mut map = sessions_map.lock().unwrap();
+        if map
+            .get(&client_addr)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &sess_clone))
+        {
+            map.remove(&client_addr);
+        }
     });
 
     Ok(session)

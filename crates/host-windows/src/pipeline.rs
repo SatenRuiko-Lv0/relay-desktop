@@ -4,6 +4,14 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use tokio::sync::Notify;
 
+/// Result of a blocking pop that may also wake when the consumer enters idle mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockingPop<T> {
+    Item(T),
+    Idle,
+    Closed,
+}
+
 /// Default bounded capacity for single-direction host media pipeline stages (`cap = 2`, drop-oldest).
 pub const PIPELINE_CHANNEL_CAP: usize = 2;
 
@@ -126,12 +134,15 @@ impl<T> BoundedDropOldestChannel<T> {
     /// Drops all currently queued items without closing the channel (used on disconnect or live
     /// monitor switch to prevent stale frames from crossing session/display boundaries).
     pub fn clear(&self) {
-        let mut q = self.queue.lock().unwrap();
-        let dropped = q.len() as u64;
-        if dropped > 0 {
-            q.clear();
-            self.dropped_count.fetch_add(dropped, Ordering::Relaxed);
+        {
+            let mut q = self.queue.lock().unwrap();
+            let dropped = q.len() as u64;
+            if dropped > 0 {
+                q.clear();
+                self.dropped_count.fetch_add(dropped, Ordering::Relaxed);
+            }
         }
+        self.condvar.notify_all();
     }
 
     /// Non-blocking pop from the front of the queue.
@@ -148,6 +159,28 @@ impl<T> BoundedDropOldestChannel<T> {
             }
             if self.closed.load(Ordering::Acquire) {
                 return None;
+            }
+            q = self.condvar.wait(q).unwrap();
+        }
+    }
+
+    /// Blocking pop that yields [`BlockingPop::Idle`] when the queue is empty and
+    /// `should_yield_idle()` becomes `true` (used to release GPU encoder VRAM on disconnect
+    /// without spinning when idle).
+    pub fn pop_blocking_or_idle<F>(&self, mut should_yield_idle: F) -> BlockingPop<T>
+    where
+        F: FnMut() -> bool,
+    {
+        let mut q = self.queue.lock().unwrap();
+        loop {
+            if let Some(item) = q.pop_front() {
+                return BlockingPop::Item(item);
+            }
+            if self.closed.load(Ordering::Acquire) {
+                return BlockingPop::Closed;
+            }
+            if should_yield_idle() {
+                return BlockingPop::Idle;
             }
             q = self.condvar.wait(q).unwrap();
         }
@@ -320,6 +353,15 @@ where
     true
 }
 
+/// Pending encode decision returned by [`StaticFrameFilter::check_encode`], committed via
+/// [`StaticFrameFilter::commit_encoded`] only after encoding succeeds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StaticFrameDecision {
+    pub frame_hash: u64,
+    pub width: u16,
+    pub height: u16,
+}
+
 /// Decides whether a captured frame should be encoded or skipped due to being identical to the
 /// previously encoded frame.
 ///
@@ -339,6 +381,39 @@ impl StaticFrameFilter {
         Self::default()
     }
 
+    /// Evaluates whether a frame needs encoding without mutating `last_encoded_hash`.
+    /// Call [`Self::commit_encoded`] only after `encode_to_size` succeeds, or
+    /// [`Self::record_skipped`] when `None` is returned.
+    pub fn check_encode(
+        &self,
+        frame_hash: u64,
+        width: u16,
+        height: u16,
+        force_idr: bool,
+    ) -> Option<StaticFrameDecision> {
+        let dims_changed = self.last_dims != Some((width, height));
+        let first_frame = self.last_encoded_hash.is_none();
+        if first_frame || force_idr || dims_changed || self.last_encoded_hash != Some(frame_hash) {
+            Some(StaticFrameDecision {
+                frame_hash,
+                width,
+                height,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub fn commit_encoded(&mut self, decision: StaticFrameDecision) {
+        self.last_encoded_hash = Some(decision.frame_hash);
+        self.last_dims = Some((decision.width, decision.height));
+        self.encoded_count += 1;
+    }
+
+    pub fn record_skipped(&mut self) {
+        self.skipped_count += 1;
+    }
+
     pub fn should_encode(
         &mut self,
         frame_hash: u64,
@@ -346,15 +421,11 @@ impl StaticFrameFilter {
         height: u16,
         force_idr: bool,
     ) -> bool {
-        let dims_changed = self.last_dims != Some((width, height));
-        let first_frame = self.last_encoded_hash.is_none();
-        if first_frame || force_idr || dims_changed || self.last_encoded_hash != Some(frame_hash) {
-            self.last_encoded_hash = Some(frame_hash);
-            self.last_dims = Some((width, height));
-            self.encoded_count += 1;
+        if let Some(decision) = self.check_encode(frame_hash, width, height, force_idr) {
+            self.commit_encoded(decision);
             true
         } else {
-            self.skipped_count += 1;
+            self.record_skipped();
             false
         }
     }
@@ -418,6 +489,40 @@ mod tests {
         assert!(filter.should_encode(h, 64, 64, false));
         assert!(!filter.should_encode(h, 64, 64, false));
         assert!(filter.should_encode(h, 64, 64, true));
+    }
+
+    #[test]
+    fn static_frame_filter_does_not_commit_hash_on_encode_failure() {
+        let mut filter = StaticFrameFilter::new();
+        let h1 = 0x1111_2222_3333_4444;
+        let h2 = 0x5555_6666_7777_8888;
+
+        // First frame fails to encode -> must NOT commit h1; next identical frame still encodes.
+        let d1 = filter.check_encode(h1, 1280, 720, false).expect("first frame must encode");
+        assert_eq!(filter.encoded_count(), 0);
+        assert_eq!(filter.skipped_count(), 0);
+
+        let d1_retry = filter
+            .check_encode(h1, 1280, 720, false)
+            .expect("uncommitted failed frame must NOT be skipped");
+        assert_eq!(d1, d1_retry);
+        filter.commit_encoded(d1_retry);
+        assert_eq!(filter.encoded_count(), 1);
+
+        // Identical frame after successful encode IS skipped.
+        assert!(filter.check_encode(h1, 1280, 720, false).is_none());
+        filter.record_skipped();
+        assert_eq!(filter.skipped_count(), 1);
+
+        // New frame h2 fails to encode -> must NOT overwrite h1; next identical h2 STILL encodes!
+        let d2 = filter.check_encode(h2, 1280, 720, false).expect("changed frame must encode");
+        let d2_retry = filter
+            .check_encode(h2, 1280, 720, false)
+            .expect("failed h2 must NOT be permanently skipped");
+        assert_eq!(d2, d2_retry);
+        filter.commit_encoded(d2_retry);
+        assert_eq!(filter.encoded_count(), 2);
+        assert!(filter.check_encode(h2, 1280, 720, false).is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

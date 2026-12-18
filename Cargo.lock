@@ -550,7 +550,7 @@ dependencies = [
 
 [[package]]
 name = "core-client"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -578,7 +578,7 @@ dependencies = [
 
 [[package]]
 name = "core-client-ffi"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -637,7 +637,7 @@ dependencies = [
 
 [[package]]
 name = "core-proto"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -658,7 +658,7 @@ dependencies = [
 
 [[package]]
 name = "core-transport"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -666,6 +666,7 @@ dependencies = [
  "bytes",
  "core-proto",
  "futures-util",
+ "libc",
  "quinn",
  "rand 0.8.8",
  "rcgen",
@@ -1510,29 +1511,22 @@ dependencies = [
 
 [[package]]
 name = "host-windows"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
- "async-trait",
- "base64 0.22.1",
- "bytes",
  "clap",
  "core-client",
  "core-proto",
  "core-transport",
  "hex",
  "httparse",
- "postcard",
  "qrcode",
  "quinn",
  "rand 0.8.8",
- "rcgen",
  "relay-server",
- "rustls",
  "rustls-pki-types",
  "serde",
  "serde_json",
- "sha2",
  "sim-net",
  "subtle",
  "tao",
@@ -1541,10 +1535,10 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "url",
  "windows",
  "windows-core",
  "wry",
+ "zeroize",
 ]
 
 [[package]]
@@ -2718,10 +2712,9 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "relay-server"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
  "bytes",
  "clap",
  "core-proto",
@@ -2742,7 +2735,6 @@ dependencies = [
  "socket2",
  "subtle",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
@@ -3038,7 +3030,7 @@ dependencies = [
 
 [[package]]
 name = "sim-net"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "bytes",

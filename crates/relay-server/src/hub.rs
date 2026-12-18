@@ -11,11 +11,14 @@ use subtle::ConstantTimeEq;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 
+use crate::geo::{GeoAccessGuard, GeoPolicyMode, GeoPolicyStatus};
+
 const CONTROL_OUTBOUND_CAP: usize = 128;
-/// Tight anti-bufferbloat media queue cap (20 frames ≈ 330ms @ 60fps):
-/// paired with Host pre-encode BDP pacing so stale frames never pile up on the VPS relay.
-const MEDIA_OUTBOUND_CAP: usize = 20;
+/// Tight anti-bufferbloat media queue cap aligned with `MAX_EARLY_HOST_MEDIA_FRAMES` (32 frames)
+/// so early buffered host media frames never drop mid-GOP when a client attaches.
+const MEDIA_OUTBOUND_CAP: usize = 32;
 const MAX_PENDING_CLIENTS_PER_ROOM: usize = 16;
+const MAX_EXTRA_PAIRS_PER_ROOM: usize = 16;
 const MAX_EARLY_HOST_MEDIA_FRAMES: usize = 32;
 const MAX_EARLY_HOST_MEDIA_BYTES: usize = 1024 * 1024;
 pub const MAX_ACTIVE_ROOMS: usize = 1024;
@@ -192,6 +195,12 @@ impl RoomState {
             || self.extra_pairs.contains_key(&conn_id)
     }
 
+    fn can_accept_extra_pair(&self, conn_id: u64) -> bool {
+        self.active_pair.is_none()
+            || self.extra_pairs.contains_key(&conn_id)
+            || self.extra_pairs.len() < MAX_EXTRA_PAIRS_PER_ROOM
+    }
+
     fn pop_non_colliding_pending_client(&mut self) -> Option<PeerHandle> {
         let pos = self
             .pending_clients
@@ -287,19 +296,20 @@ impl Drop for PeerRegistrationGuard {
 /// RAII guard holding global + per-IP connection permits on [`RelayHub`].
 pub struct ConnectionPermit {
     _global: OwnedSemaphorePermit,
-    _per_ip: OwnedSemaphorePermit,
+    per_ip: Option<OwnedSemaphorePermit>,
     ip: IpAddr,
     hub: Arc<RelayHub>,
 }
 
 impl Drop for ConnectionPermit {
     fn drop(&mut self) {
-        // Release per-IP semaphore permit before checking whether the map entry can be pruned.
-        // Note: `_per_ip` drops AFTER `Drop::drop`, so prune lazily when available == max - 1.
+        // Release per-IP semaphore permit and its Arc<Semaphore> handle BEFORE checking
+        // strong_count == 1 && available_permits >= max_conns_per_ip.
+        drop(self.per_ip.take());
         let mut map = self.hub.per_ip_sems.lock().unwrap();
         if let Some(sem) = map.get(&self.ip) {
             if Arc::strong_count(sem) == 1
-                && sem.available_permits() + 1 >= self.hub.max_conns_per_ip
+                && sem.available_permits() >= self.hub.max_conns_per_ip
             {
                 map.remove(&self.ip);
             }
@@ -363,6 +373,7 @@ pub struct RelayHub {
     total_registrations: AtomicU64,
     rejected_auth: AtomicU64,
     bytes_relayed: AtomicU64,
+    geo_guard: Arc<GeoAccessGuard>,
 }
 
 impl RelayHub {
@@ -381,6 +392,32 @@ impl RelayHub {
         max_conns_per_ip: usize,
         max_auth_failures_per_ip: usize,
     ) -> Arc<Self> {
+        Self::with_limits_and_geo(
+            initial_token,
+            max_global_conns,
+            max_conns_per_ip,
+            max_auth_failures_per_ip,
+            Arc::new(GeoAccessGuard::default_local()),
+        )
+    }
+
+    pub fn with_geo_guard(initial_token: String, geo_guard: Arc<GeoAccessGuard>) -> Arc<Self> {
+        Self::with_limits_and_geo(
+            initial_token,
+            DEFAULT_MAX_CONCURRENT_CONNS,
+            DEFAULT_MAX_CONNS_PER_IP,
+            DEFAULT_MAX_AUTH_FAILURES_PER_IP,
+            geo_guard,
+        )
+    }
+
+    pub fn with_limits_and_geo(
+        initial_token: String,
+        max_global_conns: usize,
+        max_conns_per_ip: usize,
+        max_auth_failures_per_ip: usize,
+        geo_guard: Arc<GeoAccessGuard>,
+    ) -> Arc<Self> {
         let (token_epoch_tx, _) = watch::channel(0u64);
         Arc::new(Self {
             active_token: RwLock::new(initial_token),
@@ -398,7 +435,20 @@ impl RelayHub {
             total_registrations: AtomicU64::new(0),
             rejected_auth: AtomicU64::new(0),
             bytes_relayed: AtomicU64::new(0),
+            geo_guard,
         })
+    }
+
+    pub fn geo_guard(&self) -> &Arc<GeoAccessGuard> {
+        &self.geo_guard
+    }
+
+    pub fn geo_policy_status(&self) -> GeoPolicyStatus {
+        self.geo_guard.status()
+    }
+
+    pub fn set_geo_policy(&self, mode: GeoPolicyMode) -> anyhow::Result<GeoPolicyStatus> {
+        self.geo_guard.set_mode_and_persist(mode)
     }
 
     /// Attempts to acquire global + per-IP concurrency permits for `ip`, rejecting immediately if
@@ -420,7 +470,7 @@ impl RelayHub {
         };
         Some(ConnectionPermit {
             _global: global,
-            _per_ip: per_ip,
+            per_ip: Some(per_ip),
             ip,
             hub: Arc::clone(self),
         })
@@ -945,27 +995,30 @@ impl RelayHub {
         match handle.role {
             Role::Host => {
                 if handle.conn_id == 0 {
-                    if let Some(client) = room.pop_non_colliding_pending_client() {
-                        handle.link_with(&client, bytes_relayed);
-                        let conn_id = client.conn_id;
-                        client.send_peer_paired_notice(conn_id);
-                        let pair = ControlPair {
-                            host: handle,
-                            client,
-                            conn_id,
-                            from_standby: true,
-                            media_ever_bound: false,
-                        };
-                        if room.active_pair.is_none() {
-                            room.active_pair = Some(pair);
-                        } else {
-                            room.extra_pairs.insert(conn_id, pair);
+                    if room.active_pair.is_none() || room.extra_pairs.len() < MAX_EXTRA_PAIRS_PER_ROOM
+                    {
+                        if let Some(client) = room.pop_non_colliding_pending_client() {
+                            handle.link_with(&client, bytes_relayed);
+                            let conn_id = client.conn_id;
+                            client.send_peer_paired_notice(conn_id);
+                            let pair = ControlPair {
+                                host: handle,
+                                client,
+                                conn_id,
+                                from_standby: true,
+                                media_ever_bound: false,
+                            };
+                            if room.active_pair.is_none() {
+                                room.active_pair = Some(pair);
+                            } else {
+                                room.extra_pairs.insert(conn_id, pair);
+                            }
+                            return RelayReply::with_peer_conn_id(
+                                RelayStatus::PeerPaired,
+                                "peer paired",
+                                conn_id,
+                            );
                         }
-                        return RelayReply::with_peer_conn_id(
-                            RelayStatus::PeerPaired,
-                            "peer paired",
-                            conn_id,
-                        );
                     }
                     if let Some(old) = room.host_standby.replace(handle) {
                         old.send_close(Some((
@@ -988,6 +1041,12 @@ impl RelayHub {
                             .iter()
                             .position(|c| c.conn_id == handle.conn_id)
                         {
+                            if !room.can_accept_extra_pair(handle.conn_id) {
+                                return RelayReply {
+                                    status: RelayStatus::AuthRejected,
+                                    reason: "room extra session pairs capacity reached".to_string(),
+                                };
+                            }
                             let client = room.pending_clients.remove(pos).expect("position valid");
                             handle.link_with(&client, bytes_relayed);
                             let conn_id = handle.conn_id;
@@ -1021,6 +1080,14 @@ impl RelayHub {
                             );
                         }
                     }
+                    if !room.host_by_conn.contains_key(&handle.conn_id)
+                        && room.host_by_conn.len() >= MAX_EXTRA_PAIRS_PER_ROOM
+                    {
+                        return RelayReply {
+                            status: RelayStatus::AuthRejected,
+                            reason: "room extra session pairs capacity reached".to_string(),
+                        };
+                    }
                     if let Some(old) = room.host_by_conn.insert(handle.conn_id, handle) {
                         old.send_close(Some((
                             RelayStatus::ReplacedByNewSession,
@@ -1038,7 +1105,14 @@ impl RelayHub {
                     .active_pair
                     .as_ref()
                     .is_some_and(|p| p.conn_id == handle.conn_id)
+                    && room.host_by_conn.contains_key(&handle.conn_id)
                 {
+                    if !room.can_accept_extra_pair(handle.conn_id) {
+                        return RelayReply {
+                            status: RelayStatus::AuthRejected,
+                            reason: "room extra session pairs capacity reached".to_string(),
+                        };
+                    }
                     if let Some(host) = room.host_by_conn.remove(&handle.conn_id) {
                         handle.link_with(&host, bytes_relayed);
                         let conn_id = handle.conn_id;
@@ -1075,7 +1149,13 @@ impl RelayHub {
                 // T4-09 Live Standby Pairing: even if `active_pair` is occupied, pair an incoming
                 // non-colliding Client with `host_standby` into `extra_pairs` so Host can run
                 // `AuthHello -> AuthConfirm` without interrupting `Client1` in `active_pair`.
-                if !room.owns_paired_conn(handle.conn_id) {
+                if !room.owns_paired_conn(handle.conn_id) && room.host_standby.is_some() {
+                    if !room.can_accept_extra_pair(handle.conn_id) {
+                        return RelayReply {
+                            status: RelayStatus::AuthRejected,
+                            reason: "room extra session pairs capacity reached".to_string(),
+                        };
+                    }
                     if let Some(host) = room.host_standby.take() {
                         handle.link_with(&host, bytes_relayed);
                         let conn_id = handle.conn_id;
@@ -1635,5 +1715,66 @@ mod tests {
         assert!(matches!(cm.rx.try_recv(), Ok(RelayOutbound::Data(b)) if b == f0));
         assert!(matches!(cm.rx.try_recv(), Ok(RelayOutbound::Data(b)) if b == f1));
         assert!(hub.take_forward_target(&hm.target_slot, &Bytes::from_static(b"p")).is_some());
+    }
+
+    #[test]
+    fn connection_permit_drop_prunes_per_ip_sems_map() {
+        let hub = RelayHub::with_connection_limits("tok".to_string(), 64, 4, 10);
+        let ip1: IpAddr = "198.51.100.1".parse().unwrap();
+        let ip2: IpAddr = "198.51.100.2".parse().unwrap();
+
+        let p1 = hub.try_acquire_connection(ip1).unwrap();
+        let p2a = hub.try_acquire_connection(ip2).unwrap();
+        let p2b = hub.try_acquire_connection(ip2).unwrap();
+        assert_eq!(hub.per_ip_sems.lock().unwrap().len(), 2);
+
+        drop(p1);
+        {
+            let map = hub.per_ip_sems.lock().unwrap();
+            assert_eq!(map.len(), 1);
+            assert!(!map.contains_key(&ip1));
+            assert!(map.contains_key(&ip2));
+        }
+
+        drop(p2a);
+        assert_eq!(hub.per_ip_sems.lock().unwrap().len(), 1);
+
+        drop(p2b);
+        assert!(hub.per_ip_sems.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn early_host_media_32_frames_delivered_without_drop_and_extra_pairs_capped() {
+        let hub = RelayHub::new("tok".to_string());
+        let _h = hub.register(&reg_pkt(Role::Host, Channel::Control, "r-cap", "tok", 0));
+        let _c = hub.register(&reg_pkt(Role::Client, Channel::Control, "r-cap", "tok", 1));
+        let hm = hub.register(&reg_pkt(Role::Host, Channel::Media, "r-cap", "tok", 0));
+        assert!(hm.accepted);
+
+        for i in 0..MAX_EARLY_HOST_MEDIA_FRAMES {
+            let payload = Bytes::from(vec![i as u8; 16]);
+            assert!(hub.take_forward_target(&hm.target_slot, &payload).is_none());
+        }
+
+        let mut cm = hub.register(&reg_pkt(Role::Client, Channel::Media, "r-cap", "tok", 1));
+        assert_eq!(cm.initial_reply.status, RelayStatus::MediaBound);
+        for i in 0..MAX_EARLY_HOST_MEDIA_FRAMES {
+            match cm.rx.try_recv() {
+                Ok(RelayOutbound::Data(b)) => assert_eq!(b.as_ref(), vec![i as u8; 16].as_slice()),
+                other => panic!("expected early media frame {i}, got {other:?}"),
+            }
+        }
+
+        // Fill extra_pairs up to MAX_EXTRA_PAIRS_PER_ROOM (16) and verify 17th is rejected.
+        for cid in 2..=(MAX_EXTRA_PAIRS_PER_ROOM as u64 + 1) {
+            let _hs = hub.register(&reg_pkt(Role::Host, Channel::Control, "r-cap", "tok", 0));
+            let c = hub.register(&reg_pkt(Role::Client, Channel::Control, "r-cap", "tok", cid));
+            assert!(c.accepted);
+            assert_eq!(c.initial_reply.status, RelayStatus::PeerPaired);
+        }
+        let _hs_extra = hub.register(&reg_pkt(Role::Host, Channel::Control, "r-cap", "tok", 0));
+        let rejected = hub.register(&reg_pkt(Role::Client, Channel::Control, "r-cap", "tok", 999));
+        assert!(!rejected.accepted);
+        assert_eq!(rejected.initial_reply.status, RelayStatus::AuthRejected);
     }
 }

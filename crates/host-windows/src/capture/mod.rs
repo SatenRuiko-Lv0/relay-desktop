@@ -360,51 +360,36 @@ pub(crate) fn enumerate_win32_monitors() -> Vec<Win32MonitorEntry> {
         );
     }
 
-    raw.sort_by(|a, b| {
-        b.is_primary
-            .cmp(&a.is_primary)
-            .then_with(|| a.left.cmp(&b.left))
-            .then_with(|| a.top.cmp(&b.top))
-            .then_with(|| a.device_name.cmp(&b.device_name))
-    });
-
-    raw.into_iter()
-        .take(MAX_MONITORS)
-        .enumerate()
-        .map(|(idx, r)| {
-            let w = ((r.right - r.left).clamp(2, MAX_VIDEO_DIM as i32) as u16) & !1;
-            let h = ((r.bottom - r.top).clamp(2, MAX_VIDEO_DIM as i32) as u16) & !1;
-            let trimmed = r.friendly_name.trim();
-            let is_generic = trimmed.is_empty()
-                || trimmed.eq_ignore_ascii_case("generic pnp monitor")
-                || trimmed.eq_ignore_ascii_case("generic non-pnp monitor")
-                || trimmed.eq_ignore_ascii_case("generic monitor")
-                || trimmed == "通用即插即用监视器"
-                || trimmed == "通用非即插即用监视器";
-            let mut name = if is_generic {
-                format!("显示器 {}", idx + 1)
-            } else {
-                trimmed.to_owned()
-            };
-            while name.len() > MAX_MONITOR_NAME_LEN {
-                name.pop();
-            }
-            if name.is_empty() {
-                name = format!("显示器 {}", idx + 1);
-            }
-            Win32MonitorEntry {
-                info: MonitorInfo {
-                    index: idx as u32,
-                    name,
-                    left: r.left,
-                    top: r.top,
-                    width: w.max(2),
-                    height: h.max(2),
-                    is_primary: r.is_primary,
-                },
-                hmonitor: r.hmonitor,
-                device_name: r.device_name,
-            }
+    let sorted = normalize_and_sort_monitors(
+        raw.iter()
+            .map(|r| {
+                (
+                    r.friendly_name.clone(),
+                    r.left,
+                    r.top,
+                    r.right,
+                    r.bottom,
+                    r.is_primary,
+                )
+            })
+            .collect(),
+    );
+    let mut used = vec![false; raw.len()];
+    sorted
+        .into_iter()
+        .filter_map(|info| {
+            let pos = raw.iter().enumerate().position(|(i, r)| {
+                !used[i]
+                    && r.left == info.left
+                    && r.top == info.top
+                    && r.is_primary == info.is_primary
+            })?;
+            used[pos] = true;
+            Some(Win32MonitorEntry {
+                info,
+                hmonitor: raw[pos].hmonitor,
+                device_name: raw[pos].device_name.clone(),
+            })
         })
         .collect()
 }

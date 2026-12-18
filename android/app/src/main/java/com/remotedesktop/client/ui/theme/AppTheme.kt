@@ -19,8 +19,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.view.WindowInsetsControllerCompat
 
-import com.remotedesktop.client.ui.liquid.ProvideSharedGravityLighting
-
 /** Clean neutral-accent System Blue tokens. */
 val AppleSystemBlueLight = Color(0xFF007AFF)
 val AppleSystemBlueDark = Color(0xFF0A84FF)
@@ -130,17 +128,15 @@ fun AppTheme(
                 isAppearanceLightNavigationBars = !darkTheme && !immersiveDarkStatus
             }
         }
-        ProvideSharedGravityLighting(enabled = enableLiquidGlass && enableBlur) {
-            CompositionLocalProvider(
-                LocalThemeMode provides themeMode,
-                LocalEnableFloatingBottomBar provides enableFloatingBottomBar,
-                LocalUseMonet provides useMonet,
-                LocalEnableLiquidGlass provides enableLiquidGlass,
-                LocalEnableBlur provides enableBlur,
-                LocalContentColor provides MaterialTheme.colorScheme.onBackground,
-            ) {
-                content()
-            }
+        CompositionLocalProvider(
+            LocalThemeMode provides themeMode,
+            LocalEnableFloatingBottomBar provides enableFloatingBottomBar,
+            LocalUseMonet provides useMonet,
+            LocalEnableLiquidGlass provides enableLiquidGlass,
+            LocalEnableBlur provides enableBlur,
+            LocalContentColor provides MaterialTheme.colorScheme.onBackground,
+        ) {
+            content()
         }
     }
 }

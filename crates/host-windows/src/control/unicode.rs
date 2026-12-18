@@ -1,14 +1,31 @@
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+
 use core_proto::frame::MAX_UNICODE_TEXT_LEN;
 
 use crate::error::HostError;
 
 pub struct UnicodeImeHandler {
     dry_run: bool,
+    blocked_inputs: AtomicU64,
+    uipi_blocked_seq: Arc<AtomicU32>,
 }
 
 impl UnicodeImeHandler {
     pub fn new(dry_run: bool) -> Self {
-        Self { dry_run }
+        Self::with_uipi(dry_run, Arc::new(AtomicU32::new(0)))
+    }
+
+    pub fn with_uipi(dry_run: bool, uipi_blocked_seq: Arc<AtomicU32>) -> Self {
+        Self {
+            dry_run,
+            blocked_inputs: AtomicU64::new(0),
+            uipi_blocked_seq,
+        }
+    }
+
+    pub fn blocked_input_count(&self) -> u64 {
+        self.blocked_inputs.load(Ordering::Acquire)
     }
 
     pub fn handle_unicode_text(&self, text: &str) -> Result<(), HostError> {
@@ -26,15 +43,18 @@ impl UnicodeImeHandler {
         }
         #[cfg(windows)]
         {
-            if crate::system_ops::is_target_window_elevated(None)
-                && crate::system_ops::forward_service_input(
+            if crate::system_ops::is_foreground_window_elevated() {
+                if crate::system_ops::forward_service_input(
                     &crate::system_ops::ServiceRequest::UnicodeText {
                         text: text.to_owned(),
                     },
                 )
                 .is_ok()
-            {
-                return Ok(());
+                {
+                    return Ok(());
+                }
+                self.blocked_inputs.fetch_add(1, Ordering::AcqRel);
+                self.uipi_blocked_seq.fetch_add(1, Ordering::AcqRel);
             }
             win_impl::send_unicode_utf16(text)?;
         }

@@ -845,6 +845,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_discover_online_hosts(
     ): Int
+    external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_fetch_relay_geo_policy(
+    ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_host_lock_state(
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_list_paired_hosts(
@@ -852,6 +854,10 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_load_saved_relay_config(
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_monitor_list(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_notify_network_changed(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_p2p_enabled(
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_pair_with_bundle(
     ): Int
@@ -894,6 +900,10 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_set_allow_insecure_local(
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_set_capabilities(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_set_p2p_enabled(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_set_relay_geo_policy(
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_set_transport_mode(
     ): Int
@@ -981,6 +991,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_discover_online_hosts(`ptr`: Long,`relayConfig`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_core_client_ffi_fn_method_sessioncontroller_fetch_relay_geo_policy(`ptr`: Long,`relayConfig`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_host_lock_state(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_list_paired_hosts(`ptr`: Long,uniffi_out_err: Pointer, 
@@ -989,6 +1001,10 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_monitor_list(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_core_client_ffi_fn_method_sessioncontroller_notify_network_changed(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_core_client_ffi_fn_method_sessioncontroller_p2p_enabled(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): Byte
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_pair_with_bundle(`ptr`: Long,`bundleUri`: RustBuffer.ByValue,`deviceName`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_pair_with_code(`ptr`: Long,`relayConfig`: RustBuffer.ByValue,`roomId`: RustBuffer.ByValue,`pairingCode`: RustBuffer.ByValue,`hostIdPub`: RustBuffer.ByValue,`deviceName`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
@@ -1031,6 +1047,10 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_set_capabilities(`ptr`: Long,`caps`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_core_client_ffi_fn_method_sessioncontroller_set_p2p_enabled(`ptr`: Long,`enabled`: Byte,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_core_client_ffi_fn_method_sessioncontroller_set_relay_geo_policy(`ptr`: Long,`relayConfig`: RustBuffer.ByValue,`mode`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_set_transport_mode(`ptr`: Long,`mode`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_set_transport_mode_raw(`ptr`: Long,`raw`: Int,uniffi_out_err: Pointer, 
@@ -1203,6 +1223,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_discover_online_hosts() and 0xFFFF) != 62606) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_fetch_relay_geo_policy() and 0xFFFF) != 36891) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_host_lock_state() and 0xFFFF) != 5340) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1213,6 +1236,12 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_monitor_list() and 0xFFFF) != 8434) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_notify_network_changed() and 0xFFFF) != 31166) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_p2p_enabled() and 0xFFFF) != 56199) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_pair_with_bundle() and 0xFFFF) != 24604) {
@@ -1276,6 +1305,12 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_set_capabilities() and 0xFFFF) != 32645) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_set_p2p_enabled() and 0xFFFF) != 34958) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_set_relay_geo_policy() and 0xFFFF) != 11434) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_set_transport_mode() and 0xFFFF) != 6264) {
@@ -1942,6 +1977,11 @@ public interface SessionControllerInterface {
     fun `discoverOnlineHosts`(`relayConfig`: FfiRelayConfig): List<FfiOnlineHost>
     
     /**
+     * Queries the VPS `/v1/directory` for the active GeoIP access-guard policy & statistics.
+     */
+    fun `fetchRelayGeoPolicy`(`relayConfig`: FfiRelayConfig): FfiRelayGeoPolicyStatus
+    
+    /**
      * Returns the most recently received host lock/service status snapshot.
      */
     fun `hostLockState`(): FfiHostLockState
@@ -1961,6 +2001,17 @@ public interface SessionControllerInterface {
      * or connected to a legacy host).
      */
     fun `monitorList`(): FfiMonitorList
+    
+    /**
+     * Notifies the controller of a network change (e.g. Wi-Fi <-> 5G handover): clears cached
+     * relay route decisions and immediately refreshes P2P/STUN candidates on any active session.
+     */
+    fun `notifyNetworkChanged`()
+    
+    /**
+     * Returns whether P2P/LAN auto-direct upgrade is enabled in controller config.
+     */
+    fun `p2pEnabled`(): kotlin.Boolean
     
     /**
      * Performs first-time pairing using an `rp-pair://v1/...` bundle URI and persists credentials.
@@ -2032,6 +2083,18 @@ public interface SessionControllerInterface {
      * Updates advertised client display/codec capabilities.
      */
     fun `setCapabilities`(`caps`: FfiClientCapabilities)
+    
+    /**
+     * Enables or disables P2P/LAN auto-direct upgrade in controller config (for future sessions)
+     * and applies immediately to any active session without disconnecting.
+     */
+    fun `setP2pEnabled`(`enabled`: kotlin.Boolean)
+    
+    /**
+     * Updates the live VPS GeoIP access-guard policy (`Auto`, `BlockCn`, `BlockNonCn`, or `AllowAll`)
+     * over `/v1/directory` and returns the updated status snapshot.
+     */
+    fun `setRelayGeoPolicy`(`relayConfig`: FfiRelayConfig, `mode`: FfiGeoPolicyMode): FfiRelayGeoPolicyStatus
     
     /**
      * Updates the preferred transport mode (`Auto`, `ForceWss`, `ForceQuic`) and switches any
@@ -2336,6 +2399,24 @@ open class SessionController: Disposable, AutoCloseable, SessionControllerInterf
 
     
     /**
+     * Queries the VPS `/v1/directory` for the active GeoIP access-guard policy & statistics.
+     */
+    @Throws(FfiException::class)override fun `fetchRelayGeoPolicy`(`relayConfig`: FfiRelayConfig): FfiRelayGeoPolicyStatus {
+            return FfiConverterTypeFfiRelayGeoPolicyStatus.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_core_client_ffi_fn_method_sessioncontroller_fetch_relay_geo_policy(
+        it,
+        
+        FfiConverterTypeFfiRelayConfig.lower(`relayConfig`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Returns the most recently received host lock/service status snapshot.
      */override fun `hostLockState`(): FfiHostLockState {
             return FfiConverterTypeFfiHostLockState.lift(
@@ -2393,6 +2474,38 @@ open class SessionController: Disposable, AutoCloseable, SessionControllerInterf
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_core_client_ffi_fn_method_sessioncontroller_monitor_list(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Notifies the controller of a network change (e.g. Wi-Fi <-> 5G handover): clears cached
+     * relay route decisions and immediately refreshes P2P/STUN candidates on any active session.
+     */override fun `notifyNetworkChanged`()
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_core_client_ffi_fn_method_sessioncontroller_notify_network_changed(
+        it,
+        _status)
+}
+    }
+    
+    
+
+    
+    /**
+     * Returns whether P2P/LAN auto-direct upgrade is enabled in controller config.
+     */override fun `p2pEnabled`(): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_core_client_ffi_fn_method_sessioncontroller_p2p_enabled(
         it,
         _status)
 }
@@ -2738,6 +2851,43 @@ open class SessionController: Disposable, AutoCloseable, SessionControllerInterf
 }
     }
     
+    
+
+    
+    /**
+     * Enables or disables P2P/LAN auto-direct upgrade in controller config (for future sessions)
+     * and applies immediately to any active session without disconnecting.
+     */override fun `setP2pEnabled`(`enabled`: kotlin.Boolean)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_core_client_ffi_fn_method_sessioncontroller_set_p2p_enabled(
+        it,
+        
+        FfiConverterBoolean.lower(`enabled`),_status)
+}
+    }
+    
+    
+
+    
+    /**
+     * Updates the live VPS GeoIP access-guard policy (`Auto`, `BlockCn`, `BlockNonCn`, or `AllowAll`)
+     * over `/v1/directory` and returns the updated status snapshot.
+     */
+    @Throws(FfiException::class)override fun `setRelayGeoPolicy`(`relayConfig`: FfiRelayConfig, `mode`: FfiGeoPolicyMode): FfiRelayGeoPolicyStatus {
+            return FfiConverterTypeFfiRelayGeoPolicyStatus.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_core_client_ffi_fn_method_sessioncontroller_set_relay_geo_policy(
+        it,
+        
+        FfiConverterTypeFfiRelayConfig.lower(`relayConfig`),
+        FfiConverterTypeFfiGeoPolicyMode.lower(`mode`),_status)
+}
+    }
+    )
+    }
     
 
     
@@ -3605,6 +3755,64 @@ public object FfiConverterTypeFfiRelayConfig: FfiConverterRustBuffer<FfiRelayCon
 
 
 
+data class FfiRelayGeoPolicyStatus (
+    var `configured`: FfiGeoPolicyMode
+    , 
+    var `effective`: FfiGeoPolicyMode
+    , 
+    var `vpsRegion`: FfiVpsRegion
+    , 
+    var `blockedCount`: kotlin.ULong
+    , 
+    var `cnV4Ranges`: kotlin.ULong
+    , 
+    var `cnV6Ranges`: kotlin.ULong
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiRelayGeoPolicyStatus: FfiConverterRustBuffer<FfiRelayGeoPolicyStatus> {
+    override fun read(buf: ByteBuffer): FfiRelayGeoPolicyStatus {
+        return FfiRelayGeoPolicyStatus(
+            FfiConverterTypeFfiGeoPolicyMode.read(buf),
+            FfiConverterTypeFfiGeoPolicyMode.read(buf),
+            FfiConverterTypeFfiVpsRegion.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiRelayGeoPolicyStatus) = (
+            FfiConverterTypeFfiGeoPolicyMode.allocationSize(value.`configured`) +
+            FfiConverterTypeFfiGeoPolicyMode.allocationSize(value.`effective`) +
+            FfiConverterTypeFfiVpsRegion.allocationSize(value.`vpsRegion`) +
+            FfiConverterULong.allocationSize(value.`blockedCount`) +
+            FfiConverterULong.allocationSize(value.`cnV4Ranges`) +
+            FfiConverterULong.allocationSize(value.`cnV6Ranges`)
+    )
+
+    override fun write(value: FfiRelayGeoPolicyStatus, buf: ByteBuffer) {
+            FfiConverterTypeFfiGeoPolicyMode.write(value.`configured`, buf)
+            FfiConverterTypeFfiGeoPolicyMode.write(value.`effective`, buf)
+            FfiConverterTypeFfiVpsRegion.write(value.`vpsRegion`, buf)
+            FfiConverterULong.write(value.`blockedCount`, buf)
+            FfiConverterULong.write(value.`cnV4Ranges`, buf)
+            FfiConverterULong.write(value.`cnV6Ranges`, buf)
+    }
+}
+
+
+
 data class FfiSavedRelayConfig (
     var `uri`: kotlin.String
     , 
@@ -3652,6 +3860,10 @@ data class FfiSessionStats (
     , 
     var `activeTransport`: FfiTransportKind?
     , 
+    var `directPath`: FfiDirectPathKind
+    , 
+    var `directControlActive`: kotlin.Boolean
+    , 
     var `rxBitrateKbps`: kotlin.UInt
     , 
     var `rxFps`: kotlin.Double
@@ -3683,6 +3895,8 @@ public object FfiConverterTypeFfiSessionStats: FfiConverterRustBuffer<FfiSession
             FfiConverterULong.read(buf),
             FfiConverterULong.read(buf),
             FfiConverterOptionalTypeFfiTransportKind.read(buf),
+            FfiConverterTypeFfiDirectPathKind.read(buf),
+            FfiConverterBoolean.read(buf),
             FfiConverterUInt.read(buf),
             FfiConverterDouble.read(buf),
             FfiConverterULong.read(buf),
@@ -3697,6 +3911,8 @@ public object FfiConverterTypeFfiSessionStats: FfiConverterRustBuffer<FfiSession
             FfiConverterULong.allocationSize(value.`lastRttMs`) +
             FfiConverterULong.allocationSize(value.`minRttMs`) +
             FfiConverterOptionalTypeFfiTransportKind.allocationSize(value.`activeTransport`) +
+            FfiConverterTypeFfiDirectPathKind.allocationSize(value.`directPath`) +
+            FfiConverterBoolean.allocationSize(value.`directControlActive`) +
             FfiConverterUInt.allocationSize(value.`rxBitrateKbps`) +
             FfiConverterDouble.allocationSize(value.`rxFps`) +
             FfiConverterULong.allocationSize(value.`rxVideoFrames`) +
@@ -3710,6 +3926,8 @@ public object FfiConverterTypeFfiSessionStats: FfiConverterRustBuffer<FfiSession
             FfiConverterULong.write(value.`lastRttMs`, buf)
             FfiConverterULong.write(value.`minRttMs`, buf)
             FfiConverterOptionalTypeFfiTransportKind.write(value.`activeTransport`, buf)
+            FfiConverterTypeFfiDirectPathKind.write(value.`directPath`, buf)
+            FfiConverterBoolean.write(value.`directControlActive`, buf)
             FfiConverterUInt.write(value.`rxBitrateKbps`, buf)
             FfiConverterDouble.write(value.`rxFps`, buf)
             FfiConverterULong.write(value.`rxVideoFrames`, buf)
@@ -3937,6 +4155,42 @@ public object FfiConverterTypeFfiAuthRejectCode: FfiConverterRustBuffer<FfiAuthR
     override fun allocationSize(value: FfiAuthRejectCode) = 4UL
 
     override fun write(value: FfiAuthRejectCode, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class FfiDirectPathKind {
+    
+    NONE,
+    LAN_DIRECT,
+    P2P_IPV6,
+    P2P_IPV4;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiDirectPathKind: FfiConverterRustBuffer<FfiDirectPathKind> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiDirectPathKind.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiDirectPathKind) = 4UL
+
+    override fun write(value: FfiDirectPathKind, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
     }
 }
@@ -4252,6 +4506,42 @@ public object FfiConverterTypeFfiError : FfiConverterRustBuffer<FfiException> {
     }
 
 }
+
+
+
+
+enum class FfiGeoPolicyMode {
+    
+    AUTO,
+    BLOCK_CN,
+    BLOCK_NON_CN,
+    ALLOW_ALL;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiGeoPolicyMode: FfiConverterRustBuffer<FfiGeoPolicyMode> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiGeoPolicyMode.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiGeoPolicyMode) = 4UL
+
+    override fun write(value: FfiGeoPolicyMode, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
 
 
 
@@ -4805,6 +5095,41 @@ public object FfiConverterTypeFfiVideoCodec: FfiConverterRustBuffer<FfiVideoCode
     override fun allocationSize(value: FfiVideoCodec) = 4UL
 
     override fun write(value: FfiVideoCodec, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class FfiVpsRegion {
+    
+    CN,
+    OVERSEAS,
+    LOCAL;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiVpsRegion: FfiConverterRustBuffer<FfiVpsRegion> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiVpsRegion.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiVpsRegion) = 4UL
+
+    override fun write(value: FfiVpsRegion, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
     }
 }

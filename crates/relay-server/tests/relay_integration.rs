@@ -2995,3 +2995,287 @@ async fn net04_standby_replacement_explicit_peer_conn_id_prevents_media_misbindi
     let _ = running.shutdown_tx.send(true);
     let _ = running.join_handle.await;
 }
+
+#[tokio::test]
+async fn quic_standby_host_survives_past_5s_handshake_timeout_and_pairs_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, running, _) = spawn_test_relay(dir.path()).await;
+    let sha = cfg.tls_sha256_bytes().unwrap();
+
+    // 1. Host connects over QUIC and registers standby Stream 0 (`conn_id = 0`).
+    let (ep_h, conn_h) = connect_quic(running.quic_addr, sha, b"rp-quic-v1")
+        .await
+        .unwrap();
+    let (mut h_send, mut h_recv) = conn_h.open_bi().await.unwrap();
+    h_send
+        .write_all(
+            &RelayRegisterPacket {
+                role: Role::Host,
+                channel: Channel::Control,
+                payload: RelayRegisterPayload {
+                    room_id: "room-quic-standby-5s".into(),
+                    relay_token: cfg.relay_token.clone(),
+                    conn_id: 0,
+                },
+            }
+            .encode()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        read_raw_rr(&mut h_recv).await.status,
+        RelayStatus::RegisteredWaiting
+    );
+
+    // 2. Idle > 5.5s (strictly past HANDSHAKE_TIMEOUT = 5s) with NO Stream 1 opened!
+    //    Previously `handle_quic_connection` fired `handshake_timeout` at t=5s and killed standby.
+    tokio::time::sleep(Duration::from_millis(5_600)).await;
+
+    // 3. Client arrives after 5.6s -> Host standby MUST still be alive, receive PeerPaired,
+    //    and forward Control + Media traffic cleanly without any rejected_auth!
+    let (ep_c, conn_c) = connect_quic(running.quic_addr, sha, b"rp-quic-v1")
+        .await
+        .unwrap();
+    let (mut c_send, mut c_recv) = conn_c.open_bi().await.unwrap();
+    c_send
+        .write_all(
+            &RelayRegisterPacket {
+                role: Role::Client,
+                channel: Channel::Control,
+                payload: RelayRegisterPayload {
+                    room_id: "room-quic-standby-5s".into(),
+                    relay_token: cfg.relay_token.clone(),
+                    conn_id: 88,
+                },
+            }
+            .encode()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        read_raw_rr(&mut c_recv).await.status,
+        RelayStatus::PeerPaired
+    );
+
+    let paired_notice = RelayReply::decode(&read_framed_quic_record(&mut h_recv).await).unwrap();
+    assert_eq!(paired_notice.status, RelayStatus::PeerPaired);
+    assert_eq!(paired_notice.peer_conn_id(), Some(88));
+
+    let msg = b"standby-alive-after-5.6s";
+    c_send
+        .write_all(&encode_quic_record(msg).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(read_framed_quic_record(&mut h_recv).await, msg);
+
+    // Verify Stream 1 Media opens after >5s standby idle and uses vectored forwarding cleanly.
+    let (mut hm_send, mut hm_recv) = conn_h.open_bi().await.unwrap();
+    hm_send
+        .write_all(
+            &RelayRegisterPacket {
+                role: Role::Host,
+                channel: Channel::Media,
+                payload: RelayRegisterPayload {
+                    room_id: "room-quic-standby-5s".into(),
+                    relay_token: cfg.relay_token.clone(),
+                    conn_id: 88,
+                },
+            }
+            .encode()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        read_raw_rr(&mut hm_recv).await.status,
+        RelayStatus::RegisteredWaiting
+    );
+
+    let (mut cm_send, mut cm_recv) = conn_c.open_bi().await.unwrap();
+    cm_send
+        .write_all(
+            &RelayRegisterPacket {
+                role: Role::Client,
+                channel: Channel::Media,
+                payload: RelayRegisterPayload {
+                    room_id: "room-quic-standby-5s".into(),
+                    relay_token: cfg.relay_token.clone(),
+                    conn_id: 88,
+                },
+            }
+            .encode()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        read_raw_rr(&mut cm_recv).await.status,
+        RelayStatus::MediaBound
+    );
+
+    let frame = vec![0xABu8; 70_000];
+    hm_send
+        .write_all(&encode_quic_record(&frame).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(read_framed_quic_record(&mut cm_recv).await, frame);
+
+    conn_h.close(0u32.into(), b"done");
+    conn_c.close(0u32.into(), b"done");
+    ep_h.wait_idle().await;
+    ep_c.wait_idle().await;
+
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+}
+
+#[tokio::test]
+async fn geo_policy_directory_toggle_persists_to_toml_and_reports_health() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, running, cfg_path) = spawn_test_relay(dir.path()).await;
+    let sha = cfg.tls_sha256_bytes().unwrap();
+
+    // 1. Admin GET /health exposes initial geo fields.
+    let mut http = TcpStream::connect(running.admin_addr).await.unwrap();
+    http.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut raw_http = Vec::new();
+    http.read_to_end(&mut raw_http).await.unwrap();
+    let body_pos = raw_http.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let health: serde_json::Value = serde_json::from_slice(&raw_http[body_pos..]).unwrap();
+    assert_eq!(health["ok"], true);
+    assert_eq!(health["geo_policy_configured"], "auto");
+    assert_eq!(health["geo_policy_effective"], "allow_all");
+    assert_eq!(health["vps_region"], "local");
+    assert_eq!(health["geo_blocked_total"], 0);
+
+    // 2. Legacy relay.toml without geo_* fields deserializes cleanly (100% backwards compat).
+    let raw_toml = std::fs::read_to_string(&cfg_path).unwrap();
+    let legacy_toml: String = raw_toml
+        .lines()
+        .filter(|l| !l.starts_with("geo_") && !l.starts_with("cn_cidr_path"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let parsed_legacy: RelayConfig = toml::from_str(&legacy_toml).unwrap();
+    assert_eq!(
+        parsed_legacy.geo_policy,
+        relay_server::geo::GeoPolicyMode::Auto
+    );
+    assert!(parsed_legacy.geo_allow_cidrs.is_empty());
+    assert!(parsed_legacy.cn_cidr_path.is_none());
+
+    // 3. /v1/directory wrong token rejected, then get_geo_policy succeeds.
+    let mut ws_bad = connect_wss_path(running.wss_addr, sha, "/v1/directory")
+        .await
+        .unwrap();
+    ws_bad
+        .send(Message::Text(
+            serde_json::json!({
+                "relay_token": "wrong-token",
+                "action": "get_geo_policy",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    if let Some(Ok(Message::Text(t))) = ws_bad.next().await {
+        let v: serde_json::Value = serde_json::from_str(t.as_ref()).unwrap();
+        assert_eq!(v["ok"], false);
+    } else {
+        panic!("expected rejection response for invalid token");
+    }
+
+    let mut ws_get = connect_wss_path(running.wss_addr, sha, "/v1/directory")
+        .await
+        .unwrap();
+    ws_get
+        .send(Message::Text(
+            serde_json::json!({
+                "relay_token": cfg.relay_token,
+                "action": "get_geo_policy",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let msg = ws_get.next().await.unwrap().unwrap();
+    let txt = match msg {
+        Message::Text(t) => t,
+        other => panic!("unexpected ws msg: {other:?}"),
+    };
+    let get_resp: serde_json::Value = serde_json::from_str(txt.as_ref()).unwrap();
+    assert_eq!(get_resp["ok"], true);
+    assert_eq!(get_resp["configured"], "auto");
+    assert_eq!(get_resp["effective"], "allow_all");
+    assert_eq!(get_resp["vps_region"], "local");
+    assert!(get_resp["cn_v4_ranges"].as_u64().unwrap() > 3_000);
+    assert!(get_resp["cn_v6_ranges"].as_u64().unwrap() > 1_000);
+
+    // 4. set_geo_policy -> "block_cn" updates live state AND persists atomically to relay.toml.
+    let mut ws_set = connect_wss_path(running.wss_addr, sha, "/v1/directory")
+        .await
+        .unwrap();
+    ws_set
+        .send(Message::Text(
+            serde_json::json!({
+                "relay_token": cfg.relay_token,
+                "action": "set_geo_policy",
+                "policy": "block_cn",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let set_msg = ws_set.next().await.unwrap().unwrap();
+    let set_txt = match set_msg {
+        Message::Text(t) => t,
+        other => panic!("unexpected ws msg: {other:?}"),
+    };
+    let set_resp: serde_json::Value = serde_json::from_str(set_txt.as_ref()).unwrap();
+    assert_eq!(set_resp["ok"], true);
+    assert_eq!(set_resp["configured"], "block_cn");
+    assert_eq!(set_resp["effective"], "block_cn");
+
+    let reloaded = RelayConfig::load(&cfg_path).unwrap();
+    assert_eq!(
+        reloaded.geo_policy,
+        relay_server::geo::GeoPolicyMode::BlockCn
+    );
+
+    // 5. Invalid policy rejected cleanly without mutating live config.
+    let mut ws_invalid = connect_wss_path(running.wss_addr, sha, "/v1/directory")
+        .await
+        .unwrap();
+    ws_invalid
+        .send(Message::Text(
+            serde_json::json!({
+                "relay_token": cfg.relay_token,
+                "action": "set_geo_policy",
+                "policy": "bogus_mode",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let inv_msg = ws_invalid.next().await.unwrap().unwrap();
+    let inv_txt = match inv_msg {
+        Message::Text(t) => t,
+        other => panic!("unexpected ws msg: {other:?}"),
+    };
+    let inv_resp: serde_json::Value = serde_json::from_str(inv_txt.as_ref()).unwrap();
+    assert_eq!(inv_resp["ok"], false);
+    assert_eq!(
+        running.hub.geo_policy_status().configured,
+        relay_server::geo::GeoPolicyMode::BlockCn
+    );
+
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+}

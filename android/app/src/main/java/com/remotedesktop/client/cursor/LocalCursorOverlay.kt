@@ -98,32 +98,27 @@ class LocalCursorOverlayView(
                 invalidate()
             }
             if (dirty.get()) {
-                scheduleNextFrame()
+                scheduleNextFrameOnMain()
             }
         }
     }
 
-    private fun scheduleNextFrame() {
+    private fun scheduleNextFrameOnMain() {
         if (!attached) return
         val choreo = uiChoreographer ?: return
         if (frameScheduled.compareAndSet(false, true)) {
-            if (Looper.myLooper() === Looper.getMainLooper()) {
-                choreo.postFrameCallback(frameCallback)
-            } else {
-                post {
-                    if (attached && frameScheduled.get()) {
-                        choreo.postFrameCallback(frameCallback)
-                    } else {
-                        frameScheduled.set(false)
-                    }
-                }
-            }
+            choreo.postFrameCallback(frameCallback)
         }
     }
 
     fun requestCursorRedraw() {
-        dirty.set(true)
-        scheduleNextFrame()
+        if (!attached) return
+        if (Looper.myLooper() === Looper.getMainLooper()) {
+            dirty.set(true)
+            scheduleNextFrameOnMain()
+        } else if (dirty.compareAndSet(false, true)) {
+            postInvalidateOnAnimation()
+        }
     }
 
     override fun onAttachedToWindow() {
@@ -132,7 +127,7 @@ class LocalCursorOverlayView(
         uiChoreographer = Choreographer.getInstance()
         dirty.set(true)
         model.setInvalidateListener { requestCursorRedraw() }
-        scheduleNextFrame()
+        scheduleNextFrameOnMain()
     }
 
     override fun onDetachedFromWindow() {
@@ -152,6 +147,7 @@ class LocalCursorOverlayView(
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        dirty.set(false)
         val snap = model.snapshot()
         if (!snap.visible) return
 

@@ -25,7 +25,8 @@ fun BackdropEffectScope.lens(
         padding = refractionAmount
     }
 
-    val radii = roundedRectCornerRadii() ?: return
+    val sf = downscaleFactor.coerceAtLeast(1).toFloat()
+    val scaledRadii = scaledRoundedRectCornerRadii(sf) ?: return
 
     val dispersionEnabled = chromaticAberration > 0f
     val shaderString =
@@ -33,13 +34,11 @@ fun BackdropEffectScope.lens(
         else ROUNDED_RECT_REFRACTION_SHADER
     val key = if (dispersionEnabled) "LiquidGlassLensDispersion" else "LiquidGlassLens"
 
-    val sf = downscaleFactor.coerceAtLeast(1).toFloat()
     val scaledSizeW = size.width / sf
     val scaledSizeH = size.height / sf
     val scaledPadding = padding / sf
     val scaledRefractionHeight = refractionHeight / sf
     val scaledRefractionAmount = refractionAmount / sf
-    val scaledRadii = FloatArray(radii.size) { radii[it] / sf }
 
     runtimeShaderEffect(
         key = key,
@@ -58,7 +57,7 @@ fun BackdropEffectScope.lens(
     }
 }
 
-private fun BackdropEffectScope.roundedRectCornerRadii(): FloatArray? {
+private fun BackdropEffectScope.scaledRoundedRectCornerRadii(scaleFactor: Float): FloatArray? {
     val cornerShape = shape as? CornerBasedShape ?: return null
     val sizePx = size
     val maxRadius = sizePx.minDimension / 2f
@@ -68,10 +67,10 @@ private fun BackdropEffectScope.roundedRectCornerRadii(): FloatArray? {
     val bottomRight = if (isLtr) cornerShape.bottomEnd.toPx(sizePx, this) else cornerShape.bottomStart.toPx(sizePx, this)
     val bottomLeft = if (isLtr) cornerShape.bottomStart.toPx(sizePx, this) else cornerShape.bottomEnd.toPx(sizePx, this)
     return floatArrayOf(
-        topLeft.fastCoerceAtMost(maxRadius),
-        topRight.fastCoerceAtMost(maxRadius),
-        bottomRight.fastCoerceAtMost(maxRadius),
-        bottomLeft.fastCoerceAtMost(maxRadius),
+        topLeft.fastCoerceAtMost(maxRadius) / scaleFactor,
+        topRight.fastCoerceAtMost(maxRadius) / scaleFactor,
+        bottomRight.fastCoerceAtMost(maxRadius) / scaleFactor,
+        bottomLeft.fastCoerceAtMost(maxRadius) / scaleFactor,
     )
 }
 

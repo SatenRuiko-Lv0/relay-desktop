@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -161,6 +161,60 @@ fn count_new_downs(map: &BTreeMap<u32, (i32, i32, ResolvedTouchAction)>) -> usiz
         .count()
 }
 
+trait ElevatedTouchOps: Send + Sync {
+    fn is_pointer_elevated(&self, px: i32, py: i32) -> bool;
+    fn is_pipe_ready(&self) -> bool;
+    fn dispatch_click_abs(&self, vdx: i32, vdy: i32) -> bool;
+    fn pixel_to_vdesk_abs(&self, px: i32, py: i32, bounds: CaptureBounds) -> (i32, i32);
+}
+
+struct OsElevatedTouchOps;
+
+impl ElevatedTouchOps for OsElevatedTouchOps {
+    fn is_pointer_elevated(&self, px: i32, py: i32) -> bool {
+        #[cfg(windows)]
+        {
+            system_ops::is_pointer_target_elevated(Some((px, py)))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (px, py);
+            false
+        }
+    }
+
+    fn is_pipe_ready(&self) -> bool {
+        system_ops::cached_service_status().pipe_ready
+    }
+
+    fn dispatch_click_abs(&self, vdx: i32, vdy: i32) -> bool {
+        system_ops::forward_service_input(&ServiceRequest::ClickAbs {
+            vdx,
+            vdy,
+            button: 0,
+        })
+        .is_ok()
+    }
+
+    fn pixel_to_vdesk_abs(&self, px: i32, py: i32, bounds: CaptureBounds) -> (i32, i32) {
+        #[cfg(windows)]
+        {
+            win_impl::pixel_to_vdesk_abs(px, py, bounds)
+        }
+        #[cfg(not(windows))]
+        {
+            CaptureBounds::pixel_to_virtual_desktop_abs(
+                px,
+                py,
+                bounds.left,
+                bounds.top,
+                bounds.width,
+                bounds.height,
+            )
+        }
+    }
+}
+
 pub struct TouchHandler {
     dry_run: bool,
     injection_unavailable: bool,
@@ -168,6 +222,10 @@ pub struct TouchHandler {
     uipi_blocked_seq: Arc<AtomicU32>,
     capture_bounds: Arc<RwLock<CaptureBounds>>,
     tracker: TouchContactTracker,
+    elevated_touch_ids: HashMap<u32, (u16, u16)>,
+    elevated_ops: Box<dyn ElevatedTouchOps>,
+    #[cfg(test)]
+    skip_os_backend: bool,
     #[cfg(windows)]
     backend: Option<win_impl::WinTouchBackend>,
 }
@@ -196,6 +254,31 @@ impl TouchHandler {
             uipi_blocked_seq,
             capture_bounds,
             tracker: TouchContactTracker::default(),
+            elevated_touch_ids: HashMap::new(),
+            elevated_ops: Box::new(OsElevatedTouchOps),
+            #[cfg(test)]
+            skip_os_backend: false,
+            #[cfg(windows)]
+            backend: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_test_elevated_ops(
+        capture_bounds: Arc<RwLock<CaptureBounds>>,
+        uipi_blocked_seq: Arc<AtomicU32>,
+        elevated_ops: Box<dyn ElevatedTouchOps>,
+    ) -> Self {
+        Self {
+            dry_run: false,
+            injection_unavailable: false,
+            error_count: 0,
+            uipi_blocked_seq,
+            capture_bounds,
+            tracker: TouchContactTracker::default(),
+            elevated_touch_ids: HashMap::new(),
+            elevated_ops,
+            skip_os_backend: true,
             #[cfg(windows)]
             backend: None,
         }
@@ -209,7 +292,13 @@ impl TouchHandler {
         self.tracker.active_count()
     }
 
+    #[cfg(test)]
+    fn elevated_active_count(&self) -> usize {
+        self.elevated_touch_ids.len()
+    }
+
     pub fn reset_contacts(&mut self) {
+        self.elevated_touch_ids.clear();
         let cancel_batch = self.tracker.cancel_all();
         if self.dry_run || self.injection_unavailable || cancel_batch.is_empty() {
             return;
@@ -252,37 +341,101 @@ impl TouchHandler {
             )));
         }
         let bounds = *self.capture_bounds.read().unwrap();
-        let batch = self.tracker.prepare_batch(ev, bounds);
-        if self.dry_run || self.injection_unavailable || batch.is_empty() {
+        if ev.points.iter().any(|p| p.phase == TouchPhase::Cancel) {
+            self.elevated_touch_ids.clear();
+        }
+        if self.dry_run || self.injection_unavailable {
+            let _ = self.tracker.prepare_batch(ev, bounds);
+            return Ok(());
+        }
+
+        // Intercept touches targeting elevated windows BEFORE `prepare_batch` inserts them into
+        // `tracker.active_contacts`. That way keepalive ticks and micro-jitter moves never hit
+        // `InjectSyntheticPointerInput` without an initial DOWN (avoiding tracker resets!).
+        let mut tracker_points = Vec::with_capacity(ev.points.len());
+        for &pt in &ev.points {
+            match pt.phase {
+                TouchPhase::Down => {
+                    if let Some(coords) = self.elevated_touch_ids.get_mut(&pt.id) {
+                        *coords = (pt.x, pt.y);
+                        continue;
+                    }
+                    let (px, py) = bounds.normalized_to_pixel(pt.x, pt.y);
+                    if self.elevated_ops.is_pointer_elevated(px, py)
+                        && self.elevated_ops.is_pipe_ready()
+                    {
+                        self.elevated_touch_ids.insert(pt.id, (pt.x, pt.y));
+                        continue;
+                    }
+                    tracker_points.push(pt);
+                }
+                TouchPhase::Move => {
+                    if let Some(coords) = self.elevated_touch_ids.get_mut(&pt.id) {
+                        *coords = (pt.x, pt.y);
+                        continue;
+                    }
+                    tracker_points.push(pt);
+                }
+                TouchPhase::Up => {
+                    if let Some((nx, ny)) = self.elevated_touch_ids.remove(&pt.id) {
+                        let (px, py) = bounds.normalized_to_pixel(nx, ny);
+                        let (vdx, vdy) = self.elevated_ops.pixel_to_vdesk_abs(px, py, bounds);
+                        if !self.elevated_ops.dispatch_click_abs(vdx, vdy) {
+                            self.error_count = self.error_count.saturating_add(1);
+                            self.uipi_blocked_seq.fetch_add(1, Ordering::AcqRel);
+                        }
+                        continue;
+                    }
+                    tracker_points.push(pt);
+                }
+                TouchPhase::Cancel => {
+                    if self.tracker.active_count() > 0 {
+                        tracker_points.push(pt);
+                    }
+                }
+            }
+        }
+        if tracker_points.is_empty() {
+            return Ok(());
+        }
+
+        let filtered_ev = TouchEvent {
+            points: tracker_points,
+        };
+        let batch = self.tracker.prepare_batch(&filtered_ev, bounds);
+        if batch.is_empty() {
+            return Ok(());
+        }
+
+        #[cfg(test)]
+        if self.skip_os_backend {
+            if batch.len() == 1 && batch[0].action == ResolvedTouchAction::Up {
+                let pt = batch[0];
+                if self.elevated_ops.is_pointer_elevated(pt.px, pt.py) {
+                    let (vdx, vdy) = self.elevated_ops.pixel_to_vdesk_abs(pt.px, pt.py, bounds);
+                    if self.elevated_ops.dispatch_click_abs(vdx, vdy) {
+                        return Ok(());
+                    }
+                    self.error_count = self.error_count.saturating_add(1);
+                    self.uipi_blocked_seq.fetch_add(1, Ordering::AcqRel);
+                }
+            }
             return Ok(());
         }
 
         #[cfg(windows)]
         {
-            // When single-finger tapping an elevated (`HIGH_ADMIN`) window like Task Manager,
-            // route a crisp click through `RelayDesktopService` (if enabled) so UIPI doesn't
-            // silently swallow the tap; otherwise surface a UIPI hint back to Android.
-            if batch.len() == 1 {
+            // Fallback for single-finger tap on elevated window when RelayDesktopService wasn't
+            // ready at Down (or became ready mid-tap): surface UIPI hint if pipe still unavailable.
+            if batch.len() == 1 && batch[0].action == ResolvedTouchAction::Up {
                 let pt = batch[0];
-                if system_ops::is_target_window_elevated(Some((pt.px, pt.py))) {
-                    if pt.action == ResolvedTouchAction::Up {
-                        let (vdx, vdy) = win_impl::pixel_to_vdesk_abs(pt.px, pt.py);
-                        if system_ops::forward_service_input(&ServiceRequest::ClickAbs {
-                            vdx,
-                            vdy,
-                            button: 0,
-                        })
-                        .is_ok()
-                        {
-                            return Ok(());
-                        }
-                        self.error_count = self.error_count.saturating_add(1);
-                        self.uipi_blocked_seq.fetch_add(1, Ordering::AcqRel);
-                    } else if pt.action == ResolvedTouchAction::Down
-                        && system_ops::ping_service()
-                    {
+                if self.elevated_ops.is_pointer_elevated(pt.px, pt.py) {
+                    let (vdx, vdy) = self.elevated_ops.pixel_to_vdesk_abs(pt.px, pt.py, bounds);
+                    if self.elevated_ops.dispatch_click_abs(vdx, vdy) {
                         return Ok(());
                     }
+                    self.error_count = self.error_count.saturating_add(1);
+                    self.uipi_blocked_seq.fetch_add(1, Ordering::AcqRel);
                 }
             }
             if self.backend.is_none() {
@@ -340,23 +493,15 @@ mod win_impl {
     };
 
     use super::*;
-    use crate::control::mouse_key::sync_thread_desktop;
+    use crate::control::mouse_key::{cached_virtual_screen_rect, sync_thread_desktop};
 
     /// Fingertip contact half-size in physical pixels (8x8 px precision box for window close buttons).
     const CONTACT_RADIUS_PX: i32 = 4;
     const POINTER_FEEDBACK_DEFAULT_MODE: u32 = 1;
 
-    pub(super) fn pixel_to_vdesk_abs(px: i32, py: i32) -> (i32, i32) {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-        };
-        unsafe {
-            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
-            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
-            CaptureBounds::pixel_to_virtual_desktop_abs(px, py, vx, vy, vw, vh)
-        }
+    pub(super) fn pixel_to_vdesk_abs(px: i32, py: i32, bounds: CaptureBounds) -> (i32, i32) {
+        let (vx, vy, vw, vh) = cached_virtual_screen_rect(bounds);
+        CaptureBounds::pixel_to_virtual_desktop_abs(px, py, vx, vy, vw, vh)
     }
 
     /// Exact ABI layout of Win32 `POINTER_TYPE_INFO` (`sizeof == 152` on x86_64) for `PT_TOUCH`.
@@ -718,5 +863,150 @@ mod tests {
             CaptureBounds::pixel_to_synthetic_pointer(b2[0].px, b2[0].py, -1920, -1080),
             (960, 540)
         );
+    }
+
+    #[test]
+    fn elevated_tap_with_move_jitter_and_keepalive_refresh_dispatches_click_without_tracker_reset() {
+        use std::sync::Mutex;
+
+        struct MockElevatedOps {
+            pipe_ready: bool,
+            dispatched: Arc<Mutex<Vec<(i32, i32)>>>,
+        }
+
+        impl ElevatedTouchOps for MockElevatedOps {
+            fn is_pointer_elevated(&self, _px: i32, _py: i32) -> bool {
+                true
+            }
+            fn is_pipe_ready(&self) -> bool {
+                self.pipe_ready
+            }
+            fn dispatch_click_abs(&self, vdx: i32, vdy: i32) -> bool {
+                self.dispatched.lock().unwrap().push((vdx, vdy));
+                true
+            }
+            fn pixel_to_vdesk_abs(&self, px: i32, py: i32, bounds: CaptureBounds) -> (i32, i32) {
+                CaptureBounds::pixel_to_virtual_desktop_abs(
+                    px,
+                    py,
+                    bounds.left,
+                    bounds.top,
+                    bounds.width,
+                    bounds.height,
+                )
+            }
+        }
+
+        let dispatched = Arc::new(Mutex::new(Vec::new()));
+        let bounds = Arc::new(RwLock::new(CaptureBounds::from_rect(0, 0, 1920, 1080)));
+        let uipi_seq = Arc::new(AtomicU32::new(0));
+        let mut handler = TouchHandler::with_test_elevated_ops(
+            Arc::clone(&bounds),
+            Arc::clone(&uipi_seq),
+            Box::new(MockElevatedOps {
+                pipe_ready: true,
+                dispatched: Arc::clone(&dispatched),
+            }),
+        );
+
+        // 1. Finger DOWN lands on elevated window -> stored in elevated_touch_ids, NOT tracker.
+        handler
+            .handle_touch_event(&TouchEvent {
+                points: vec![TouchPoint {
+                    id: 7,
+                    phase: TouchPhase::Down,
+                    x: 16384,
+                    y: 16384,
+                }],
+            })
+            .unwrap();
+        assert_eq!(handler.active_count(), 0);
+        assert_eq!(handler.elevated_active_count(), 1);
+        assert!(dispatched.lock().unwrap().is_empty());
+
+        // 2. Keepalive refresh (>40ms hold) must NOT inject stale UPDATE or reset tracker.
+        handler.refresh_active_contacts();
+        assert_eq!(handler.active_count(), 0);
+        assert_eq!(handler.elevated_active_count(), 1);
+        assert_eq!(handler.error_count(), 0);
+
+        // 3. Intermediate MOVE jitter updates coords without entering tracker or resetting.
+        handler
+            .handle_touch_event(&TouchEvent {
+                points: vec![TouchPoint {
+                    id: 7,
+                    phase: TouchPhase::Move,
+                    x: 32768,
+                    y: 32768,
+                }],
+            })
+            .unwrap();
+        assert_eq!(handler.active_count(), 0);
+        assert_eq!(handler.elevated_active_count(), 1);
+
+        // Another keepalive tick before release.
+        handler.refresh_active_contacts();
+
+        // 4. Finger UP -> removes id 7 and dispatches ClickAbs at latest updated coords!
+        handler
+            .handle_touch_event(&TouchEvent {
+                points: vec![TouchPoint {
+                    id: 7,
+                    phase: TouchPhase::Up,
+                    x: 32768,
+                    y: 32768,
+                }],
+            })
+            .unwrap();
+        assert_eq!(handler.active_count(), 0);
+        assert_eq!(handler.elevated_active_count(), 0);
+        assert_eq!(handler.error_count(), 0);
+        assert_eq!(uipi_seq.load(Ordering::Acquire), 0);
+
+        let clicks = dispatched.lock().unwrap().clone();
+        assert_eq!(clicks.len(), 1);
+        let expected = CaptureBounds::from_rect(0, 0, 1920, 1080)
+            .normalized_to_virtual_desktop_abs(32768, 32768, 0, 0, 1920, 1080);
+        assert_eq!(clicks[0], expected);
+
+        // 5. Cancel and reset_contacts clear elevated_touch_ids cleanly without dispatching click.
+        handler
+            .handle_touch_event(&TouchEvent {
+                points: vec![TouchPoint {
+                    id: 8,
+                    phase: TouchPhase::Down,
+                    x: 1000,
+                    y: 1000,
+                }],
+            })
+            .unwrap();
+        assert_eq!(handler.elevated_active_count(), 1);
+        handler
+            .handle_touch_event(&TouchEvent {
+                points: vec![TouchPoint {
+                    id: 8,
+                    phase: TouchPhase::Cancel,
+                    x: 1000,
+                    y: 1000,
+                }],
+            })
+            .unwrap();
+        assert_eq!(handler.elevated_active_count(), 0);
+        assert_eq!(dispatched.lock().unwrap().len(), 1);
+
+        handler
+            .handle_touch_event(&TouchEvent {
+                points: vec![TouchPoint {
+                    id: 9,
+                    phase: TouchPhase::Down,
+                    x: 2000,
+                    y: 2000,
+                }],
+            })
+            .unwrap();
+        assert_eq!(handler.elevated_active_count(), 1);
+        handler.reset_contacts();
+        assert_eq!(handler.elevated_active_count(), 0);
+        assert_eq!(dispatched.lock().unwrap().len(), 1);
     }
 }

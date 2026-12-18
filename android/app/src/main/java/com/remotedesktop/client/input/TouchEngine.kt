@@ -236,6 +236,7 @@ class TouchEngine(
     var zoomEnabled: Boolean = false
         private set
     private var directTouchZoomActive: Boolean = false
+    private var suppressDirectTouchUntilAllUp: Boolean = false
     private var directZoomPrevMidX: Float = 0f
     private var directZoomPrevMidY: Float = 0f
     private var directZoomPrevSpan: Float = 0f
@@ -244,7 +245,10 @@ class TouchEngine(
         if (zoomEnabled == enabled) return
         zoomEnabled = enabled
         if (!enabled) {
-            directTouchZoomActive = false
+            if (directTouchZoomActive) {
+                directTouchZoomActive = false
+                suppressDirectTouchUntilAllUp = true
+            }
             resetZoom()
         }
     }
@@ -343,24 +347,10 @@ class TouchEngine(
     fun cancelAllActiveInputs() {
         stopInertialScroll()
         releaseAllMouseButtons()
-        if (activeTouchPointers.isNotEmpty()) {
-            val cancelPoints = activeTouchPointers.entries
-                .take(MAX_TOUCH_POINTERS)
-                .map { (id, pt) ->
-                    FfiTouchPoint(
-                        id = id.toUInt(),
-                        phase = FfiTouchPhase.CANCEL,
-                        x = pt.u16X,
-                        y = pt.u16Y,
-                    )
-                }
-            activeTouchPointers.clear()
-            if (cancelPoints.isNotEmpty()) {
-                dispatcher.sendTouchEvent(cancelPoints)
-            }
-        }
+        cancelActiveDirectTouches()
         gesture = PointerGesture.IDLE
         directTouchZoomActive = false
+        suppressDirectTouchUntilAllUp = false
         scrollAxisLock = ScrollAxisLock.NONE
         activeSinglePointerId = MotionEvent.INVALID_POINTER_ID
         accumScrollX = 0f
@@ -433,6 +423,14 @@ class TouchEngine(
             event.actionMasked == MotionEvent.ACTION_CANCEL -> TouchActionType.CANCEL
             else -> return false
         }
+        val rawActionIndex = event.actionIndex
+        if ((action == TouchActionType.POINTER_DOWN ||
+                action == TouchActionType.POINTER_UP ||
+                action == TouchActionType.POINTER_CANCEL) &&
+            rawActionIndex >= MAX_TOUCH_POINTERS
+        ) {
+            return true
+        }
         val pointerCount = event.pointerCount.coerceAtMost(MAX_TOUCH_POINTERS)
         if (action == TouchActionType.MOVE && event.historySize > 0) {
             for (h in 0 until event.historySize) {
@@ -449,7 +447,7 @@ class TouchEngine(
                 onTouchFrame(
                     TouchFrame(
                         action = TouchActionType.MOVE,
-                        actionIndex = event.actionIndex,
+                        actionIndex = rawActionIndex,
                         eventTimeMs = event.getHistoricalEventTime(h),
                         pointers = histPointers,
                     )
@@ -469,7 +467,7 @@ class TouchEngine(
         return onTouchFrame(
             TouchFrame(
                 action = action,
-                actionIndex = event.actionIndex,
+                actionIndex = rawActionIndex,
                 eventTimeMs = event.eventTime,
                 pointers = pointers,
             )
@@ -550,23 +548,7 @@ class TouchEngine(
      */
     fun moveCursorDirectScreenDelta(dxPx: Float, dyPx: Float): Pair<Float, Float> {
         if (!dxPx.isFinite() || !dyPx.isFinite()) return currentCursorScreenPos()
-        val rect = viewportTransform.aspectFitRect()
-        val normDx = dxPx / (rect.width * viewportTransform.scale).coerceAtLeast(1f)
-        val normDy = dyPx / (rect.height * viewportTransform.scale).coerceAtLeast(1f)
-        val (curX, curY) = currentCursorNormalized()
-        val nextX = (curX + normDx).coerceIn(0f, 1f)
-        val nextY = (curY + normDy).coerceIn(0f, 1f)
-        fallbackCursorNormX = nextX
-        fallbackCursorNormY = nextY
-        dispatcher.onLocalCursorAbs(nextX, nextY)
-        dispatcher.sendMouseMoveAbs(normalizedToU16(nextX), normalizedToU16(nextY))
-        if (settings.cursorFollowOnZoom && viewportTransform.scale > ZOOM_PAN_THRESHOLD) {
-            val updated = viewportTransform.ensureNormalizedPointVisible(nextX, nextY)
-            if (updated != viewportTransform) {
-                viewportTransform = updated
-                dispatcher.onViewportTransformChanged(viewportTransform)
-            }
-        }
+        val (nextX, nextY) = applyCursorScreenDeltaAndAutoPan(dxPx, dyPx)
         return viewportTransform.normalizedToScreen(nextX, nextY)
     }
 
@@ -1079,28 +1061,13 @@ class TouchEngine(
         return true
     }
 
-    /**
-     * Integrates smooth accelerated trackpad deltas directly into clamped normalized desktop
-     * coordinates `[0, 1]` and sends `MouseMoveAbs` (strictly within the captured Windows display).
-     *
-     * This keeps the visible local cursor and real Windows cursor 100% locked pixel-for-pixel,
-     * avoids Windows Enhance-Pointer-Precision attenuation on slow aiming moves, and prevents
-     * the pointer from ever escaping onto an uncaptured secondary monitor.
-     */
-    private fun emitTrackpadMove(dx: Float, dy: Float, dtMs: Long) {
-        val dist = hypot(dx, dy)
-        if (!dist.isFinite() || dist == 0f) return
-        val gain = computeAccelerationGain(dist, dtMs) * settings.pointerSensitivity
-        val scaledDx = dx * gain
-        val scaledDy = dy * gain
-
+    private fun applyCursorScreenDeltaAndAutoPan(dxPx: Float, dyPx: Float): Pair<Float, Float> {
         val rect = viewportTransform.aspectFitRect()
-        val normDx = scaledDx / (rect.width * viewportTransform.scale).coerceAtLeast(1f)
-        val normDy = scaledDy / (rect.height * viewportTransform.scale).coerceAtLeast(1f)
-
+        val denomW = (rect.width * viewportTransform.scale).coerceAtLeast(1f)
+        val denomH = (rect.height * viewportTransform.scale).coerceAtLeast(1f)
         val (curX, curY) = currentCursorNormalized()
-        val nextX = (curX + normDx).coerceIn(0f, 1f)
-        val nextY = (curY + normDy).coerceIn(0f, 1f)
+        val nextX = (curX + dxPx / denomW).coerceIn(0f, 1f)
+        val nextY = (curY + dyPx / denomH).coerceIn(0f, 1f)
         fallbackCursorNormX = nextX
         fallbackCursorNormY = nextY
 
@@ -1114,16 +1081,41 @@ class TouchEngine(
                 dispatcher.onViewportTransformChanged(viewportTransform)
             }
         }
+        return nextX to nextY
+    }
+
+    /**
+     * Integrates smooth accelerated trackpad deltas directly into clamped normalized desktop
+     * coordinates `[0, 1]` and sends `MouseMoveAbs` (strictly within the captured Windows display).
+     *
+     * This keeps the visible local cursor and real Windows cursor 100% locked pixel-for-pixel,
+     * avoids Windows Enhance-Pointer-Precision attenuation on slow aiming moves, and prevents
+     * the pointer from ever escaping onto an uncaptured secondary monitor.
+     */
+    private fun emitTrackpadMove(dx: Float, dy: Float, dtMs: Long) {
+        val dist = hypot(dx, dy)
+        if (!dist.isFinite() || dist == 0f) return
+        val gain = computeAccelerationGain(dist, dtMs) * settings.pointerSensitivity
+        applyCursorScreenDeltaAndAutoPan(dx * gain, dy * gain)
+    }
+
+    private fun buildActiveTouchCancels(out: MutableList<FfiTouchPoint>) {
+        for ((id, pt) in activeTouchPointers) {
+            if (out.size >= MAX_TOUCH_POINTERS) {
+                dispatcher.sendTouchEvent(out.toList())
+                out.clear()
+            }
+            out.add(FfiTouchPoint(id.toUInt(), FfiTouchPhase.CANCEL, pt.u16X, pt.u16Y))
+        }
     }
 
     private fun cancelActiveDirectTouches() {
         if (activeTouchPointers.isEmpty()) return
-        val cancelPrev = activeTouchPointers.entries
-            .take(MAX_TOUCH_POINTERS)
-            .map { (id, pt) -> FfiTouchPoint(id.toUInt(), FfiTouchPhase.CANCEL, pt.u16X, pt.u16Y) }
+        val cancelBatch = ArrayList<FfiTouchPoint>(activeTouchPointers.size.coerceAtMost(MAX_TOUCH_POINTERS))
+        buildActiveTouchCancels(cancelBatch)
         activeTouchPointers.clear()
-        if (cancelPrev.isNotEmpty()) {
-            dispatcher.sendTouchEvent(cancelPrev)
+        if (cancelBatch.isNotEmpty()) {
+            dispatcher.sendTouchEvent(cancelBatch)
         }
     }
 
@@ -1134,7 +1126,31 @@ class TouchEngine(
      */
     private fun handleDirectTouchFrame(frame: TouchFrame): Boolean {
         val ptrs = frame.pointers
+        val actionPtr = if (frame.actionIndex in ptrs.indices) ptrs[frame.actionIndex] else null
+        val isExtraPointerAction = (frame.action == TouchActionType.POINTER_DOWN ||
+            frame.action == TouchActionType.POINTER_UP ||
+            frame.action == TouchActionType.POINTER_CANCEL) &&
+            frame.actionIndex >= MAX_TOUCH_POINTERS
+        if (isExtraPointerAction) {
+            return true
+        }
         val cappedPtrs = if (ptrs.size > MAX_TOUCH_POINTERS) ptrs.take(MAX_TOUCH_POINTERS) else ptrs
+
+        if (frame.action == TouchActionType.DOWN) {
+            directTouchZoomActive = false
+            suppressDirectTouchUntilAllUp = false
+        } else if (suppressDirectTouchUntilAllUp) {
+            if (frame.action == TouchActionType.UP || frame.action == TouchActionType.CANCEL) {
+                suppressDirectTouchUntilAllUp = false
+                directTouchZoomActive = false
+                return true
+            }
+            if (zoomEnabled && frame.action == TouchActionType.POINTER_DOWN && cappedPtrs.size >= 2) {
+                suppressDirectTouchUntilAllUp = false
+            } else {
+                return true
+            }
+        }
 
         // Explicit pinch-zoom & 2-finger pan when user enabled the `画面放大` switch
         if (zoomEnabled) {
@@ -1172,18 +1188,38 @@ class TouchEngine(
                                 directZoomPrevMidY = my
                                 directZoomPrevSpan = span
                             }
+                        } else {
+                            directTouchZoomActive = false
+                            suppressDirectTouchUntilAllUp = true
                         }
                         return true
                     }
                 }
                 TouchActionType.POINTER_UP, TouchActionType.POINTER_CANCEL -> {
                     if (directTouchZoomActive) {
+                        val remaining = if (actionPtr != null) {
+                            cappedPtrs.filter { it.id != actionPtr.id }
+                        } else {
+                            emptyList()
+                        }
+                        if (remaining.size >= 2) {
+                            val (mx, my, span) = midpointAndSpan(remaining[0], remaining[1])
+                            if (mx.isFinite() && my.isFinite() && span.isFinite()) {
+                                directZoomPrevMidX = mx
+                                directZoomPrevMidY = my
+                                directZoomPrevSpan = span
+                            }
+                        } else {
+                            directTouchZoomActive = false
+                            suppressDirectTouchUntilAllUp = true
+                        }
                         return true
                     }
                 }
                 TouchActionType.UP, TouchActionType.CANCEL -> {
                     if (directTouchZoomActive) {
                         directTouchZoomActive = false
+                        suppressDirectTouchUntilAllUp = false
                         return true
                     }
                 }
@@ -1191,19 +1227,17 @@ class TouchEngine(
             }
         } else if (directTouchZoomActive) {
             directTouchZoomActive = false
+            if (frame.action != TouchActionType.UP && frame.action != TouchActionType.CANCEL) {
+                suppressDirectTouchUntilAllUp = true
+            }
+            return true
         }
 
         val batch = ArrayList<FfiTouchPoint>(cappedPtrs.size)
 
         when (frame.action) {
             TouchActionType.DOWN -> {
-                if (activeTouchPointers.isNotEmpty()) {
-                    val cancelPrev = activeTouchPointers.entries
-                        .take(MAX_TOUCH_POINTERS)
-                        .map { (id, pt) -> FfiTouchPoint(id.toUInt(), FfiTouchPhase.CANCEL, pt.u16X, pt.u16Y) }
-                    activeTouchPointers.clear()
-                    dispatcher.sendTouchEvent(cancelPrev)
-                }
+                cancelActiveDirectTouches()
                 val p = cappedPtrs[0]
                 val norm = viewportTransform.screenToNormalized(p.x, p.y)
                 lastDirectTouchNorm = norm.normX to norm.normY
@@ -1212,10 +1246,9 @@ class TouchEngine(
             }
 
             TouchActionType.POINTER_DOWN -> {
-                val activePtr = ptrs.getOrNull(frame.actionIndex)
                 for (p in cappedPtrs) {
                     val norm = viewportTransform.screenToNormalized(p.x, p.y)
-                    val isNew = activePtr != null && p.id == activePtr.id
+                    val isNew = actionPtr != null && p.id == actionPtr.id
                     val phase = if (isNew || !activeTouchPointers.containsKey(p.id)) {
                         FfiTouchPhase.DOWN
                     } else {
@@ -1240,10 +1273,9 @@ class TouchEngine(
             }
 
             TouchActionType.POINTER_UP -> {
-                val upPtr = ptrs.getOrNull(frame.actionIndex)
                 for (p in cappedPtrs) {
                     val norm = viewportTransform.screenToNormalized(p.x, p.y)
-                    if (upPtr != null && p.id == upPtr.id) {
+                    if (actionPtr != null && p.id == actionPtr.id) {
                         activeTouchPointers.remove(p.id)
                         batch.add(FfiTouchPoint(p.id.toUInt(), FfiTouchPhase.UP, norm.u16X, norm.u16Y))
                     } else if (activeTouchPointers.containsKey(p.id)) {
@@ -1254,17 +1286,18 @@ class TouchEngine(
             }
 
             TouchActionType.POINTER_CANCEL -> {
-                val canceledPtr = ptrs.getOrNull(frame.actionIndex)
-                if (canceledPtr == null) {
+                if (actionPtr == null) {
                     for (p in cappedPtrs) {
                         val norm = viewportTransform.screenToNormalized(p.x, p.y)
+                        activeTouchPointers.remove(p.id)
                         batch.add(FfiTouchPoint(p.id.toUInt(), FfiTouchPhase.CANCEL, norm.u16X, norm.u16Y))
                     }
+                    buildActiveTouchCancels(batch)
                     activeTouchPointers.clear()
                 } else {
                     for (p in cappedPtrs) {
                         val norm = viewportTransform.screenToNormalized(p.x, p.y)
-                        if (p.id == canceledPtr.id) {
+                        if (p.id == actionPtr.id) {
                             activeTouchPointers.remove(p.id)
                             batch.add(FfiTouchPoint(p.id.toUInt(), FfiTouchPhase.CANCEL, norm.u16X, norm.u16Y))
                         } else if (activeTouchPointers.containsKey(p.id)) {
@@ -1279,22 +1312,26 @@ class TouchEngine(
                 for (p in cappedPtrs) {
                     val norm = viewportTransform.screenToNormalized(p.x, p.y)
                     lastDirectTouchNorm = norm.normX to norm.normY
+                    activeTouchPointers.remove(p.id)
                     batch.add(FfiTouchPoint(p.id.toUInt(), FfiTouchPhase.UP, norm.u16X, norm.u16Y))
                 }
+                buildActiveTouchCancels(batch)
                 activeTouchPointers.clear()
             }
 
             TouchActionType.CANCEL -> {
                 for (p in cappedPtrs) {
                     val norm = viewportTransform.screenToNormalized(p.x, p.y)
+                    activeTouchPointers.remove(p.id)
                     batch.add(FfiTouchPoint(p.id.toUInt(), FfiTouchPhase.CANCEL, norm.u16X, norm.u16Y))
                 }
+                buildActiveTouchCancels(batch)
                 activeTouchPointers.clear()
             }
         }
 
         if (batch.isNotEmpty()) {
-            dispatcher.sendTouchEvent(batch.take(MAX_TOUCH_POINTERS))
+            dispatcher.sendTouchEvent(batch)
         }
         return true
     }

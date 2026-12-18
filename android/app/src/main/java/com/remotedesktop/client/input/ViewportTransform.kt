@@ -91,12 +91,7 @@ data class ViewportTransform(
         const val MAX_SCALE = 5.0f
     }
 
-    fun aspectFitRect(): RectFCompat {
-        val vw = if (viewWidth.isFinite() && viewWidth > 0f) viewWidth else 1f
-        val vh = if (viewHeight.isFinite() && viewHeight > 0f) viewHeight else 1f
-        val rw = if (videoWidth.isFinite() && videoWidth > 0f) videoWidth else vw
-        val rh = if (videoHeight.isFinite() && videoHeight > 0f) videoHeight else vh
-
+    private fun computeAspectFitRect(vw: Float, vh: Float, rw: Float, rh: Float): RectFCompat {
         val viewAspect = vw / vh
         val videoAspect = rw / rh
 
@@ -114,6 +109,14 @@ data class ViewportTransform(
         return RectFCompat(left = left, top = top, width = max(1f, fitW), height = max(1f, fitH))
     }
 
+    fun aspectFitRect(): RectFCompat {
+        val vw = if (viewWidth.isFinite() && viewWidth > 0f) viewWidth else 1f
+        val vh = if (viewHeight.isFinite() && viewHeight > 0f) viewHeight else 1f
+        val rw = if (videoWidth.isFinite() && videoWidth > 0f) videoWidth else vw
+        val rh = if (videoHeight.isFinite() && videoHeight > 0f) videoHeight else vh
+        return computeAspectFitRect(vw, vh, rw, rh)
+    }
+
     fun clamped(): ViewportTransform {
         val safeViewW = if (viewWidth.isFinite() && viewWidth > 0f) viewWidth else 1f
         val safeViewH = if (viewHeight.isFinite() && viewHeight > 0f) viewHeight else 1f
@@ -121,16 +124,7 @@ data class ViewportTransform(
         val safeVidH = if (videoHeight.isFinite() && videoHeight > 0f) videoHeight else 1080f
         val safeScale = if (scale.isFinite()) scale.coerceIn(MIN_SCALE, MAX_SCALE) else MIN_SCALE
 
-        val base = copy(
-            viewWidth = safeViewW,
-            viewHeight = safeViewH,
-            videoWidth = safeVidW,
-            videoHeight = safeVidH,
-            scale = safeScale,
-            panX = 0f,
-            panY = 0f,
-        ).aspectFitRect()
-
+        val base = computeAspectFitRect(safeViewW, safeViewH, safeVidW, safeVidH)
         val maxPanX = max(0f, (base.width * safeScale - safeViewW) * 0.5f)
         val maxPanY = max(0f, (base.height * safeScale - safeViewH) * 0.5f)
 
@@ -147,6 +141,19 @@ data class ViewportTransform(
 
         val safeHorizontalOffset = if (horizontalOffsetPx.isFinite()) horizontalOffsetPx else 0f
         val safeVerticalOffset = if (verticalOffsetPx.isFinite()) verticalOffsetPx else 0f
+
+        if (viewWidth == safeViewW &&
+            viewHeight == safeViewH &&
+            videoWidth == safeVidW &&
+            videoHeight == safeVidH &&
+            scale == safeScale &&
+            panX == safePanX &&
+            panY == safePanY &&
+            horizontalOffsetPx == safeHorizontalOffset &&
+            verticalOffsetPx == safeVerticalOffset
+        ) {
+            return this
+        }
 
         return copy(
             viewWidth = safeViewW,

@@ -1,10 +1,12 @@
 package com.remotedesktop.client.media
 
+import uniffi.core_client_ffi.FfiVideoCodec
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
 
 /**
  * Pure Kotlin Annex-B H.264/HEVC NAL scanner for extracting parameter sets into `csd-0` / `csd-1`
- * and prepending inline parameter sets before IDR keyframes with zero payload-copy inspection.
+ * and writing normalized frames directly into `MediaCodec` input buffers with zero intermediate copies.
  */
 object AnnexBParser {
 
@@ -21,6 +23,30 @@ object AnnexBParser {
         override fun hashCode(): Int {
             var result = sps?.contentHashCode() ?: 0
             result = 31 * result + (pps?.contentHashCode() ?: 0)
+            return result
+        }
+    }
+
+    data class HevcSets(
+        val vps: ByteArray?,
+        val sps: ByteArray?,
+        val pps: ByteArray?,
+        val csd0: ByteArray?,
+    ) {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is HevcSets) return false
+            return vps.contentEquals(other.vps) &&
+                sps.contentEquals(other.sps) &&
+                pps.contentEquals(other.pps) &&
+                csd0.contentEquals(other.csd0)
+        }
+
+        override fun hashCode(): Int {
+            var result = vps?.contentHashCode() ?: 0
+            result = 31 * result + (sps?.contentHashCode() ?: 0)
+            result = 31 * result + (pps?.contentHashCode() ?: 0)
+            result = 31 * result + (csd0?.contentHashCode() ?: 0)
             return result
         }
     }
@@ -63,25 +89,6 @@ object AnnexBParser {
         } else if (currentBodyStart < 0) {
             visitor(0, len)
         }
-    }
-
-    fun splitNalUnits(annexB: ByteArray): List<ByteArray> {
-        if (annexB.isEmpty()) return emptyList()
-        val result = ArrayList<ByteArray>(4)
-        forEachNalRange(annexB) { bodyStart, bodyEnd ->
-            val bodyLen = bodyEnd - bodyStart
-            if (bodyLen > 0) {
-                val withStartCode = ByteArray(4 + bodyLen)
-                withStartCode[0] = 0
-                withStartCode[1] = 0
-                withStartCode[2] = 0
-                withStartCode[3] = 1
-                System.arraycopy(annexB, bodyStart, withStartCode, 4, bodyLen)
-                result.add(withStartCode)
-            }
-            true
-        }
-        return result
     }
 
     /**
@@ -170,10 +177,12 @@ object AnnexBParser {
     }
 
     /**
-     * Extracts HEVC VPS (NAL type 32), SPS (33), and PPS (34) units from [annexB] in canonical
-     * `VPS + SPS + PPS` order with 4-byte Annex-B start codes for `MediaCodec` `csd-0`.
+     * Extracts HEVC VPS (32), SPS (33), and PPS (34) individually as well as combined `VPS+SPS+PPS`
+     * bytes with 4-byte Annex-B start codes so both `csd-0` and zero-copy [writeNormalizedFrame]
+     * reuse cached slices without intermediate allocation.
      */
-    fun extractHevcParameterSets(annexB: ByteArray): ByteArray? {
+    fun extractHevcSets(annexB: ByteArray): HevcSets {
+        if (annexB.isEmpty()) return HevcSets(null, null, null, null)
         var vpsOut: ByteArrayOutputStream? = null
         var spsOut: ByteArrayOutputStream? = null
         var ppsOut: ByteArrayOutputStream? = null
@@ -197,13 +206,36 @@ object AnnexBParser {
             }
             true
         }
-        val combined = ByteArrayOutputStream()
-        vpsOut?.toByteArray()?.let { combined.write(it) }
-        spsOut?.toByteArray()?.let { combined.write(it) }
-        ppsOut?.toByteArray()?.let { combined.write(it) }
-        val bytes = combined.toByteArray()
-        return if (bytes.isEmpty()) null else bytes
+        val vps = vpsOut?.toByteArray()
+        val sps = spsOut?.toByteArray()
+        val pps = ppsOut?.toByteArray()
+        val combinedSize = (vps?.size ?: 0) + (sps?.size ?: 0) + (pps?.size ?: 0)
+        val csd0 = if (combinedSize > 0) {
+            ByteArray(combinedSize).also { out ->
+                var pos = 0
+                if (vps != null) {
+                    System.arraycopy(vps, 0, out, pos, vps.size)
+                    pos += vps.size
+                }
+                if (sps != null) {
+                    System.arraycopy(sps, 0, out, pos, sps.size)
+                    pos += sps.size
+                }
+                if (pps != null) {
+                    System.arraycopy(pps, 0, out, pos, pps.size)
+                }
+            }
+        } else {
+            null
+        }
+        return HevcSets(vps = vps, sps = sps, pps = pps, csd0 = csd0)
     }
+
+    /**
+     * Extracts HEVC VPS (NAL type 32), SPS (33), and PPS (34) units from [annexB] in canonical
+     * `VPS + SPS + PPS` order with 4-byte Annex-B start codes for `MediaCodec` `csd-0`.
+     */
+    fun extractHevcParameterSets(annexB: ByteArray): ByteArray? = extractHevcSets(annexB).csd0
 
     /**
      * Prepends missing Annex-B HEVC VPS (32) / SPS (33) / PPS (34) parameter sets from [extradata]
@@ -267,6 +299,107 @@ object AnnexBParser {
         }
         System.arraycopy(frameData, 0, combined, offset, frameData.size)
         return combined
+    }
+
+    /**
+     * Writes [frameData] directly into [dst] with normalized Annex-B 4-byte start code and any
+     * missing cached parameter sets (`VPS`/`SPS`/`PPS` for HEVC, `SPS`/`PPS` for H.264) prepended
+     * ahead of IDR keyframes with ZERO intermediate `ByteArray` or `ByteArrayOutputStream` allocation.
+     *
+     * Returns the exact number of bytes written, `0` when [frameData] is empty, or `-1` when the
+     * normalized frame exceeds [dst.remaining].
+     */
+    fun writeNormalizedFrame(
+        frameData: ByteArray,
+        codec: FfiVideoCodec,
+        isIdr: Boolean,
+        cachedSps: ByteArray?,
+        cachedPps: ByteArray?,
+        cachedVps: ByteArray?,
+        dst: ByteBuffer,
+    ): Int {
+        if (frameData.isEmpty()) return 0
+        val hasSc = hasStartCode(frameData)
+        val scExtra = if (hasSc) 0 else 4
+
+        var vpsPrefix: ByteArray? = null
+        var spsPrefix: ByteArray? = null
+        var ppsPrefix: ByteArray? = null
+
+        if (isIdr) {
+            when (codec) {
+                FfiVideoCodec.H264 -> {
+                    if (cachedSps != null || cachedPps != null) {
+                        var hasSps = false
+                        var hasPps = false
+                        forEachNalRange(frameData) { bodyStart, bodyEnd ->
+                            if (bodyEnd > bodyStart) {
+                                when (frameData[bodyStart].toInt() and 0x1F) {
+                                    7 -> hasSps = true
+                                    8 -> hasPps = true
+                                }
+                            }
+                            !(hasSps && hasPps)
+                        }
+                        if (!hasSps && cachedSps != null && cachedSps.isNotEmpty()) spsPrefix = cachedSps
+                        if (!hasPps && cachedPps != null && cachedPps.isNotEmpty()) ppsPrefix = cachedPps
+                    }
+                }
+
+                FfiVideoCodec.HEVC -> {
+                    if (cachedVps != null || cachedSps != null || cachedPps != null) {
+                        var hasVps = false
+                        var hasSps = false
+                        var hasPps = false
+                        forEachNalRange(frameData) { bodyStart, bodyEnd ->
+                            if (bodyEnd - bodyStart > 1) {
+                                when ((frameData[bodyStart].toInt() ushr 1) and 0x3F) {
+                                    32 -> hasVps = true
+                                    33 -> hasSps = true
+                                    34 -> hasPps = true
+                                }
+                            }
+                            !(hasVps && hasSps && hasPps)
+                        }
+                        if (!hasVps && cachedVps != null && cachedVps.isNotEmpty()) vpsPrefix = cachedVps
+                        if (!hasSps && cachedSps != null && cachedSps.isNotEmpty()) spsPrefix = cachedSps
+                        if (!hasPps && cachedPps != null && cachedPps.isNotEmpty()) ppsPrefix = cachedPps
+                    }
+                }
+
+                FfiVideoCodec.AV1 -> Unit
+            }
+        }
+
+        val vpsLen = vpsPrefix?.let { it.size + (if (hasStartCode(it)) 0 else 4) } ?: 0
+        val spsLen = spsPrefix?.let { it.size + (if (hasStartCode(it)) 0 else 4) } ?: 0
+        val ppsLen = ppsPrefix?.let { it.size + (if (hasStartCode(it)) 0 else 4) } ?: 0
+        val totalLen = vpsLen + spsLen + ppsLen + scExtra + frameData.size
+        if (totalLen > dst.remaining()) return -1
+
+        writePrefixedUnitIfPresent(dst, vpsPrefix)
+        writePrefixedUnitIfPresent(dst, spsPrefix)
+        writePrefixedUnitIfPresent(dst, ppsPrefix)
+        if (!hasSc) {
+            writeStartCode4(dst)
+        }
+        dst.put(frameData)
+        return totalLen
+    }
+
+    private fun writePrefixedUnitIfPresent(dst: ByteBuffer, unit: ByteArray?) {
+        if (unit == null) return
+        if (!hasStartCode(unit)) {
+            writeStartCode4(dst)
+        }
+        dst.put(unit)
+    }
+
+    private fun writeStartCode4(dst: ByteBuffer) {
+        dst.put(0)
+        dst.put(0)
+        dst.put(0)
+        dst.put(1)
     }
 
     private fun prependStartCode(frameData: ByteArray): ByteArray {

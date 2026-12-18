@@ -615,86 +615,6 @@ mod platform {
             store_cache(st);
         }
     }
-
-    /// Backwards-compatible alias for [`sync_autostart_if_moved`].
-    pub fn sync_if_elevated_and_moved() {
-        sync_autostart_if_moved();
-    }
-
-    /// Launches the current executable via standard Windows UAC (`runas` verb) with extra CLI args,
-    /// stripping transient auto-start flags from the inherited argument list.
-    pub fn relaunch_elevated_with_args(extra_args: &[&str], force_minimized: Option<bool>) -> Result<(), String> {
-        use std::os::windows::ffi::OsStrExt;
-        use windows::core::PCWSTR;
-        use windows::Win32::UI::Shell::ShellExecuteW;
-        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
-        let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
-        let verb: Vec<u16> = "runas\0".encode_utf16().collect();
-        let file: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
-
-        let mut args: Vec<String> = Vec::new();
-        for a in std::env::args().skip(1) {
-            if matches!(
-                a.as_str(),
-                "--install-elevated-autostart"
-                    | "--remove-autostart-only"
-                    | "--switch-user-autostart-only"
-                    | "--minimized"
-            ) {
-                continue;
-            }
-            args.push(a);
-        }
-        let had_minimized = std::env::args().skip(1).any(|a| a == "--minimized");
-        let want_minimized = force_minimized.unwrap_or(had_minimized);
-        if want_minimized {
-            args.push("--minimized".to_string());
-        }
-        for extra in extra_args {
-            args.push((*extra).to_string());
-        }
-
-        let args_str = args
-            .into_iter()
-            .map(|a| {
-                if a.contains(' ') || a.contains('\t') {
-                    format!("\"{}\"", a.replace('"', "\\\""))
-                } else {
-                    a
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-
-        let params: Vec<u16> = if args_str.is_empty() {
-            vec![0]
-        } else {
-            args_str.encode_utf16().chain(Some(0)).collect()
-        };
-
-        let ret = unsafe {
-            ShellExecuteW(
-                None,
-                PCWSTR(verb.as_ptr()),
-                PCWSTR(file.as_ptr()),
-                if args_str.is_empty() {
-                    PCWSTR::null()
-                } else {
-                    PCWSTR(params.as_ptr())
-                },
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        if (ret.0 as isize) <= 32 {
-            return Err(format!(
-                "UAC authorization cancelled or failed (code={})",
-                ret.0 as isize
-            ));
-        }
-        Ok(())
-    }
 }
 
 #[cfg(not(windows))]
@@ -714,18 +634,11 @@ mod platform {
         Err("auto-start is only supported on Windows".to_string())
     }
     pub fn sync_autostart_if_moved() {}
-    pub fn sync_if_elevated_and_moved() {}
-    pub fn relaunch_elevated_with_args(
-        _extra_args: &[&str],
-        _force_minimized: Option<bool>,
-    ) -> Result<(), String> {
-        Err("UAC elevation is only supported on Windows".to_string())
-    }
 }
 
 pub use platform::{
     disable_all, enable_elevated_task, enable_user_run, query_status_uncached,
-    relaunch_elevated_with_args, sync_autostart_if_moved, sync_if_elevated_and_moved,
+    sync_autostart_if_moved,
 };
 
 #[cfg(test)]
