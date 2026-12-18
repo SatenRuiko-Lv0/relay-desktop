@@ -171,11 +171,9 @@ class Phase2LayoutAndGestureMatrixTest {
             val px = p.density
             val containerW = p.widthDp.value * px
             val sidebarBounds = composeRule.onNodeWithTag("RightRemoteSidebar").fetchSemanticsNode().boundsInRoot
-            val expectedSidebarW = (RIGHT_SIDEBAR_WIDTH_DP + p.safeInsets.end).value * px
-            assertEquals("${p.name}: sidebar outer background spans across end cutout", expectedSidebarW, sidebarBounds.width, 2f)
+            val expectedSidebarW = computeRightSidebarDockWidthDp(0.dp, p.safeInsets.end).value * px
+            assertEquals("${p.name}: sidebar dock width matches zero-overlap helper", expectedSidebarW, sidebarBounds.width, 2f)
             assertEquals("${p.name}: sidebar flush to container right edge", containerW, sidebarBounds.right, 2f)
-            val contentW = (sidebarBounds.width - p.safeInsets.end.value * px)
-            assertEquals("${p.name}: interactive sidebar content remains uncompressed 64dp", RIGHT_SIDEBAR_WIDTH_DP.value * px, contentW, 2f)
 
             val drawerBounds = composeRule.onNodeWithTag("RightControlDrawer").fetchSemanticsNode().boundsInRoot
             val minLeftPx = (p.safeInsets.start + 44.dp).value * px - 2f

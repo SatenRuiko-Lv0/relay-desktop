@@ -216,21 +216,25 @@ internal fun HostsTabScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        val heroBrush = remember(accent) {
-                            Brush.linearGradient(listOf(accent, Color(0xFF5856D6)))
-                        }
                         Box(
                             modifier = Modifier
                                 .size(60.dp)
                                 .clip(RoundedCornerShape(18.dp))
-                                .background(heroBrush),
+                                .background(
+                                    Color.White.copy(alpha = if (isDark) 0.10f else 0.78f),
+                                )
+                                .border(
+                                    0.9.dp,
+                                    Color.White.copy(alpha = if (isDark) 0.24f else 0.92f),
+                                    RoundedCornerShape(18.dp),
+                                ),
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Computer,
                                 contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.size(32.dp),
+                                tint = colors.onSurface,
+                                modifier = Modifier.size(30.dp),
                             )
                         }
                         Text(
@@ -483,14 +487,8 @@ internal fun OnlineHostCard(
     } else {
         "在线可连接"
     }
-    val iconBrush = remember(accent, isDark) {
-        Brush.linearGradient(
-            listOf(
-                accent.copy(alpha = if (isDark) 0.28f else 0.16f),
-                Color(0xFF5856D6).copy(alpha = if (isDark) 0.24f else 0.12f),
-            )
-        )
-    }
+    val iconBg = if (isDark) Color.White.copy(alpha = 0.09f) else Color.Black.copy(alpha = 0.05f)
+    val iconRim = if (isDark) Color.White.copy(alpha = 0.18f) else Color.White.copy(alpha = 0.85f)
 
     ShellCard {
         Column(
@@ -508,13 +506,14 @@ internal fun OnlineHostCard(
                     modifier = Modifier
                         .size(46.dp)
                         .clip(RoundedCornerShape(14.dp))
-                        .background(iconBrush),
+                        .background(iconBg)
+                        .border(0.75.dp, iconRim, RoundedCornerShape(14.dp)),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Computer,
                         contentDescription = null,
-                        tint = accent,
+                        tint = colors.onSurface,
                         modifier = Modifier.size(24.dp),
                     )
                 }

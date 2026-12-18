@@ -4,6 +4,7 @@ import android.os.Build
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -39,6 +40,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -47,6 +49,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.remotedesktop.client.ui.theme.appleAccentColor
+import com.remotedesktop.client.ui.theme.isInDarkTheme
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -70,6 +73,7 @@ internal fun RecordsTabScreen(
 ) {
     val context = LocalContext.current
     val accent = appleAccentColor()
+    val isDark = isInDarkTheme()
     val colors = MaterialTheme.colorScheme
     var showLegacyPair by remember { mutableStateOf(false) }
     var legacyUriInput by remember { mutableStateOf("") }
@@ -144,7 +148,12 @@ internal fun RecordsTabScreen(
                             Row(
                                 modifier = Modifier
                                     .clip(CircleShape)
-                                    .background(accent.copy(alpha = 0.14f))
+                                    .background(if (isDark) Color.White.copy(alpha = 0.09f) else Color.Black.copy(alpha = 0.05f))
+                                    .border(
+                                        0.75.dp,
+                                        if (isDark) Color.White.copy(alpha = 0.20f) else Color.White.copy(alpha = 0.85f),
+                                        CircleShape,
+                                    )
                                     .padding(horizontal = 12.dp, vertical = 7.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),

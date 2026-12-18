@@ -2,8 +2,13 @@ package com.remotedesktop.client
 
 import androidx.activity.OnBackPressedDispatcher
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.History
@@ -42,13 +47,14 @@ import com.remotedesktop.client.input.TouchSettings
 import com.remotedesktop.client.ui.AppUiSettings
 import com.remotedesktop.client.ui.LeftMonitorSwitchPill
 import com.remotedesktop.client.ui.LeftQuickShortcutEdgeAndRail
+import com.remotedesktop.client.ui.LeftTelemetryOverlay
 import com.remotedesktop.client.ui.MainShell
 import com.remotedesktop.client.ui.QuickShortcutDefaults
 import com.remotedesktop.client.ui.QuickShortcutItem
-import com.remotedesktop.client.ui.RIGHT_SIDEBAR_WIDTH_DP
 import com.remotedesktop.client.ui.RemoteDisplayInfo
 import com.remotedesktop.client.ui.RightRemoteSidebar
 import com.remotedesktop.client.ui.SafeEdgeInsets
+import com.remotedesktop.client.ui.computeRightSidebarDockWidthDp
 import com.remotedesktop.client.ui.liquid.DampedDragAnimation
 import com.remotedesktop.client.ui.liquid.asymptoticRubberBand
 import com.remotedesktop.client.ui.reorderQuickShortcutItems
@@ -370,11 +376,18 @@ class V101LiquidGlassAndUxPolishTest {
     }
 
     @Test
-    fun `RightRemoteSidebar sits flush against absolute right edge with zero outer padding even with cutout insets`() {
+    fun `RightRemoteSidebar sits flush against right edge inside right black bar with zero desktop overlap and non-truncated 303ms`() {
+        assertEquals(58.dp, computeRightSidebarDockWidthDp(rightBlackBarDp = 0.dp, safeEndDp = 38.dp))
+        assertEquals(58.dp, computeRightSidebarDockWidthDp(rightBlackBarDp = 40.dp, safeEndDp = 38.dp))
+        assertEquals(72.dp, computeRightSidebarDockWidthDp(rightBlackBarDp = 72.dp, safeEndDp = 38.dp))
+        assertEquals(76.dp, computeRightSidebarDockWidthDp(rightBlackBarDp = 98.dp, safeEndDp = 38.dp))
+
         var safeInsets by mutableStateOf(SafeEdgeInsets())
+        var rightBlackBarDp by mutableStateOf(0.dp)
         val density = 2.625f
         val widthDp = 800.dp
         val heightDp = 360.dp
+        val highLatencyStats = sampleStats().copy(ewmaRttMs = 303.0, lastRttMs = 303uL)
 
         composeRule.setContent {
             CompositionLocalProvider(LocalDensity provides Density(density, 1f)) {
@@ -382,7 +395,7 @@ class V101LiquidGlassAndUxPolishTest {
                     Box(modifier = Modifier.size(widthDp, heightDp)) {
                         RightRemoteSidebar(
                             sessionState = FfiSessionState.Connected(FfiTransportKind.TCP_RELAY),
-                            stats = sampleStats(),
+                            stats = highLatencyStats,
                             safeInsets = safeInsets,
                             touchSettings = TouchSettings(),
                             drawerExpanded = false,
@@ -395,6 +408,7 @@ class V101LiquidGlassAndUxPolishTest {
                             onShowDesktop = {},
                             onShowAllWindows = {},
                             onToggleTelemetry = {},
+                            rightBlackBarDp = rightBlackBarDp,
                             modifier = Modifier.align(Alignment.CenterEnd),
                         )
                     }
@@ -409,16 +423,64 @@ class V101LiquidGlassAndUxPolishTest {
         assertEquals(containerW, noCutoutBounds.right, 1f)
         assertEquals(0f, noCutoutBounds.top, 1f)
         assertEquals(containerH, noCutoutBounds.bottom, 1f)
-        assertEquals(RIGHT_SIDEBAR_WIDTH_DP.value * density, noCutoutBounds.width, 1.5f)
+        assertEquals(58f * density, noCutoutBounds.width, 1.5f)
+        composeRule.onNodeWithText("303ms").assertIsDisplayed()
 
-        safeInsets = SafeEdgeInsets(top = 24.dp, bottom = 20.dp, end = 36.dp)
+        // Landscape phone with right cutout (38dp) + 72dp black bar: width stays strictly <= 72dp (0 px desktop overlap)
+        safeInsets = SafeEdgeInsets(top = 24.dp, bottom = 20.dp, end = 38.dp)
+        rightBlackBarDp = 72.dp
         composeRule.waitForIdle()
 
         val cutoutBounds = composeRule.onNodeWithTag("RightRemoteSidebar").fetchSemanticsNode().boundsInRoot
         assertEquals(containerW, cutoutBounds.right, 1f)
         assertEquals(0f, cutoutBounds.top, 1f)
         assertEquals(containerH, cutoutBounds.bottom, 1f)
-        assertEquals((RIGHT_SIDEBAR_WIDTH_DP + 36.dp).value * density, cutoutBounds.width, 1.5f)
+        assertEquals(72f * density, cutoutBounds.width, 1.5f)
+        assertTrue(
+            "Right sidebar left edge (${cutoutBounds.left}) must not cross desktop boundary (${containerW - 72f * density})",
+            cutoutBounds.left >= containerW - 72f * density - 1f,
+        )
+        composeRule.onNodeWithText("303ms").assertIsDisplayed()
+    }
+
+    @Test
+    fun `LeftMonitorSwitchPill stacks directly below LeftTelemetryOverlay at TopStart without overlap`() {
+        val displays = listOf(
+            RemoteDisplayInfo(0, "Primary", width = 1920, height = 1080, isPrimary = true),
+            RemoteDisplayInfo(1, "Secondary", left = 1920, width = 1920, height = 1080),
+        )
+        composeRule.setContent {
+            AppTheme(themeMode = ThemeMode.DARK, useMonet = false, enableFloatingBottomBar = false) {
+                Box(modifier = Modifier.size(891.dp, 411.dp)) {
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(start = 4.dp, top = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        LeftTelemetryOverlay(
+                            sessionState = FfiSessionState.Connected(FfiTransportKind.TCP_RELAY),
+                            stats = sampleStats(),
+                            videoHeight = 1080,
+                            modifier = Modifier.widthIn(min = 50.dp, max = 64.dp),
+                        )
+                        LeftMonitorSwitchPill(
+                            displays = displays,
+                            activeMonitorIndex = 0,
+                            onCycleMonitor = {},
+                            modifier = Modifier.width(54.dp),
+                        )
+                    }
+                }
+            }
+        }
+        composeRule.waitForIdle()
+        val telemetryBounds = composeRule.onNodeWithText("42ms").fetchSemanticsNode().boundsInRoot
+        val monitorBounds = composeRule.onNodeWithTag("LeftMonitorSwitchPill").fetchSemanticsNode().boundsInRoot
+        assertTrue(
+            "LeftMonitorSwitchPill top (${monitorBounds.top}) must sit cleanly below telemetry HUD bottom (${telemetryBounds.bottom})",
+            monitorBounds.top >= telemetryBounds.bottom,
+        )
     }
 
     @Test

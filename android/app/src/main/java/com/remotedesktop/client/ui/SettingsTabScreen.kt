@@ -529,15 +529,16 @@ private fun SimplifiedNetworkModeOption(
     val colors = MaterialTheme.colorScheme
     val liquid = LocalEnableLiquidGlass.current
     val bgColor = when {
-        selected && liquid -> accent.copy(alpha = if (isDark) 0.22f else 0.12f)
-        selected -> accent.copy(alpha = 0.14f)
-        liquid -> if (isDark) Color(0x88172030) else Color(0x88DCE6F7)
+        selected && liquid -> if (isDark) Color.White.copy(alpha = 0.13f) else Color.White.copy(alpha = 0.90f)
+        selected -> accent.copy(alpha = 0.12f)
+        liquid -> if (isDark) Color.White.copy(alpha = 0.045f) else Color.Black.copy(alpha = 0.03f)
         else -> colors.surfaceContainerHigh
     }
     val rimColor = when {
-        selected -> accent.copy(alpha = if (isDark) 0.72f else 0.68f)
-        isDark -> Color.White.copy(alpha = 0.14f)
-        else -> Color.White.copy(alpha = 0.80f)
+        selected && liquid -> if (isDark) Color.White.copy(alpha = 0.42f) else Color.Black.copy(alpha = 0.14f)
+        selected -> accent.copy(alpha = 0.55f)
+        isDark -> Color.White.copy(alpha = 0.12f)
+        else -> Color.White.copy(alpha = 0.78f)
     }
     Row(
         modifier = modifier
@@ -776,10 +777,23 @@ private fun GeoStatusBadge(
     text: String,
     color: Color,
 ) {
+    val isDark = isInDarkTheme()
+    val liquid = LocalEnableLiquidGlass.current
+    val bg = when {
+        liquid && isDark -> Color.White.copy(alpha = 0.09f)
+        liquid -> Color.White.copy(alpha = 0.72f)
+        else -> color.copy(alpha = 0.12f)
+    }
+    val rim = when {
+        liquid && isDark -> Color.White.copy(alpha = 0.18f)
+        liquid -> Color.White.copy(alpha = 0.90f)
+        else -> Color.Transparent
+    }
     Row(
         modifier = Modifier
             .clip(CircleShape)
-            .background(color.copy(alpha = 0.14f))
+            .background(bg)
+            .border(if (liquid) 0.7.dp else 0.dp, rim, CircleShape)
             .padding(horizontal = 10.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -814,15 +828,15 @@ private fun GeoPolicyOptionButton(
     val colors = MaterialTheme.colorScheme
     val liquid = LocalEnableLiquidGlass.current
     val fill = when {
-        selected && liquid -> if (isDark) Color(0xD626344A) else Color(0xF5FFFFFF)
+        selected && liquid -> if (isDark) Color.White.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.92f)
         selected -> colors.surfaceContainer
-        liquid -> if (isDark) Color(0x77172030) else Color(0x77DCE6F7)
+        liquid -> if (isDark) Color.White.copy(alpha = 0.05f) else Color.Black.copy(alpha = 0.04f)
         else -> colors.surfaceContainerHigh
     }
     val borderColor = when {
-        selected && liquid -> Color.White.copy(alpha = if (isDark) 0.34f else 0.95f)
-        selected -> accent.copy(alpha = 0.65f)
-        else -> if (isDark) Color.White.copy(alpha = 0.12f) else Color.White.copy(alpha = 0.72f)
+        selected && liquid -> if (isDark) Color.White.copy(alpha = 0.44f) else Color.Black.copy(alpha = 0.14f)
+        selected -> accent.copy(alpha = 0.55f)
+        else -> if (isDark) Color.White.copy(alpha = 0.12f) else Color.White.copy(alpha = 0.78f)
     }
     Surface(
         shape = GeoOptionShape,
@@ -841,7 +855,7 @@ private fun GeoPolicyOptionButton(
         ) {
             Text(
                 text = label,
-                color = if (selected) accent else colors.onSurfaceVariant,
+                color = if (selected) colors.onSurface else colors.onSurfaceVariant,
                 fontSize = 12.sp,
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                 textAlign = TextAlign.Center,

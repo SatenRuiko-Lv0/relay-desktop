@@ -253,10 +253,9 @@ fun LeftMonitorSwitchPill(
 
     RemoteLiquidGlassSurface(
         shape = OverlayGlassCardShape15,
-        alphaScale = if (canSwitch) 0.90f else 0.68f,
-        accentTint = if (canSwitch) Color(0xFF2563EB) else null,
+        alphaScale = if (canSwitch) 0.88f else 0.66f,
         modifier = modifier
-            .width(46.dp)
+            .width(54.dp)
             .graphicsLayer {
                 scaleX = pressScale
                 scaleY = pressScale
@@ -282,20 +281,20 @@ fun LeftMonitorSwitchPill(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(vertical = 7.dp, horizontal = 3.dp),
+                .padding(vertical = 6.dp, horizontal = 3.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             Icon(
                 imageVector = Icons.Default.Monitor,
                 contentDescription = null,
-                tint = if (canSwitch) Color(0xFF93C5FD) else Color(0xFF94A3B8),
-                modifier = Modifier.size(16.dp),
+                tint = if (canSwitch) Color.White else Color(0xFFA1A1AA),
+                modifier = Modifier.size(15.dp),
             )
             Text(
                 text = "屏$current/$total",
-                color = if (canSwitch) Color.White else Color(0xFFCBD5E1),
-                fontSize = 9.5.sp,
+                color = if (canSwitch) Color.White else Color(0xFFD4D4D8),
+                fontSize = 9.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Clip,
@@ -336,7 +335,6 @@ fun LockScreenUnlockOverlay(
             ) {
                 RemoteLiquidGlassSurface(
                     shape = ContinuousCapsule,
-                    accentTint = if (hostLockState.serviceReady) Color(0xFF2563EB) else Color(0xFF475569),
                     alphaScale = 0.96f,
                     modifier = Modifier
                         .weight(1f, fill = false)
@@ -397,7 +395,7 @@ fun LockScreenUnlockOverlay(
                             Icon(
                                 imageVector = Icons.Default.Key,
                                 contentDescription = "修改解锁密码",
-                                tint = Color(0xFFBAE6FD),
+                                tint = Color(0xFFE5E7EB),
                                 modifier = Modifier.size(18.dp),
                             )
                         }
@@ -439,9 +437,9 @@ fun UnlockPasswordSetupDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         modifier = Modifier.imePadding(),
-        containerColor = Color(0xF5141B2A),
+        containerColor = Color(0xF5141518),
         titleContentColor = Color.White,
-        textContentColor = Color(0xFFCBD5E1),
+        textContentColor = Color(0xFFD4D4D8),
         title = {
             Text(
                 text = if (hasExisting) "更新本地解锁密码" else "设置 Windows 一键解锁密码",
@@ -477,7 +475,7 @@ fun UnlockPasswordSetupDialog(
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedTextColor = Color.White,
                         unfocusedTextColor = Color.White,
-                        focusedBorderColor = Color(0xFF60A5FA),
+                        focusedBorderColor = Color.White.copy(alpha = 0.65f),
                         unfocusedBorderColor = Color.White.copy(alpha = 0.24f),
                     ),
                     modifier = Modifier
@@ -498,7 +496,7 @@ fun UnlockPasswordSetupDialog(
             ) {
                 Text(
                     text = if (unlockImmediately) "保存并立即解锁" else "保存",
-                    color = if (password.isNotEmpty()) Color(0xFF60A5FA) else Color(0xFF475569),
+                    color = if (password.isNotEmpty()) Color.White else Color(0xFF71717A),
                     fontWeight = FontWeight.Bold,
                 )
             }
@@ -534,12 +532,10 @@ fun ZoomResetChip(
     onResetZoom: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Surface(
+    RemoteLiquidGlassSurface(
         shape = CircleShape,
-        color = Color(0xDD0A84FF),
-        modifier = modifier
-            .border(0.75.dp, Color.White.copy(alpha = 0.28f), CircleShape)
-            .clickable(onClick = onResetZoom),
+        alphaScale = 0.86f,
+        modifier = modifier.clickable(onClick = onResetZoom),
     ) {
         Text(
             text = "${"%.1f".format(zoomScale)}x 还原",

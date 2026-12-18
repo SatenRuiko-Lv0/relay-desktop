@@ -146,14 +146,14 @@ internal fun UuRightControlDrawer(
     val displayRttMs = resolveDisplayRttMs(stats)
     val displayFps = renderedFps?.takeIf { it > 0.0 } ?: stats.rxFps
     val drawerChipColors = FilterChipDefaults.filterChipColors(
-        containerColor = Color(0xFF232732),
-        labelColor = Color(0xFFE2E8F0),
-        iconColor = Color(0xFFCBD5E1),
-        selectedContainerColor = Color(0xFF2563EB),
+        containerColor = Color.White.copy(alpha = 0.07f),
+        labelColor = Color(0xFFE5E7EB),
+        iconColor = Color(0xFFD4D4D8),
+        selectedContainerColor = Color.White.copy(alpha = 0.22f),
         selectedLabelColor = Color.White,
         selectedLeadingIconColor = Color.White,
     )
-    val drawerControlBackdrop = remember { ColorBackdrop(Color(0xFF1E2636)) }
+    val drawerControlBackdrop = remember { ColorBackdrop(Color(0xFF141518)) }
 
     fun applyDisplayUpdate(updated: ControlPanelUiState) {
         onPanelUiStateChange(updated)
@@ -244,13 +244,13 @@ internal fun UuRightControlDrawer(
                                         modifier = Modifier
                                             .size(30.dp)
                                             .clip(CircleShape)
-                                            .background(Color(0xFF262B36)),
+                                            .background(Color.White.copy(alpha = 0.10f)),
                                         contentAlignment = Alignment.Center,
                                     ) {
                                         Icon(
                                             imageVector = Icons.Default.Close,
                                             contentDescription = "关闭抽屉",
-                                            tint = Color(0xFFCBD5E1),
+                                            tint = Color(0xFFE5E7EB),
                                             modifier = Modifier.size(16.dp),
                                         )
                                     }
@@ -432,7 +432,15 @@ internal fun UuRightControlDrawer(
                                                 modifier = Modifier
                                                     .defaultMinSize(minHeight = 36.dp)
                                                     .clip(CircleShape)
-                                                    .background(if (selected) Color(0xFF2563EB) else Color(0xFF232732))
+                                                    .background(
+                                                        if (selected) Color.White.copy(alpha = 0.22f)
+                                                        else Color.White.copy(alpha = 0.08f),
+                                                    )
+                                                    .border(
+                                                        0.75.dp,
+                                                        if (selected) Color.White.copy(alpha = 0.48f) else Color.White.copy(alpha = 0.14f),
+                                                        CircleShape,
+                                                    )
                                                     .clickable {
                                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                         onSelectMonitor(disp.index)
@@ -442,7 +450,7 @@ internal fun UuRightControlDrawer(
                                             ) {
                                                 Text(
                                                     text = "屏 ${disp.index + 1}",
-                                                    color = if (selected) Color.White else Color(0xFFCBD5E1),
+                                                    color = if (selected) Color.White else Color(0xFFD4D4D8),
                                                     fontSize = 11.5.sp,
                                                     fontWeight = FontWeight.SemiBold,
                                                 )
@@ -455,15 +463,15 @@ internal fun UuRightControlDrawer(
                                                 modifier = Modifier
                                                     .defaultMinSize(minHeight = 36.dp)
                                                     .clip(CircleShape)
-                                                    .background(Color(0xFF232732))
-                                                    .border(0.75.dp, Color(0xFF384152), CircleShape)
+                                                    .background(Color.White.copy(alpha = 0.08f))
+                                                    .border(0.75.dp, Color.White.copy(alpha = 0.16f), CircleShape)
                                                     .clickable { onSwitchHost(host) }
                                                     .padding(horizontal = 12.dp, vertical = 7.dp),
                                                 contentAlignment = Alignment.Center,
                                             ) {
                                                 Text(
                                                     text = host.hostName.take(12),
-                                                    color = Color(0xFF93C5FD),
+                                                    color = Color(0xFFE5E7EB),
                                                     fontSize = 11.5.sp,
                                                     fontWeight = FontWeight.Medium,
                                                     maxLines = 1,
@@ -704,11 +712,11 @@ internal fun UuRightControlDrawer(
                                         pair.forEach { shortcut ->
                                             Surface(
                                                 shape = RoundedCornerShape(12.dp),
-                                                color = Color(0xFF232732),
+                                                color = Color.White.copy(alpha = 0.08f),
                                                 modifier = Modifier
                                                     .weight(1f)
                                                     .height(44.dp)
-                                                    .border(0.6.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(12.dp))
+                                                    .border(0.7.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(12.dp))
                                                     .clickable {
                                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                         pressTracker.triggerTap(shortcut)
@@ -748,7 +756,8 @@ internal fun UuRightControlDrawer(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(14.dp))
-                                    .background(Color(0xFF232732))
+                                    .background(Color.White.copy(alpha = 0.07f))
+                                    .border(0.75.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(14.dp))
                                     .padding(12.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
@@ -756,10 +765,10 @@ internal fun UuRightControlDrawer(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                 ) {
-                                    Text("指针灵敏度", color = Color(0xFFE2E8F0), fontSize = 12.sp)
+                                    Text("指针灵敏度", color = Color(0xFFE5E7EB), fontSize = 12.sp)
                                     Text(
                                         "${"%.1f".format(touchSettings.pointerSensitivity)}x",
-                                        color = Color(0xFF60A5FA),
+                                        color = Color.White,
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.SemiBold,
                                     )
@@ -770,7 +779,7 @@ internal fun UuRightControlDrawer(
                                     valueRange = 0.5f..2.5f,
                                     backdrop = drawerControlBackdrop,
                                     darkSurface = true,
-                                    accentColor = Color(0xFF3B82F6),
+                                    glassFill = true,
                                     contentDescription = "指针灵敏度",
                                 )
 
@@ -778,10 +787,10 @@ internal fun UuRightControlDrawer(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                 ) {
-                                    Text("滚轮速度", color = Color(0xFFE2E8F0), fontSize = 12.sp)
+                                    Text("滚轮速度", color = Color(0xFFE5E7EB), fontSize = 12.sp)
                                     Text(
                                         "${"%.1f".format(touchSettings.scrollSpeed)}x",
-                                        color = Color(0xFF60A5FA),
+                                        color = Color.White,
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.SemiBold,
                                     )
@@ -792,11 +801,11 @@ internal fun UuRightControlDrawer(
                                     valueRange = 0.5f..3.0f,
                                     backdrop = drawerControlBackdrop,
                                     darkSurface = true,
-                                    accentColor = Color(0xFF3B82F6),
+                                    glassFill = true,
                                     contentDescription = "滚轮速度",
                                 )
 
-                                HorizontalDivider(color = Color(0xFF313746))
+                                HorizontalDivider(color = Color.White.copy(alpha = 0.12f))
 
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -898,11 +907,11 @@ internal fun UuRightControlDrawer(
                                 }
                             }
 
-                            Text("连接模式（免断线即时切换）", color = Color(0xFF94A3B8), fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            Text("连接模式（免断线即时切换）", color = Color(0xFFA1A1AA), fontSize = 12.sp, fontWeight = FontWeight.Medium)
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 RemoteGlassTileSurface(
                                     active = p2pEnabled,
-                                    accentColor = Color(0xFF2563EB),
+                                    accentColor = Color.White,
                                     shape = OverlayGlassCardShape14,
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -929,7 +938,7 @@ internal fun UuRightControlDrawer(
                                             )
                                             Text(
                                                 text = "自动探测局域网 / IPv6 / IPv4 直连，失败无感回退中继",
-                                                color = if (p2pEnabled) Color(0xFFDCEAFE) else Color(0xFF94A3B8),
+                                                color = if (p2pEnabled) Color(0xFFE5E7EB) else Color(0xFFA1A1AA),
                                                 fontSize = 10.sp,
                                             )
                                         }
@@ -937,7 +946,7 @@ internal fun UuRightControlDrawer(
                                 }
                                 RemoteGlassTileSurface(
                                     active = !p2pEnabled,
-                                    accentColor = Color(0xFF2563EB),
+                                    accentColor = Color.White,
                                     shape = OverlayGlassCardShape14,
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -964,7 +973,7 @@ internal fun UuRightControlDrawer(
                                             )
                                             Text(
                                                 text = "跳过 P2P 探测，全程走稳定极速中继（即时生效）",
-                                                color = if (!p2pEnabled) Color(0xFFDCEAFE) else Color(0xFF94A3B8),
+                                                color = if (!p2pEnabled) Color(0xFFE5E7EB) else Color(0xFFA1A1AA),
                                                 fontSize = 10.sp,
                                             )
                                         }
@@ -990,13 +999,13 @@ internal fun UuRightControlDrawer(
                                         Text("锁屏一键解锁密码", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
                                         Text(
                                             if (hasSavedUnlockPassword) "已在本机硬件加密保存 · 点击可修改或清除" else "设置后遇到 Windows 锁屏可一键自动解锁",
-                                            color = Color(0xFF94A3B8),
+                                            color = Color(0xFFA1A1AA),
                                             fontSize = 10.sp,
                                         )
                                     }
                                     Text(
                                         if (hasSavedUnlockPassword) "修改" else "设置",
-                                        color = Color(0xFF60A5FA),
+                                        color = Color(0xFFE5E7EB),
                                         fontSize = 11.5.sp,
                                         fontWeight = FontWeight.SemiBold,
                                     )

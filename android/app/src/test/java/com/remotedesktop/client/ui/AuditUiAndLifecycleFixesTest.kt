@@ -241,7 +241,8 @@ class AuditUiAndLifecycleFixesTest {
     @Test
     fun `UI-03 widened permanent right sidebar clears FloatingOrb from VirtualMouseToggle so clicking virtual mouse works`() {
         assertEquals(60.dp, computeRightOverlayReservedEndDp(sidebarVisible = false, safeEndDp = 24.dp))
-        assertEquals(88.dp, computeRightOverlayReservedEndDp(sidebarVisible = true, safeEndDp = 24.dp))
+        assertEquals(58.dp, computeRightOverlayReservedEndDp(sidebarVisible = true, safeEndDp = 24.dp))
+        assertEquals(72.dp, computeRightOverlayReservedEndDp(sidebarVisible = true, safeEndDp = 38.dp, rightBlackBarDp = 72.dp))
 
         var drawerExpanded by mutableStateOf(false)
         var virtualMouseExpanded by mutableStateOf(false)

@@ -100,11 +100,11 @@ fun LiquidSegmentedControl(
     val animationScope = rememberCoroutineScope()
 
     val trackBg = if (liquidStyle) {
-        if (darkSurface) Color(0x88172030) else Color(0x88DCE6F7)
+        if (darkSurface) Color.White.copy(alpha = 0.06f) else Color.Black.copy(alpha = 0.05f)
     } else {
         MaterialTheme.colorScheme.surfaceContainerHigh
     }
-    val trackRim = if (darkSurface) Color.White.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.78f)
+    val trackRim = if (darkSurface) Color.White.copy(alpha = 0.14f) else Color.White.copy(alpha = 0.78f)
     val inactiveColor = MaterialTheme.colorScheme.onSurfaceVariant
 
     val labelsBackdrop = rememberLayerBackdrop()
@@ -320,7 +320,7 @@ fun LiquidSegmentedControl(
                             },
                             onDrawSurface = {
                                 drawRect(
-                                    if (darkSurface) Color(0xCC26344A) else Color(0xE8FFFFFF),
+                                    if (darkSurface) Color.White.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.80f),
                                 )
                             },
                         )
@@ -336,7 +336,7 @@ fun LiquidSegmentedControl(
                 )
             } else {
                 val selectedFill = if (liquidStyle) {
-                    if (darkSurface) Color(0xD626344A) else Color(0xF5FFFFFF)
+                    if (darkSurface) Color.White.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.92f)
                 } else {
                     MaterialTheme.colorScheme.surfaceContainer
                 }

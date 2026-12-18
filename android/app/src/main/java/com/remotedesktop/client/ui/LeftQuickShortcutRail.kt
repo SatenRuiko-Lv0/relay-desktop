@@ -476,8 +476,8 @@ fun LeftQuickShortcutEdgeAndRail(
                                 Box(
                                     modifier = Modifier
                                         .clip(ContinuousCapsule)
-                                        .background(Color(0xFF2563EB).copy(alpha = 0.34f))
-                                        .border(0.75.dp, Color(0xFF93C5FD).copy(alpha = 0.55f), ContinuousCapsule)
+                                        .background(Color.White.copy(alpha = 0.14f))
+                                        .border(0.75.dp, Color.White.copy(alpha = 0.36f), ContinuousCapsule)
                                         .padding(horizontal = 8.dp, vertical = 5.dp),
                                 ) {
                                     Text(
@@ -644,8 +644,8 @@ private fun QuickShortcutDockTile(
     val accentTint = when (item.kind) {
         QuickActionKind.SYSTEM_SHUTDOWN -> Color(0xFFEF4444)
         QuickActionKind.SYSTEM_RESTART -> Color(0xFFF59E0B)
-        QuickActionKind.SYSTEM_LOCK -> Color(0xFF38BDF8)
-        QuickActionKind.SHORTCUT_KEY -> Color(0xFF3B82F6)
+        QuickActionKind.SYSTEM_LOCK,
+        QuickActionKind.SHORTCUT_KEY -> Color.White
     }
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
@@ -801,13 +801,13 @@ internal fun QuickShortcutCustomizeOverlay(
                         Box(
                             modifier = Modifier
                                 .clip(ContinuousCapsule)
-                                .background(Color(0xFF3B82F6).copy(alpha = 0.20f))
-                                .border(0.7.dp, Color(0xFF93C5FD).copy(alpha = 0.40f), ContinuousCapsule)
+                                .background(Color.White.copy(alpha = 0.10f))
+                                .border(0.7.dp, Color.White.copy(alpha = 0.24f), ContinuousCapsule)
                                 .padding(horizontal = 8.dp, vertical = 3.dp),
                         ) {
                             Text(
                                 text = "按住拖拽排序",
-                                color = Color(0xFF93C5FD),
+                                color = Color(0xFFE5E7EB),
                                 fontSize = 10.5.sp,
                                 fontWeight = FontWeight.Medium,
                             )
@@ -821,17 +821,17 @@ internal fun QuickShortcutCustomizeOverlay(
                                 libraryItems = QuickShortcutDefaults.builtInItems.filterNot { it.enabled }
                             },
                         ) {
-                            Text("恢复默认", fontSize = 12.sp, color = Color(0xFF93C5FD))
+                            Text("恢复默认", fontSize = 12.sp, color = Color(0xFFE5E7EB))
                         }
                         TextButton(onClick = onDismiss) {
-                            Text("取消", fontSize = 12.sp, color = Color(0xFF94A3B8))
+                            Text("取消", fontSize = 12.sp, color = Color(0xFFA1A1AA))
                         }
                         Box(
                             modifier = Modifier
                                 .defaultMinSize(minWidth = 54.dp, minHeight = 36.dp)
                                 .clip(ContinuousCapsule)
-                                .background(Color(0xFF2563EB))
-                                .border(0.8.dp, Color.White.copy(alpha = 0.42f), ContinuousCapsule)
+                                .background(Color.White.copy(alpha = 0.22f))
+                                .border(0.85.dp, Color.White.copy(alpha = 0.48f), ContinuousCapsule)
                                 .testTag("QuickCustomizeSaveBtn")
                                 .clickable { onSave(activeItems + libraryItems) }
                                 .padding(horizontal = 14.dp, vertical = 7.dp),
@@ -969,7 +969,7 @@ private fun EnabledShortcutsDragListPane(
     ) {
         Text(
             text = "已启用 · 拖拽调整顺序 (1 · 2 · 3)",
-            color = Color(0xFF93C5FD),
+            color = Color(0xFFE5E7EB),
             fontSize = 12.sp,
             fontWeight = FontWeight.SemiBold,
         )
@@ -1097,12 +1097,12 @@ private fun EnabledShortcutsDragListPane(
                                 )
                                 .clip(EditorRowShape)
                                 .background(
-                                    if (isDragged) Color(0xFF2563EB).copy(alpha = 0.28f)
+                                    if (isDragged) Color.White.copy(alpha = 0.18f)
                                     else Color.White.copy(alpha = 0.06f),
                                 )
                                 .border(
                                     width = if (isDragged) 1.dp else 0.7.dp,
-                                    color = if (isDragged) Color(0xFF93C5FD) else Color.White.copy(alpha = 0.12f),
+                                    color = if (isDragged) Color.White.copy(alpha = 0.55f) else Color.White.copy(alpha = 0.14f),
                                     shape = EditorRowShape,
                                 )
                                 .padding(horizontal = 8.dp, vertical = 4.dp),
@@ -1114,8 +1114,8 @@ private fun EnabledShortcutsDragListPane(
                                 modifier = Modifier
                                     .size(22.dp)
                                     .clip(CircleShape)
-                                    .background(Color(0xFF2563EB).copy(alpha = 0.34f))
-                                    .border(0.7.dp, Color(0xFF93C5FD).copy(alpha = 0.55f), CircleShape)
+                                    .background(Color.White.copy(alpha = 0.16f))
+                                    .border(0.7.dp, Color.White.copy(alpha = 0.36f), CircleShape)
                                     .testTag("QuickOrderBadge_${item.id}"),
                                 contentAlignment = Alignment.Center,
                             ) {
@@ -1181,7 +1181,7 @@ private fun EnabledShortcutsDragListPane(
                                 Icon(
                                     imageVector = QuickShortcutDefaults.iconFor(item),
                                     contentDescription = null,
-                                    tint = Color(0xFF93C5FD),
+                                    tint = Color(0xFFE5E7EB),
                                     modifier = Modifier.size(16.dp),
                                 )
 
@@ -1261,7 +1261,7 @@ private fun ShortcutLibraryAndCreatorPane(
     ) {
         Text(
             text = "快捷库",
-            color = Color(0xFF93C5FD),
+            color = Color(0xFFE5E7EB),
             fontSize = 12.sp,
             fontWeight = FontWeight.SemiBold,
         )
@@ -1294,7 +1294,7 @@ private fun ShortcutLibraryAndCreatorPane(
                         Icon(
                             imageVector = Icons.Rounded.Add,
                             contentDescription = null,
-                            tint = Color(0xFF60A5FA),
+                            tint = Color.White,
                             modifier = Modifier.size(14.dp),
                         )
                         Text(
@@ -1317,16 +1317,16 @@ private fun ShortcutLibraryAndCreatorPane(
                 .padding(10.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Text("新增自定义组合键", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF93C5FD))
+            Text("新增自定义组合键", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFFE5E7EB))
             OutlinedTextField(
                 value = customLabel,
                 onValueChange = { if (it.length <= 10) onCustomLabelChange(it) },
-                placeholder = { Text("名称（如 刷新 / 查找）", fontSize = 12.sp, color = Color(0xFF94A3B8)) },
+                placeholder = { Text("名称（如 刷新 / 查找）", fontSize = 12.sp, color = Color(0xFFA1A1AA)) },
                 singleLine = true,
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedTextColor = Color.White,
                     unfocusedTextColor = Color.White,
-                    focusedBorderColor = Color(0xFF60A5FA),
+                    focusedBorderColor = Color.White.copy(alpha = 0.65f),
                     unfocusedBorderColor = Color.White.copy(alpha = 0.22f),
                 ),
                 modifier = Modifier.fillMaxWidth(),
@@ -1356,7 +1356,7 @@ private fun ShortcutLibraryAndCreatorPane(
             ) {
                 RemoteGlassTileSurface(
                     active = true,
-                    accentColor = Color(0xFF2563EB),
+                    accentColor = Color.White,
                     shape = ContinuousCapsule,
                     modifier = Modifier
                         .defaultMinSize(minHeight = 36.dp)
@@ -1410,10 +1410,10 @@ private fun ModToggleChip(
     Box(
         modifier = Modifier
             .clip(CircleShape)
-            .background(if (selected) Color(0xFF2563EB) else Color.White.copy(alpha = 0.08f))
+            .background(if (selected) Color.White.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.08f))
             .border(
                 0.7.dp,
-                if (selected) Color.White.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.16f),
+                if (selected) Color.White.copy(alpha = 0.52f) else Color.White.copy(alpha = 0.16f),
                 CircleShape,
             )
             .clickable(onClick = onClick)

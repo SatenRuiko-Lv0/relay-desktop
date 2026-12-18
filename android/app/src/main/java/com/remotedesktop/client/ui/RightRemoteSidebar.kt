@@ -2,6 +2,8 @@ package com.remotedesktop.client.ui
 
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -35,6 +37,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -47,6 +50,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.remotedesktop.client.input.TouchSettings
@@ -84,6 +88,7 @@ internal fun RightRemoteSidebar(
     onShowAllWindows: () -> Unit,
     onToggleTelemetry: () -> Unit,
     modifier: Modifier = Modifier,
+    rightBlackBarDp: Dp = 0.dp,
 ) {
     val density = LocalDensity.current
     val coroutineScope = rememberCoroutineScope()
@@ -128,10 +133,12 @@ internal fun RightRemoteSidebar(
         FfiDirectPathKind.NONE -> if (isLanDirectTransport(activeTransport)) "LAN" else "${rttMs}ms"
     }
 
+    val dockWidthDp = computeRightSidebarDockWidthDp(rightBlackBarDp, safeInsets.end)
+
     Box(
         modifier = modifier
             .testTag("RightRemoteSidebar")
-            .width(RIGHT_SIDEBAR_WIDTH_DP + safeInsets.end)
+            .width(dockWidthDp)
             .fillMaxHeight(),
         contentAlignment = Alignment.CenterEnd,
     ) {
@@ -266,8 +273,8 @@ internal fun RightRemoteSidebar(
                     .padding(
                         top = safeInsets.top + 10.dp,
                         bottom = safeInsets.bottom + 10.dp,
-                        start = 6.dp,
-                        end = safeInsets.end + 6.dp,
+                        start = 3.dp,
+                        end = (dockWidthDp - 55.dp).coerceAtLeast(3.dp),
                     ),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.SpaceBetween,
@@ -308,10 +315,10 @@ internal fun RightRemoteSidebar(
                 )
                 RemoteGlassTileSurface(
                     active = showConnectionHud,
-                    accentColor = Color(0xFF2563EB),
+                    accentColor = Color.White,
                     shape = OverlayGlassCardShape14,
                     modifier = Modifier
-                        .width(50.dp)
+                        .width(52.dp)
                         .graphicsLayer {
                             scaleX = signalScale
                             scaleY = signalScale
@@ -321,7 +328,7 @@ internal fun RightRemoteSidebar(
                             indication = null,
                             onClick = onToggleTelemetry,
                         )
-                        .padding(horizontal = 4.dp, vertical = 7.dp),
+                        .padding(horizontal = 2.dp, vertical = 6.dp),
                 ) {
                     Column(
                         modifier = Modifier.fillMaxWidth(),
@@ -336,10 +343,12 @@ internal fun RightRemoteSidebar(
                         Text(
                             text = signalBottomText,
                             color = signalColor,
-                            fontSize = 9.5.sp,
+                            fontSize = 8.5.sp,
+                            letterSpacing = (-0.2).sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
-                            overflow = TextOverflow.Clip,
+                            softWrap = false,
+                            overflow = TextOverflow.Visible,
                         )
                     }
                 }
@@ -363,16 +372,29 @@ private fun SidebarActionItem(
         animationSpec = spring(dampingRatio = 0.42f, stiffness = 420f),
         label = "sidebarActionBounce",
     )
-    RemoteGlassTileSurface(
-        active = active,
-        accentColor = Color(0xFF3B82F6),
-        shape = OverlayGlassCardShape15,
+    // Shared glass bar: inactive items sit directly on the shared dock without opaque sub-boxes;
+    // active or pressed items illuminate with a clean neutral crystal highlight.
+    val highlightFill = when {
+        active -> Color.White.copy(alpha = 0.16f)
+        pressed -> Color.White.copy(alpha = 0.10f)
+        else -> Color.Transparent
+    }
+    Box(
         modifier = Modifier
             .width(50.dp)
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
             }
+            .clip(OverlayGlassCardShape15)
+            .background(highlightFill)
+            .then(
+                if (active) {
+                    Modifier.border(0.75.dp, Color.White.copy(alpha = 0.36f), OverlayGlassCardShape15)
+                } else {
+                    Modifier
+                }
+            )
             .semantics { contentDescription = contentDesc }
             .clickable(
                 interactionSource = interactionSource,
@@ -389,12 +411,12 @@ private fun SidebarActionItem(
             Icon(
                 imageVector = icon,
                 contentDescription = null,
-                tint = if (active) Color.White else Color(0xFFE5EEFF),
+                tint = if (active) Color.White else Color(0xFFF3F4F6),
                 modifier = Modifier.size(21.dp),
             )
             Text(
                 text = label,
-                color = if (active) Color.White else Color(0xFFCBD5E1),
+                color = if (active) Color.White else Color(0xFFD1D5DB),
                 fontSize = 10.5.sp,
                 fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                 maxLines = 1,

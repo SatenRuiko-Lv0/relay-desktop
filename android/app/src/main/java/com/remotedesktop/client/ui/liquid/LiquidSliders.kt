@@ -679,7 +679,7 @@ fun LiquidToggle(
                     drawRect(
                         lerpColor(
                             trackColor,
-                            accentColor.copy(alpha = 0.84f),
+                            accentColor.copy(alpha = 0.54f),
                             dampedDragAnimation.value.coerceIn(0f, 1f),
                         ),
                     )

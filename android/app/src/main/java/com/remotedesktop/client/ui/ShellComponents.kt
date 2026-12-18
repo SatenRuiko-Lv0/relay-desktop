@@ -84,7 +84,7 @@ internal fun HeaderIconButton(
 ) {
     val isDark = isInDarkTheme()
     val safeBackdrop = remember(isDark) {
-        ColorBackdrop(if (isDark) Color(0xFF0E1523) else Color(0xFFEDF2FB))
+        ColorBackdrop(if (isDark) Color(0xFF0A0B0E) else Color(0xFFF2F2F7))
     }
     LiquidGlassIconButton(
         onClick = onClick,
@@ -107,7 +107,7 @@ internal fun SegmentedOptionRow(
 ) {
     val isDark = isInDarkTheme()
     val safeBackdrop = remember(isDark) {
-        ColorBackdrop(if (isDark) Color(0xFF172030) else Color(0xFFF3F6FC))
+        ColorBackdrop(if (isDark) Color(0xFF141518) else Color(0xFFF2F2F7))
     }
     LiquidSegmentedControl(
         options = options,
@@ -134,7 +134,7 @@ internal fun SteppedSliderRow(
     val colors = MaterialTheme.colorScheme
     val isDark = isInDarkTheme()
     val safeBackdrop = remember(isDark) {
-        ColorBackdrop(if (isDark) Color(0xFF1A2334) else Color(0xFFF7F9FD))
+        ColorBackdrop(if (isDark) Color(0xFF141518) else Color(0xFFF2F2F7))
     }
     val selectedValue = steps.getOrElse(selectedIndex) { steps.firstOrNull() ?: 0 }
     Column(
@@ -221,6 +221,17 @@ internal fun SmallActionPill(
     onClick: () -> Unit,
 ) {
     val liquid = LocalEnableLiquidGlass.current
+    val isDark = isInDarkTheme()
+    val pillFill = if (liquid) {
+        if (isDark) Color.White.copy(alpha = 0.09f) else Color.White.copy(alpha = 0.78f)
+    } else {
+        color.copy(alpha = 0.12f)
+    }
+    val pillRim = if (liquid) {
+        if (isDark) Color.White.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.92f)
+    } else {
+        Color.Transparent
+    }
     Box(
         modifier = Modifier
             .defaultMinSize(minWidth = 48.dp, minHeight = 44.dp)
@@ -231,10 +242,10 @@ internal fun SmallActionPill(
         Box(
             modifier = Modifier
                 .clip(ContinuousCapsule)
-                .background(color.copy(alpha = if (liquid) 0.16f else 0.14f))
+                .background(pillFill)
                 .border(
                     width = if (liquid) 0.8.dp else 0.dp,
-                    color = if (liquid) color.copy(alpha = 0.35f) else Color.Transparent,
+                    color = pillRim,
                     shape = ContinuousCapsule,
                 )
                 .padding(horizontal = 12.dp, vertical = 7.dp),
@@ -261,19 +272,42 @@ internal fun AccentPillButton(
     onClick: () -> Unit,
 ) {
     val liquid = LocalEnableLiquidGlass.current
-    val fg = if (filled) Color.White else accent
-    val bgBrush = remember(filled, liquid, accent) {
-        if (filled) {
-            if (liquid) {
-                Brush.verticalGradient(listOf(accent.copy(alpha = 0.96f), accent.copy(alpha = 0.80f)))
+    val isDark = isInDarkTheme()
+    val colors = MaterialTheme.colorScheme
+    val fg = when {
+        liquid -> colors.onSurface
+        filled -> Color.White
+        else -> accent
+    }
+    val bgBrush = remember(filled, liquid, accent, isDark) {
+        if (liquid) {
+            if (isDark) {
+                Brush.verticalGradient(
+                    listOf(
+                        Color.White.copy(alpha = if (filled) 0.16f else 0.08f),
+                        Color.White.copy(alpha = if (filled) 0.09f else 0.04f),
+                    ),
+                )
             } else {
-                Brush.verticalGradient(listOf(accent, accent))
+                Brush.verticalGradient(
+                    listOf(
+                        Color.White.copy(alpha = if (filled) 0.90f else 0.68f),
+                        Color.White.copy(alpha = if (filled) 0.76f else 0.50f),
+                    ),
+                )
             }
+        } else if (filled) {
+            Brush.verticalGradient(listOf(accent, accent))
         } else {
-            Brush.verticalGradient(listOf(accent.copy(alpha = 0.16f), accent.copy(alpha = 0.10f)))
+            Brush.verticalGradient(listOf(accent.copy(alpha = 0.14f), accent.copy(alpha = 0.10f)))
         }
     }
-    val rim = if (filled) Color.White.copy(alpha = 0.42f) else accent.copy(alpha = 0.32f)
+    val rim = when {
+        liquid && isDark -> Color.White.copy(alpha = if (filled) 0.36f else 0.18f)
+        liquid -> Color.White.copy(alpha = if (filled) 0.96f else 0.80f)
+        filled -> Color.White.copy(alpha = 0.40f)
+        else -> accent.copy(alpha = 0.32f)
+    }
     Row(
         modifier = modifier
             .defaultMinSize(minHeight = 46.dp)
@@ -288,7 +322,7 @@ internal fun AccentPillButton(
         Icon(
             imageVector = icon,
             contentDescription = null,
-            tint = fg,
+            tint = if (liquid && filled) accent else fg,
             modifier = Modifier.size(18.dp),
         )
         Spacer(Modifier.width(7.dp))

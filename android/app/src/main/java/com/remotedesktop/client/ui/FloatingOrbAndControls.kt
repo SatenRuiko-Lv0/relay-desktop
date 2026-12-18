@@ -39,6 +39,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -124,6 +125,7 @@ fun FloatingOrbAndControls(
     isHostLocked: Boolean = false,
     p2pEnabled: Boolean = true,
     onSelectNetworkMode: (Boolean) -> Unit = {},
+    rightBlackBarDp: Dp = 0.dp,
     modifier: Modifier = Modifier,
 ) {
     val haptic = LocalHapticFeedback.current
@@ -175,7 +177,11 @@ fun FloatingOrbAndControls(
         }
     }
 
-    val rightReservedEndDp = RIGHT_SIDEBAR_WIDTH_DP + safeInsets.end
+    val rightReservedEndDp = computeRightOverlayReservedEndDp(
+        sidebarVisible = sidebarVisible,
+        safeEndDp = safeInsets.end,
+        rightBlackBarDp = rightBlackBarDp,
+    )
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         val drawerWidthDp = computeDrawerWidthDp(
@@ -341,6 +347,7 @@ fun FloatingOrbAndControls(
             onShowDesktop = { fireOneShotShortcut(winDShortcut) },
             onShowAllWindows = { fireOneShotShortcut(winTabShortcut) },
             onToggleTelemetry = { onToggleShowConnectionHud(!showConnectionHud) },
+            rightBlackBarDp = rightBlackBarDp,
             modifier = Modifier.align(Alignment.CenterEnd),
         )
 

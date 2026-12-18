@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -718,7 +719,8 @@ private fun RemoteSessionScreen(
     val svHeightDp = with(density) { fitRect.height.toDp() }
     val leftStripWidthDp = with(density) { fitRect.left.toDp().value.coerceIn(52f, 64f) }.dp
     val leftStripWidthPx = with(density) { leftStripWidthDp.toPx() }
-    val rightReservedEndDp = computeRightOverlayReservedEndDp(sidebarVisible, safeInsets.end)
+    val rightBlackBarDp = with(density) { (viewSizeW - (fitRect.left + fitRect.width)).coerceAtLeast(0f).toDp() }
+    val rightReservedEndDp = computeRightOverlayReservedEndDp(sidebarVisible, safeInsets.end, rightBlackBarDp)
     val rightSidebarWidthPx = with(density) { rightReservedEndDp.toPx() }
     val effectiveDisplays = remember(reportedMonitors, videoWidth, videoHeight) {
         effectiveRemoteDisplays(reportedMonitors, videoWidth, videoHeight)
@@ -1049,6 +1051,7 @@ private fun RemoteSessionScreen(
             stickyModifierTracker = effectiveStickyTracker,
             zoomEnabled = zoomEnabled,
             p2pEnabled = p2pEnabled,
+            rightBlackBarDp = rightBlackBarDp,
             onSelectNetworkMode = { p2pDirect ->
                 rustBridge.selectSimplifiedNetworkMode(p2pDirect)
                 showBanner(if (p2pDirect) "已切换为智能直连（优先 LAN/P2P，失败无感回退中继）" else "已切换为仅走极速中继")
@@ -1214,36 +1217,40 @@ private fun SessionStatusAndTelemetryLayer(
                     )
                 }
             }
-            if (showConnectionHud && !leftQuickRailExpanded) {
-                val stats by rustBridge.stats.collectAsState()
-                val renderedFps by mediaPipeline.renderedFpsFlow.collectAsState()
-                val excessRttMs by rustBridge.excessRttMs.collectAsState()
+            if (!leftQuickRailExpanded && (showConnectionHud || !leftMouseTriggersVisible)) {
                 val leftBlackBarDp = with(density) { fitLeftPx.toDp() }
-                val maxHudWidthDp = (leftBlackBarDp - 8.dp).coerceIn(46.dp, 64.dp)
-                LeftTelemetryOverlay(
-                    sessionState = sessionState,
-                    stats = stats,
-                    videoHeight = videoHeight,
-                    renderedFps = renderedFps,
-                    excessRttMs = excessRttMs,
-                    renderStalled = renderStalled,
+                val maxHudWidthDp = (leftBlackBarDp - 8.dp).coerceIn(50.dp, 64.dp)
+                Column(
                     modifier = Modifier
                         .align(Alignment.TopStart)
-                        .zIndex(3f)
-                        .padding(start = 4.dp, top = safeInsets.top + 6.dp)
-                        .widthIn(max = maxHudWidthDp),
-                )
-            }
-            if (!leftMouseTriggersVisible && !leftQuickRailExpanded) {
-                LeftMonitorSwitchPill(
-                    displays = effectiveDisplays,
-                    activeMonitorIndex = activeMonitorIndex,
-                    onCycleMonitor = onCycleMonitor,
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
                         .zIndex(4f)
-                        .padding(start = 4.dp, bottom = safeInsets.bottom + 12.dp),
-                )
+                        .padding(start = 4.dp, top = safeInsets.top + 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalAlignment = Alignment.Start,
+                ) {
+                    if (showConnectionHud) {
+                        val stats by rustBridge.stats.collectAsState()
+                        val renderedFps by mediaPipeline.renderedFpsFlow.collectAsState()
+                        val excessRttMs by rustBridge.excessRttMs.collectAsState()
+                        LeftTelemetryOverlay(
+                            sessionState = sessionState,
+                            stats = stats,
+                            videoHeight = videoHeight,
+                            renderedFps = renderedFps,
+                            excessRttMs = excessRttMs,
+                            renderStalled = renderStalled,
+                            modifier = Modifier.widthIn(min = 50.dp, max = maxHudWidthDp),
+                        )
+                    }
+                    if (!leftMouseTriggersVisible) {
+                        LeftMonitorSwitchPill(
+                            displays = effectiveDisplays,
+                            activeMonitorIndex = activeMonitorIndex,
+                            onCycleMonitor = onCycleMonitor,
+                            modifier = Modifier.width(54.dp),
+                        )
+                    }
+                }
             }
             if (zoomScale > 1.05f) {
                 ZoomResetChip(
@@ -1318,6 +1325,7 @@ private fun SessionRightControlsLayer(
     zoomEnabled: Boolean,
     p2pEnabled: Boolean,
     onSelectNetworkMode: (Boolean) -> Unit,
+    rightBlackBarDp: Dp = 0.dp,
     onToggleZoomEnabled: (Boolean) -> Unit,
     hasSavedUnlockPassword: Boolean,
     onOpenUnlockPasswordDialog: (FfiHostLockState) -> Unit,
@@ -1389,6 +1397,7 @@ private fun SessionRightControlsLayer(
         isHostLocked = hostLockState.locked,
         p2pEnabled = p2pEnabled,
         onSelectNetworkMode = onSelectNetworkMode,
+        rightBlackBarDp = rightBlackBarDp,
         modifier = Modifier
             .fillMaxSize()
             .zIndex(7f),

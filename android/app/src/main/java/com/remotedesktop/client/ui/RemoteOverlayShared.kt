@@ -67,14 +67,28 @@ internal val OverlayRightFlushDockShape = ContinuousRoundedRectangle(
 internal val OverlayGlassCardShape26 = ContinuousRoundedRectangle(26.dp)
 
 /**
+ * Computes the right docked sidebar width so that on wide landscape phones with a right
+ * pillarbox bar (`rightBlackBarDp >= 54.dp`), the dock stays strictly inside the black bar
+ * (`<= rightBlackBarDp`, 0 px desktop overlap) while remaining flush against the right edge.
+ */
+internal fun computeRightSidebarDockWidthDp(
+    rightBlackBarDp: Dp,
+    @Suppress("UNUSED_PARAMETER") safeEndDp: Dp = 0.dp,
+): Dp = when {
+    rightBlackBarDp >= 54.dp -> rightBlackBarDp.coerceAtMost(76.dp)
+    else -> 58.dp
+}
+
+/**
  * Right-edge horizontal clearance reserved for overlays (such as the collapsed Virtual Mouse orb)
  * so collapsing the sidebar never places the `VirtualMouseToggle` underneath the drawer/edge handle.
  */
 internal fun computeRightOverlayReservedEndDp(
     sidebarVisible: Boolean,
     safeEndDp: Dp,
+    rightBlackBarDp: Dp = 0.dp,
 ): Dp = if (sidebarVisible) {
-    RIGHT_SIDEBAR_WIDTH_DP + safeEndDp
+    computeRightSidebarDockWidthDp(rightBlackBarDp, safeEndDp)
 } else {
     COLLAPSED_SIDEBAR_RESERVED_END_DP + safeEndDp
 }
@@ -250,7 +264,7 @@ internal fun SignalStrengthBars(
         val barCount = 4
         val gap = size.width * 0.12f
         val barW = (size.width - gap * (barCount - 1)) / barCount
-        val inactiveColor = Color(0xFF334155)
+        val inactiveColor = Color.White.copy(alpha = 0.24f)
         for (i in 0 until barCount) {
             val fraction = (i + 1) / barCount.toFloat()
             val barH = size.height * (0.28f + 0.72f * fraction)
@@ -310,13 +324,13 @@ internal fun UuSubPageHeader(
                 modifier = Modifier
                     .size(30.dp)
                     .clip(CircleShape)
-                    .background(Color(0xFF262B36)),
+                    .background(Color.White.copy(alpha = 0.10f)),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
                     imageVector = Icons.Default.Close,
                     contentDescription = "关闭抽屉",
-                    tint = Color(0xFFCBD5E1),
+                    tint = Color(0xFFE5E7EB),
                     modifier = Modifier.size(16.dp),
                 )
             }
@@ -343,13 +357,13 @@ internal fun UuDrawerNavRow(
             modifier = Modifier
                 .size(30.dp)
                 .clip(RoundedCornerShape(8.dp))
-                .background(Color(0xFF2D3342)),
+                .background(Color.White.copy(alpha = 0.10f)),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = null,
-                tint = Color(0xFF93C5FD),
+                tint = Color(0xFFE5E7EB),
                 modifier = Modifier.size(17.dp),
             )
         }
@@ -362,7 +376,7 @@ internal fun UuDrawerNavRow(
             )
             Text(
                 text = subtitle,
-                color = Color(0xFF94A3B8),
+                color = Color(0xFFA1A1AA),
                 fontSize = 10.5.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -371,7 +385,7 @@ internal fun UuDrawerNavRow(
         Icon(
             imageVector = Icons.Default.ChevronRight,
             contentDescription = null,
-            tint = Color(0xFF64748B),
+            tint = Color(0xFF9CA3AF),
             modifier = Modifier.size(18.dp),
         )
     }
@@ -385,10 +399,10 @@ internal fun UuQuickTile(
     tintOverride: Color? = null,
     onClick: () -> Unit,
 ) {
-    val contentTint = tintOverride ?: if (active) Color.White else Color(0xFFE5EEFF)
+    val contentTint = tintOverride ?: if (active) Color.White else Color(0xFFE5E7EB)
     RemoteGlassTileSurface(
         active = active,
-        accentColor = tintOverride ?: Color(0xFF3B82F6),
+        accentColor = tintOverride ?: Color.White,
         shape = OverlayGlassCardShape16,
         modifier = Modifier
             .size(width = 62.dp, height = 62.dp)
