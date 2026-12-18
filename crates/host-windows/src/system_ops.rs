@@ -210,6 +210,29 @@ pub(crate) const fn decode_vk_key_scan_result(
     ))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WinlogonForeground {
+    Curtain,
+    LogonUi,
+    EmptyOrUnknown,
+}
+
+/// Classifies the active foreground executable on `Winlogon` between the Windows 10/11
+/// Spotlight lock-screen curtain (`LockApp.exe`) and the sign-in UI (`LogonUI.exe`).
+pub(crate) fn classify_winlogon_foreground(exe_name: Option<&str>) -> WinlogonForeground {
+    let Some(raw) = exe_name else {
+        return WinlogonForeground::EmptyOrUnknown;
+    };
+    let base = raw.trim().rsplit(['\\', '/']).next().unwrap_or("");
+    if base.eq_ignore_ascii_case("lockapp.exe") {
+        WinlogonForeground::Curtain
+    } else if base.eq_ignore_ascii_case("logonui.exe") {
+        WinlogonForeground::LogonUi
+    } else {
+        WinlogonForeground::EmptyOrUnknown
+    }
+}
+
 static SVC_CACHE: OnceLock<Mutex<Option<(Instant, ServiceStatus)>>> = OnceLock::new();
 static SVC_PROBE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
@@ -380,12 +403,12 @@ pub fn request_service_unlock(credential: &str) -> Result<(), String> {
             Ok(resp) if resp.ok => {
                 // Pipe returned immediate acknowledgement after launching the Winlogon unlock
                 // background thread; poll locally until LogonUI finishes unlocking.
-                let deadline = Instant::now() + Duration::from_millis(5500);
+                let deadline = Instant::now() + Duration::from_millis(9000);
                 while Instant::now() < deadline {
                     if !win_impl::is_session_locked(None) {
                         return Ok(());
                     }
-                    std::thread::sleep(Duration::from_millis(120));
+                    std::thread::sleep(Duration::from_millis(80));
                 }
                 if !win_impl::is_session_locked(None) {
                     Ok(())
@@ -590,23 +613,24 @@ mod win_impl {
     };
     use windows::Win32::System::Threading::{
         CreateEventW, CreateProcessAsUserW, GetCurrentProcess, OpenProcess, OpenProcessToken,
-        ResetEvent, SetEvent, TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
-        CREATE_NO_WINDOW, INFINITE, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
-        STARTF_USESTDHANDLES, STARTUPINFOW,
+        QueryFullProcessImageNameW, ResetEvent, SetEvent, TerminateProcess, WaitForMultipleObjects,
+        WaitForSingleObject, CREATE_NO_WINDOW, INFINITE, PROCESS_INFORMATION,
+        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetKeyState, GetKeyboardLayout, SendInput, VkKeyScanExW, INPUT, INPUT_0, INPUT_KEYBOARD,
-        INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
-        KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
-        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-        MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-        MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MOUSE_EVENT_FLAGS,
-        VIRTUAL_KEY, VK_A, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_MENU, VK_RETURN, VK_SHIFT,
+        GetKeyState, GetKeyboardLayout, MapVirtualKeyExW, SendInput, VkKeyScanExW, HKL, INPUT,
+        INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE,
+        MAPVK_VK_TO_VSC, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
+        MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
+        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
+        MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY, VK_A,
+        VK_BACK, VK_CAPITAL, VK_CONTROL, VK_MENU, VK_RETURN, VK_SHIFT, VK_SPACE,
     };
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::{
         GetAncestor, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, PostMessageW,
-        WindowFromPoint, GA_ROOT, SC_MONITORPOWER, SW_HIDE, WM_SYSCOMMAND,
+        WindowFromPoint, GA_ROOT, HWND_BROADCAST, SC_MONITORPOWER, SW_HIDE, WM_SYSCOMMAND,
     };
     use zeroize::Zeroizing;
 
@@ -675,11 +699,11 @@ mod win_impl {
         }
     }
 
-    struct CapsLockRestoreGuard(bool);
+    struct CapsLockRestoreGuard(bool, HKL);
     impl Drop for CapsLockRestoreGuard {
         fn drop(&mut self) {
             if self.0 {
-                tap_vk(VK_CAPITAL.0);
+                tap_vk_hkl(VK_CAPITAL.0, self.1);
             }
         }
     }
@@ -2009,7 +2033,7 @@ mod win_impl {
         }
 
         unsafe {
-            let _ = WaitForSingleObject(proc, 6000);
+            let _ = WaitForSingleObject(proc, 9500);
             let _ = CloseHandle(proc);
         }
         Ok(())
@@ -2135,6 +2159,114 @@ mod win_impl {
     // In-Session `SYSTEM` Workers (`--unlock-winlogon-worker` & `--uipi-input-worker`)
     // -------------------------------------------------------------------------
 
+    fn foreground_hkl() -> HKL {
+        unsafe {
+            let fg_hwnd = GetForegroundWindow();
+            let fg_tid = if !fg_hwnd.0.is_null() {
+                GetWindowThreadProcessId(fg_hwnd, None)
+            } else {
+                0
+            };
+            GetKeyboardLayout(fg_tid)
+        }
+    }
+
+    fn foreground_exe_lowercase() -> Option<String> {
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.0.is_null() {
+                return None;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 {
+                return None;
+            }
+            let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let _proc_guard = HandleGuard(proc);
+            let mut buf = [0u16; 260];
+            let mut len = buf.len() as u32;
+            QueryFullProcessImageNameW(
+                proc,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+            .ok()?;
+            let path = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
+            let base = path.rsplit(['\\', '/']).next()?.trim();
+            if base.is_empty() {
+                None
+            } else {
+                Some(base.to_ascii_lowercase())
+            }
+        }
+    }
+
+    fn poll_until_unlocked(timeout: Duration, step: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if !is_session_locked(None) {
+                return true;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            std::thread::sleep(step.min(rem));
+        }
+    }
+
+    fn ensure_logonui_ready() {
+        unsafe {
+            let _ = SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+        }
+        send_rel_nudge();
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND_BROADCAST),
+                WM_SYSCOMMAND,
+                WPARAM(SC_MONITORPOWER as usize),
+                LPARAM(-1),
+            );
+        }
+
+        if classify_winlogon_foreground(foreground_exe_lowercase().as_deref())
+            == WinlogonForeground::LogonUi
+        {
+            std::thread::sleep(Duration::from_millis(60));
+            return;
+        }
+
+        let started = Instant::now();
+        let deadline = Duration::from_millis(1800);
+        let mut first_dismiss_sent = false;
+        let mut second_dismiss_sent = false;
+        while started.elapsed() < deadline {
+            if !is_session_locked(None) {
+                return;
+            }
+            let state = classify_winlogon_foreground(foreground_exe_lowercase().as_deref());
+            if state == WinlogonForeground::LogonUi {
+                std::thread::sleep(Duration::from_millis(220));
+                return;
+            }
+            let elapsed = started.elapsed();
+            if !first_dismiss_sent {
+                first_dismiss_sent = true;
+                let hkl = foreground_hkl();
+                tap_vk_hkl(VK_SPACE.0, hkl);
+                send_rel_nudge();
+            } else if !second_dismiss_sent && elapsed >= Duration::from_millis(450) {
+                second_dismiss_sent = true;
+                let hkl = foreground_hkl();
+                tap_vk_hkl(VK_SPACE.0, hkl);
+                send_rel_nudge();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     pub fn run_unlock_winlogon_worker() -> Result<(), String> {
         const MAX_CRED_STDIN_BUF: usize = core_proto::MAX_UNLOCK_CREDENTIAL_LEN + 32;
         let mut cred_buf = StackZeroizeBuf([0u8; MAX_CRED_STDIN_BUF]);
@@ -2159,65 +2291,56 @@ mod win_impl {
             return Err("unlock credential exceeds maximum length".into());
         }
 
+        let credential = std::str::from_utf8(&cred_buf.0[..len])
+            .map_err(|_| "invalid UTF-8 credential".to_string())?;
         let _ = sync_thread_desktop();
-        unsafe {
-            let _ = SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
-        }
 
-        // Wake monitor + dismiss Windows 10/11 Lock Screen spotlight curtain safely
-        // (WM_SYSCOMMAND + gentle mouse nudge + VK_SHIFT instead of VK_SPACE which clicks buttons).
-        send_rel_nudge();
-        unsafe {
-            let fg = GetForegroundWindow();
-            if !fg.0.is_null() {
-                let _ = PostMessageW(
-                    Some(fg),
-                    WM_SYSCOMMAND,
-                    WPARAM(SC_MONITORPOWER as usize),
-                    LPARAM(-1),
-                );
+        for attempt in 0..2 {
+            if !is_session_locked(None) {
+                return Ok(());
             }
-        }
-        std::thread::sleep(Duration::from_millis(80));
-        tap_vk(VK_SHIFT.0);
-        std::thread::sleep(Duration::from_millis(600));
+            ensure_logonui_ready();
+            if !is_session_locked(None) {
+                return Ok(());
+            }
 
-        // Clear any stray characters if the password/PIN box was already focused.
-        send_ctrl_a();
-        std::thread::sleep(Duration::from_millis(40));
-        tap_vk(VK_BACK.0);
-        std::thread::sleep(Duration::from_millis(80));
+            let _ = sync_thread_desktop();
+            let fg_hkl = foreground_hkl();
+            // Clear any stray characters if the password/PIN box was already focused.
+            send_ctrl_a_hkl(fg_hkl);
+            std::thread::sleep(Duration::from_millis(30));
+            tap_vk_hkl(VK_BACK.0, fg_hkl);
+            std::thread::sleep(Duration::from_millis(50));
 
-        {
-            let credential = std::str::from_utf8(&cred_buf.0[..len])
-                .map_err(|_| "invalid UTF-8 credential".to_string())?;
-            let fg_hkl = unsafe {
-                let fg_hwnd = GetForegroundWindow();
-                let fg_tid = if !fg_hwnd.0.is_null() {
-                    GetWindowThreadProcessId(fg_hwnd, None)
-                } else {
-                    0
-                };
-                GetKeyboardLayout(fg_tid)
-            };
-            let capslock_was_on = unsafe { should_toggle_capslock(GetKeyState(VK_CAPITAL.0 as i32)) };
+            let fg_hkl = foreground_hkl();
+            let capslock_was_on =
+                unsafe { should_toggle_capslock(GetKeyState(VK_CAPITAL.0 as i32)) };
             if capslock_was_on {
-                tap_vk(VK_CAPITAL.0);
+                tap_vk_hkl(VK_CAPITAL.0, fg_hkl);
                 std::thread::sleep(Duration::from_millis(20));
             }
-            let _caps_restore = CapsLockRestoreGuard(capslock_was_on);
-
-            for ch in credential.chars() {
-                type_credential_char(ch, fg_hkl);
-                std::thread::sleep(Duration::from_millis(14));
+            {
+                let _caps_restore = CapsLockRestoreGuard(capslock_was_on, fg_hkl);
+                for ch in credential.chars() {
+                    type_credential_char(ch, fg_hkl);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
             }
-        }
-        drop(cred_buf);
 
-        // Allow Windows Hello PIN auto-submit to begin, and only press Enter if STILL locked.
-        std::thread::sleep(Duration::from_millis(700));
-        if is_session_locked(None) {
-            tap_vk(VK_RETURN.0);
+            // Return immediately as soon as Windows Hello PIN auto-submits and unlocks.
+            if poll_until_unlocked(Duration::from_millis(450), Duration::from_millis(50)) {
+                return Ok(());
+            }
+
+            let submit_hkl = foreground_hkl();
+            tap_vk_hkl(VK_RETURN.0, submit_hkl);
+            if poll_until_unlocked(Duration::from_millis(1500), Duration::from_millis(75)) {
+                return Ok(());
+            }
+
+            if attempt == 0 {
+                std::thread::sleep(Duration::from_millis(200));
+            }
         }
         Ok(())
     }
@@ -2496,13 +2619,15 @@ mod win_impl {
         }
     }
 
-    fn vk_input(vk: u16, up: bool) -> INPUT {
+    fn vk_input_hkl(vk: u16, up: bool, fg_hkl: HKL) -> INPUT {
+        let hkl_opt = (!fg_hkl.0.is_null()).then_some(fg_hkl);
+        let scan = unsafe { MapVirtualKeyExW(vk as u32, MAPVK_VK_TO_VSC, hkl_opt) } as u16;
         INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: VIRTUAL_KEY(vk),
-                    wScan: 0,
+                    wScan: scan,
                     dwFlags: if up {
                         KEYEVENTF_KEYUP
                     } else {
@@ -2515,29 +2640,26 @@ mod win_impl {
         }
     }
 
-    fn tap_vk(vk: u16) {
-        let inputs = [vk_input(vk, false), vk_input(vk, true)];
+    fn tap_vk_hkl(vk: u16, fg_hkl: HKL) {
+        let inputs = [vk_input_hkl(vk, false, fg_hkl), vk_input_hkl(vk, true, fg_hkl)];
         unsafe {
             SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
         }
     }
 
-    fn send_ctrl_a() {
+    fn send_ctrl_a_hkl(fg_hkl: HKL) {
         let inputs = [
-            vk_input(VK_CONTROL.0, false),
-            vk_input(VK_A.0, false),
-            vk_input(VK_A.0, true),
-            vk_input(VK_CONTROL.0, true),
+            vk_input_hkl(VK_CONTROL.0, false, fg_hkl),
+            vk_input_hkl(VK_A.0, false, fg_hkl),
+            vk_input_hkl(VK_A.0, true, fg_hkl),
+            vk_input_hkl(VK_CONTROL.0, true, fg_hkl),
         ];
         unsafe {
             SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
         }
     }
 
-    fn type_credential_char(
-        ch: char,
-        fg_hkl: windows::Win32::UI::Input::KeyboardAndMouse::HKL,
-    ) {
+    fn type_credential_char(ch: char, fg_hkl: HKL) {
         if let Ok(code_unit) = u16::try_from(ch as u32) {
             let vk_and_shift = unsafe { VkKeyScanExW(code_unit, fg_hkl) };
             if let Some((vk, need_shift, need_ctrl, need_alt)) =
@@ -2545,24 +2667,24 @@ mod win_impl {
             {
                 let mut inputs = Vec::with_capacity(8);
                 if need_shift {
-                    inputs.push(vk_input(VK_SHIFT.0, false));
+                    inputs.push(vk_input_hkl(VK_SHIFT.0, false, fg_hkl));
                 }
                 if need_ctrl {
-                    inputs.push(vk_input(VK_CONTROL.0, false));
+                    inputs.push(vk_input_hkl(VK_CONTROL.0, false, fg_hkl));
                 }
                 if need_alt {
-                    inputs.push(vk_input(VK_MENU.0, false));
+                    inputs.push(vk_input_hkl(VK_MENU.0, false, fg_hkl));
                 }
-                inputs.push(vk_input(vk, false));
-                inputs.push(vk_input(vk, true));
+                inputs.push(vk_input_hkl(vk, false, fg_hkl));
+                inputs.push(vk_input_hkl(vk, true, fg_hkl));
                 if need_alt {
-                    inputs.push(vk_input(VK_MENU.0, true));
+                    inputs.push(vk_input_hkl(VK_MENU.0, true, fg_hkl));
                 }
                 if need_ctrl {
-                    inputs.push(vk_input(VK_CONTROL.0, true));
+                    inputs.push(vk_input_hkl(VK_CONTROL.0, true, fg_hkl));
                 }
                 if need_shift {
-                    inputs.push(vk_input(VK_SHIFT.0, true));
+                    inputs.push(vk_input_hkl(VK_SHIFT.0, true, fg_hkl));
                 }
                 unsafe {
                     SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
@@ -2715,5 +2837,39 @@ mod tests {
         assert_eq!(decode_vk_key_scan_result(0x0632), Some((0x32, false, true, true))); // AltGr+'2'
         assert_eq!(decode_vk_key_scan_result(0x0841), None); // unsupported Hankaku bit
         assert_eq!(decode_vk_key_scan_result(0x0100), None); // vk == 0 invalid
+    }
+
+    #[test]
+    fn classify_winlogon_foreground_handles_curtain_logonui_and_others() {
+        assert_eq!(
+            classify_winlogon_foreground(Some("LockApp.exe")),
+            WinlogonForeground::Curtain
+        );
+        assert_eq!(
+            classify_winlogon_foreground(Some("LOCKAPP.EXE")),
+            WinlogonForeground::Curtain
+        );
+        assert_eq!(
+            classify_winlogon_foreground(Some(
+                r"C:\Windows\SystemApps\Microsoft.LockApp_cw5n1h2txyewy\LockApp.exe"
+            )),
+            WinlogonForeground::Curtain
+        );
+        assert_eq!(
+            classify_winlogon_foreground(Some("LogonUI.exe")),
+            WinlogonForeground::LogonUi
+        );
+        assert_eq!(
+            classify_winlogon_foreground(Some(r"C:\Windows\System32\LogonUI.exe")),
+            WinlogonForeground::LogonUi
+        );
+        assert_eq!(
+            classify_winlogon_foreground(None),
+            WinlogonForeground::EmptyOrUnknown
+        );
+        assert_eq!(
+            classify_winlogon_foreground(Some("explorer.exe")),
+            WinlogonForeground::EmptyOrUnknown
+        );
     }
 }

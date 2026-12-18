@@ -180,7 +180,7 @@ fun FloatingOrbAndControls(
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         val drawerWidthDp = computeDrawerWidthDp(
             containerWidthDp = maxWidth,
-            rightReservedDp = rightReservedEndDp + 6.dp,
+            rightReservedDp = rightReservedEndDp + 4.dp,
             safeStartDp = safeInsets.start,
         )
 
@@ -238,7 +238,7 @@ fun FloatingOrbAndControls(
             exit = slideOutHorizontally(targetOffsetX = { it }) + fadeOut(),
             modifier = Modifier
                 .align(Alignment.CenterEnd)
-                .padding(end = rightReservedEndDp + 6.dp)
+                .padding(end = rightReservedEndDp + 4.dp)
                 .fillMaxHeight(),
         ) {
             UuRightControlDrawer(
@@ -364,11 +364,7 @@ fun FloatingOrbAndControls(
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(
-                            top = safeInsets.top + 6.dp,
-                            bottom = safeInsets.bottom + 6.dp,
-                            end = rightReservedEndDp - 3.dp,
-                        )
+                        .padding(end = rightReservedEndDp - 2.dp)
                         .offset { IntOffset(0, thumbTopPx.roundToInt()) }
                         .size(width = 6.dp, height = thumbHeightDp)
                         .clip(RoundedCornerShape(3.dp))

@@ -1,26 +1,15 @@
 package com.remotedesktop.client.ui.liquid
 
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
@@ -30,14 +19,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.toggleableState
-import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.kyant.capsule.ContinuousCapsule
 import com.kyant.capsule.ContinuousRoundedRectangle
@@ -49,7 +31,6 @@ import top.yukonga.miuix.kmp.blur.LayerBackdrop
 import top.yukonga.miuix.kmp.blur.blur
 import top.yukonga.miuix.kmp.blur.drawBackdrop
 import top.yukonga.miuix.kmp.shader.isRenderEffectSupported
-import kotlin.math.roundToInt
 
 private val DefaultCardSquircle = ContinuousRoundedRectangle(22.dp)
 private val DefaultTileSquircle = ContinuousRoundedRectangle(15.dp)
@@ -72,9 +53,6 @@ private val RemoteSpecularOverlayBrush = Brush.linearGradient(
     0.38f to Color.White.copy(alpha = 0.03f),
     1f to Color.Transparent,
 )
-
-private val SwitchThumbLiquidBrush = Brush.verticalGradient(listOf(Color.White, Color(0xFFF1F5F9)))
-private val SwitchThumbFlatBrush = Brush.verticalGradient(listOf(Color.White, Color.White))
 
 private val FallbackDarkRimBrush = Brush.linearGradient(
     listOf(
@@ -304,6 +282,19 @@ fun RemoteLiquidGlassSurface(
                     drawRect(brush = RemoteSpecularOverlayBrush)
                 }
             }
+            .then(
+                if (liquid) {
+                    Modifier.innerShadow(shape = shape) {
+                        InnerShadow(
+                            radius = 3.dp,
+                            color = Color.White.copy(alpha = 0.14f),
+                            alpha = 0.55f,
+                        )
+                    }
+                } else {
+                    Modifier
+                }
+            )
             .border(width = borderWidth, brush = rimBrush, shape = shape),
         content = content,
     )
@@ -361,13 +352,27 @@ fun RemoteGlassTileSurface(
         modifier = modifier
             .clip(shape)
             .background(fillBrush)
+            .then(
+                if (liquid) {
+                    Modifier.innerShadow(shape = shape) {
+                        InnerShadow(
+                            radius = 2.5.dp,
+                            color = Color.White.copy(alpha = if (active) 0.24f else 0.10f),
+                            alpha = 0.50f,
+                        )
+                    }
+                } else {
+                    Modifier
+                }
+            )
             .border(0.85.dp, rimBrush, shape),
         content = content,
     )
 }
 
 /**
- * Apple iOS 26 Liquid Glass capsule switch usable across BOTH MainShell Settings and Remote Drawer.
+ * Apple iOS 26 Liquid Glass capsule switch usable across BOTH MainShell Settings and Remote Drawer,
+ * powered by [LiquidToggle] optics + Q-elastic spring physics with a safe local [ColorBackdrop].
  */
 @Composable
 fun LiquidGlassSwitch(
@@ -378,62 +383,18 @@ fun LiquidGlassSwitch(
     accentColor: Color = appleAccentColor(),
     enabled: Boolean = true,
 ) {
-    val liquid = LocalEnableLiquidGlass.current
-    val density = LocalDensity.current
-    val startPx = with(density) { 2.dp.toPx() }
-    val endPx = with(density) { 22.dp.toPx() }
-
-    val trackColorState = animateColorAsState(
-        targetValue = when {
-            checked -> if (liquid) accentColor.copy(alpha = 0.84f) else accentColor
-            darkGlass -> Color.White.copy(alpha = if (liquid) 0.16f else 0.22f)
-            else -> Color(0xFF64748B).copy(alpha = if (liquid) 0.42f else 0.48f)
-        },
-        label = "liquid_switch_track",
-    )
-    val thumbOffsetPxState = animateFloatAsState(
-        targetValue = if (checked) endPx else startPx,
-        animationSpec = spring(
-            dampingRatio = 0.72f,
-            stiffness = Spring.StiffnessMediumLow,
-        ),
-        label = "liquid_switch_thumb",
-    )
-    val rimColor = when {
-        checked -> Color.White.copy(alpha = 0.44f)
-        darkGlass -> Color.White.copy(alpha = 0.24f)
-        else -> Color(0xFF475569).copy(alpha = if (liquid) 0.28f else 0.22f)
+    val safeBackdrop = remember(darkGlass) {
+        ColorBackdrop(if (darkGlass) Color(0xFF141B29) else Color(0xFFF3F6FC))
     }
-    val thumbBrush = if (liquid) SwitchThumbLiquidBrush else SwitchThumbFlatBrush
-
-    Box(
-        modifier = modifier
-            .width(50.dp)
-            .height(30.dp)
-            .graphicsLayer { alpha = if (enabled) 1f else 0.45f }
-            .clip(ContinuousCapsule)
-            .drawBehind { drawRect(trackColorState.value) }
-            .border(0.85.dp, rimColor, ContinuousCapsule)
-            .semantics { toggleableState = ToggleableState(checked) }
-            .clickable(
-                enabled = enabled,
-                role = Role.Switch,
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = { onCheckedChange(!checked) },
-            ),
-        contentAlignment = Alignment.CenterStart,
-    ) {
-        Box(
-            modifier = Modifier
-                .offset { IntOffset(thumbOffsetPxState.value.roundToInt(), 0) }
-                .size(26.dp)
-                .shadow(4.dp, CircleShape)
-                .clip(CircleShape)
-                .background(thumbBrush)
-                .border(0.6.dp, Color.White.copy(alpha = 0.9f), CircleShape),
-        )
-    }
+    LiquidToggle(
+        checked = checked,
+        onCheckedChange = onCheckedChange,
+        backdrop = safeBackdrop,
+        modifier = modifier,
+        enabled = enabled,
+        darkSurface = darkGlass,
+        accentColor = accentColor,
+    )
 }
 
 /**

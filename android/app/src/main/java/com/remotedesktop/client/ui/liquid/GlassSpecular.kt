@@ -33,12 +33,32 @@ import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-val IosClearSpecular: Highlight = Highlight(
-    width = 1.3.dp,
+val IosLiquidSpecular: Highlight = Highlight(
+    width = 1.1.dp,
     alpha = 1f,
     style = BloomStroke(
-        color = Color.White.copy(alpha = 0.24f),
-        innerBlurRadius = 1.15.dp,
+        color = Color.White.copy(alpha = 0.16f),
+        innerBlurRadius = 1.35.dp,
+        primaryLight = LightSource(
+            position = LightPosition(0.5f, -0.3f, -0.05f),
+            color = Color.White,
+            intensity = 1f,
+        ),
+        secondaryLight = LightSource(
+            position = LightPosition(0.5f, 0.8f, -0.5f),
+            color = Color.White,
+            intensity = 0.50f,
+        ),
+        dualPeak = true,
+    ),
+)
+
+val IosClearSpecular: Highlight = Highlight(
+    width = 1.25.dp,
+    alpha = 1f,
+    style = BloomStroke(
+        color = Color.White.copy(alpha = 0.22f),
+        innerBlurRadius = 1.1.dp,
         primaryLight = LightSource(
             position = LightPosition(0.5f, -0.35f, -0.04f),
             color = Color.White,

@@ -1,12 +1,16 @@
 package com.remotedesktop.client.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -46,6 +50,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
@@ -73,8 +78,8 @@ private val TelemetryShadow = Shadow(color = Color.Black, offset = Offset(0.5f, 
 
 private val TelemetryMonoStyle = TextStyle(
     fontFamily = FontFamily.Monospace,
-    fontSize = 10.sp,
-    lineHeight = 14.sp,
+    fontSize = 8.5.sp,
+    lineHeight = 11.sp,
     color = Color(0xE8F1F5F9),
     shadow = TelemetryShadow,
 )
@@ -197,15 +202,15 @@ fun LeftTelemetryOverlay(
     val displayFps = renderedFps ?: stats.rxFps
 
     RemoteLiquidGlassSurface(
-        shape = OverlayGlassCardShape12,
+        shape = OverlayGlassCardShape10,
         alphaScale = 0.72f,
         borderWidth = 0.75.dp,
         shadowElevation = 4.dp,
         modifier = modifier,
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 5.dp),
-            verticalArrangement = Arrangement.spacedBy(1.dp),
+            modifier = Modifier.padding(horizontal = 5.dp, vertical = 3.5.dp),
+            verticalArrangement = Arrangement.spacedBy(0.5.dp),
         ) {
             Text(text = formatDurationHms(elapsedSec), style = TelemetryMonoStyle, maxLines = 1, overflow = TextOverflow.Clip)
             Text(
@@ -223,8 +228,9 @@ fun LeftTelemetryOverlay(
 }
 
 /**
- * Tap-only Liquid Glass multi-monitor switcher pill positioned in the left black bar
- * (strictly shown when `displays.size > 1`; no vertical swipe gesture to avoid accidental switches).
+ * Persistent Liquid Glass monitor pill positioned at the bottom-left edge:
+ * - Single monitor (`displays.size <= 1`): calm non-clickable status pill (`屏1/1`).
+ * - Multiple monitors (`displays.size > 1`): interactive Q-elastic Liquid Glass switcher (`屏1/2`...).
  */
 @Composable
 fun LeftMonitorSwitchPill(
@@ -233,39 +239,66 @@ fun LeftMonitorSwitchPill(
     onCycleMonitor: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    if (displays.size <= 1) return
+    val total = displays.size.coerceAtLeast(1)
+    val current = activeMonitorIndex.coerceIn(0, total - 1) + 1
+    val canSwitch = total > 1
     val haptic = LocalHapticFeedback.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val pressScale by animateFloatAsState(
+        targetValue = if (canSwitch && pressed) 0.92f else 1f,
+        animationSpec = spring(dampingRatio = 0.42f, stiffness = 420f),
+        label = "monitorPillBounce",
+    )
+
     RemoteLiquidGlassSurface(
-        shape = OverlayGlassCardShape16,
-        alphaScale = 0.88f,
+        shape = OverlayGlassCardShape15,
+        alphaScale = if (canSwitch) 0.90f else 0.68f,
+        accentTint = if (canSwitch) Color(0xFF2563EB) else null,
         modifier = modifier
-            .width(50.dp)
+            .width(46.dp)
+            .graphicsLayer {
+                scaleX = pressScale
+                scaleY = pressScale
+            }
             .testTag("LeftMonitorSwitchPill")
-            .semantics { contentDescription = "切换显示器" }
-            .clickable {
-                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                onCycleMonitor()
-            },
+            .semantics {
+                contentDescription = if (canSwitch) "切换显示器" else "当前单显示器 屏1/1"
+            }
+            .then(
+                if (canSwitch) {
+                    Modifier.clickable(
+                        interactionSource = interactionSource,
+                        indication = null,
+                    ) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onCycleMonitor()
+                    }
+                } else {
+                    Modifier
+                }
+            ),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(vertical = 8.dp, horizontal = 4.dp),
+                .padding(vertical = 7.dp, horizontal = 3.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(3.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             Icon(
                 imageVector = Icons.Default.Monitor,
                 contentDescription = null,
-                tint = Color(0xFF93C5FD),
-                modifier = Modifier.size(18.dp),
+                tint = if (canSwitch) Color(0xFF93C5FD) else Color(0xFF94A3B8),
+                modifier = Modifier.size(16.dp),
             )
             Text(
-                text = "屏${activeMonitorIndex + 1}/${displays.size}",
-                color = Color.White,
-                fontSize = 10.sp,
+                text = "屏$current/$total",
+                color = if (canSwitch) Color.White else Color(0xFFCBD5E1),
+                fontSize = 9.5.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
+                overflow = TextOverflow.Clip,
             )
         }
     }

@@ -1,6 +1,10 @@
 package com.remotedesktop.client.ui
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -32,6 +36,7 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
@@ -127,17 +132,11 @@ internal fun RightRemoteSidebar(
         modifier = modifier
             .testTag("RightRemoteSidebar")
             .width(RIGHT_SIDEBAR_WIDTH_DP + safeInsets.end)
-            .fillMaxHeight()
-            .padding(
-                top = safeInsets.top + 6.dp,
-                bottom = safeInsets.bottom + 6.dp,
-                start = 3.dp,
-                end = safeInsets.end + 4.dp,
-            ),
-        contentAlignment = Alignment.Center,
+            .fillMaxHeight(),
+        contentAlignment = Alignment.CenterEnd,
     ) {
         RemoteLiquidGlassSurface(
-            shape = OverlayGlassCardShape24,
+            shape = OverlayRightFlushDockShape,
             alphaScale = 0.88f,
             modifier = Modifier
                 .fillMaxSize()
@@ -264,7 +263,12 @@ internal fun RightRemoteSidebar(
                 modifier = Modifier
                     .fillMaxSize()
                     .verticalScroll(rememberScrollState())
-                    .padding(vertical = 10.dp, horizontal = 4.dp),
+                    .padding(
+                        top = safeInsets.top + 10.dp,
+                        bottom = safeInsets.bottom + 10.dp,
+                        start = 6.dp,
+                        end = safeInsets.end + 6.dp,
+                    ),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.SpaceBetween,
             ) {
@@ -295,13 +299,28 @@ internal fun RightRemoteSidebar(
                 )
 
                 // Bottom Liquid Glass signal bars indicator (tapping toggles left telemetry HUD!)
+                val signalInteraction = remember { MutableInteractionSource() }
+                val signalPressed by signalInteraction.collectIsPressedAsState()
+                val signalScale by animateFloatAsState(
+                    targetValue = if (signalPressed) 0.92f else 1f,
+                    animationSpec = spring(dampingRatio = 0.42f, stiffness = 420f),
+                    label = "sidebarSignalBounce",
+                )
                 RemoteGlassTileSurface(
                     active = showConnectionHud,
                     accentColor = Color(0xFF2563EB),
                     shape = OverlayGlassCardShape14,
                     modifier = Modifier
                         .width(50.dp)
-                        .clickable(onClick = onToggleTelemetry)
+                        .graphicsLayer {
+                            scaleX = signalScale
+                            scaleY = signalScale
+                        }
+                        .clickable(
+                            interactionSource = signalInteraction,
+                            indication = null,
+                            onClick = onToggleTelemetry,
+                        )
                         .padding(horizontal = 4.dp, vertical = 7.dp),
                 ) {
                     Column(
@@ -337,14 +356,29 @@ private fun SidebarActionItem(
     contentDesc: String = label,
     onClick: () -> Unit,
 ) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) 0.92f else 1f,
+        animationSpec = spring(dampingRatio = 0.42f, stiffness = 420f),
+        label = "sidebarActionBounce",
+    )
     RemoteGlassTileSurface(
         active = active,
         accentColor = Color(0xFF3B82F6),
         shape = OverlayGlassCardShape15,
         modifier = Modifier
             .width(50.dp)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
             .semantics { contentDescription = contentDesc }
-            .clickable(onClick = onClick)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick,
+            )
             .padding(vertical = 7.dp),
     ) {
         Column(

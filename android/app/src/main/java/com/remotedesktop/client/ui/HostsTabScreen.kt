@@ -128,7 +128,7 @@ internal fun HostsTabScreen(
                 }
 
                 Spacer(Modifier.width(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (importedRelayConfig != null) {
                         HeaderIconButton(
                             onClick = onRefreshOnlineHosts,

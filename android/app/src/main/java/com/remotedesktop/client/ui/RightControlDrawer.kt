@@ -45,8 +45,6 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -69,7 +67,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.remotedesktop.client.input.InputMode
 import com.remotedesktop.client.input.TouchSettings
+import com.remotedesktop.client.ui.liquid.ColorBackdrop
 import com.remotedesktop.client.ui.liquid.LiquidGlassSwitch
+import com.remotedesktop.client.ui.liquid.LiquidSlider
 import com.remotedesktop.client.ui.liquid.RemoteGlassTileSurface
 import com.remotedesktop.client.ui.liquid.RemoteLiquidGlassSurface
 import uniffi.core_client_ffi.FfiDisplayConfig
@@ -153,11 +153,7 @@ internal fun UuRightControlDrawer(
         selectedLabelColor = Color.White,
         selectedLeadingIconColor = Color.White,
     )
-    val drawerSliderColors = SliderDefaults.colors(
-        thumbColor = Color(0xFF60A5FA),
-        activeTrackColor = Color(0xFF2563EB),
-        inactiveTrackColor = Color(0xFF334155),
-    )
+    val drawerControlBackdrop = remember { ColorBackdrop(Color(0xFF1E2636)) }
 
     fun applyDisplayUpdate(updated: ControlPanelUiState) {
         onPanelUiStateChange(updated)
@@ -768,12 +764,14 @@ internal fun UuRightControlDrawer(
                                         fontWeight = FontWeight.SemiBold,
                                     )
                                 }
-                                Slider(
+                                LiquidSlider(
                                     value = touchSettings.pointerSensitivity,
                                     onValueChange = { onUpdateTouchSettings(touchSettings.copy(pointerSensitivity = it)) },
                                     valueRange = 0.5f..2.5f,
-                                    colors = drawerSliderColors,
-                                    modifier = Modifier.height(26.dp),
+                                    backdrop = drawerControlBackdrop,
+                                    darkSurface = true,
+                                    accentColor = Color(0xFF3B82F6),
+                                    contentDescription = "指针灵敏度",
                                 )
 
                                 Row(
@@ -788,12 +786,14 @@ internal fun UuRightControlDrawer(
                                         fontWeight = FontWeight.SemiBold,
                                     )
                                 }
-                                Slider(
+                                LiquidSlider(
                                     value = touchSettings.scrollSpeed,
                                     onValueChange = { onUpdateTouchSettings(touchSettings.copy(scrollSpeed = it)) },
                                     valueRange = 0.5f..3.0f,
-                                    colors = drawerSliderColors,
-                                    modifier = Modifier.height(26.dp),
+                                    backdrop = drawerControlBackdrop,
+                                    darkSurface = true,
+                                    accentColor = Color(0xFF3B82F6),
+                                    contentDescription = "滚轮速度",
                                 )
 
                                 HorizontalDivider(color = Color(0xFF313746))

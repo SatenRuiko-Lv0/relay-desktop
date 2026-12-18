@@ -131,7 +131,7 @@ class MainShellComposeTest {
         assertTrue(uiSettings.cursorSensitivity > initialSensitivity)
 
         // Bottom card stays above FloatingBottomBar without clipping
-        val netNode = composeRule.onNodeWithText("网络与私有 VPS 节点")
+        val netNode = composeRule.onNodeWithText("连接与传输方式")
         netNode.performScrollTo().assertIsDisplayed()
         assertTrue(netNode.fetchSemanticsNode().boundsInRoot.bottom > 0f)
     }

@@ -325,20 +325,20 @@ internal fun SettingsTabScreen(
         }
 
         item {
-            SectionHeader("网络与私有 VPS 节点")
+            SectionHeader("连接与传输方式")
             Spacer(Modifier.height(4.dp))
             ShellCard {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Text(
-                        text = "网络连接模式",
-                        color = colors.onSurface,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Medium,
+                        text = "仅控制手机连接电脑时是否优先 P2P 直连，与下方 VPS 地域防火墙相互独立",
+                        color = colors.onSurfaceVariant,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
                     )
                     SimplifiedNetworkModeOption(
                         title = "智能直连 (推荐)",
@@ -358,8 +358,20 @@ internal fun SettingsTabScreen(
                         modifier = Modifier.testTag("SettingsNetworkModeRelay"),
                         onClick = { onSelectNetworkMode(false) },
                     )
+                }
+            }
+        }
 
-                    HorizontalDivider(color = colors.outlineVariant)
+        item {
+            SectionHeader("私有 VPS 节点与安全凭据")
+            Spacer(Modifier.height(4.dp))
+            ShellCard {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -430,6 +442,8 @@ internal fun SettingsTabScreen(
         }
 
         item {
+            SectionHeader("VPS 中继地域防火墙 (GeoIP)")
+            Spacer(Modifier.height(4.dp))
             RelayGeoPolicyCard(
                 importedRelayConfig = importedRelayConfig,
                 relayGeoPolicy = relayGeoPolicy,
@@ -594,7 +608,7 @@ private fun RelayGeoPolicyCard(
                     modifier = Modifier.weight(1f),
                 ) {
                     Text(
-                        text = "中继地域访问策略 (GeoIP)",
+                        text = "VPS 服务端地域接入策略",
                         color = colors.onSurface,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -624,6 +638,13 @@ private fun RelayGeoPolicyCard(
                     }
                 }
             }
+
+            Text(
+                text = "控制哪些地区的 IP 允许接入你的 VPS 中继服务器（服务端安全访问策略，与上方 P2P/中继模式完全独立）",
+                color = colors.onSurfaceVariant,
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
+            )
 
             if (importedRelayConfig == null) {
                 Text(

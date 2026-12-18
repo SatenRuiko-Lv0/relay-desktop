@@ -324,7 +324,7 @@ class V100GeoAndP2pFeatureTest {
         assertTrue(p2pEnabled)
 
         // 2) GeoIP policy card (OVERSEAS + BLOCK_CN) & refresh button
-        composeRule.onNodeWithTag("SettingsLazyColumn").performScrollToIndex(5)
+        composeRule.onNodeWithTag("SettingsLazyColumn").performScrollToIndex(6)
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("RelayGeoPolicyCard").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("海外节点").performScrollTo().assertIsDisplayed()
@@ -702,7 +702,7 @@ class V100GeoAndP2pFeatureTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithText("设置").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("SettingsLazyColumn").performScrollToIndex(5)
+        composeRule.onNodeWithTag("SettingsLazyColumn").performScrollToIndex(6)
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("RelayGeoPolicyCard").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("海外节点").performScrollTo().assertIsDisplayed()

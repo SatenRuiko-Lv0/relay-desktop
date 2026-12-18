@@ -149,23 +149,15 @@ fun MainShell(
         enableBlur = realBackdropEnabled,
         fillColor = surfaceBg,
     )
-    val gravityLightingEnabled = enableFloatingBar && realBackdropEnabled && isRenderEffectSupported()
     val topVeilBrush = remember(surfaceBg) {
         Brush.verticalGradient(
-            0f to surfaceBg.copy(alpha = 0.94f),
-            0.65f to surfaceBg.copy(alpha = 0.72f),
+            0f to surfaceBg.copy(alpha = 0.78f),
+            0.70f to surfaceBg.copy(alpha = 0.42f),
             1f to Color.Transparent,
         )
     }
-    val bottomVeilBrush = remember(surfaceBg) {
-        Brush.verticalGradient(
-            0f to Color.Transparent,
-            0.45f to surfaceBg.copy(alpha = 0.78f),
-            1f to surfaceBg.copy(alpha = 0.96f),
-        )
-    }
 
-    ProvideSharedGravityLighting(enabled = gravityLightingEnabled) {
+    ProvideSharedGravityLighting(enabled = realBackdropEnabled && isRenderEffectSupported()) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -261,13 +253,6 @@ fun MainShell(
 
             if (!imeVisible) {
                 if (enableFloatingBar) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .fillMaxWidth()
-                            .height(bottomBarClearance + 18.dp)
-                            .background(bottomVeilBrush),
-                    )
                     FloatingPillNavBar(
                         tabs = tabs,
                         selectedIndex = pagerState.currentPage,

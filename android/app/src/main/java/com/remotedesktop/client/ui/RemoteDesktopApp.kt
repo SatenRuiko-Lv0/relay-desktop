@@ -1219,7 +1219,7 @@ private fun SessionStatusAndTelemetryLayer(
                 val renderedFps by mediaPipeline.renderedFpsFlow.collectAsState()
                 val excessRttMs by rustBridge.excessRttMs.collectAsState()
                 val leftBlackBarDp = with(density) { fitLeftPx.toDp() }
-                val maxHudWidthDp = (leftBlackBarDp - 12.dp).coerceIn(58.dp, 88.dp)
+                val maxHudWidthDp = (leftBlackBarDp - 8.dp).coerceIn(46.dp, 64.dp)
                 LeftTelemetryOverlay(
                     sessionState = sessionState,
                     stats = stats,
@@ -1230,11 +1230,11 @@ private fun SessionStatusAndTelemetryLayer(
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .zIndex(3f)
-                        .padding(start = 8.dp, top = safeInsets.top + 8.dp)
+                        .padding(start = 4.dp, top = safeInsets.top + 6.dp)
                         .widthIn(max = maxHudWidthDp),
                 )
             }
-            if (effectiveDisplays.size > 1 && !leftMouseTriggersVisible && !leftQuickRailExpanded) {
+            if (!leftMouseTriggersVisible && !leftQuickRailExpanded) {
                 LeftMonitorSwitchPill(
                     displays = effectiveDisplays,
                     activeMonitorIndex = activeMonitorIndex,
@@ -1242,7 +1242,7 @@ private fun SessionStatusAndTelemetryLayer(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
                         .zIndex(4f)
-                        .padding(start = 8.dp, bottom = safeInsets.bottom + 18.dp),
+                        .padding(start = 4.dp, bottom = safeInsets.bottom + 12.dp),
                 )
             }
             if (zoomScale > 1.05f) {

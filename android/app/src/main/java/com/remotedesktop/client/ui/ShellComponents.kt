@@ -18,14 +18,10 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -40,29 +36,20 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kyant.capsule.ContinuousCapsule
-import com.kyant.capsule.ContinuousRoundedRectangle
+import com.remotedesktop.client.ui.liquid.ColorBackdrop
 import com.remotedesktop.client.ui.liquid.LiquidGlassCard
+import com.remotedesktop.client.ui.liquid.LiquidGlassIconButton
 import com.remotedesktop.client.ui.liquid.LiquidGlassSwitch
+import com.remotedesktop.client.ui.liquid.LiquidSegmentedControl
+import com.remotedesktop.client.ui.liquid.LiquidSteppedSlider
 import com.remotedesktop.client.ui.theme.LocalEnableLiquidGlass
 import com.remotedesktop.client.ui.theme.isInDarkTheme
-import kotlin.math.roundToInt
-
-private val SegmentedTrackShape = ContinuousRoundedRectangle(15.dp)
-private val SegmentedThumbShape = ContinuousRoundedRectangle(12.dp)
-
-private val HeaderBtnDarkFill = Brush.verticalGradient(listOf(Color(0xC2222C40), Color(0xA6141B29)))
-private val HeaderBtnLightFill = Brush.verticalGradient(listOf(Color(0xE0FFFFFF), Color(0xBCF1F5FD)))
 
 @Composable
 internal fun ShellCard(
@@ -96,35 +83,17 @@ internal fun HeaderIconButton(
     content: @Composable () -> Unit,
 ) {
     val isDark = isInDarkTheme()
-    val liquid = LocalEnableLiquidGlass.current
-    val surfaceContainer = MaterialTheme.colorScheme.surfaceContainer
-    val fill = remember(liquid, isDark, surfaceContainer) {
-        if (liquid) {
-            if (isDark) HeaderBtnDarkFill else HeaderBtnLightFill
-        } else {
-            Brush.verticalGradient(listOf(surfaceContainer, surfaceContainer))
-        }
+    val safeBackdrop = remember(isDark) {
+        ColorBackdrop(if (isDark) Color(0xFF0E1523) else Color(0xFFEDF2FB))
     }
-    val rim = if (isDark) Color.White.copy(alpha = if (liquid) 0.28f else 0.10f)
-    else Color.White.copy(alpha = if (liquid) 0.92f else 0.10f)
-    Box(
-        modifier = Modifier
-            .size(48.dp)
-            .clip(CircleShape)
-            .semantics { this.contentDescription = contentDescription }
-            .clickable(onClick = onClick),
-        contentAlignment = Alignment.Center,
+    LiquidGlassIconButton(
+        onClick = onClick,
+        backdrop = safeBackdrop,
+        contentDescription = contentDescription,
+        size = 44.dp,
+        darkSurface = isDark,
     ) {
-        Box(
-            modifier = Modifier
-                .size(42.dp)
-                .clip(CircleShape)
-                .background(fill)
-                .border(width = 0.9.dp, color = rim, shape = CircleShape),
-            contentAlignment = Alignment.Center,
-        ) {
-            content()
-        }
+        content()
     }
 }
 
@@ -137,67 +106,18 @@ internal fun SegmentedOptionRow(
     modifier: Modifier = Modifier,
 ) {
     val isDark = isInDarkTheme()
-    val liquid = LocalEnableLiquidGlass.current
-    val trackBg = if (liquid) {
-        if (isDark) Color(0x99172030) else Color(0x88DCE6F7)
-    } else {
-        MaterialTheme.colorScheme.surfaceContainerHigh
+    val safeBackdrop = remember(isDark) {
+        ColorBackdrop(if (isDark) Color(0xFF172030) else Color(0xFFF3F6FC))
     }
-    val trackRim = if (isDark) Color.White.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.78f)
-    val selectedFill = if (liquid) {
-        if (isDark) Color(0xD626344A) else Color(0xF5FFFFFF)
-    } else {
-        MaterialTheme.colorScheme.surfaceContainer
-    }
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(SegmentedTrackShape)
-            .background(trackBg)
-            .border(0.8.dp, trackRim, SegmentedTrackShape)
-            .padding(3.5.dp),
-        horizontalArrangement = Arrangement.spacedBy(3.dp),
-    ) {
-        options.forEachIndexed { idx, label ->
-            val isSelected = idx == selectedIndex
-            Surface(
-                shape = SegmentedThumbShape,
-                color = if (isSelected) selectedFill else Color.Transparent,
-                shadowElevation = if (isSelected && !isDark) 2.dp else 0.dp,
-                modifier = Modifier
-                    .weight(1f)
-                    .height(36.dp)
-                    .then(
-                        if (isSelected && liquid) {
-                            Modifier.border(
-                                0.8.dp,
-                                Color.White.copy(alpha = if (isDark) 0.30f else 0.95f),
-                                SegmentedThumbShape,
-                            )
-                        } else {
-                            Modifier
-                        }
-                    )
-                    .clip(SegmentedThumbShape)
-                    .semantics { selected = isSelected }
-                    .clickable(role = Role.Tab) { onSelect(idx) },
-            ) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier.padding(horizontal = 4.dp),
-                ) {
-                    Text(
-                        text = label,
-                        color = if (isSelected) accent else MaterialTheme.colorScheme.onSurfaceVariant,
-                        fontSize = 12.5.sp,
-                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-        }
-    }
+    LiquidSegmentedControl(
+        options = options,
+        selectedIndex = selectedIndex,
+        onSelect = onSelect,
+        backdrop = safeBackdrop,
+        modifier = modifier,
+        darkSurface = isDark,
+        accentColor = accent,
+    )
 }
 
 @Composable
@@ -212,11 +132,16 @@ internal fun SteppedSliderRow(
     onStepSelected: (Int) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
+    val isDark = isInDarkTheme()
+    val safeBackdrop = remember(isDark) {
+        ColorBackdrop(if (isDark) Color(0xFF1A2334) else Color(0xFFF7F9FD))
+    }
+    val selectedValue = steps.getOrElse(selectedIndex) { steps.firstOrNull() ?: 0 }
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -236,47 +161,16 @@ internal fun SteppedSliderRow(
                 fontWeight = FontWeight.Bold,
             )
         }
-        Slider(
-            value = selectedIndex.toFloat(),
-            onValueChange = { raw ->
-                val idx = raw.roundToInt().coerceIn(0, steps.lastIndex)
-                if (idx != selectedIndex) {
-                    onStepSelected(steps[idx])
-                }
-            },
-            valueRange = 0f..steps.lastIndex.toFloat(),
-            steps = (steps.size - 2).coerceAtLeast(0),
-            colors = SliderDefaults.colors(
-                thumbColor = accent,
-                activeTrackColor = accent,
-                inactiveTrackColor = colors.surfaceContainerHighest,
-            ),
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag(trackTestTag),
+        LiquidSteppedSlider(
+            steps = steps,
+            selectedValue = selectedValue,
+            onValueSelected = onStepSelected,
+            backdrop = safeBackdrop,
+            stepLabel = stepLabel,
+            darkSurface = isDark,
+            accentColor = accent,
+            trackTestTag = trackTestTag,
         )
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            steps.forEachIndexed { idx, value ->
-                Box(
-                    modifier = Modifier
-                        .defaultMinSize(minWidth = 36.dp, minHeight = 32.dp)
-                        .clip(ContinuousCapsule)
-                        .clickable { onStepSelected(value) }
-                        .padding(horizontal = 4.dp, vertical = 4.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = stepLabel(value),
-                        color = if (idx == selectedIndex) accent else colors.onSurfaceVariant,
-                        fontSize = 11.sp,
-                        fontWeight = if (idx == selectedIndex) FontWeight.SemiBold else FontWeight.Normal,
-                    )
-                }
-            }
-        }
     }
 }
 

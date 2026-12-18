@@ -52,11 +52,18 @@ import uniffi.core_client_ffi.FfiVideoCodec
 val RIGHT_SIDEBAR_WIDTH_DP = 64.dp
 val COLLAPSED_SIDEBAR_RESERVED_END_DP = 36.dp
 
+internal val OverlayGlassCardShape10 = ContinuousRoundedRectangle(10.dp)
 internal val OverlayGlassCardShape12 = ContinuousRoundedRectangle(12.dp)
 internal val OverlayGlassCardShape14 = ContinuousRoundedRectangle(14.dp)
 internal val OverlayGlassCardShape15 = ContinuousRoundedRectangle(15.dp)
 internal val OverlayGlassCardShape16 = ContinuousRoundedRectangle(16.dp)
 internal val OverlayGlassCardShape24 = ContinuousRoundedRectangle(24.dp)
+internal val OverlayRightFlushDockShape = ContinuousRoundedRectangle(
+    topStart = 24.dp,
+    bottomStart = 24.dp,
+    topEnd = 0.dp,
+    bottomEnd = 0.dp,
+)
 internal val OverlayGlassCardShape26 = ContinuousRoundedRectangle(26.dp)
 
 /**
