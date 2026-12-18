@@ -16,10 +16,6 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Computer
-import androidx.compose.material.icons.rounded.History
-import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -46,6 +42,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import com.remotedesktop.client.bridge.RelayGeoPolicyUiState
+import com.remotedesktop.client.ui.icons.GlassIcons
 import com.remotedesktop.client.ui.liquid.LiquidGlassAmbientBackground
 import com.remotedesktop.client.ui.liquid.ProvideSharedGravityLighting
 import com.remotedesktop.client.ui.liquid.rememberSurfaceBackdrop
@@ -66,9 +63,9 @@ import uniffi.core_client_ffi.FfiSessionState
 import uniffi.core_client_ffi.FfiTransportMode
 
 private enum class RootTab(val label: String, val icon: ImageVector) {
-    HOSTS("电脑", Icons.Rounded.Computer),
-    RECORDS("记录", Icons.Rounded.History),
-    SETTINGS("设置", Icons.Rounded.Settings),
+    HOSTS("电脑", GlassIcons.Display),
+    RECORDS("记录", GlassIcons.History),
+    SETTINGS("设置", GlassIcons.Settings),
 }
 
 @Composable

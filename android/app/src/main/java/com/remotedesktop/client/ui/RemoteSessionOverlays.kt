@@ -17,7 +17,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -25,15 +24,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Key
-import androidx.compose.material.icons.filled.LockOpen
-import androidx.compose.material.icons.filled.Monitor
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -67,7 +59,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kyant.capsule.ContinuousCapsule
 import com.remotedesktop.client.input.InputMode
+import com.remotedesktop.client.ui.icons.GlassIcons
+import com.remotedesktop.client.ui.liquid.LiquidGlassActionButton
+import com.remotedesktop.client.ui.liquid.LiquidGlassDialog
+import com.remotedesktop.client.ui.liquid.LiquidGlassTextField
 import com.remotedesktop.client.ui.liquid.RemoteLiquidGlassSurface
+import com.remotedesktop.client.ui.liquid.liquidPressScale
 import kotlinx.coroutines.delay
 import uniffi.core_client_ffi.FfiDirectPathKind
 import uniffi.core_client_ffi.FfiHostLockState
@@ -286,10 +283,10 @@ fun LeftMonitorSwitchPill(
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             Icon(
-                imageVector = Icons.Default.Monitor,
+                imageVector = GlassIcons.DisplayMulti,
                 contentDescription = null,
                 tint = if (canSwitch) Color.White else Color(0xFFA1A1AA),
-                modifier = Modifier.size(15.dp),
+                modifier = Modifier.size(16.dp),
             )
             Text(
                 text = "屏$current/$total",
@@ -338,6 +335,7 @@ fun LockScreenUnlockOverlay(
                     alphaScale = 0.96f,
                     modifier = Modifier
                         .weight(1f, fill = false)
+                        .liquidPressScale(enabled = !isUnlocking)
                         .testTag("UnlockComputerButton")
                         .clickable(enabled = !isUnlocking) {
                             if (hostLockState.serviceReady) {
@@ -360,10 +358,10 @@ fun LockScreenUnlockOverlay(
                             )
                         } else {
                             Icon(
-                                imageVector = Icons.Default.LockOpen,
+                                imageVector = GlassIcons.Unlock,
                                 contentDescription = "解锁电脑",
                                 tint = Color.White,
-                                modifier = Modifier.size(20.dp),
+                                modifier = Modifier.size(19.dp),
                             )
                         }
                         Text(
@@ -388,12 +386,13 @@ fun LockScreenUnlockOverlay(
                         alphaScale = 0.88f,
                         modifier = Modifier
                             .size(44.dp)
+                            .liquidPressScale()
                             .testTag("EditUnlockPasswordBtn")
                             .clickable(onClick = onEditPassword),
                     ) {
                         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             Icon(
-                                imageVector = Icons.Default.Key,
+                                imageVector = GlassIcons.Key,
                                 contentDescription = "修改解锁密码",
                                 tint = Color(0xFFE5E7EB),
                                 modifier = Modifier.size(18.dp),
@@ -434,79 +433,61 @@ fun UnlockPasswordSetupDialog(
     onClear: () -> Unit,
 ) {
     var password by remember { mutableStateOf("") }
-    AlertDialog(
+    LiquidGlassDialog(
         onDismissRequest = onDismiss,
-        modifier = Modifier.imePadding(),
-        containerColor = Color(0xF5141518),
-        titleContentColor = Color.White,
-        textContentColor = Color(0xFFD4D4D8),
-        title = {
-            Text(
-                text = if (hasExisting) "更新本地解锁密码" else "设置 Windows 一键解锁密码",
-                fontWeight = FontWeight.Bold,
-                fontSize = 16.5.sp,
+        title = if (hasExisting) "更新本地解锁密码" else "设置 Windows 一键解锁密码",
+        darkSurface = true,
+        confirmButton = {
+            LiquidGlassActionButton(
+                label = if (unlockImmediately) "保存并立即解锁" else "保存",
+                enabled = password.isNotEmpty(),
+                primary = true,
+                darkSurface = true,
+                onClick = { onSaveAndMaybeUnlock(password) },
             )
         },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    text = "输入「$hostLabel」的 Windows 开机密码或 PIN。密码仅通过本机硬件 Android Keystore 加密存储，绝不上传任何服务器。",
-                    fontSize = 12.5.sp,
-                    lineHeight = 18.sp,
-                    color = Color(0xFF94A3B8),
-                )
-                OutlinedTextField(
-                    value = password,
-                    onValueChange = { if (it.length <= 128) password = it },
-                    placeholder = { Text("Windows 密码或 PIN", color = Color(0xFF64748B), fontSize = 13.sp) },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.Password,
-                        imeAction = ImeAction.Done,
-                    ),
-                    keyboardActions = KeyboardActions(
-                        onDone = {
-                            if (password.isNotEmpty()) {
-                                onSaveAndMaybeUnlock(password)
-                            }
-                        },
-                    ),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = Color.White,
-                        unfocusedTextColor = Color.White,
-                        focusedBorderColor = Color.White.copy(alpha = 0.65f),
-                        unfocusedBorderColor = Color.White.copy(alpha = 0.24f),
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("UnlockPasswordInput"),
-                )
-                if (hasExisting) {
-                    TextButton(onClick = onClear) {
-                        Text("清除已保存的密码", color = Color(0xFFF87171), fontSize = 12.sp)
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(
-                enabled = password.isNotEmpty(),
-                onClick = { onSaveAndMaybeUnlock(password) },
-            ) {
-                Text(
-                    text = if (unlockImmediately) "保存并立即解锁" else "保存",
-                    color = if (password.isNotEmpty()) Color.White else Color(0xFF71717A),
-                    fontWeight = FontWeight.Bold,
-                )
-            }
-        },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("取消", color = Color(0xFF94A3B8))
-            }
+            LiquidGlassActionButton(
+                label = "取消",
+                darkSurface = true,
+                onClick = onDismiss,
+            )
         },
-    )
+    ) {
+        Text(
+            text = "输入「$hostLabel」的 Windows 开机密码或 PIN。密码仅通过本机硬件 Android Keystore 加密存储，绝不上传任何服务器。",
+            fontSize = 12.5.sp,
+            lineHeight = 18.sp,
+            color = Color(0xFFA1A1AA),
+        )
+        LiquidGlassTextField(
+            value = password,
+            onValueChange = { if (it.length <= 128) password = it },
+            placeholder = "Windows 密码或 PIN",
+            singleLine = true,
+            darkSurface = true,
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.Password,
+                imeAction = ImeAction.Done,
+            ),
+            keyboardActions = KeyboardActions(
+                onDone = {
+                    if (password.isNotEmpty()) {
+                        onSaveAndMaybeUnlock(password)
+                    }
+                },
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("UnlockPasswordInput"),
+        )
+        if (hasExisting) {
+            TextButton(onClick = onClear) {
+                Text("清除已保存的密码", color = Color(0xFFF87171), fontSize = 12.sp)
+            }
+        }
+    }
 }
 
 @Composable

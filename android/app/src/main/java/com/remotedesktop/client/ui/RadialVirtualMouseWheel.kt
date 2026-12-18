@@ -18,11 +18,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.OpenWith
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import com.remotedesktop.client.ui.icons.GlassIcons
+import com.remotedesktop.client.ui.liquid.liquidPressScale
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -397,7 +396,7 @@ internal fun RadialMouseWheelPanel(
                 modifier = Modifier.align(Alignment.CenterEnd).offset(x = (-13).dp),
             )
             Icon(
-                imageVector = Icons.Default.OpenWith,
+                imageVector = GlassIcons.MoveCrosshair,
                 contentDescription = "拖动鼠标",
                 tint = Color.White,
                 modifier = Modifier.align(Alignment.Center).size(19.dp),
@@ -409,6 +408,7 @@ internal fun RadialMouseWheelPanel(
             modifier = Modifier
                 .align(Alignment.TopEnd)
                 .size(closeBtnTouchSizeDp)
+                .liquidPressScale()
                 .clip(CircleShape)
                 .clickable {
                     onReleaseAllButtons()
@@ -421,15 +421,15 @@ internal fun RadialMouseWheelPanel(
                     .padding(start = 4.dp, bottom = 4.dp)
                     .size(closeBtnVisibleSizeDp)
                     .clip(CircleShape)
-                    .background(Color(0xD81E293B))
+                    .background(Color(0xD8121318))
                     .border(1.dp, Color.White.copy(alpha = 0.42f), CircleShape),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
-                    imageVector = Icons.Default.Close,
+                    imageVector = GlassIcons.Close,
                     contentDescription = "收起虚拟鼠标",
                     tint = Color.White,
-                    modifier = Modifier.size(15.dp),
+                    modifier = Modifier.size(14.dp),
                 )
             }
         }

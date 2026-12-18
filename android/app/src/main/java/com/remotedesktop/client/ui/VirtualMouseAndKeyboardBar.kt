@@ -20,14 +20,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Send
-import androidx.compose.material.icons.filled.KeyboardHide
-import androidx.compose.material.icons.filled.VerticalAlignBottom
-import androidx.compose.material.icons.filled.VerticalAlignTop
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import com.remotedesktop.client.ui.icons.GlassIcons
+import com.remotedesktop.client.ui.liquid.liquidPressScale
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -498,8 +495,8 @@ fun FloatingKeyboardBar(
                 }
 
                 CompactBarButton(
-                    background = if (dockedTop) Color(0xFF1D4ED8) else Color(0xFF1E293B),
-                    borderColor = if (dockedTop) Color(0xFF93C5FD) else Color(0xFF334155),
+                    background = Color.White.copy(alpha = if (dockedTop) 0.22f else 0.10f),
+                    borderColor = Color.White.copy(alpha = if (dockedTop) 0.44f else 0.18f),
                     contentDesc = if (dockedTop) "置底键盘" else "置顶键盘",
                     onClick = {
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -507,7 +504,7 @@ fun FloatingKeyboardBar(
                     },
                 ) {
                     Icon(
-                        imageVector = if (dockedTop) Icons.Default.VerticalAlignBottom else Icons.Default.VerticalAlignTop,
+                        imageVector = if (dockedTop) GlassIcons.ArrowDown else GlassIcons.ArrowUp,
                         contentDescription = null,
                         tint = Color.White,
                         modifier = Modifier.size(16.dp),
@@ -515,8 +512,8 @@ fun FloatingKeyboardBar(
                 }
 
                 CompactBarButton(
-                    background = Color(0xFF2563EB),
-                    borderColor = Color(0xFF3B82F6),
+                    background = Color.White.copy(alpha = 0.22f),
+                    borderColor = Color.White.copy(alpha = 0.44f),
                     contentDesc = "发送",
                     onClick = {
                         if (visibleText.isNotEmpty()) {
@@ -528,7 +525,7 @@ fun FloatingKeyboardBar(
                     },
                 ) {
                     Icon(
-                        imageVector = Icons.AutoMirrored.Filled.Send,
+                        imageVector = GlassIcons.SendArrow,
                         contentDescription = null,
                         tint = Color.White,
                         modifier = Modifier.size(15.dp),
@@ -536,8 +533,8 @@ fun FloatingKeyboardBar(
                 }
 
                 CompactBarButton(
-                    background = Color(0xFF334155),
-                    borderColor = Color(0xFF475569),
+                    background = Color.White.copy(alpha = 0.12f),
+                    borderColor = Color.White.copy(alpha = 0.24f),
                     contentDesc = "收起键盘",
                     onClick = {
                         stickyTracker.releaseAll()
@@ -547,7 +544,7 @@ fun FloatingKeyboardBar(
                     },
                 ) {
                     Icon(
-                        imageVector = Icons.Default.KeyboardHide,
+                        imageVector = GlassIcons.KeyboardHide,
                         contentDescription = null,
                         tint = Color.White,
                         modifier = Modifier.size(17.dp),
@@ -570,6 +567,7 @@ private fun CompactBarButton(
     Box(
         modifier = Modifier
             .size(width = 40.dp, height = KEYBOARD_ROW_HEIGHT_DP.dp)
+            .liquidPressScale()
             .clip(shape)
             .background(background)
             .border(1.dp, borderColor, shape)

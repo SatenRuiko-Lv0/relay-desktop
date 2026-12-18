@@ -18,11 +18,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.DesktopWindows
-import androidx.compose.material.icons.filled.GridView
-import androidx.compose.material.icons.filled.Keyboard
-import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -55,6 +50,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.remotedesktop.client.input.TouchSettings
 import com.remotedesktop.client.input.WheelScrollIntegrator
+import com.remotedesktop.client.ui.icons.GlassIcons
 import com.remotedesktop.client.ui.liquid.RemoteGlassTileSurface
 import com.remotedesktop.client.ui.liquid.RemoteLiquidGlassSurface
 import kotlin.math.abs
@@ -280,26 +276,26 @@ internal fun RightRemoteSidebar(
                 verticalArrangement = Arrangement.SpaceBetween,
             ) {
                 SidebarActionItem(
-                    icon = Icons.Default.Tune,
+                    icon = GlassIcons.Sliders,
                     label = "操作",
                     active = drawerExpanded,
                     contentDesc = "FloatingOrb",
                     onClick = onToggleDrawer,
                 )
                 SidebarActionItem(
-                    icon = Icons.Default.Keyboard,
+                    icon = GlassIcons.Keyboard,
                     label = "键盘",
                     active = keyboardBarVisible,
                     onClick = onToggleKeyboard,
                 )
                 SidebarActionItem(
-                    icon = Icons.Default.DesktopWindows,
+                    icon = GlassIcons.Desktop,
                     label = "桌面",
                     active = false,
                     onClick = onShowDesktop,
                 )
                 SidebarActionItem(
-                    icon = Icons.Default.GridView,
+                    icon = GlassIcons.WindowsGrid,
                     label = "窗口",
                     active = false,
                     onClick = onShowAllWindows,
@@ -412,7 +408,7 @@ private fun SidebarActionItem(
                 imageVector = icon,
                 contentDescription = null,
                 tint = if (active) Color.White else Color(0xFFF3F4F6),
-                modifier = Modifier.size(21.dp),
+                modifier = Modifier.size(20.dp),
             )
             Text(
                 text = label,

@@ -659,7 +659,7 @@ private fun androidx.compose.foundation.layout.RowScope.PillNavTabContent(
             imageVector = tab.icon,
             contentDescription = if (isAccentLayer) null else tab.label,
             tint = tint,
-            modifier = Modifier.size(22.dp),
+            modifier = Modifier.size(21.dp),
         )
         Text(
             text = tab.label,

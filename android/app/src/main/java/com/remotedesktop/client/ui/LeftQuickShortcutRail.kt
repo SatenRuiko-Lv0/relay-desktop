@@ -42,31 +42,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.KeyboardReturn
-import androidx.compose.material.icons.automirrored.rounded.Undo
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.ContentCut
-import androidx.compose.material.icons.rounded.ContentPaste
-import androidx.compose.material.icons.rounded.DragIndicator
-import androidx.compose.material.icons.rounded.FolderOpen
-import androidx.compose.material.icons.rounded.Keyboard
-import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.MonitorHeart
-import androidx.compose.material.icons.rounded.PowerSettingsNew
-import androidx.compose.material.icons.rounded.RestartAlt
-import androidx.compose.material.icons.rounded.Save
-import androidx.compose.material.icons.rounded.ScreenshotMonitor
-import androidx.compose.material.icons.rounded.SelectAll
-import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material.icons.rounded.ViewCarousel
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
@@ -109,8 +86,13 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.kyant.capsule.ContinuousCapsule
 import com.kyant.capsule.ContinuousRoundedRectangle
+import com.remotedesktop.client.ui.icons.GlassIcons
+import com.remotedesktop.client.ui.liquid.LiquidGlassActionButton
+import com.remotedesktop.client.ui.liquid.LiquidGlassDialog
+import com.remotedesktop.client.ui.liquid.LiquidGlassTextField
 import com.remotedesktop.client.ui.liquid.RemoteGlassTileSurface
 import com.remotedesktop.client.ui.liquid.RemoteLiquidGlassSurface
+import com.remotedesktop.client.ui.liquid.liquidPressScale
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -273,23 +255,23 @@ object QuickShortcutDefaults {
     }
 
     fun iconFor(item: QuickShortcutItem): ImageVector = when (item.kind) {
-        QuickActionKind.SYSTEM_LOCK -> Icons.Rounded.Lock
-        QuickActionKind.SYSTEM_RESTART -> Icons.Rounded.RestartAlt
-        QuickActionKind.SYSTEM_SHUTDOWN -> Icons.Rounded.PowerSettingsNew
+        QuickActionKind.SYSTEM_LOCK -> GlassIcons.Lock
+        QuickActionKind.SYSTEM_RESTART -> GlassIcons.Restart
+        QuickActionKind.SYSTEM_SHUTDOWN -> GlassIcons.Power
         QuickActionKind.SHORTCUT_KEY -> when (item.id) {
-            "ctrl_c" -> Icons.Rounded.ContentCopy
-            "ctrl_v" -> Icons.Rounded.ContentPaste
-            "ctrl_x" -> Icons.Rounded.ContentCut
-            "ctrl_a" -> Icons.Rounded.SelectAll
-            "ctrl_z" -> Icons.AutoMirrored.Rounded.Undo
-            "ctrl_s" -> Icons.Rounded.Save
-            "task_mgr" -> Icons.Rounded.MonitorHeart
-            "snip" -> Icons.Rounded.ScreenshotMonitor
-            "win_osk" -> Icons.Rounded.Keyboard
-            "alt_tab" -> Icons.Rounded.ViewCarousel
-            "alt_f4" -> Icons.Rounded.Close
-            "win_e" -> Icons.Rounded.FolderOpen
-            else -> Icons.AutoMirrored.Rounded.KeyboardReturn
+            "ctrl_c" -> GlassIcons.Copy
+            "ctrl_v" -> GlassIcons.ClipboardPaste
+            "ctrl_x" -> GlassIcons.Cut
+            "ctrl_a" -> GlassIcons.SelectAll
+            "ctrl_z" -> GlassIcons.Undo
+            "ctrl_s" -> GlassIcons.Save
+            "task_mgr" -> GlassIcons.Activity
+            "snip" -> GlassIcons.Screenshot
+            "win_osk" -> GlassIcons.Keyboard
+            "alt_tab" -> GlassIcons.WindowsGrid
+            "alt_f4" -> GlassIcons.Close
+            "win_e" -> GlassIcons.Folder
+            else -> GlassIcons.ReturnKey
         }
     }
 }
@@ -467,6 +449,7 @@ fun LeftQuickShortcutEdgeAndRail(
                             Box(
                                 modifier = Modifier
                                     .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+                                    .liquidPressScale()
                                     .clip(CircleShape)
                                     .testTag("CustomizeQuickRailBtn")
                                     .semantics { contentDescription = "编辑快捷操作" }
@@ -491,6 +474,7 @@ fun LeftQuickShortcutEdgeAndRail(
                             Box(
                                 modifier = Modifier
                                     .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+                                    .liquidPressScale()
                                     .clip(CircleShape)
                                     .clickable { onExpandedChange(false) },
                                 contentAlignment = Alignment.Center,
@@ -503,10 +487,10 @@ fun LeftQuickShortcutEdgeAndRail(
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Rounded.Close,
+                                        imageVector = GlassIcons.Close,
                                         contentDescription = "关闭快捷栏",
                                         tint = Color(0xFFCBD5E1),
-                                        modifier = Modifier.size(15.dp),
+                                        modifier = Modifier.size(14.dp),
                                     )
                                 }
                             }
@@ -572,50 +556,42 @@ fun LeftQuickShortcutEdgeAndRail(
     val confirmKind = pendingPowerConfirm
     if (confirmKind != null) {
         val isShutdown = confirmKind == QuickActionKind.SYSTEM_SHUTDOWN
-        AlertDialog(
+        LiquidGlassDialog(
             onDismissRequest = { pendingPowerConfirm = null },
-            containerColor = Color(0xF2151C2B),
-            titleContentColor = Color.White,
-            textContentColor = Color(0xFFCBD5E1),
-            title = {
-                Text(
-                    text = if (isShutdown) "确认关闭远程电脑？" else "确认重启远程电脑？",
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 17.sp,
-                )
-            },
-            text = {
-                Text(
-                    text = if (isShutdown) {
-                        "电脑将立即执行关机操作，未保存的文档可能丢失，且关机后无法直接重连。确定要关机吗？"
-                    } else {
-                        "电脑将立即执行重启操作，远控连接会暂时断开，请确认已保存当前工作。"
-                    },
-                    fontSize = 13.sp,
-                    lineHeight = 19.sp,
-                )
-            },
+            title = if (isShutdown) "确认关闭远程电脑？" else "确认重启远程电脑？",
+            darkSurface = true,
             confirmButton = {
-                TextButton(
+                LiquidGlassActionButton(
+                    label = if (isShutdown) "确认关机" else "确认重启",
+                    destructive = isShutdown,
+                    primary = !isShutdown,
+                    darkSurface = true,
                     onClick = {
                         pendingPowerConfirm = null
                         onExpandedChange(false)
                         if (isShutdown) onShutdownHost() else onRestartHost()
                     },
-                ) {
-                    Text(
-                        text = if (isShutdown) "确认关机" else "确认重启",
-                        color = if (isShutdown) Color(0xFFF87171) else Color(0xFFFBBF24),
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
+                )
             },
             dismissButton = {
-                TextButton(onClick = { pendingPowerConfirm = null }) {
-                    Text("取消", color = Color(0xFF94A3B8))
-                }
+                LiquidGlassActionButton(
+                    label = "取消",
+                    darkSurface = true,
+                    onClick = { pendingPowerConfirm = null },
+                )
             },
-        )
+        ) {
+            Text(
+                text = if (isShutdown) {
+                    "电脑将立即执行关机操作，未保存的文档可能丢失，且关机后无法直接重连。确定要关机吗？"
+                } else {
+                    "电脑将立即执行重启操作，远控连接会暂时断开，请确认已保存当前工作。"
+                },
+                color = Color(0xFFD4D4D8),
+                fontSize = 13.sp,
+                lineHeight = 19.sp,
+            )
+        }
     }
 
     if (showCustomizeOverlay) {
@@ -829,6 +805,7 @@ internal fun QuickShortcutCustomizeOverlay(
                         Box(
                             modifier = Modifier
                                 .defaultMinSize(minWidth = 54.dp, minHeight = 36.dp)
+                                .liquidPressScale()
                                 .clip(ContinuousCapsule)
                                 .background(Color.White.copy(alpha = 0.22f))
                                 .border(0.85.dp, Color.White.copy(alpha = 0.48f), ContinuousCapsule)
@@ -1151,7 +1128,7 @@ private fun EnabledShortcutsDragListPane(
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.DragIndicator,
+                                    imageVector = GlassIcons.DragHandle,
                                     contentDescription = null,
                                     tint = Color(0xFFCBD5E1),
                                     modifier = Modifier.size(18.dp),
@@ -1208,6 +1185,7 @@ private fun EnabledShortcutsDragListPane(
                             Box(
                                 modifier = Modifier
                                     .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+                                    .liquidPressScale()
                                     .clip(CircleShape)
                                     .testTag("QuickRemove_${item.id}")
                                     .semantics {
@@ -1218,10 +1196,10 @@ private fun EnabledShortcutsDragListPane(
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.Close,
+                                    imageVector = GlassIcons.Close,
                                     contentDescription = "移除 ${item.label}",
                                     tint = Color(0xFFF87171),
-                                    modifier = Modifier.size(17.dp),
+                                    modifier = Modifier.size(16.dp),
                                 )
                             }
                         }
@@ -1282,6 +1260,7 @@ private fun ShortcutLibraryAndCreatorPane(
                     Row(
                         modifier = Modifier
                             .defaultMinSize(minHeight = 36.dp)
+                            .liquidPressScale()
                             .clip(ContinuousCapsule)
                             .background(Color.White.copy(alpha = 0.08f))
                             .border(0.7.dp, Color.White.copy(alpha = 0.18f), ContinuousCapsule)
@@ -1292,7 +1271,7 @@ private fun ShortcutLibraryAndCreatorPane(
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Add,
+                            imageVector = GlassIcons.Plus,
                             contentDescription = null,
                             tint = Color.White,
                             modifier = Modifier.size(14.dp),
@@ -1318,17 +1297,12 @@ private fun ShortcutLibraryAndCreatorPane(
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Text("新增自定义组合键", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFFE5E7EB))
-            OutlinedTextField(
+            LiquidGlassTextField(
                 value = customLabel,
                 onValueChange = { if (it.length <= 10) onCustomLabelChange(it) },
-                placeholder = { Text("名称（如 刷新 / 查找）", fontSize = 12.sp, color = Color(0xFFA1A1AA)) },
+                placeholder = "名称（如 刷新 / 查找）",
                 singleLine = true,
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedTextColor = Color.White,
-                    unfocusedTextColor = Color.White,
-                    focusedBorderColor = Color.White.copy(alpha = 0.65f),
-                    unfocusedBorderColor = Color.White.copy(alpha = 0.22f),
-                ),
+                darkSurface = true,
                 modifier = Modifier.fillMaxWidth(),
             )
             Row(
@@ -1360,6 +1334,7 @@ private fun ShortcutLibraryAndCreatorPane(
                     shape = ContinuousCapsule,
                     modifier = Modifier
                         .defaultMinSize(minHeight = 36.dp)
+                        .liquidPressScale()
                         .clickable {
                             val (kName, sc, vk) = QuickShortcutDefaults.customKeyChoices[selectedKeyIdx]
                             var mods = 0
@@ -1391,7 +1366,7 @@ private fun ShortcutLibraryAndCreatorPane(
                         .padding(horizontal = 12.dp, vertical = 7.dp),
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Rounded.Add, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
+                        Icon(GlassIcons.Plus, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("添加到快捷栏", color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
                     }

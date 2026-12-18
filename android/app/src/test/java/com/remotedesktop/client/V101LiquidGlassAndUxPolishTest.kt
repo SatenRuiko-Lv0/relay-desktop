@@ -23,9 +23,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import com.remotedesktop.client.ui.FloatingPillNavBar
 import com.remotedesktop.client.ui.PillNavTab
 import com.remotedesktop.client.ui.QuickShortcutCustomizeOverlay
+import androidx.compose.material3.Text
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertIsDisplayed
@@ -33,11 +36,13 @@ import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeDown
 import androidx.compose.ui.unit.Density
@@ -55,7 +60,11 @@ import com.remotedesktop.client.ui.RemoteDisplayInfo
 import com.remotedesktop.client.ui.RightRemoteSidebar
 import com.remotedesktop.client.ui.SafeEdgeInsets
 import com.remotedesktop.client.ui.computeRightSidebarDockWidthDp
+import com.remotedesktop.client.ui.icons.GlassIcons
 import com.remotedesktop.client.ui.liquid.DampedDragAnimation
+import com.remotedesktop.client.ui.liquid.LiquidGlassActionButton
+import com.remotedesktop.client.ui.liquid.LiquidGlassDialog
+import com.remotedesktop.client.ui.liquid.LiquidGlassTextField
 import com.remotedesktop.client.ui.liquid.asymptoticRubberBand
 import com.remotedesktop.client.ui.reorderQuickShortcutItems
 import com.remotedesktop.client.ui.theme.AppTheme
@@ -598,5 +607,105 @@ class V101LiquidGlassAndUxPolishTest {
         assertFalse(showOverlay)
         assertEquals(null, savedItems)
         assertTrue(composeRule.onAllNodesWithTag("QuickShortcutCustomizeOverlay").fetchSemanticsNodes().isEmpty())
+    }
+
+    @Test
+    fun `GlassIcons catalog instantiates all SF-Symbols vectors cleanly with uniform 24dp viewport`() {
+        assertTrue("Expected unified GlassIcons catalog", GlassIcons.allIcons.size >= 50)
+        val seenNames = mutableSetOf<String>()
+        GlassIcons.allIcons.forEach { (key, vector) ->
+            assertTrue("Icon name should not be blank for $key", vector.name.isNotBlank())
+            assertTrue("Duplicate GlassIcons key: $key", seenNames.add(key))
+            assertEquals("Expected 24.dp width for $key", 24.dp, vector.defaultWidth)
+            assertEquals("Expected 24.dp height for $key", 24.dp, vector.defaultHeight)
+            assertTrue("Expected vector paths inside $key", vector.root.size > 0)
+        }
+    }
+
+    @Test
+    fun `LiquidGlassTextField accepts text input via testTag and clears cleanly on clear icon click`() {
+        var inputValue by mutableStateOf("")
+
+        composeRule.setContent {
+            AppTheme(themeMode = ThemeMode.DARK, useMonet = false, enableFloatingBottomBar = false) {
+                Box(modifier = Modifier.size(360.dp, 160.dp).padding(16.dp)) {
+                    LiquidGlassTextField(
+                        value = inputValue,
+                        onValueChange = { inputValue = it },
+                        placeholder = "请输入接入码",
+                        darkSurface = true,
+                        modifier = Modifier.testTag("TestGlassInput"),
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithText("请输入接入码").assertIsDisplayed()
+        composeRule.onNodeWithTag("TestGlassInput").performClick()
+        composeRule.onNodeWithTag("TestGlassInput").performTextInput("rp-v1-abc")
+        composeRule.waitForIdle()
+        assertEquals("rp-v1-abc", inputValue)
+
+        composeRule.onNodeWithContentDescription("清空输入").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        assertEquals("", inputValue)
+    }
+
+    @Test
+    fun `LiquidGlassDialog renders title content and fires confirm and dismiss actions`() {
+        var showDialog by mutableStateOf(true)
+        var confirmed by mutableStateOf(false)
+        var dismissed by mutableStateOf(false)
+
+        composeRule.setContent {
+            AppTheme(themeMode = ThemeMode.DARK, useMonet = false, enableFloatingBottomBar = false) {
+                Box(modifier = Modifier.size(411.dp, 600.dp)) {
+                    if (showDialog) {
+                        LiquidGlassDialog(
+                            onDismissRequest = {
+                                dismissed = true
+                                showDialog = false
+                            },
+                            title = "确认操作",
+                            darkSurface = true,
+                            confirmButton = {
+                                LiquidGlassActionButton(
+                                    label = "确定",
+                                    primary = true,
+                                    darkSurface = true,
+                                    onClick = {
+                                        confirmed = true
+                                        showDialog = false
+                                    },
+                                )
+                            },
+                            dismissButton = {
+                                LiquidGlassActionButton(
+                                    label = "取消",
+                                    darkSurface = true,
+                                    onClick = {
+                                        dismissed = true
+                                        showDialog = false
+                                    },
+                                )
+                            },
+                        ) {
+                            Text("测试玻璃弹窗正文", color = Color.White, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithText("确认操作").assertIsDisplayed()
+        composeRule.onNodeWithText("测试玻璃弹窗正文").assertIsDisplayed()
+        composeRule.onNodeWithText("确定").performClick()
+        composeRule.waitForIdle()
+
+        assertTrue(confirmed)
+        assertFalse(dismissed)
+        assertFalse(showDialog)
     }
 }

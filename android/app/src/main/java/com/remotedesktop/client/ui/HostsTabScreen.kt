@@ -21,14 +21,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Computer
-import androidx.compose.material.icons.rounded.ContentPaste
-import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.VpnKey
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -46,6 +38,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.remotedesktop.client.ui.icons.GlassIcons
+import com.remotedesktop.client.ui.liquid.liquidPressScale
 import com.remotedesktop.client.ui.theme.appleAccentColor
 import com.remotedesktop.client.ui.theme.isInDarkTheme
 import uniffi.core_client_ffi.FfiOnlineHost
@@ -142,10 +136,10 @@ internal fun HostsTabScreen(
                                 )
                             } else {
                                 Icon(
-                                    imageVector = Icons.Rounded.Refresh,
+                                    imageVector = GlassIcons.Refresh,
                                     contentDescription = "刷新",
                                     tint = colors.onSurface,
-                                    modifier = Modifier.size(20.dp),
+                                    modifier = Modifier.size(19.dp),
                                 )
                             }
                         }
@@ -156,10 +150,10 @@ internal fun HostsTabScreen(
                         contentDescription = "配置 VPS 接入码",
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.VpnKey,
+                            imageVector = GlassIcons.Key,
                             contentDescription = "VPS 接入码",
                             tint = accent,
-                            modifier = Modifier.size(20.dp),
+                            modifier = Modifier.size(19.dp),
                         )
                     }
                 }
@@ -196,10 +190,10 @@ internal fun HostsTabScreen(
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Close,
+                            imageVector = GlassIcons.Close,
                             contentDescription = "关闭提示",
                             tint = errRed,
-                            modifier = Modifier.size(20.dp),
+                            modifier = Modifier.size(18.dp),
                         )
                     }
                 }
@@ -231,10 +225,10 @@ internal fun HostsTabScreen(
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.Computer,
+                                imageVector = GlassIcons.Display,
                                 contentDescription = null,
                                 tint = colors.onSurface,
-                                modifier = Modifier.size(30.dp),
+                                modifier = Modifier.size(28.dp),
                             )
                         }
                         Text(
@@ -252,7 +246,7 @@ internal fun HostsTabScreen(
                         Spacer(Modifier.height(2.dp))
                         AccentPillButton(
                             label = "从剪贴板一键粘贴接入码",
-                            icon = Icons.Rounded.ContentPaste,
+                            icon = GlassIcons.ClipboardPaste,
                             accent = accent,
                             filled = true,
                             modifier = Modifier.fillMaxWidth(),
@@ -272,7 +266,7 @@ internal fun HostsTabScreen(
                         )
                         AccentPillButton(
                             label = "手动输入 VPS 接入码",
-                            icon = Icons.Rounded.VpnKey,
+                            icon = GlassIcons.Key,
                             accent = accent,
                             filled = false,
                             modifier = Modifier.fillMaxWidth(),
@@ -358,10 +352,10 @@ internal fun HostsTabScreen(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.Computer,
+                                imageVector = GlassIcons.Display,
                                 contentDescription = null,
-                                tint = colors.onSurfaceVariant.copy(alpha = 0.55f),
-                                modifier = Modifier.size(38.dp),
+                                tint = colors.onSurfaceVariant.copy(alpha = 0.65f),
+                                modifier = Modifier.size(34.dp),
                             )
                             Text(
                                 text = "暂无在线电脑",
@@ -378,7 +372,7 @@ internal fun HostsTabScreen(
                             Spacer(Modifier.height(4.dp))
                             AccentPillButton(
                                 label = "立即刷新",
-                                icon = Icons.Rounded.Refresh,
+                                icon = GlassIcons.Refresh,
                                 accent = accent,
                                 filled = false,
                                 onClick = onRefreshOnlineHosts,
@@ -440,15 +434,16 @@ internal fun HostsTabScreen(
                             Box(
                                 modifier = Modifier
                                     .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+                                    .liquidPressScale()
                                     .clip(CircleShape)
                                     .clickable { onRemovePairedHost(paired.roomId) },
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.DeleteOutline,
+                                    imageVector = GlassIcons.Trash,
                                     contentDescription = "移除主机",
                                     tint = colors.onSurfaceVariant,
-                                    modifier = Modifier.size(22.dp),
+                                    modifier = Modifier.size(19.dp),
                                 )
                             }
                         }
@@ -511,10 +506,10 @@ internal fun OnlineHostCard(
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.Computer,
+                        imageVector = GlassIcons.Display,
                         contentDescription = null,
                         tint = colors.onSurface,
-                        modifier = Modifier.size(24.dp),
+                        modifier = Modifier.size(23.dp),
                     )
                 }
 
@@ -570,7 +565,7 @@ internal fun OnlineHostCard(
 
             AccentPillButton(
                 label = "立即控制",
-                icon = Icons.Rounded.PlayArrow,
+                icon = GlassIcons.Play,
                 accent = accent,
                 filled = true,
                 modifier = Modifier.fillMaxWidth(),

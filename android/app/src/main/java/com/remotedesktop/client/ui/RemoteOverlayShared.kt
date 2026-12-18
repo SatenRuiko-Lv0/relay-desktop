@@ -17,10 +17,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ChevronLeft
-import androidx.compose.material.icons.filled.ChevronRight
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -37,9 +33,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.kyant.capsule.ContinuousCapsule
 import com.kyant.capsule.ContinuousRoundedRectangle
 import com.remotedesktop.client.input.WheelScrollIntegrator
+import com.remotedesktop.client.ui.icons.GlassIcons
 import com.remotedesktop.client.ui.liquid.RemoteGlassTileSurface
+import com.remotedesktop.client.ui.liquid.liquidPressScale
 import kotlin.math.abs
 import kotlin.math.roundToLong
 import uniffi.core_client_ffi.FfiDirectPathKind
@@ -294,6 +293,7 @@ internal fun UuSubPageHeader(
         Row(
             modifier = Modifier
                 .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                .liquidPressScale()
                 .clip(RoundedCornerShape(10.dp))
                 .clickable(onClick = onBack)
                 .padding(horizontal = 6.dp, vertical = 8.dp),
@@ -301,10 +301,10 @@ internal fun UuSubPageHeader(
             horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             Icon(
-                imageVector = Icons.Default.ChevronLeft,
+                imageVector = GlassIcons.ChevronLeft,
                 contentDescription = "返回",
-                tint = Color(0xFFE2E8F0),
-                modifier = Modifier.size(20.dp),
+                tint = Color(0xFFE5E7EB),
+                modifier = Modifier.size(19.dp),
             )
             Text(
                 text = title,
@@ -316,6 +316,7 @@ internal fun UuSubPageHeader(
         Box(
             modifier = Modifier
                 .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                .liquidPressScale()
                 .clip(CircleShape)
                 .clickable(onClick = onClose),
             contentAlignment = Alignment.Center,
@@ -328,10 +329,10 @@ internal fun UuSubPageHeader(
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
-                    imageVector = Icons.Default.Close,
+                    imageVector = GlassIcons.Close,
                     contentDescription = "关闭抽屉",
                     tint = Color(0xFFE5E7EB),
-                    modifier = Modifier.size(16.dp),
+                    modifier = Modifier.size(15.dp),
                 )
             }
         }
@@ -383,10 +384,10 @@ internal fun UuDrawerNavRow(
             )
         }
         Icon(
-            imageVector = Icons.Default.ChevronRight,
+            imageVector = GlassIcons.ChevronRight,
             contentDescription = null,
             tint = Color(0xFF9CA3AF),
-            modifier = Modifier.size(18.dp),
+            modifier = Modifier.size(17.dp),
         )
     }
 }
@@ -406,6 +407,7 @@ internal fun UuQuickTile(
         shape = OverlayGlassCardShape16,
         modifier = Modifier
             .size(width = 62.dp, height = 62.dp)
+            .liquidPressScale()
             .clickable(onClick = onClick),
     ) {
         Column(

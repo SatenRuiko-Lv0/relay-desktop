@@ -23,18 +23,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.RadioButtonUnchecked
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -60,6 +54,10 @@ import androidx.compose.ui.unit.sp
 import com.kyant.capsule.ContinuousRoundedRectangle
 import com.remotedesktop.client.bridge.RelayGeoPolicyUiState
 import com.remotedesktop.client.input.InputMode
+import com.remotedesktop.client.ui.icons.GlassIcons
+import com.remotedesktop.client.ui.liquid.LiquidGlassActionButton
+import com.remotedesktop.client.ui.liquid.LiquidGlassDialog
+import com.remotedesktop.client.ui.liquid.liquidPressScale
 import com.remotedesktop.client.ui.theme.LocalEnableLiquidGlass
 import com.remotedesktop.client.ui.theme.ThemeMode
 import com.remotedesktop.client.ui.theme.appleAccentColor
@@ -178,6 +176,7 @@ internal fun SettingsTabScreen(
                         summary = "全界面（含投屏左右边栏与抽屉）启用半透明高光玻璃卡片与圆角",
                         checked = uiSettings.enableLiquidGlass,
                         accent = accent,
+                        icon = GlassIcons.LiquidDrop,
                         onCheckedChange = { on -> onUpdateUiSettings { it.copy(enableLiquidGlass = on) } },
                     )
                     if (uiSettings.enableLiquidGlass && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -190,6 +189,7 @@ internal fun SettingsTabScreen(
                             summary = "悬浮胶囊底栏启用 AGSL 实时背景模糊与边缘折射高光",
                             checked = uiSettings.enableBlur,
                             accent = accent,
+                            icon = GlassIcons.BlurLayers,
                             onCheckedChange = { on -> onUpdateUiSettings { it.copy(enableBlur = on) } },
                         )
                     }
@@ -202,6 +202,7 @@ internal fun SettingsTabScreen(
                         summary = "关闭后切换为贴底导航栏",
                         checked = uiSettings.enableFloatingBottomBar,
                         accent = accent,
+                        icon = GlassIcons.FloatingDock,
                         onCheckedChange = { on -> onUpdateUiSettings { it.copy(enableFloatingBottomBar = on) } },
                     )
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -214,6 +215,7 @@ internal fun SettingsTabScreen(
                             summary = "跟随壁纸主色；关闭则使用系统蓝",
                             checked = uiSettings.useMonet,
                             accent = accent,
+                            icon = GlassIcons.Sparkles,
                             onCheckedChange = { on -> onUpdateUiSettings { it.copy(useMonet = on) } },
                         )
                     }
@@ -231,6 +233,7 @@ internal fun SettingsTabScreen(
                         summary = "连接桌面后自动旋转为全屏横屏，断开后自动还原",
                         checked = uiSettings.autoLandscape,
                         accent = accent,
+                        icon = GlassIcons.ScreenRotate,
                         onCheckedChange = { on -> onUpdateUiSettings { it.copy(autoLandscape = on) } },
                     )
                     HorizontalDivider(color = colors.outlineVariant, modifier = Modifier.padding(horizontal = 16.dp))
@@ -239,6 +242,7 @@ internal fun SettingsTabScreen(
                         summary = "在左侧安全区竖排显示时长、延迟、渲染帧率与码率",
                         checked = uiSettings.showConnectionHud,
                         accent = accent,
+                        icon = GlassIcons.Gauge,
                         onCheckedChange = { on -> onUpdateUiSettings { it.copy(showConnectionHud = on) } },
                     )
                     HorizontalDivider(color = colors.outlineVariant, modifier = Modifier.padding(horizontal = 16.dp))
@@ -247,6 +251,7 @@ internal fun SettingsTabScreen(
                         summary = "展开后支持刚性跟随拖动、左/右/中键与滚轮精细操作",
                         checked = uiSettings.showVirtualMouseWheel,
                         accent = accent,
+                        icon = GlassIcons.Mouse,
                         onCheckedChange = { on -> onUpdateUiSettings { it.copy(showVirtualMouseWheel = on) } },
                     )
                     HorizontalDivider(color = colors.outlineVariant, modifier = Modifier.padding(horizontal = 16.dp))
@@ -310,6 +315,7 @@ internal fun SettingsTabScreen(
                         summary = "与手机滑动习惯一致；关闭则为传统鼠标滚轮方向",
                         checked = uiSettings.naturalScroll,
                         accent = accent,
+                        icon = GlassIcons.ArrowUp,
                         onCheckedChange = { on -> onUpdateUiSettings { it.copy(naturalScroll = on) } },
                     )
                     HorizontalDivider(color = colors.outlineVariant, modifier = Modifier.padding(horizontal = 16.dp))
@@ -318,6 +324,7 @@ internal fun SettingsTabScreen(
                         summary = "双指放大后移动指针会自动平移视野边缘",
                         checked = uiSettings.zoomFollowsCursor,
                         accent = accent,
+                        icon = GlassIcons.Zoom,
                         onCheckedChange = { on -> onUpdateUiSettings { it.copy(zoomFollowsCursor = on) } },
                     )
                 }
@@ -334,12 +341,24 @@ internal fun SettingsTabScreen(
                         .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text(
-                        text = "仅控制手机连接电脑时是否优先 P2P 直连，与下方 VPS 地域防火墙相互独立",
-                        color = colors.onSurfaceVariant,
-                        fontSize = 12.sp,
-                        lineHeight = 17.sp,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = GlassIcons.NetworkDirect,
+                            contentDescription = null,
+                            tint = colors.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = "仅控制手机连接电脑时是否优先 P2P 直连，与下方 VPS 地域防火墙相互独立",
+                            color = colors.onSurfaceVariant,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
                     SimplifiedNetworkModeOption(
                         title = "智能直连 (推荐)",
                         subtitle = "自动探测局域网 / IPv6 / IPv4 直连，失败无感回退极速中继",
@@ -478,41 +497,37 @@ internal fun SettingsTabScreen(
         } else {
             formatGeoEffectiveBadge(confirmMode)
         }
-        AlertDialog(
+        LiquidGlassDialog(
             onDismissRequest = { pendingGeoConfirmMode = null },
-            title = {
-                Text(
-                    text = "确认切换地域访问策略？",
-                    fontSize = 17.5.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = colors.onSurface,
-                )
-            },
-            text = {
-                Text(
-                    text = "即将切换为：$targetDetail\n切换该策略可能导致当前处于被拦截区域的手机/电脑立即无法连接中继，确定应用吗？",
-                    fontSize = 13.5.sp,
-                    lineHeight = 19.sp,
-                    color = colors.onSurfaceVariant,
-                )
-            },
+            title = "确认切换地域访问策略？",
+            darkSurface = isDark,
             confirmButton = {
-                TextButton(
+                LiquidGlassActionButton(
+                    label = "确认切换",
+                    destructive = true,
+                    darkSurface = isDark,
                     onClick = {
                         pendingGeoConfirmMode = null
                         pendingUserGeoUpdate = true
                         onUpdateRelayGeoPolicy(confirmMode)
                     },
-                ) {
-                    Text("确认切换", color = colors.error, fontWeight = FontWeight.Bold)
-                }
+                )
             },
             dismissButton = {
-                TextButton(onClick = { pendingGeoConfirmMode = null }) {
-                    Text("取消")
-                }
+                LiquidGlassActionButton(
+                    label = "取消",
+                    darkSurface = isDark,
+                    onClick = { pendingGeoConfirmMode = null },
+                )
             },
-        )
+        ) {
+            Text(
+                text = "即将切换为：$targetDetail\n切换该策略可能导致当前处于被拦截区域的手机/电脑立即无法连接中继，确定应用吗？",
+                fontSize = 13.5.sp,
+                lineHeight = 19.sp,
+                color = colors.onSurfaceVariant,
+            )
+        }
     }
 }
 
@@ -544,6 +559,7 @@ private fun SimplifiedNetworkModeOption(
         modifier = modifier
             .fillMaxWidth()
             .heightIn(min = 52.dp)
+            .liquidPressScale(pressedScale = 0.97f)
             .clip(NetworkModeCardShape)
             .background(bgColor)
             .border(width = if (selected) 1.2.dp else 0.8.dp, color = rimColor, shape = NetworkModeCardShape)
@@ -554,10 +570,10 @@ private fun SimplifiedNetworkModeOption(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Icon(
-            imageVector = if (selected) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+            imageVector = if (selected) GlassIcons.CheckCircle else GlassIcons.CircleOutline,
             contentDescription = null,
-            tint = if (selected) accent else colors.onSurfaceVariant.copy(alpha = 0.75f),
-            modifier = Modifier.size(20.dp),
+            tint = if (selected) accent else colors.onSurfaceVariant.copy(alpha = 0.70f),
+            modifier = Modifier.size(19.dp),
         )
         Column(modifier = Modifier.weight(1f)) {
             Text(
@@ -608,6 +624,12 @@ private fun RelayGeoPolicyCard(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.weight(1f),
                 ) {
+                    Icon(
+                        imageVector = GlassIcons.Shield,
+                        contentDescription = null,
+                        tint = colors.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp),
+                    )
                     Text(
                         text = "VPS 服务端地域接入策略",
                         color = colors.onSurface,
@@ -626,15 +648,16 @@ private fun RelayGeoPolicyCard(
                     Box(
                         modifier = Modifier
                             .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+                            .liquidPressScale(enabled = !relayGeoPolicy.loading)
                             .clip(CircleShape)
                             .clickable(enabled = !relayGeoPolicy.loading, onClick = onRefresh),
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Refresh,
+                            imageVector = GlassIcons.Refresh,
                             contentDescription = "刷新地域策略",
                             tint = colors.onSurfaceVariant,
-                            modifier = Modifier.size(20.dp),
+                            modifier = Modifier.size(18.dp),
                         )
                     }
                 }
@@ -844,6 +867,7 @@ private fun GeoPolicyOptionButton(
         shadowElevation = if (selected && !isDark) 2.dp else 0.dp,
         modifier = modifier
             .heightIn(min = 44.dp)
+            .liquidPressScale(enabled = enabled, pressedScale = 0.96f)
             .border(if (selected) 1.dp else 0.75.dp, borderColor, GeoOptionShape)
             .clip(GeoOptionShape)
             .semantics { this.selected = selected }

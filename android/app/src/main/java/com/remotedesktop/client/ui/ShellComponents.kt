@@ -18,12 +18,9 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -43,11 +40,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kyant.capsule.ContinuousCapsule
 import com.remotedesktop.client.ui.liquid.ColorBackdrop
+import com.remotedesktop.client.ui.liquid.LiquidGlassActionButton
 import com.remotedesktop.client.ui.liquid.LiquidGlassCard
+import com.remotedesktop.client.ui.liquid.LiquidGlassDialog
 import com.remotedesktop.client.ui.liquid.LiquidGlassIconButton
 import com.remotedesktop.client.ui.liquid.LiquidGlassSwitch
+import com.remotedesktop.client.ui.liquid.LiquidGlassTextField
 import com.remotedesktop.client.ui.liquid.LiquidSegmentedControl
 import com.remotedesktop.client.ui.liquid.LiquidSteppedSlider
+import com.remotedesktop.client.ui.liquid.liquidPressScale
 import com.remotedesktop.client.ui.theme.LocalEnableLiquidGlass
 import com.remotedesktop.client.ui.theme.isInDarkTheme
 
@@ -180,6 +181,7 @@ internal fun SettingSwitchRow(
     summary: String,
     checked: Boolean,
     accent: Color,
+    icon: ImageVector? = null,
     onCheckedChange: (Boolean) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -191,6 +193,14 @@ internal fun SettingSwitchRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        if (icon != null) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = colors.onSurfaceVariant,
+                modifier = Modifier.size(20.dp),
+            )
+        }
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = title,
@@ -235,6 +245,7 @@ internal fun SmallActionPill(
     Box(
         modifier = Modifier
             .defaultMinSize(minWidth = 48.dp, minHeight = 44.dp)
+            .liquidPressScale()
             .clip(ContinuousCapsule)
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
@@ -311,6 +322,7 @@ internal fun AccentPillButton(
     Row(
         modifier = modifier
             .defaultMinSize(minHeight = 46.dp)
+            .liquidPressScale()
             .clip(ContinuousCapsule)
             .background(bgBrush)
             .border(if (liquid) 0.9.dp else 0.dp, rim, ContinuousCapsule)
@@ -323,7 +335,7 @@ internal fun AccentPillButton(
             imageVector = icon,
             contentDescription = null,
             tint = if (liquid && filled) accent else fg,
-            modifier = Modifier.size(18.dp),
+            modifier = Modifier.size(17.dp),
         )
         Spacer(Modifier.width(7.dp))
         Text(
@@ -346,66 +358,65 @@ internal fun VpsKeyConfigDialog(
 ) {
     val context = LocalContext.current
     val colors = MaterialTheme.colorScheme
+    val isDark = isInDarkTheme()
     var text by remember(initialUri) { mutableStateOf(initialUri) }
     val canConfirm = text.trim().isNotBlank()
 
-    AlertDialog(
+    LiquidGlassDialog(
         onDismissRequest = onDismiss,
-        modifier = Modifier.imePadding(),
-        title = {
-            Text(
-                text = "个人 VPS 接入码",
-                fontSize = 18.sp,
-                fontWeight = FontWeight.Bold,
-                color = colors.onSurface,
+        title = "个人 VPS 接入码",
+        darkSurface = isDark,
+        confirmButton = {
+            LiquidGlassActionButton(
+                label = "保存并发现主机",
+                enabled = canConfirm,
+                primary = true,
+                darkSurface = isDark,
+                onClick = { onSave(text.trim()) },
             )
         },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    text = "输入 VPS 安装脚本输出的 rp-cfg://v1/... 接入码（长期有效，电脑与手机共用同一份即可自动发现彼此）。",
-                    fontSize = 12.5.sp,
-                    color = colors.onSurfaceVariant,
-                    lineHeight = 18.sp,
-                )
-                OutlinedTextField(
-                    value = text,
-                    onValueChange = { text = it },
-                    placeholder = { Text("rp-cfg://v1/...", fontSize = 12.sp) },
-                    maxLines = 4,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextButton(
-                        onClick = {
-                            val clip = readClipboardText(context)?.trim().orEmpty()
-                            if (clip.isNotBlank()) text = clip
-                        },
-                    ) {
-                        Text("从剪贴板粘贴")
-                    }
-                    if (initialUri.isNotBlank()) {
-                        TextButton(onClick = onClear) {
-                            Text("清除节点", color = colors.error)
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(
-                enabled = canConfirm,
-                onClick = { onSave(text.trim()) },
-            ) {
-                Text("保存并发现主机", fontWeight = FontWeight.Bold)
-            }
-        },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("取消")
-            }
+            LiquidGlassActionButton(
+                label = "取消",
+                darkSurface = isDark,
+                onClick = onDismiss,
+            )
         },
-    )
+    ) {
+        Text(
+            text = "输入 VPS 安装脚本输出的 rp-cfg://v1/... 接入码（长期有效，电脑与手机共用同一份即可自动发现彼此）。",
+            fontSize = 12.5.sp,
+            color = colors.onSurfaceVariant,
+            lineHeight = 18.sp,
+        )
+        LiquidGlassTextField(
+            value = text,
+            onValueChange = { text = it },
+            placeholder = "rp-cfg://v1/...",
+            singleLine = false,
+            maxLines = 4,
+            darkSurface = isDark,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            LiquidGlassActionButton(
+                label = "从剪贴板粘贴",
+                darkSurface = isDark,
+                onClick = {
+                    val clip = readClipboardText(context)?.trim().orEmpty()
+                    if (clip.isNotBlank()) text = clip
+                },
+            )
+            if (initialUri.isNotBlank()) {
+                LiquidGlassActionButton(
+                    label = "清除节点",
+                    destructive = true,
+                    darkSurface = isDark,
+                    onClick = onClear,
+                )
+            }
+        }
+    }
 }
 
 internal fun extractRelayHost(wssUrl: String): String {

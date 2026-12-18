@@ -30,17 +30,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Bolt
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Monitor
-import androidx.compose.material.icons.filled.PowerSettingsNew
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.ScreenRotation
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Speed
-import androidx.compose.material.icons.filled.VisibilityOff
-import androidx.compose.material.icons.filled.ZoomOutMap
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -67,11 +56,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.remotedesktop.client.input.InputMode
 import com.remotedesktop.client.input.TouchSettings
+import com.remotedesktop.client.ui.icons.GlassIcons
 import com.remotedesktop.client.ui.liquid.ColorBackdrop
 import com.remotedesktop.client.ui.liquid.LiquidGlassSwitch
 import com.remotedesktop.client.ui.liquid.LiquidSlider
 import com.remotedesktop.client.ui.liquid.RemoteGlassTileSurface
 import com.remotedesktop.client.ui.liquid.RemoteLiquidGlassSurface
+import com.remotedesktop.client.ui.liquid.liquidPressScale
 import uniffi.core_client_ffi.FfiDisplayConfig
 import uniffi.core_client_ffi.FfiOnlineHost
 import uniffi.core_client_ffi.FfiQualityConfig
@@ -236,6 +227,7 @@ internal fun UuRightControlDrawer(
                                 Box(
                                     modifier = Modifier
                                         .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                        .liquidPressScale()
                                         .clip(CircleShape)
                                         .clickable(onClick = onClose),
                                     contentAlignment = Alignment.Center,
@@ -248,10 +240,10 @@ internal fun UuRightControlDrawer(
                                         contentAlignment = Alignment.Center,
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Default.Close,
+                                            imageVector = GlassIcons.Close,
                                             contentDescription = "关闭抽屉",
                                             tint = Color(0xFFE5E7EB),
-                                            modifier = Modifier.size(16.dp),
+                                            modifier = Modifier.size(15.dp),
                                         )
                                     }
                                 }
@@ -264,32 +256,32 @@ internal fun UuRightControlDrawer(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 UuQuickTile(
-                                    icon = Icons.Default.PowerSettingsNew,
+                                    icon = GlassIcons.Disconnect,
                                     label = "退出远控",
                                     active = false,
                                     tintOverride = Color(0xFFF87171),
                                     onClick = onDisconnect,
                                 )
                                 UuQuickTile(
-                                    icon = Icons.Default.ScreenRotation,
+                                    icon = GlassIcons.ScreenRotate,
                                     label = "旋转屏幕",
                                     active = false,
                                     onClick = onToggleOrientation,
                                 )
                                 UuQuickTile(
-                                    icon = Icons.Default.Speed,
+                                    icon = GlassIcons.Gauge,
                                     label = "网络统计",
                                     active = showConnectionHud,
                                     onClick = { onToggleShowConnectionHud(!showConnectionHud) },
                                 )
                                 UuQuickTile(
-                                    icon = Icons.Default.Refresh,
+                                    icon = GlassIcons.Refresh,
                                     label = "刷新画面",
                                     active = false,
                                     onClick = onRequestIdr,
                                 )
                                 UuQuickTile(
-                                    icon = Icons.Default.VisibilityOff,
+                                    icon = GlassIcons.EyeSlash,
                                     label = "防窥黑屏",
                                     active = panelUiState.privacyScreen,
                                     onClick = {
@@ -298,7 +290,7 @@ internal fun UuRightControlDrawer(
                                 )
                                 if (zoomScale > 1.05f) {
                                     UuQuickTile(
-                                        icon = Icons.Default.ZoomOutMap,
+                                        icon = GlassIcons.Zoom,
                                         label = "还原1:1",
                                         active = true,
                                         onClick = onResetZoom,
@@ -491,7 +483,7 @@ internal fun UuRightControlDrawer(
                                     val resSummary = formatDrawerResolutionSummary(panelUiState, videoWidth, videoHeight)
                                     val brSummary = "${panelUiState.selectedMaxBitrate / 1000u}M"
                                     UuDrawerNavRow(
-                                        icon = Icons.Default.Monitor,
+                                        icon = GlassIcons.Display,
                                         title = "显示与画质",
                                         subtitle = "$resSummary · ${panelUiState.selectedFps}帧 · $brSummary",
                                         onClick = { currentPage = DrawerPage.DISPLAY },
@@ -501,7 +493,7 @@ internal fun UuRightControlDrawer(
                                         modifier = Modifier.padding(horizontal = 12.dp),
                                     )
                                     UuDrawerNavRow(
-                                        icon = Icons.Default.Bolt,
+                                        icon = GlassIcons.Sparkles,
                                         title = "系统快捷操作",
                                         subtitle = "复制/粘贴/任务管理器/截屏（也可从左侧横滑呼出）",
                                         onClick = { currentPage = DrawerPage.SHORTCUTS },
@@ -511,7 +503,7 @@ internal fun UuRightControlDrawer(
                                         modifier = Modifier.padding(horizontal = 12.dp),
                                     )
                                     UuDrawerNavRow(
-                                        icon = Icons.Default.Settings,
+                                        icon = GlassIcons.Settings,
                                         title = "操控、解锁与网络",
                                         subtitle = "${if (p2pEnabled) "智能直连" else "仅走中继"} · $transportLabel · 灵敏度 ${"%.1f".format(touchSettings.pointerSensitivity)}x",
                                         onClick = { currentPage = DrawerPage.CONTROL_NET },

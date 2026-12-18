@@ -21,16 +21,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AddLink
-import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.ExpandLess
-import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -41,6 +34,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -48,6 +42,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.remotedesktop.client.ui.icons.GlassIcons
+import com.remotedesktop.client.ui.liquid.LiquidGlassTextField
+import com.remotedesktop.client.ui.liquid.liquidPressScale
 import com.remotedesktop.client.ui.theme.appleAccentColor
 import com.remotedesktop.client.ui.theme.isInDarkTheme
 import java.text.SimpleDateFormat
@@ -136,6 +133,7 @@ internal fun RecordsTabScreen(
                         Box(
                             modifier = Modifier
                                 .defaultMinSize(minWidth = 48.dp, minHeight = 44.dp)
+                                .liquidPressScale()
                                 .clip(CircleShape)
                                 .clickable {
                                     if (deviceId.isNotBlank()) {
@@ -159,7 +157,7 @@ internal fun RecordsTabScreen(
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.ContentCopy,
+                                    imageVector = GlassIcons.Copy,
                                     contentDescription = "复制",
                                     tint = accent,
                                     modifier = Modifier.size(15.dp),
@@ -302,9 +300,12 @@ internal fun RecordsTabScreen(
                             )
                         }
                         Icon(
-                            imageVector = if (showLegacyPair) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            imageVector = GlassIcons.ChevronRight,
                             contentDescription = null,
                             tint = colors.onSurfaceVariant,
+                            modifier = Modifier
+                                .size(18.dp)
+                                .graphicsLayer { rotationZ = if (showLegacyPair) -90f else 90f },
                         )
                     }
                     AnimatedVisibility(visible = showLegacyPair) {
@@ -315,16 +316,16 @@ internal fun RecordsTabScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             HorizontalDivider(color = colors.outlineVariant)
-                            OutlinedTextField(
+                            LiquidGlassTextField(
                                 value = legacyUriInput,
                                 onValueChange = { legacyUriInput = it },
-                                label = { Text("粘贴 rp-pair://v1/... 配对链接", fontSize = 12.sp) },
+                                placeholder = "粘贴 rp-pair://v1/... 配对链接",
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth(),
                             )
                             AccentPillButton(
                                 label = "导入配对链接并连接",
-                                icon = Icons.Rounded.AddLink,
+                                icon = GlassIcons.Link,
                                 accent = accent,
                                 filled = true,
                                 modifier = Modifier.fillMaxWidth(),
@@ -336,24 +337,24 @@ internal fun RecordsTabScreen(
                             )
                             if (importedRelayConfig != null) {
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    OutlinedTextField(
+                                    LiquidGlassTextField(
                                         value = legacyRoomId,
                                         onValueChange = { legacyRoomId = it },
-                                        label = { Text("Room ID", fontSize = 12.sp) },
+                                        placeholder = "Room ID",
                                         singleLine = true,
                                         modifier = Modifier.weight(1f),
                                     )
-                                    OutlinedTextField(
+                                    LiquidGlassTextField(
                                         value = legacyCode,
                                         onValueChange = { legacyCode = it.uppercase() },
-                                        label = { Text("配对码", fontSize = 12.sp) },
+                                        placeholder = "配对码",
                                         singleLine = true,
                                         modifier = Modifier.weight(1f),
                                     )
                                 }
                                 AccentPillButton(
                                     label = "使用配对码连接",
-                                    icon = Icons.Rounded.PlayArrow,
+                                    icon = GlassIcons.Play,
                                     accent = accent,
                                     filled = false,
                                     modifier = Modifier.fillMaxWidth(),

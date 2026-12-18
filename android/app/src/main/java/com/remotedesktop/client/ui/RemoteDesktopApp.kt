@@ -19,11 +19,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -67,8 +65,11 @@ import com.remotedesktop.client.input.TouchFeedbackType
 import com.remotedesktop.client.input.TouchSettings
 import com.remotedesktop.client.input.ViewportTransform
 import com.remotedesktop.client.media.MediaPipeline
+import com.remotedesktop.client.ui.liquid.LiquidGlassActionButton
+import com.remotedesktop.client.ui.liquid.LiquidGlassDialog
 import com.remotedesktop.client.ui.theme.AppTheme
 import com.remotedesktop.client.ui.theme.ThemeMode
+import com.remotedesktop.client.ui.theme.isInDarkTheme
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharedFlow
@@ -302,68 +303,68 @@ internal fun DeepLinkConfirmationDialog(
     val isConfig = previewKind == "relay_cfg" || previewKind == "relay_config" || uri.startsWith("rp-cfg://")
     val hasValidPreview = !previewTitle.isNullOrBlank() && !previewSummary.isNullOrBlank()
 
-    AlertDialog(
+    val darkSurface = isInDarkTheme()
+    val primaryText = if (darkSurface) Color.White else colors.onSurface
+    val secondaryText = if (darkSurface) Color(0xFFD4D4D8) else colors.onSurfaceVariant
+
+    LiquidGlassDialog(
         onDismissRequest = onDismiss,
-        title = {
-            Text(
-                text = if (hasValidPreview) previewTitle.orEmpty() else "无法识别的外部链接",
-                fontWeight = FontWeight.Bold,
-                color = colors.onSurface,
-            )
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (hasValidPreview) {
-                    Text(
-                        text = previewSummary.orEmpty(),
-                        color = colors.onSurface,
-                        fontSize = 13.5.sp,
-                        lineHeight = 19.sp,
-                    )
-                    Text(
-                        text = if (isConfig) {
-                            "确认后将保存并覆盖当前私有 VPS 接入码，请确认该链接来自可信来源。"
-                        } else {
-                            "确认后将配对并连接至该远程主机，同时开放输入控制与双向剪贴板同步。请仅确认可信来源的链接。"
-                        },
-                        color = colors.onSurfaceVariant,
-                        fontSize = 12.sp,
-                        lineHeight = 17.sp,
-                    )
-                } else {
-                    Text(
-                        text = "该外部链接格式无效或不受支持，已拒绝自动执行。",
-                        color = colors.onSurfaceVariant,
-                        fontSize = 13.sp,
-                        lineHeight = 18.sp,
-                    )
-                }
-            }
-        },
+        title = if (hasValidPreview) previewTitle.orEmpty() else "无法识别的外部链接",
+        darkSurface = darkSurface,
         confirmButton = {
             if (hasValidPreview) {
-                TextButton(onClick = onConfirm) {
-                    Text(
-                        text = if (isConfig) "确认应用配置" else "确认配对并连接",
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
+                LiquidGlassActionButton(
+                    label = if (isConfig) "确认应用配置" else "确认配对并连接",
+                    primary = true,
+                    darkSurface = darkSurface,
+                    onClick = onConfirm,
+                )
             } else {
-                TextButton(onClick = onDismiss) {
-                    Text("关闭")
-                }
+                LiquidGlassActionButton(
+                    label = "关闭",
+                    darkSurface = darkSurface,
+                    onClick = onDismiss,
+                )
             }
         },
         dismissButton = if (hasValidPreview) {
             {
-                TextButton(onClick = onDismiss) {
-                    Text("取消")
-                }
+                LiquidGlassActionButton(
+                    label = "取消",
+                    darkSurface = darkSurface,
+                    onClick = onDismiss,
+                )
             }
         } else {
             null
         },
-    )
+    ) {
+        if (hasValidPreview) {
+            Text(
+                text = previewSummary.orEmpty(),
+                color = primaryText,
+                fontSize = 13.5.sp,
+                lineHeight = 19.sp,
+            )
+            Text(
+                text = if (isConfig) {
+                    "确认后将保存并覆盖当前私有 VPS 接入码，请确认该链接来自可信来源。"
+                } else {
+                    "确认后将配对并连接至该远程主机，同时开放输入控制与双向剪贴板同步。请仅确认可信来源的链接。"
+                },
+                color = secondaryText,
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
+            )
+        } else {
+            Text(
+                text = "该外部链接格式无效或不受支持，已拒绝自动执行。",
+                color = secondaryText,
+                fontSize = 13.sp,
+                lineHeight = 18.sp,
+            )
+        }
+    }
 }
 
 @OptIn(ExperimentalComposeUiApi::class)
