@@ -324,6 +324,7 @@ impl HostIpcState {
         (self.clear_media_queues)();
 
         let cur_fps = self.display_mgr.current().fps.max(1);
+        self.flow.lock().unwrap().on_media_reconfigure();
         self.media_epoch.fetch_add(1, Ordering::AcqRel);
         self.need_video_config_flag.store(true, Ordering::Release);
         self.force_idr_flag.store(true, Ordering::Release);
@@ -1536,23 +1537,41 @@ async fn handle_http_conn(
             } else {
                 cur
             };
+            let prev_target = *state.capture_reconfigure_tx.borrow();
+            let follow_native = req_body.target_width == Some(0)
+                && req_body.target_height == Some(0)
+                && !next.virtual_display;
             if next.target_width != cur.target_width
                 || next.target_height != cur.target_height
                 || next.fps != cur.fps
                 || next.virtual_display != cur.virtual_display
+                || (follow_native && prev_target.scale_to_target)
             {
                 let cur_mon = state.active_monitor_index.load(Ordering::Acquire);
-                let prev_target = *state.capture_reconfigure_tx.borrow();
-                let explicit_dims = req_body.target_width.is_some()
-                    || req_body.target_height.is_some()
-                    || next.virtual_display;
-                let (w, h, scale_to_target) = if explicit_dims {
+                let explicit_dims = !follow_native
+                    && ((req_body.target_width.is_some_and(|w| w > 0)
+                        || req_body.target_height.is_some_and(|h| h > 0))
+                        || next.virtual_display);
+                let (w, h, scale_to_target) = if follow_native {
+                    let mon_dims = state
+                        .current_monitor_list()
+                        .monitors
+                        .into_iter()
+                        .find(|m| m.index == cur_mon)
+                        .map(|m| (m.width, m.height))
+                        .unwrap_or((next.target_width, next.target_height));
+                    (mon_dims.0, mon_dims.1, false)
+                } else if explicit_dims {
                     (next.target_width, next.target_height, true)
                 } else {
                     (prev_target.width, prev_target.height, prev_target.scale_to_target)
                 };
-                if next.fps != cur.fps {
-                    state.flow.lock().unwrap().set_ceiling_fps(next.fps, true);
+                {
+                    let mut f = state.flow.lock().unwrap();
+                    if next.fps != cur.fps {
+                        f.set_ceiling_fps(next.fps, true);
+                    }
+                    f.on_media_reconfigure();
                 }
                 state.media_epoch.fetch_add(1, Ordering::AcqRel);
                 state.need_video_config_flag.store(true, Ordering::Release);

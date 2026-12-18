@@ -303,15 +303,36 @@ impl HostFlowBridge {
 
     pub fn apply_quality_config(&mut self, qc: QualityConfig) -> Result<(), HostError> {
         qc.validate()?;
+        // On LAN direct links, keep a healthy bitrate floor proportional to the chosen preset
+        // (up to 4 Mbps) so a client sending a generic `min_bitrate_kbps = 500` alongside a
+        // 15M-35M preset cannot accidentally collapse LAN throughput to sub-Mbps levels.
+        let effective_min = if self.is_lan_direct {
+            qc.min_bitrate_kbps
+                .max((qc.max_bitrate_kbps / 4).min(4_000))
+                .min(qc.max_bitrate_kbps)
+        } else {
+            qc.min_bitrate_kbps
+        };
         self.qos
-            .set_bitrate_bounds(qc.min_bitrate_kbps, qc.max_bitrate_kbps)?;
+            .set_bitrate_bounds(effective_min, qc.max_bitrate_kbps)?;
         let desired = ((qc.max_bitrate_kbps as u64 * 85) / 100) as u32;
-        if self.qos.target_bitrate_kbps() < desired {
-            self.qos.set_target_bitrate_kbps(desired);
-        }
+        self.qos
+            .set_target_bitrate_kbps(desired.clamp(effective_min, qc.max_bitrate_kbps));
+        self.sent_video_frames.clear();
+        self.qos.on_media_reconfigure();
+        self.state_label = FlowStateLabel::Green;
         self.quality_config = qc;
         self.user_quality_override = true;
         Ok(())
+    }
+
+    /// Clears stale pre-reconfigure in-flight video timestamps and transient stall/congestion
+    /// streaks across intentional encoder/decoder resets (resolution, FPS, monitor, codec, or
+    /// manual bitrate switch) so the ~150-300 ms pipeline reset never triggers fake QoS backoff.
+    pub fn on_media_reconfigure(&mut self) {
+        self.sent_video_frames.clear();
+        self.qos.on_media_reconfigure();
+        self.state_label = FlowStateLabel::Green;
     }
 
     /// Configures default bitrate bounds, initial target, and startup FPS cadence for LAN direct,
@@ -675,5 +696,64 @@ mod tests {
         assert_eq!(bridge.quality_config().min_bitrate_kbps, 800);
         assert_eq!(bridge.quality_config().max_bitrate_kbps, 12_000);
         assert_eq!(bridge.target_bitrate_kbps(), 1_500);
+    }
+
+    #[test]
+    fn media_reconfigure_and_lan_quality_preset_never_collapse_fps_or_bitrate() {
+        let mut bridge = HostFlowBridge::new(FlowConfig::default()).unwrap();
+        bridge.apply_direct_path_profile(DirectPathKind::LanDirect);
+        assert_eq!(bridge.target_bitrate_kbps(), 16_000);
+        assert_eq!(bridge.target_fps(), 60);
+
+        // Seed healthy 10ms LAN baseline RTT and record an in-flight frame right before switch.
+        bridge.record_sent_video_frame_at(1, 0, 1_000, true);
+        bridge.on_media_ack_at(
+            MediaAck {
+                last_decoded_seq: 1,
+                decode_ms: 2,
+                recv_queue_depth: 0,
+            },
+            1_010,
+        );
+        bridge.record_sent_video_frame_at(2, 0, 1_020, true);
+        assert_eq!(bridge.in_flight_frames(), 1);
+
+        // Resolution/FPS/monitor switch invokes `on_media_reconfigure()`: clears stale in-flight
+        // frame so a >2s periodic tick never trips fake `on_unacked_probe_age` FPS collapse!
+        bridge.on_media_reconfigure();
+        assert_eq!(bridge.in_flight_frames(), 0);
+        let d_tick = bridge.on_periodic_tick(4_500);
+        assert_eq!(bridge.target_fps(), 60);
+        assert_eq!(d_tick.tier, FlowTier::Green);
+
+        // Manual QualityConfig preset on LAN with generic 500k min must keep healthy LAN floor
+        // and move target bitrate immediately both down and up.
+        bridge
+            .apply_quality_config(QualityConfig {
+                min_bitrate_kbps: 500,
+                max_bitrate_kbps: 15_000,
+                prefer_codec: VideoCodec::H264,
+            })
+            .unwrap();
+        assert_eq!(bridge.target_bitrate_kbps(), 12_750);
+
+        bridge
+            .apply_quality_config(QualityConfig {
+                min_bitrate_kbps: 500,
+                max_bitrate_kbps: 2_000,
+                prefer_codec: VideoCodec::H264,
+            })
+            .unwrap();
+        assert_eq!(bridge.target_bitrate_kbps(), 1_700);
+
+        bridge
+            .apply_quality_config(QualityConfig {
+                min_bitrate_kbps: 500,
+                max_bitrate_kbps: 25_000,
+                prefer_codec: VideoCodec::H264,
+            })
+            .unwrap();
+        assert_eq!(bridge.target_bitrate_kbps(), 21_250);
+        assert_eq!(bridge.target_fps(), 60);
     }
 }

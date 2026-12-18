@@ -1023,6 +1023,48 @@ async fn display_config_resolution_and_fps_switch_emits_updated_video_config() {
     .await
     .expect("timed out waiting for FPS-only 320x180@60 VideoConfig + IDR");
 
+    // 4. Follow-native (`0x0` "跟随被控端") must restore native 640x360@60 cleanly (never stay trapped at 320x180)!
+    client_handle
+        .send_display_config(DisplayConfig {
+            target_width: 0,
+            target_height: 0,
+            fps: 60,
+            privacy_screen: false,
+            virtual_display: false,
+        })
+        .await
+        .unwrap();
+
+    let mut got_native_cfg = false;
+    let mut got_native_idr = false;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !(got_native_cfg && got_native_idr) {
+            if let Some(e) = ev.recv().await {
+                match e {
+                    SessionEvent::VideoConfig(v) if v.width == 640 && v.height == 360 && v.fps == 60 => {
+                        assert!(!v.extradata.is_empty());
+                        got_native_cfg = true;
+                    }
+                    SessionEvent::VideoFrame { seq_id, frame, .. } => {
+                        if got_native_cfg && frame.is_idr {
+                            got_native_idr = true;
+                        }
+                        let _ = client_handle
+                            .send_media_ack(MediaAck {
+                                last_decoded_seq: seq_id,
+                                decode_ms: 2,
+                                recv_queue_depth: 0,
+                            })
+                            .await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for 0x0 follow-native 640x360@60 VideoConfig + IDR");
+
     client_handle.disconnect().await.unwrap();
     let _ = tokio::time::timeout(Duration::from_secs(2), client_task).await;
     host.shutdown().await;
@@ -2520,7 +2562,7 @@ fn audit_win_unit_regressions_inp01_inp07_inp08_win02_win06_win07_net07() {
     let sync_b2 = clip.on_local_clipboard_text("beta").expect("beta repeat emitted");
     assert_eq!(sync_b2.text, "beta");
 
-    // WIN-06: should_change_physical_mode skips physical refresh downgrade when only fps/privacy changes
+    // WIN-06: stream resolution scaling happens in GPU encoder without physical desktop modeset
     assert!(!host_windows::display::win32::should_change_physical_mode(
         false, 0, 0, 2560, 1600
     ));
@@ -2530,9 +2572,27 @@ fn audit_win_unit_regressions_inp01_inp07_inp08_win02_win06_win07_net07() {
     assert!(!host_windows::display::win32::should_change_physical_mode(
         true, 1920, 1080, 2560, 1600
     ));
-    assert!(host_windows::display::win32::should_change_physical_mode(
+    assert!(!host_windows::display::win32::should_change_physical_mode(
         false, 1920, 1080, 2560, 1600
     ));
+
+    // Aspect-ratio-preserving stream scaling on 16:10 (2560x1600) monitors -> 1728x1080 / 1152x720
+    assert_eq!(
+        host_windows::resolve_encode_dimensions(2560, 1600, 1920, 1080, 60, true, true, true),
+        (1728, 1080, 60)
+    );
+    assert_eq!(
+        host_windows::resolve_encode_dimensions(2560, 1600, 1280, 720, 60, true, true, true),
+        (1152, 720, 60)
+    );
+    assert_eq!(
+        host_windows::resolve_encode_dimensions(2560, 1600, 2560, 1600, 60, true, true, false),
+        (2560, 1600, 60)
+    );
+    assert_eq!(
+        host_windows::resolve_encode_dimensions(1920, 1080, 1920, 1080, 60, true, true, true),
+        (1920, 1080, 60)
+    );
 
     // WIN-07: decode_with_code_page decodes GBK (CP936) Chinese text accurately on Windows
     #[cfg(windows)]

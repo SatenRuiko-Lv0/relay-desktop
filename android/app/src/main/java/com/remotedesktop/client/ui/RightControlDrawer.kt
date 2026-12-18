@@ -559,7 +559,7 @@ internal fun UuRightControlDrawer(
                                             onSendQualityConfig(
                                                 FfiQualityConfig(
                                                     maxBitrateKbps = kbps,
-                                                    minBitrateKbps = 500u,
+                                                    minBitrateKbps = computePresetMinBitrateKbps(kbps),
                                                     preferCodec = updated.selectedCodec,
                                                 )
                                             )
@@ -586,7 +586,7 @@ internal fun UuRightControlDrawer(
                                             onSendQualityConfig(
                                                 FfiQualityConfig(
                                                     maxBitrateKbps = updated.selectedMaxBitrate,
-                                                    minBitrateKbps = 500u,
+                                                    minBitrateKbps = computePresetMinBitrateKbps(updated.selectedMaxBitrate),
                                                     preferCodec = codec,
                                                 )
                                             )
@@ -597,7 +597,12 @@ internal fun UuRightControlDrawer(
                                 }
                             }
 
-                            Text("分辨率", color = Color(0xFF94A3B8), fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            Text(
+                                "分辨率（等比 GPU 缩放，不改变电脑桌面排版）",
+                                color = Color(0xFF94A3B8),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()

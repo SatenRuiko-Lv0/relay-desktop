@@ -220,11 +220,13 @@ class V100DaybreakAuditFixesTest {
             waitUntil { pipeline.firstFrameRenderedFlow.value }
             assertFalse(adapters[0].released)
 
-            // Simulate post-first-frame hardware stall: P-frame 2 absorbed without output
+            // Simulate post-first-frame hardware stall: >= 3 P-frames absorbed with zero outputs
             wedged.set(true)
             nowMs.set(1_050L)
             pipeline.onVideoFrame(FfiVideoFrame(2u, 200uL, false, pPayload))
-            waitUntil { adapters[0].queuedFrames.size == 2 }
+            pipeline.onVideoFrame(FfiVideoFrame(3u, 216uL, false, pPayload))
+            pipeline.onVideoFrame(FfiVideoFrame(4u, 233uL, false, pPayload))
+            waitUntil { adapters[0].queuedFrames.size == 4 }
 
             // Advance past outputDrainWindowMs (50ms) -> post-first-frame wedged recovery MUST release adapter 0 & request RECOVERY IDR!
             nowMs.set(1_120L)
@@ -235,20 +237,77 @@ class V100DaybreakAuditFixesTest {
             waitUntil { pipeline.renderStalledFlow.value }
 
             // Fresh recovery IDR arrives -> spins up adapter 1, renders output 2, clears renderStalledFlow!
-            pipeline.onVideoFrame(FfiVideoFrame(3u, 300uL, true, idrPayload))
+            pipeline.onVideoFrame(FfiVideoFrame(5u, 300uL, true, idrPayload))
             waitUntil { adapters.size == 2 && adapters[1].renderedOutputs.contains(2 to true) && !pipeline.renderStalledFlow.value }
 
             // Oversized frame exceeding 64-byte MediaCodec input ByteBuffer must return empty buffer (size=0),
             // drop the payload cleanly (zero release/crash loop), and decode subsequent normal IDR on adapter 1!
-            pipeline.onVideoFrame(FfiVideoFrame(4u, 350uL, false, oversizedP))
+            pipeline.onVideoFrame(FfiVideoFrame(6u, 350uL, false, oversizedP))
             Thread.sleep(40)
             assertFalse("Oversized frame must drop safely without throwing or releasing healthy codec", adapters[1].released)
             assertEquals(1, adapters[1].queuedFrames.count { it.second.isNotEmpty() })
             assertTrue("Dequeued input buffer must be returned cleanly with size=0", adapters[1].queuedFrames.any { it.second.isEmpty() })
 
-            pipeline.onVideoFrame(FfiVideoFrame(5u, 400uL, true, idrPayload))
+            pipeline.onVideoFrame(FfiVideoFrame(7u, 400uL, true, idrPayload))
             waitUntil { adapters[1].queuedFrames.count { it.second.isNotEmpty() } == 2 }
             assertEquals(2, adapters.size)
+        } finally {
+            pipeline.stop()
+        }
+    }
+
+    @Test
+    fun `MediaPipeline never destroys healthy 1-frame-pipelined decoder on static desktop pause`() {
+        val nowMs = AtomicLong(1_000L)
+        val feedback = RecordingFeedback()
+        val adapters = CopyOnWriteArrayList<RecordingCodecAdapter>()
+        val renderedFirst = AtomicBoolean(false)
+
+        // Simulate a healthy HW decoder that renders the initial IDR and holds 1 subsequent P-frame
+        // in its internal 1-frame pipeline while the desktop pauses statically.
+        val pipeline = MediaPipeline(
+            feedback = feedback,
+            codecFactory = VideoCodecFactory { _, _ ->
+                RecordingCodecAdapter(
+                    capacityBytes = 512,
+                    dequeueOutputBehavior = {
+                        if (renderedFirst.compareAndSet(false, true)) {
+                            OutputPollResult.FrameReady(index = 1, size = 64)
+                        } else {
+                            OutputPollResult.TryAgain
+                        }
+                    },
+                ).also { adapters.add(it) }
+            },
+            surfaceValidator = { true },
+            clockMs = { nowMs.get() },
+            outputDrainWindowMs = 50L,
+        )
+
+        try {
+            val holder = mockHolderWithSurface()
+            val cfg = FfiVideoConfig(FfiVideoCodec.H264, 1728u, 1080u, 60u, ByteArray(0))
+            val idrPayload = byteArrayOf(0, 0, 0, 1, 0x65, 1, 2, 3)
+            val pPayload = byteArrayOf(0, 0, 0, 1, 0x41, 4, 5, 6)
+
+            pipeline.surfaceCreated(holder)
+            pipeline.setSessionConnected(true)
+            pipeline.onVideoConfig(cfg)
+
+            // 1. Initial IDR renders cleanly -> hasRenderedFrame = true
+            pipeline.onVideoFrame(FfiVideoFrame(1u, 100uL, true, idrPayload))
+            waitUntil { pipeline.firstFrameRenderedFlow.value && adapters[0].renderedOutputs.isNotEmpty() }
+
+            // 2. Single P-frame rests in the 1-frame pipeline on a static desktop for 3 seconds:
+            //    must NEVER release codec or trigger a RECOVERY IDR storm!
+            nowMs.set(1_050L)
+            pipeline.onVideoFrame(FfiVideoFrame(2u, 200uL, false, pPayload))
+            waitUntil { adapters[0].queuedFrames.size == 2 }
+            nowMs.set(4_200L)
+            Thread.sleep(150)
+            assertFalse("Healthy 1-frame-pipelined decoder must NOT be destroyed on static pause", adapters[0].released)
+            assertTrue("Static desktop must NOT trigger RECOVERY IDR storm", feedback.idrRequests.isEmpty())
+            assertEquals(1, adapters.size)
         } finally {
             pipeline.stop()
         }

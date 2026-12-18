@@ -296,6 +296,7 @@ class MediaPipeline internal constructor(
         private const val IDR_REQUEST_MAX_COOLDOWN_MS = 12_000L
         private const val WATCHDOG_REPEAT_MS = 6_000L
         private const val RENDER_STALL_THRESHOLD_MS = 1_500L
+        private const val POST_FIRST_FRAME_WEDGE_MIN_INPUTS = 3
         private const val NO_TIMESTAMP_YET = Long.MIN_VALUE
         private const val WATCHDOG_MAX_POLL_MS = 250L
         private const val IDLE_FPS_POLL_MS = 250L
@@ -485,6 +486,9 @@ class MediaPipeline internal constructor(
                 pendingPreSurfaceIdr = null
                 pendingPreSurfaceIdrConfig = null
                 droppedPFramesSincePreSurfaceIdr = false
+                // Prune obsolete pre-switch P-frames ahead of the new VideoConfig (keeping any
+                // queued IDR intact) so resolution/FPS/bitrate switches cut cleanly without backlog.
+                pruneAllNonIdrFramesLocked()
             }
             enqueuePriorityLocked(DecodeItem.Config(config))
         }
@@ -889,6 +893,7 @@ class MediaPipeline internal constructor(
         var awaitingIdrAfterReset = true
         var hasRenderedFrame = false
         var unrenderedInputs = 0
+        var inputsSinceLastRender = 0
         var lastInputQueuedMs = NO_TIMESTAMP_YET
         var lastSubmittedPtsUs = -1L
         var lastRenderedMs = NO_TIMESTAMP_YET
@@ -919,6 +924,7 @@ class MediaPipeline internal constructor(
             val c = codec
             codec = null
             unrenderedInputs = 0
+            inputsSinceLastRender = 0
             lastInputQueuedMs = NO_TIMESTAMP_YET
             lastSubmittedPtsUs = -1L
             runCatching { c?.stopAndRelease() }
@@ -926,6 +932,7 @@ class MediaPipeline internal constructor(
 
         fun recordRenderedFrame(nowMs: Long) {
             hasRenderedFrame = true
+            inputsSinceLastRender = 0
             lastRenderedMs = nowMs
             if (!_firstFrameRendered.value) _firstFrameRendered.value = true
             if (_renderStalled.value) _renderStalled.value = false
@@ -1040,16 +1047,23 @@ class MediaPipeline internal constructor(
 
         fun maybeTickWatchdog(now: Long) {
             refreshIdleFpsAndStall(now)
-            // MED-01 / Daybreak v1.0: Evaluate wedged-codec recovery BEFORE `if (!needsWatchdog())`
-            // so post-first-frame (`hasRenderedFrame == true`) MediaCodec stalls recover cleanly
-            // instead of returning early and hanging forever.
+            // MED-01 / v1.0.4: Distinguish genuine MediaCodec wedging from a healthy 1-frame
+            // internal HW decoder pipeline resting on a static desktop!
+            // - Pre-first-frame (`!hasRenderedFrame`): release wedged codec once `outputDrainWindowMs`
+            //   expires with zero rendered output so cold-start black screens recover promptly.
+            // - Post-first-frame (`hasRenderedFrame`): only tear down the codec when >= 3 inputs
+            //   have piled up without producing any rendered output (never destroy a healthy codec
+            //   holding 1-2 pipelined frames during a static desktop pause).
             if (sessionConnected.get() && activeSurface != null && unrenderedInputs > 0) {
                 if (isWithinOutputDrainWindow(now)) {
                     return
                 }
+                if (hasRenderedFrame && inputsSinceLastRender < POST_FIRST_FRAME_WEDGE_MIN_INPUTS) {
+                    return
+                }
                 Log.w(
                     TAG,
-                    "MediaCodec wedged ($unrenderedInputs unrendered input(s) after ${outputDrainWindowMs}ms drain window); releasing codec and requesting RECOVERY IDR",
+                    "MediaCodec wedged ($inputsSinceLastRender inputs since last render, $unrenderedInputs unrendered after ${outputDrainWindowMs}ms drain window); releasing codec and requesting RECOVERY IDR",
                 )
                 releaseCodec()
                 awaitingIdrAfterReset = true
@@ -1312,6 +1326,7 @@ class MediaPipeline internal constructor(
                                         c.queueInputBuffer(inIdx, 0, writtenLen, ptsUs, flags)
                                         queued = true
                                         unrenderedInputs++
+                                        inputsSinceLastRender++
                                         lastInputQueuedMs = clockMs()
                                         if (item.frame.isIdr) {
                                             awaitingIdrAfterReset = false

@@ -264,11 +264,13 @@ struct MediaPacket {
 
 /// Computes the target H.264/HEVC encode dimensions and nominal FPS (`WIN-06`).
 ///
-/// - When `scale_to_target` is set (explicit `DisplayConfig` resolution or `virtual_display`),
-///   honors `(target_w, target_h)` even when physical monitor dimensions stayed unchanged.
+/// - When `scale_to_target` is set (explicit `DisplayConfig` resolution cap such as `1080p` or
+///   `720p`), scales `(frame_w, frame_h)` proportionally into `(target_w, target_h)` via
+///   `compute_wan_encode_dims` so non-16:9 monitors (e.g. `2560x1600` 16:10 -> `1728x1080` or
+///   `1152x720`) NEVER suffer aspect-ratio distortion or physical monitor scrambling.
 /// - Otherwise on WAN without manual display override, caps resolution to `1600x1000` (preserving
 ///   aspect ratio) and nominal FPS to `30` so cross-border relays never suffer CBR starvation.
-/// - On LAN direct (or manual FPS-only override without scaling), encodes at native capture size.
+/// - On LAN direct (or `跟随被控端` native mode), encodes at native capture size.
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_encode_dimensions(
     frame_w: u16,
@@ -286,12 +288,13 @@ pub fn resolve_encode_dimensions(
     if scale_to_target && target_w >= 2 && target_h >= 2 {
         let tw = (target_w & !1).max(2);
         let th = (target_h & !1).max(2);
+        let (w, h) = encode::color::compute_wan_encode_dims(fw, fh, tw, th);
         let nominal_fps = if !lan_direct && !manual_display_override {
             fps.min(30)
         } else {
             fps
         };
-        (tw, th, nominal_fps)
+        (w, h, nominal_fps)
     } else if !lan_direct && !manual_display_override {
         let (w, h) = encode::color::compute_wan_encode_dims(fw, fh, 1600, 1000);
         (w, h, fps.min(30))
@@ -533,6 +536,7 @@ impl HostRuntime {
         let need_video_config_flag = Arc::new(AtomicBool::new(false));
         let sender_need_vcfg_flag = Arc::new(AtomicBool::new(true));
         let vcfg_req_gen = Arc::new(AtomicU64::new(1));
+        let quality_reconf_gen = Arc::new(AtomicU64::new(0));
         let force_idr_flag = Arc::new(AtomicBool::new(true));
         let drop_p_until_idr = Arc::new(AtomicBool::new(false));
         let flow_skip_pframe = Arc::new(AtomicBool::new(false));
@@ -729,6 +733,7 @@ impl HostRuntime {
             let ipc_need_vcfg = Arc::clone(&need_video_config_flag);
             let sender_need_vcfg = Arc::clone(&sender_need_vcfg_flag);
             let enc_vcfg_gen = Arc::clone(&vcfg_req_gen);
+            let enc_quality_gen = Arc::clone(&quality_reconf_gen);
             let idr_flag = Arc::clone(&force_idr_flag);
             let drop_p_gate = Arc::clone(&drop_p_until_idr);
             let flow_enc = Arc::clone(&flow);
@@ -757,6 +762,7 @@ impl HostRuntime {
                         ipc_need_vcfg,
                         sender_need_vcfg,
                         enc_vcfg_gen,
+                        enc_quality_gen,
                         idr_flag,
                         drop_p_gate,
                         flow_enc,
@@ -982,6 +988,7 @@ impl HostRuntime {
             let media_epoch_ref = Arc::clone(&media_epoch);
             let need_vcfg = Arc::clone(&sender_need_vcfg_flag);
             let ev_vcfg_gen = Arc::clone(&vcfg_req_gen);
+            let ev_quality_gen = Arc::clone(&quality_reconf_gen);
             let idr_flag = Arc::clone(&force_idr_flag);
             let drop_p_gate = Arc::clone(&drop_p_until_idr);
             let skip_p = Arc::clone(&flow_skip_pframe);
@@ -1374,10 +1381,37 @@ impl HostRuntime {
                         }
                         SessionEvent::DisplayConfig(dc) => {
                             let prev = disp_mgr.current();
+                            let prev_target = *reconf_tx.borrow();
                             match disp_mgr.apply_config(dc) {
                                 Ok(next) => {
-                                    let dims_changed = next.target_width != prev.target_width
-                                        || next.target_height != prev.target_height;
+                                    let follow_native = dc.target_width == 0
+                                        && dc.target_height == 0
+                                        && !next.virtual_display;
+                                    let cur_mon =
+                                        ipc.active_monitor_index.load(Ordering::Acquire);
+                                    let (w, h, scale_to_target) = if follow_native {
+                                        let mon_dims = ipc
+                                            .current_monitor_list()
+                                            .monitors
+                                            .into_iter()
+                                            .find(|m| m.index == cur_mon)
+                                            .map(|m| (m.width, m.height))
+                                            .unwrap_or((next.target_width, next.target_height));
+                                        (mon_dims.0, mon_dims.1, false)
+                                    } else if (dc.target_width > 0 && dc.target_height > 0)
+                                        || next.virtual_display
+                                    {
+                                        (next.target_width, next.target_height, true)
+                                    } else {
+                                        (
+                                            prev_target.width,
+                                            prev_target.height,
+                                            prev_target.scale_to_target,
+                                        )
+                                    };
+                                    let dims_changed = w != prev_target.width
+                                        || h != prev_target.height
+                                        || scale_to_target != prev_target.scale_to_target;
                                     let fps_changed = next.fps != prev.fps;
                                     let virtual_changed = next.virtual_display != prev.virtual_display;
                                     // WIN-06: Only mark user_display_override when resolution, FPS,
@@ -1385,27 +1419,14 @@ impl HostRuntime {
                                     // toggle must NOT disable WAN 1600x1000@30fps downscaling.
                                     if dims_changed || fps_changed || virtual_changed {
                                         manual_disp_ev.store(true, Ordering::Release);
-                                        let cur_mon =
-                                            ipc.active_monitor_index.load(Ordering::Acquire);
-                                        let prev_target = *reconf_tx.borrow();
-                                        let explicit_dims = dims_changed
-                                            || (dc.target_width > 0
-                                                && dc.target_height > 0
-                                                && next.virtual_display);
-                                        let (w, h, scale_to_target) = if explicit_dims {
-                                            (next.target_width, next.target_height, true)
-                                        } else {
-                                            (
-                                                prev_target.width,
-                                                prev_target.height,
-                                                prev_target.scale_to_target,
-                                            )
-                                        };
                                         last_recovery_idr_at = None;
                                         media_epoch_ref.fetch_add(1, Ordering::AcqRel);
                                         {
                                             let mut f = flow_ref.lock().unwrap();
                                             f.set_ceiling_fps(next.fps, true);
+                                            f.on_media_reconfigure();
+                                            bitrate_atomic
+                                                .store(f.target_bitrate_kbps(), Ordering::Release);
                                             let pacing = f.pre_encode_pacing(
                                                 next.fps,
                                                 lan_direct_ev.load(Ordering::Acquire),
@@ -1434,11 +1455,22 @@ impl HostRuntime {
                             }
                         }
                         SessionEvent::QualityConfig(qc) => {
+                            let is_lan = lan_direct_ev.load(Ordering::Acquire);
                             let mut f = flow_ref.lock().unwrap();
+                            let prev_br = f.target_bitrate_kbps();
                             if let Err(err) = f.apply_quality_config(qc) {
                                 warn!(%err, "rejected invalid QUALITY_CONFIG");
                             } else {
-                                bitrate_atomic.store(f.target_bitrate_kbps(), Ordering::Release);
+                                let new_br = f.target_bitrate_kbps();
+                                bitrate_atomic.store(new_br, Ordering::Release);
+                                let pacing = f.pre_encode_pacing(240, is_lan);
+                                ev_pacing_us.store(pacing.min_interval_us, Ordering::Release);
+                                if new_br != prev_br {
+                                    ev_quality_gen.fetch_add(1, Ordering::AcqRel);
+                                    // Wake static-desktop capture immediately so HW MFTs that ignore
+                                    // live `MeanBitRate` (e.g. Intel QSV) rebuild promptly.
+                                    ev_vcfg_gen.fetch_add(1, Ordering::AcqRel);
+                                }
                                 let next_codec = match qc.prefer_codec {
                                     VideoCodec::Hevc
                                         if supports_hevc_ev.load(Ordering::Acquire)
@@ -1765,7 +1797,13 @@ fn run_capture_thread(
                 cap_tx.clear();
             } else {
                 if dims_changed {
-                    last_frame = None;
+                    // Only discard cached frame in Mock mode where MockCapturer regenerates frames
+                    // at target dimensions; on live DXGI/WGC monitors the physical screen did not
+                    // change, so preserving `last_frame` enables instant (<200ms) GPU-scaled
+                    // resolution switches even on a completely static desktop!
+                    if mode == crate::config::CaptureMode::Mock {
+                        last_frame = None;
+                    }
                     last_resend_at = None;
                 }
                 if let Some(ref mut c) = capturer {
@@ -1969,6 +2007,7 @@ fn run_encode_thread(
     ipc_need_vcfg: Arc<AtomicBool>,
     sender_need_vcfg: Arc<AtomicBool>,
     vcfg_req_gen: Arc<AtomicU64>,
+    quality_reconf_gen: Arc<AtomicU64>,
     force_idr_flag: Arc<AtomicBool>,
     drop_p_until_idr: Arc<AtomicBool>,
     flow: Arc<Mutex<HostFlowBridge>>,
@@ -1986,6 +2025,7 @@ fn run_encode_thread(
     let mut seen_gen = session_gen.load(Ordering::Acquire);
     let mut seen_epoch = media_epoch.load(Ordering::Acquire);
     let mut encoded_vcfg_gen = 0u64;
+    let mut seen_quality_gen = quality_reconf_gen.load(Ordering::Acquire);
     let mut last_pushed_epoch = 0u64;
     let mut last_pushed_was_idr = false;
     let mut last_bitrate = init_bitrate_kbps;
@@ -2085,6 +2125,8 @@ fn run_encode_thread(
 
         let cur_vcfg_gen = vcfg_req_gen.load(Ordering::Acquire);
         let wants_vcfg_gen = cur_vcfg_gen != encoded_vcfg_gen;
+        let cur_quality_gen = quality_reconf_gen.load(Ordering::Acquire);
+        let quality_gen_changed = cur_quality_gen != seen_quality_gen;
         let explicit_idr = force_idr_flag.swap(false, Ordering::AcqRel);
         let mut force_idr = explicit_idr || wants_vcfg_gen;
         if encoder.is_none() {
@@ -2184,14 +2226,27 @@ fn run_encode_thread(
         enc.set_pacing_fps(paced_fps);
         let requested_codec_changed =
             last_enc_params.is_some_and(|(_, _, _, prev_codec)| prev_codec != target_codec);
-        if params_changed
+        let hw_bitrate_reconf = quality_gen_changed
+            && !enc.supports_reliable_live_bitrate()
+            && cur_br != last_bitrate;
+        if quality_gen_changed {
+            seen_quality_gen = cur_quality_gen;
+        }
+        if (params_changed
             && (enc.dimensions() != (enc_w, enc_h)
                 || enc.fps() != nominal_fps
-                || requested_codec_changed)
+                || requested_codec_changed))
+            || hw_bitrate_reconf
         {
-            if let Err(err) =
-                enc.reconfigure_with_codec(enc_w, enc_h, nominal_fps, cur_br, target_codec)
-            {
+            if let Err(err) = enc.reconfigure_with_src_and_codec(
+                frame.width,
+                frame.height,
+                enc_w,
+                enc_h,
+                nominal_fps,
+                cur_br,
+                target_codec,
+            ) {
                 warn!(%err, "MfH264Encoder reconfigure failed");
                 if explicit_idr {
                     force_idr_flag.store(true, Ordering::Release);
@@ -2207,11 +2262,14 @@ fn run_encode_thread(
                 enc_h,
                 fps = enc.fps(),
                 nominal_fps,
+                bitrate_kbps = cur_br,
+                hw_bitrate_reconf,
                 lan_direct,
                 "MfH264Encoder reconfigured"
             );
             last_bitrate = cur_br;
             last_enc_params = Some((enc_w, enc_h, nominal_fps, target_codec));
+            flow.lock().unwrap().on_media_reconfigure();
             cur_epoch = media_epoch.fetch_add(1, Ordering::AcqRel) + 1;
             seen_epoch = cur_epoch;
             sender_need_vcfg.store(true, Ordering::Release);

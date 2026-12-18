@@ -449,6 +449,7 @@ pub struct ExcessDelayQos {
     excess_sum_window: u64,
     excess_count_window: u32,
     dynamic_frames_since_adjust: u32,
+    is_lan_direct: bool,
     tier: FlowTier,
 }
 
@@ -504,6 +505,7 @@ impl ExcessDelayQos {
             excess_sum_window: 0,
             excess_count_window: 0,
             dynamic_frames_since_adjust: 0,
+            is_lan_direct: cfg.is_lan_direct,
             tier: FlowTier::Green,
         }
     }
@@ -570,8 +572,36 @@ impl ExcessDelayQos {
         self.tier = FlowTier::Green;
     }
 
+    /// Clears transient congestion and stall backoff streaks upon a deliberate media pipeline
+    /// reconfigure (resolution/FPS/codec/monitor/quality switch) while preserving the learned
+    /// path `baseline_rtt_ms` so healthy LAN/WAN links never suffer false-positive FPS/bitrate
+    /// collapse from a one-time ~150-300 ms encoder/decoder reset.
+    pub fn on_media_reconfigure(&mut self) {
+        self.eval_window_min_rtt_ms = None;
+        self.last_excess_ms = 0;
+        self.consecutive_bad = 0;
+        self.fps_bad_streak = 0;
+        self.cut_bitrate_this_episode = false;
+        self.stall_ticks = 0;
+        self.stall_reference_fps = None;
+        self.last_stall_check_ms = None;
+        if let Some(saved) = self.fps_before_congestion.take() {
+            self.network_fps = saved.min(self.ceiling_fps).max(Self::MIN_AUTO_FPS);
+        } else if self.is_lan_direct {
+            self.network_fps = self.ceiling_fps;
+        }
+        self.good_restore_streak = 0;
+        self.restore_guard_remaining = 0;
+        self.excess_sum_window = 0;
+        self.excess_count_window = 0;
+        self.dynamic_frames_since_adjust = 0;
+        self.last_bitrate_adjust_ms = None;
+        self.tier = FlowTier::Green;
+    }
+
     /// Resets RTT baseline & congestion state upon switching between LAN Direct and WAN Relay.
     pub fn on_transport_changed(&mut self, is_lan_direct: bool) {
+        self.is_lan_direct = is_lan_direct;
         self.reset_baseline();
         self.startup_clean_streak = 0;
         if is_lan_direct {
@@ -830,14 +860,20 @@ impl ExcessDelayQos {
                     && self.dynamic_frames_since_adjust >= Self::DYNAMIC_SCREEN_MIN_FRAMES
                     && self.target_bitrate_kbps < self.max_bitrate_kbps
                 {
-                    let pct: u64 = if avg_excess < 50 {
+                    let fast_lan_ramp = self.is_lan_direct
+                        || (baseline_ms > 0 && baseline_ms <= 30 && avg_excess < 50);
+                    let pct: u64 = if fast_lan_ramp {
+                        125
+                    } else if avg_excess < 50 {
                         115
                     } else if avg_excess < 100 {
                         110
                     } else {
                         105
                     };
-                    let max_step = if self.target_bitrate_kbps >= 2_000 {
+                    let max_step = if fast_lan_ramp {
+                        (self.target_bitrate_kbps as u64 / 4).max(1_500)
+                    } else if self.target_bitrate_kbps >= 2_000 {
                         300
                     } else {
                         150

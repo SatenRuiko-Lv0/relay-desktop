@@ -8,20 +8,19 @@ use crate::error::HostError;
 
 /// Returns `true` iff `apply_config` should invoke a physical Win32 display mode change (`WIN-06`).
 ///
-/// Pure privacy-screen toggles, pure streaming-FPS changes (e.g. 60 -> 30 fps on a 144Hz/240Hz
-/// monitor), virtual display requests, and requests matching the active physical resolution
-/// must NOT touch `ChangeDisplaySettingsExW`.
+/// Stream resolution tiers (`1080p`, `720p`, `跟随被控端`), streaming-FPS changes, privacy-screen
+/// toggles, and virtual-display requests are all handled cleanly in the GPU encoder scaler
+/// (`GpuBgraToNv12`) without mutating the physical Windows desktop resolution via
+/// `ChangeDisplaySettingsExW` (which scrambles desktop icons, stretches 16:9 onto 16:10 panels,
+/// disrupts multi-monitor geometry, and blocks DWM/DXGI for 1.5-3s).
 pub fn should_change_physical_mode(
-    virtual_display: bool,
-    target_width: u16,
-    target_height: u16,
-    current_phys_width: u16,
-    current_phys_height: u16,
+    _virtual_display: bool,
+    _target_width: u16,
+    _target_height: u16,
+    _current_phys_width: u16,
+    _current_phys_height: u16,
 ) -> bool {
-    !virtual_display
-        && target_width > 0
-        && target_height > 0
-        && (target_width != current_phys_width || target_height != current_phys_height)
+    false
 }
 
 pub struct Win32DisplayManager {
@@ -122,6 +121,10 @@ impl DisplayManager for Win32DisplayManager {
         if cfg.target_width > 0 && cfg.target_height > 0 {
             next.target_width = cfg.target_width;
             next.target_height = cfg.target_height;
+        } else if cfg.target_width == 0 && cfg.target_height == 0 {
+            // `0x0` ("跟随被控端") explicitly clears any prior downscale override back to native.
+            next.target_width = self.baseline.target_width;
+            next.target_height = self.baseline.target_height;
         }
         if cfg.fps > 0 {
             next.fps = cfg.fps;
@@ -470,20 +473,35 @@ mod tests {
         mgr.restore().unwrap();
         assert_eq!(mgr.restore_applied_count(), 0);
 
-        // Non-virtual resolution change marks mode_changed and restores exactly once.
-        mgr.apply_config(DisplayConfig {
-            target_width: 1280,
-            target_height: 720,
-            fps: 60,
-            privacy_screen: false,
-            virtual_display: false,
-        })
-        .unwrap();
-        assert!(mgr.mode_changed());
+        // Stream resolution changes (e.g. 1920x1080 -> 1280x720) scale purely in GPU encoder
+        // without mutating the physical desktop mode, and `0x0` restores native baseline target.
+        let scaled = mgr
+            .apply_config(DisplayConfig {
+                target_width: 1280,
+                target_height: 720,
+                fps: 60,
+                privacy_screen: false,
+                virtual_display: false,
+            })
+            .unwrap();
+        assert_eq!((scaled.target_width, scaled.target_height), (1280, 720));
+        assert!(!mgr.mode_changed());
+
+        let follow_native = mgr
+            .apply_config(DisplayConfig {
+                target_width: 0,
+                target_height: 0,
+                fps: 60,
+                privacy_screen: false,
+                virtual_display: false,
+            })
+            .unwrap();
+        assert_eq!(
+            (follow_native.target_width, follow_native.target_height),
+            (1920, 1080)
+        );
         mgr.restore().unwrap();
         assert!(!mgr.mode_changed());
-        assert_eq!(mgr.restore_applied_count(), 1);
-        mgr.restore().unwrap();
-        assert_eq!(mgr.restore_applied_count(), 1);
+        assert_eq!(mgr.restore_applied_count(), 0);
     }
 }

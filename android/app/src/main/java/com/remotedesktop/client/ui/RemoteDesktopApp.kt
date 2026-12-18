@@ -859,6 +859,7 @@ private fun RemoteSessionScreen(
                 val next = (activeMonitorIndex + 1) % effectiveDisplays.size
                 effectiveStickyTracker.releaseAll()
                 touchEngine.cancelAllActiveInputs()
+                panelUiState = panelUiState.copy(selectedWidth = 0, selectedHeight = 0)
                 rustBridge.switchMonitor(next)
                 showBanner("已切换至显示器 ${next + 1}")
             },
@@ -1017,6 +1018,7 @@ private fun RemoteSessionScreen(
                     val next = (activeMonitorIndex + 1) % effectiveDisplays.size
                     effectiveStickyTracker.releaseAll()
                     touchEngine.cancelAllActiveInputs()
+                    panelUiState = panelUiState.copy(selectedWidth = 0, selectedHeight = 0)
                     rustBridge.switchMonitor(next)
                     showBanner("已切换至显示器 ${next + 1}")
                 }
@@ -1025,6 +1027,7 @@ private fun RemoteSessionScreen(
                 if (effectiveDisplays.size > 1 && targetIndex != activeMonitorIndex) {
                     effectiveStickyTracker.releaseAll()
                     touchEngine.cancelAllActiveInputs()
+                    panelUiState = panelUiState.copy(selectedWidth = 0, selectedHeight = 0)
                     rustBridge.switchMonitor(targetIndex)
                     showBanner("已切换至显示器 ${targetIndex + 1}")
                 }

@@ -161,6 +161,9 @@ internal fun buildDisplayConfig(state: ControlPanelUiState): FfiDisplayConfig = 
     virtualDisplay = state.virtualDisplay,
 )
 
+internal fun computePresetMinBitrateKbps(maxBitrateKbps: UInt): UInt =
+    (maxBitrateKbps / 4u).coerceIn(500u, 4000u)
+
 internal fun formatDrawerResolutionSummary(
     panelUiState: ControlPanelUiState,
     streamWidth: Int,

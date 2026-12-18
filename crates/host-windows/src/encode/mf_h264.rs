@@ -1010,6 +1010,63 @@ mod win_impl {
             self.mft.gpu_nv12.as_ref().map(|g| g.dims())
         }
 
+        /// Returns `true` when the active MFT reliably honors live `ICodecAPI::MeanBitRate`
+        /// updates without requiring an MFT rebuild. Hardware MFTs such as Intel QSV return `S_OK`
+        /// from `SetValue(MeanBitRate)` yet ignore the new target until reconfigured.
+        pub fn supports_reliable_live_bitrate(&self) -> bool {
+            self.mft.backend_name == "MS_SW_H264_MFT"
+        }
+
+        /// Reconfigures the active MFT with explicit capture source dimensions so `GpuBgraToNv12`
+        /// initializes once with exact `(src_width, src_height) -> (width, height)` scaling.
+        #[allow(clippy::too_many_arguments)]
+        pub fn reconfigure_with_src_and_codec(
+            &mut self,
+            src_width: u16,
+            src_height: u16,
+            width: u16,
+            height: u16,
+            fps: u8,
+            bitrate_kbps: u32,
+            codec: VideoCodec,
+        ) -> Result<(), HostError> {
+            validate_encoder_params(width, height, fps, bitrate_kbps)?;
+            let sw = (src_width.max(2) & !1).max(2);
+            let sh = (src_height.max(2) & !1).max(2);
+            let (mft, ext) = init_mft_with_fallback(
+                sw,
+                sh,
+                width,
+                height,
+                fps,
+                bitrate_kbps,
+                self.preference,
+                codec,
+            )?;
+            self.requested_codec = codec;
+            self.src_width = sw;
+            self.src_height = sh;
+            self.width = width;
+            self.height = height;
+            self.fps = mft.effective_fps;
+            self.pacing_fps = self.pacing_fps.clamp(5, self.fps.max(5));
+            self.bitrate_kbps = bitrate_kbps;
+            self.mft = mft;
+            self.cached_extradata = ext;
+            self.pending_force_idr = true;
+            self.pending_extradata = true;
+            self.logged_sps_vui = false;
+            self.last_encode_at = None;
+            if self.mft.codec == VideoCodec::H264 && !self.cached_extradata.is_empty() {
+                log_sps_vui_once(
+                    self.mft.backend_name,
+                    &self.cached_extradata,
+                    &mut self.logged_sps_vui,
+                );
+            }
+            Ok(())
+        }
+
         fn encode_inner(
             &mut self,
             frame: &CapturedFrame,
@@ -1217,37 +1274,15 @@ mod win_impl {
             bitrate_kbps: u32,
             codec: VideoCodec,
         ) -> Result<(), HostError> {
-            validate_encoder_params(width, height, fps, bitrate_kbps)?;
-            let (mft, ext) = init_mft_with_fallback(
+            self.reconfigure_with_src_and_codec(
                 self.src_width,
                 self.src_height,
                 width,
                 height,
                 fps,
                 bitrate_kbps,
-                self.preference,
                 codec,
-            )?;
-            self.requested_codec = codec;
-            self.width = width;
-            self.height = height;
-            self.fps = mft.effective_fps;
-            self.pacing_fps = self.pacing_fps.clamp(5, self.fps.max(5));
-            self.bitrate_kbps = bitrate_kbps;
-            self.mft = mft;
-            self.cached_extradata = ext;
-            self.pending_force_idr = true;
-            self.pending_extradata = true;
-            self.logged_sps_vui = false;
-            self.last_encode_at = None;
-            if self.mft.codec == VideoCodec::H264 && !self.cached_extradata.is_empty() {
-                log_sps_vui_once(
-                    self.mft.backend_name,
-                    &self.cached_extradata,
-                    &mut self.logged_sps_vui,
-                );
-            }
-            Ok(())
+            )
         }
     }
 
@@ -2301,6 +2336,24 @@ impl MfH264Encoder {
     }
 
     pub fn set_pacing_fps(&mut self, _pacing_fps: u8) {}
+
+    pub fn supports_reliable_live_bitrate(&self) -> bool {
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconfigure_with_src_and_codec(
+        &mut self,
+        _src_width: u16,
+        _src_height: u16,
+        _width: u16,
+        _height: u16,
+        _fps: u8,
+        _bitrate_kbps: u32,
+        _codec: VideoCodec,
+    ) -> Result<(), HostError> {
+        Err(HostError::Encode("MfH264Encoder requires Windows".into()))
+    }
 }
 
 #[cfg(not(windows))]
