@@ -191,6 +191,15 @@ impl MouseKeyHandler {
         }
         #[cfg(windows)]
         {
+            if should_route_via_service_locked()
+                && system_ops::forward_service_input(&ServiceRequest::MouseMoveRel {
+                    dx: ev.dx,
+                    dy: ev.dy,
+                })
+                .is_ok()
+            {
+                return Ok(());
+            }
             win_impl::send_mouse_rel(ev.dx, ev.dy, &self.blocked_inputs)?;
         }
         #[cfg(not(windows))]
@@ -205,6 +214,16 @@ impl MouseKeyHandler {
         #[cfg(windows)]
         {
             let bounds = *self.capture_bounds.read().unwrap();
+            if should_route_via_service_locked() {
+                let (vx, vy, vw, vh) = cached_virtual_screen_rect(bounds);
+                let (vdx, vdy) =
+                    bounds.normalized_to_virtual_desktop_abs(ev.x, ev.y, vx, vy, vw, vh);
+                if system_ops::forward_service_input(&ServiceRequest::MouseMoveAbs { vdx, vdy })
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+            }
             win_impl::send_mouse_abs(ev.x, ev.y, bounds, &self.blocked_inputs)?;
         }
         #[cfg(not(windows))]
@@ -224,7 +243,7 @@ impl MouseKeyHandler {
         }
         #[cfg(windows)]
         {
-            if system_ops::is_pointer_target_elevated(None) {
+            if should_route_via_service_locked() || system_ops::is_pointer_target_elevated(None) {
                 let req = ServiceRequest::MouseButton {
                     button: ev.button as u8,
                     pressed: ev.pressed,
@@ -250,7 +269,7 @@ impl MouseKeyHandler {
         }
         #[cfg(windows)]
         {
-            if system_ops::is_pointer_target_elevated(None) {
+            if should_route_via_service_locked() || system_ops::is_pointer_target_elevated(None) {
                 if system_ops::forward_service_input(&ServiceRequest::MouseWheel {
                     dx: ev.dx,
                     dy: ev.dy,
@@ -283,7 +302,7 @@ impl MouseKeyHandler {
         }
         #[cfg(windows)]
         {
-            if system_ops::is_foreground_window_elevated() {
+            if should_route_via_service_locked() || system_ops::is_foreground_window_elevated() {
                 let req = ServiceRequest::KeyEvent {
                     scancode: ev.scancode,
                     vk: ev.vk,
@@ -303,6 +322,11 @@ impl MouseKeyHandler {
         let _ = ev;
         Ok(())
     }
+}
+
+#[cfg(windows)]
+fn should_route_via_service_locked() -> bool {
+    system_ops::is_session_locked() && system_ops::cached_service_status().pipe_ready
 }
 
 /// Computes `(make_code, is_extended)` from a wire scancode (`0xE0xx` / `0xE1xx` prefix).

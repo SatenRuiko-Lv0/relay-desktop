@@ -505,4 +505,282 @@ class UiHelpersTest {
         val coldStats = spikyStats.copy(ewmaRttMs = 0.0, lastRttMs = 180uL)
         assertEquals(180L, resolveDisplayRttMs(coldStats))
     }
+
+    @Test
+    fun `stateful edge shift enforces dead-zone hysteresis, zero top black gap, Mode A right edge, and unclipped portrait reach`() {
+        val wheelSize = 408f // 136dp @ 3x
+        val minX = 18f       // 6dp @ 3x
+        val maxX = 2382f     // 2400 - 18 (Mode A: allows transient overlap over right sidebar)
+        val minY = 0f        // safeTop == 0 -> shiftY <= 0 invariant
+        val maxY = 1062f     // 1080 - 18
+        val fitLeft = 336f
+        val fitTop = 0f
+        val fitRight = 2064f
+        val fitBottom = 1080f
+
+        fun step(cur: Offset, ux: Float, uy: Float, expanded: Boolean = true): Offset =
+            RadialMouseLayoutHelper.stepStatefulEdgeShift(
+                currentShift = cur,
+                cursorUnshiftedX = ux,
+                cursorUnshiftedY = uy,
+                leadX = 0f,
+                leadY = 0f,
+                wheelSizePx = wheelSize,
+                fitLeft = fitLeft,
+                fitTop = fitTop,
+                fitRight = fitRight,
+                fitBottom = fitBottom,
+                minX = minX,
+                minY = minY,
+                maxX = maxX,
+                maxY = maxY,
+                expanded = expanded,
+            )
+
+        // 1. Mid-screen dead-zone stays strictly at Offset.Zero
+        val midShift = step(Offset.Zero, 1200f, 540f)
+        assertEquals(Offset.Zero, midShift)
+
+        // 2. Dragging down to bottom Windows taskbar (uy = 1080) shifts desktop UP cleanly so wheelBottom == maxY
+        val bottomShift = step(midShift, 1200f, 1080f)
+        assertEquals(0f, bottomShift.x, 1e-3f)
+        assertEquals(maxY - (1080f + wheelSize), bottomShift.y, 1e-3f) // -426f
+        assertEquals(maxY, 1080f + bottomShift.y + wheelSize, 1e-3f)
+
+        // 3. Lifting thumb or nudging upward to aim at taskbar icon stays FROZEN in dead-zone (zero snap-back!)
+        val aimNudgeShift = step(bottomShift, 1200f, 1020f)
+        assertEquals(bottomShift, aimNudgeShift)
+        val innerPullShift = step(aimNudgeShift, 1200f, 600f)
+        assertEquals(bottomShift, innerPullShift)
+
+        // 4. Pulling all the way to the top edge (uy = 0) smoothly unwinds back to exact 0f (never positive!)
+        val partialUnwind = step(innerPullShift, 1200f, 300f)
+        assertTrue("Partial unwind moves smoothly toward 0 (${partialUnwind.y})", partialUnwind.y > bottomShift.y && partialUnwind.y < 0f)
+        val topShift = step(partialUnwind, 1200f, 0f)
+        assertEquals(0f, topShift.y, 1e-3f) // top-edge shiftY == 0 invariant (no top black gap!)
+
+        // 5. Mode A right-edge shift: top-right close button (ux = 2064, uy = 0) needs only -90px shift
+        val rightEdgeShift = step(Offset.Zero, 2064f, 0f)
+        assertEquals(-90f, rightEdgeShift.x, 1e-3f)
+        assertEquals(0f, rightEdgeShift.y, 1e-3f)
+        assertEquals(maxX, 2064f + rightEdgeShift.x + wheelSize, 1e-3f)
+
+        // 6. Portrait narrow viewport (900x2000, video 0..900 x 700..1206) exceeds old 0.40f*900=360px cap without clipping!
+        val portraitShift = RadialMouseLayoutHelper.stepStatefulEdgeShift(
+            currentShift = Offset.Zero,
+            cursorUnshiftedX = 900f,
+            cursorUnshiftedY = 1206f,
+            leadX = 0f,
+            leadY = 0f,
+            wheelSizePx = 408f,
+            fitLeft = 0f,
+            fitTop = 700f,
+            fitRight = 900f,
+            fitBottom = 1206f,
+            minX = 18f,
+            minY = 96f,
+            maxX = 882f,
+            maxY = 1982f,
+            expanded = true,
+        )
+        assertEquals(-426f, portraitShift.x, 1e-3f) // -426 exceeds old -360 cap!
+        assertEquals(882f, 900f + portraitShift.x + 408f, 1e-3f)
+        assertEquals(0f, portraitShift.y, 1e-3f)
+
+        // 7. Collapse resets immediately to Offset.Zero
+        assertEquals(Offset.Zero, step(bottomShift, 1200f, 1080f, expanded = false))
+    }
+
+    @Test
+    fun `single-axis edge push gain stays 1to1 in interior and boosts 2_4x only when pushing parked edge`() {
+        val wheelSize = 408f
+        val minX = 18f
+        val minY = 0f
+        val maxX = 2382f
+        val maxY = 1062f
+
+        // 1. Interior -> strictly 1:1 on both axes
+        val interior = RadialMouseLayoutHelper.computeEdgePushGain(
+            delta = Offset(10f, 12f),
+            wheelLeft = 900f,
+            wheelTop = 400f,
+            wheelSizePx = wheelSize,
+            minX = minX,
+            minY = minY,
+            maxX = maxX,
+            maxY = maxY,
+            cursorNormX = 0.5f,
+            cursorNormY = 0.5f,
+        )
+        assertEquals(Offset(10f, 12f), interior)
+
+        // 2. Parked at bottom edge (wheelTop + 408 == 1062), pushing DOWN with cursorNormY < 0.999 -> Y boosted 2.4x, X stays 1:1
+        val pushBottom = RadialMouseLayoutHelper.computeEdgePushGain(
+            delta = Offset(5f, 10f),
+            wheelLeft = 900f,
+            wheelTop = maxY - wheelSize,
+            wheelSizePx = wheelSize,
+            minX = minX,
+            minY = minY,
+            maxX = maxX,
+            maxY = maxY,
+            cursorNormX = 0.5f,
+            cursorNormY = 0.65f,
+        )
+        assertEquals(5f, pushBottom.x, 1e-3f)
+        assertEquals(24f, pushBottom.y, 1e-3f)
+
+        // 3. Parked at bottom edge, pulling UP -> strictly 1:1
+        val pullUp = RadialMouseLayoutHelper.computeEdgePushGain(
+            delta = Offset(5f, -10f),
+            wheelLeft = 900f,
+            wheelTop = maxY - wheelSize,
+            wheelSizePx = wheelSize,
+            minX = minX,
+            minY = minY,
+            maxX = maxX,
+            maxY = maxY,
+            cursorNormX = 0.5f,
+            cursorNormY = 0.65f,
+        )
+        assertEquals(Offset(5f, -10f), pullUp)
+
+        // 4. Parked at bottom edge, already reached desktop bottom (cursorNormY == 1.0f) -> strictly 1:1
+        val atDesktopBottom = RadialMouseLayoutHelper.computeEdgePushGain(
+            delta = Offset(5f, 10f),
+            wheelLeft = 900f,
+            wheelTop = maxY - wheelSize,
+            wheelSizePx = wheelSize,
+            minX = minX,
+            minY = minY,
+            maxX = maxX,
+            maxY = maxY,
+            cursorNormX = 0.5f,
+            cursorNormY = 1.0f,
+        )
+        assertEquals(Offset(5f, 10f), atDesktopBottom)
+
+        // 5. Parked at right edge pushing RIGHT -> X boosted 2.4x, Y stays 1:1
+        val pushRight = RadialMouseLayoutHelper.computeEdgePushGain(
+            delta = Offset(10f, -4f),
+            wheelLeft = maxX - wheelSize,
+            wheelTop = 300f,
+            wheelSizePx = wheelSize,
+            minX = minX,
+            minY = minY,
+            maxX = maxX,
+            maxY = maxY,
+            cursorNormX = 0.85f,
+            cursorNormY = 0.3f,
+        )
+        assertEquals(24f, pushRight.x, 1e-3f)
+        assertEquals(-4f, pushRight.y, 1e-3f)
+    }
+
+    @Test
+    fun `concentric expand clamps wheel inside safe box and maps 10_30 arrow tip with zero initial shift`() {
+        val wheelR = 204f // 68dp @ 3x
+        val minX = 18f
+        val minY = 0f
+        val maxX = 2382f
+        val maxY = 1062f
+
+        // 1. Interior orb opens strictly concentrically under thumb
+        val orbMid = Offset(1800f, 540f)
+        val midCenter = RadialMouseLayoutHelper.computeConcentricExpandWheelCenter(
+            orbCenter = orbMid,
+            wheelRadiusPx = wheelR,
+            minX = minX,
+            minY = minY,
+            maxX = maxX,
+            maxY = maxY,
+        )
+        assertEquals(orbMid, midCenter)
+        val midArrow = RadialMouseLayoutHelper.computeExpandArrowTip(midCenter, wheelR)
+        assertEquals(Offset(1800f - wheelR, 540f - wheelR), midArrow)
+
+        // 2. Corner orb clamps wheelCenter strictly inside safe box so zero petals clip & shift starts at Zero
+        val orbCorner = Offset(2340f, 1020f)
+        val clampedCenter = RadialMouseLayoutHelper.computeConcentricExpandWheelCenter(
+            orbCenter = orbCorner,
+            wheelRadiusPx = wheelR,
+            minX = minX,
+            minY = minY,
+            maxX = maxX,
+            maxY = maxY,
+        )
+        assertEquals(maxX - wheelR, clampedCenter.x, 1e-3f)
+        assertEquals(maxY - wheelR, clampedCenter.y, 1e-3f)
+        val cornerArrow = RadialMouseLayoutHelper.computeExpandArrowTip(clampedCenter, wheelR)
+        val initialShift = RadialMouseLayoutHelper.stepStatefulEdgeShift(
+            currentShift = Offset.Zero,
+            cursorUnshiftedX = cornerArrow.x,
+            cursorUnshiftedY = cornerArrow.y,
+            leadX = 0f,
+            leadY = 0f,
+            wheelSizePx = wheelR * 2f,
+            fitLeft = 0f,
+            fitTop = 0f,
+            fitRight = 2400f,
+            fitBottom = 1080f,
+            minX = minX,
+            minY = minY,
+            maxX = maxX,
+            maxY = maxY,
+            expanded = true,
+        )
+        assertEquals(Offset.Zero, initialShift)
+    }
+
+    @Test
+    fun `radial center guard zone, touch halo absorption, and SCROLL_TOP drag-vs-tap polarity are consistent`() {
+        // 1. Enlarged 28dp (84px @ 3x) center guard absorbs 25dp..28.5dp gap as CENTER_MOVE
+        val centerR = 84f
+        val outerR = 204f
+        val haloPx = 42f // 14dp @ 3x
+        assertEquals(RadialMouseZone.CENTER_MOVE, RadialMouseHitTest.hitZone(81f, 0f, centerR, outerR))
+        assertEquals(RadialMouseZone.RIGHT_BUTTON, RadialMouseHitTest.hitZone(88f, 0f, centerR, outerR))
+        assertEquals(RadialMouseZone.OUTSIDE, RadialMouseHitTest.hitZone(215f, 0f, centerR, outerR))
+
+        // 2. Anti-miss guard halo absorbs 0..14dp outside rim and lets touches beyond halo pass through
+        assertFalse(RadialMouseHitTest.isInsideTouchHalo(190f, 0f, outerR, haloPx))
+        assertTrue(RadialMouseHitTest.isInsideTouchHalo(215f, 0f, outerR, haloPx))
+        assertTrue(RadialMouseHitTest.isInsideTouchHalo(245f, 0f, outerR, haloPx))
+        assertFalse(RadialMouseHitTest.isInsideTouchHalo(252f, 0f, outerR, haloPx))
+
+        // 3. SCROLL_TOP polarity: drag DOWN and lower-half tap produce SAME negative sign; drag UP and upper-half tap SAME positive sign
+        val lowerHalfTap = RadialMouseHitTest.scrollTopTapDelta(localY = 95f, centerRadiusPx = centerR, outerRadiusPx = outerR)
+        val upperHalfTap = RadialMouseHitTest.scrollTopTapDelta(localY = 20f, centerRadiusPx = centerR, outerRadiusPx = outerR)
+        val (dragDownDelta, _) = RadialMouseHitTest.accumulateScrollTopDrag(
+            prevAccumPx = 0f,
+            dyPx = 40f,
+            stepPx = 30f,
+            scrollSpeed = 1.0f,
+        )
+        val (dragUpDelta, _) = RadialMouseHitTest.accumulateScrollTopDrag(
+            prevAccumPx = 0f,
+            dyPx = -40f,
+            stepPx = 30f,
+            scrollSpeed = 1.0f,
+        )
+        assertTrue("Lower-half tap must be negative ($lowerHalfTap)", lowerHalfTap < 0)
+        assertTrue("Drag DOWN must match lower-half tap negative sign ($dragDownDelta)", dragDownDelta < 0)
+        assertTrue("Upper-half tap must be positive ($upperHalfTap)", upperHalfTap > 0)
+        assertTrue("Drag UP must match upper-half tap positive sign ($dragUpDelta)", dragUpDelta > 0)
+    }
+
+    @Test
+    fun `IME canvas auto-lift raises bottom input fields above soft keyboard without disturbing top fields`() {
+        val viewH = 1080f
+        val imeH = 580f
+        val clearance = 120f // 40dp @ 3x -> visibleBottom = 380f
+        // 1. IME closed -> 0 shift
+        assertEquals(0f, RadialMouseLayoutHelper.computeImeCanvasLiftY(980f, viewH, 0f, clearance), 1e-3f)
+        // 2. Top URL bar (y = 120f <= 380f) -> stays put
+        assertEquals(0f, RadialMouseLayoutHelper.computeImeCanvasLiftY(120f, viewH, imeH, clearance), 1e-3f)
+        // 3. Mid-lower input field (y = 680f > 380f) -> lifts exactly -300f so field sits at y = 380f
+        assertEquals(-300f, RadialMouseLayoutHelper.computeImeCanvasLiftY(680f, viewH, imeH, clearance), 1e-3f)
+        // 4. Bottom chat input (y = 1020f) -> capped at -imeH (-580f) so no blank gap below keyboard
+        assertEquals(-580f, RadialMouseLayoutHelper.computeImeCanvasLiftY(1020f, viewH, imeH, clearance), 1e-3f)
+    }
 }

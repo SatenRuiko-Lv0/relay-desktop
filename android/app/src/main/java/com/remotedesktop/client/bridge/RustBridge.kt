@@ -116,6 +116,16 @@ data class DeepLinkPreview(
     val summary: String,
 )
 
+data class HostLockEvent(
+    val seq: Long = 0L,
+    val state: FfiHostLockState = FfiHostLockState(
+        locked = false,
+        serviceReady = false,
+        statusHint = null,
+        uipiBlockedSeq = 0u,
+    ),
+)
+
 data class RelayGeoPolicyUiState(
     val loading: Boolean = false,
     val supported: Boolean = true,
@@ -338,6 +348,8 @@ class RustBridge internal constructor(
     private val _activeMonitorIndex = MutableStateFlow(0)
     val activeMonitorIndex: StateFlow<Int> = _activeMonitorIndex.asStateFlow()
 
+    private val hostLockLock = Any()
+    private val hostLockEventSeq = AtomicLong(0L)
     private val _hostLockState = MutableStateFlow(
         FfiHostLockState(
             locked = false,
@@ -347,6 +359,30 @@ class RustBridge internal constructor(
         )
     )
     val hostLockState: StateFlow<FfiHostLockState> = _hostLockState.asStateFlow()
+
+    private val _hostLockEvent = MutableStateFlow(HostLockEvent())
+    val hostLockEvent: StateFlow<HostLockEvent> = _hostLockEvent.asStateFlow()
+
+    private fun emitHostLockState(state: FfiHostLockState) {
+        synchronized(hostLockLock) {
+            _hostLockState.value = state
+            _hostLockEvent.value = HostLockEvent(
+                seq = hostLockEventSeq.incrementAndGet(),
+                state = state,
+            )
+        }
+    }
+
+    private fun emitHostLockStatusHint(hint: String) {
+        synchronized(hostLockLock) {
+            val nextState = _hostLockState.value.copy(statusHint = hint)
+            _hostLockState.value = nextState
+            _hostLockEvent.value = HostLockEvent(
+                seq = hostLockEventSeq.incrementAndGet(),
+                state = nextState,
+            )
+        }
+    }
 
     @Volatile
     private var lastAutoEnrollHost: FfiOnlineHost? = null
@@ -387,11 +423,13 @@ class RustBridge internal constructor(
                         _videoConfig.value = null
                         _monitors.value = emptyList()
                         _activeMonitorIndex.value = 0
-                        _hostLockState.value = FfiHostLockState(
-                            locked = false,
-                            serviceReady = false,
-                            statusHint = null,
-                            uipiBlockedSeq = 0u,
+                        emitHostLockState(
+                            FfiHostLockState(
+                                locked = false,
+                                serviceReady = false,
+                                statusHint = null,
+                                uipiBlockedSeq = 0u,
+                            )
                         )
                         _stats.value = emptySessionStats()
                         rttWindow.clear()
@@ -496,7 +534,7 @@ class RustBridge internal constructor(
 
         override fun onHostLockState(state: FfiHostLockState) {
             safeCallback("onHostLockState") {
-                _hostLockState.value = state
+                emitHostLockState(state)
             }
         }
 
@@ -1254,11 +1292,13 @@ class RustBridge internal constructor(
                     _videoConfig.value = null
                     _monitors.value = emptyList()
                     _activeMonitorIndex.value = 0
-                    _hostLockState.value = FfiHostLockState(
-                        locked = false,
-                        serviceReady = false,
-                        statusHint = null,
-                        uipiBlockedSeq = 0u,
+                    emitHostLockState(
+                        FfiHostLockState(
+                            locked = false,
+                            serviceReady = false,
+                            statusHint = null,
+                            uipiBlockedSeq = 0u,
+                        )
                     )
                     controller?.disconnect()
                     _statusMessage.value = "Disconnected"
@@ -1532,7 +1572,21 @@ class RustBridge internal constructor(
     fun sendSystemAction(action: FfiSystemAction) {
         if (closed.get()) return
         urgentControlChannel.trySend {
-            controller?.sendSystemAction(action)
+            try {
+                val activeController = controller
+                if (activeController == null) {
+                    if (action is FfiSystemAction.UnlockScreen) {
+                        emitHostLockStatusHint("发送解锁指令失败，请检查连接后重试")
+                    }
+                    return@trySend
+                }
+                activeController.sendSystemAction(action)
+            } catch (t: Throwable) {
+                if (action is FfiSystemAction.UnlockScreen) {
+                    emitHostLockStatusHint("发送解锁指令失败，请检查连接后重试")
+                }
+                throw t
+            }
         }
     }
 
@@ -1545,7 +1599,11 @@ class RustBridge internal constructor(
     fun queryHostLockState() = sendSystemAction(FfiSystemAction.QueryLockState)
 
     fun unlockRemoteHost(credential: String) {
-        if (credential.isBlank()) return
+        if (credential.isEmpty()) return
+        if (credential.any { it == '\r' || it == '\n' || it == '\u0000' }) {
+            emitHostLockStatusHint("解锁密码不能包含换行或非法控制字符")
+            return
+        }
         sendSystemAction(FfiSystemAction.UnlockScreen(credential))
     }
 

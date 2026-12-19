@@ -444,9 +444,24 @@ pub struct AutoCapturer {
     monitor_index: u32,
     allow_mock_fallback: bool,
     last_dxgi_probe: Option<std::time::Instant>,
+    dxgi_fast_probe_until: Option<std::time::Instant>,
 }
 
 const WGC_TO_DXGI_RECOVERY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+const WGC_TO_DXGI_FAST_RECOVERY_INTERVAL: std::time::Duration =
+    std::time::Duration::from_millis(200);
+const WGC_TO_DXGI_FAST_RECOVERY_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn dxgi_probe_interval_for(
+    fast_until: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> std::time::Duration {
+    if fast_until.is_some_and(|until| now < until) {
+        WGC_TO_DXGI_FAST_RECOVERY_INTERVAL
+    } else {
+        WGC_TO_DXGI_RECOVERY_INTERVAL
+    }
+}
 
 impl AutoCapturer {
     pub fn new(width: u16, height: u16, fps: u8, mode: CaptureMode) -> Result<Self, HostError> {
@@ -471,6 +486,7 @@ impl AutoCapturer {
             monitor_index,
             allow_mock_fallback: true,
             last_dxgi_probe: None,
+            dxgi_fast_probe_until: None,
         })
     }
 
@@ -491,6 +507,7 @@ impl AutoCapturer {
                     monitor_index,
                     allow_mock_fallback: true,
                     last_dxgi_probe: None,
+                    dxgi_fast_probe_until: None,
                 })
             }
             CaptureMode::Dxgi => Ok(Self {
@@ -499,6 +516,7 @@ impl AutoCapturer {
                 monitor_index,
                 allow_mock_fallback: false,
                 last_dxgi_probe: None,
+                dxgi_fast_probe_until: None,
             }),
             CaptureMode::Wgc => Ok(Self {
                 inner: Box::new(WgcCapturer::new_for_monitor(monitor_index, fps)?),
@@ -506,6 +524,7 @@ impl AutoCapturer {
                 monitor_index,
                 allow_mock_fallback: false,
                 last_dxgi_probe: None,
+                dxgi_fast_probe_until: None,
             }),
             CaptureMode::Auto => match DxgiCapturer::new_for_monitor(monitor_index, fps) {
                 Ok(dxgi) => Ok(Self {
@@ -514,6 +533,7 @@ impl AutoCapturer {
                     monitor_index,
                     allow_mock_fallback: false,
                     last_dxgi_probe: None,
+                    dxgi_fast_probe_until: None,
                 }),
                 Err(err) => {
                     tracing::warn!(
@@ -528,6 +548,7 @@ impl AutoCapturer {
                             monitor_index,
                             allow_mock_fallback: false,
                             last_dxgi_probe: Some(std::time::Instant::now()),
+                            dxgi_fast_probe_until: None,
                         }),
                         Err(wgc_err) => Err(HostError::Capture(format!(
                             "both DXGI ({err}) and WGC ({wgc_err}) capture failed for monitor {monitor_index}"
@@ -540,6 +561,20 @@ impl AutoCapturer {
 
     pub fn monitor_index(&self) -> u32 {
         self.monitor_index
+    }
+
+    /// Clears the WGC-to-DXGI recovery backoff timer and activates a brief fast-probe window
+    /// (`200ms` cadence for `2s`) so post-unlock desktop transitions immediately recover from
+    /// WGC fallback back to `DxgiCapturer` instead of waiting up to `5s`.
+    pub fn request_dxgi_recovery(&mut self) -> bool {
+        if self.mode == CaptureMode::Auto && self.inner.name() == "WgcCapturer" {
+            self.last_dxgi_probe = None;
+            self.dxgi_fast_probe_until =
+                Some(std::time::Instant::now() + WGC_TO_DXGI_FAST_RECOVERY_WINDOW);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -561,19 +596,27 @@ impl ScreenCapturer for AutoCapturer {
     }
 
     fn capture_next(&mut self) -> Result<Option<CapturedFrame>, HostError> {
-        if self.mode == CaptureMode::Auto
-            && self.inner.name() == "WgcCapturer"
-            && self
+        if self.mode == CaptureMode::Auto && self.inner.name() == "WgcCapturer" {
+            let now = std::time::Instant::now();
+            let probe_interval = dxgi_probe_interval_for(self.dxgi_fast_probe_until, now);
+            if probe_interval == WGC_TO_DXGI_RECOVERY_INTERVAL {
+                self.dxgi_fast_probe_until = None;
+            }
+            if self
                 .last_dxgi_probe
-                .is_none_or(|t| t.elapsed() >= WGC_TO_DXGI_RECOVERY_INTERVAL)
-        {
-            self.last_dxgi_probe = Some(std::time::Instant::now());
-            if let Ok(dxgi) = DxgiCapturer::new_for_monitor(self.monitor_index, self.inner.fps()) {
-                tracing::info!(
-                    monitor_index = self.monitor_index,
-                    "recovered from WGC fallback back to DxgiCapturer"
-                );
-                self.inner = Box::new(dxgi);
+                .is_none_or(|t| t.elapsed() >= probe_interval)
+            {
+                self.last_dxgi_probe = Some(now);
+                if let Ok(dxgi) =
+                    DxgiCapturer::new_for_monitor(self.monitor_index, self.inner.fps())
+                {
+                    tracing::info!(
+                        monitor_index = self.monitor_index,
+                        "recovered from WGC fallback back to DxgiCapturer"
+                    );
+                    self.inner = Box::new(dxgi);
+                    self.dxgi_fast_probe_until = None;
+                }
             }
         }
 
@@ -584,6 +627,7 @@ impl ScreenCapturer for AutoCapturer {
                 let fps = self.inner.fps();
                 let (w, h) = self.inner.dimensions();
                 self.last_dxgi_probe = Some(std::time::Instant::now());
+                self.dxgi_fast_probe_until = None;
                 match WgcCapturer::new_for_monitor(self.monitor_index, fps) {
                     Ok(mut wgc) => {
                         let res = wgc.capture_next();
@@ -777,5 +821,22 @@ mod tests {
         assert_eq!(sorted[3].index, 3);
         assert_eq!(sorted[3].name, "Right Monitor");
         assert_eq!((sorted[3].left, sorted[3].top), (2560, 0));
+    }
+
+    #[test]
+    fn dxgi_recovery_probe_uses_fast_window_after_unlock() {
+        let now = std::time::Instant::now();
+        assert_eq!(dxgi_probe_interval_for(None, now), WGC_TO_DXGI_RECOVERY_INTERVAL);
+        assert_eq!(
+            dxgi_probe_interval_for(Some(now + std::time::Duration::from_millis(500)), now),
+            WGC_TO_DXGI_FAST_RECOVERY_INTERVAL
+        );
+        assert_eq!(
+            dxgi_probe_interval_for(Some(now), now),
+            WGC_TO_DXGI_RECOVERY_INTERVAL
+        );
+
+        let mut mock = AutoCapturer::new(1280, 720, 30, CaptureMode::Mock).unwrap();
+        assert!(!mock.request_dxgi_recovery());
     }
 }

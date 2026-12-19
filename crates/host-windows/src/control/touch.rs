@@ -174,7 +174,7 @@ impl ElevatedTouchOps for OsElevatedTouchOps {
     fn is_pointer_elevated(&self, px: i32, py: i32) -> bool {
         #[cfg(windows)]
         {
-            system_ops::is_pointer_target_elevated(Some((px, py)))
+            system_ops::is_session_locked() || system_ops::is_pointer_target_elevated(Some((px, py)))
         }
         #[cfg(not(windows))]
         {

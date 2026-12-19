@@ -9,6 +9,7 @@ pub mod flow;
 pub mod ipc;
 pub mod pipeline;
 pub mod system_ops;
+pub mod winlogon_capture;
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -538,6 +539,7 @@ impl HostRuntime {
         let vcfg_req_gen = Arc::new(AtomicU64::new(1));
         let quality_reconf_gen = Arc::new(AtomicU64::new(0));
         let force_idr_flag = Arc::new(AtomicBool::new(true));
+        let force_dxgi_recovery_flag = Arc::new(AtomicBool::new(false));
         let drop_p_until_idr = Arc::new(AtomicBool::new(false));
         let flow_skip_pframe = Arc::new(AtomicBool::new(false));
         let target_bitrate_kbps = Arc::new(AtomicU32::new(flow.lock().unwrap().target_bitrate_kbps()));
@@ -608,6 +610,8 @@ impl HostRuntime {
         let monitor_list_notify = Arc::new(Notify::new());
         let client_supports_monitors = Arc::new(AtomicBool::new(false));
         let client_supports_lock_state = Arc::new(AtomicBool::new(false));
+        let host_locked_flag = Arc::new(AtomicBool::new(false));
+        let last_lock_hint: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let cap_clear_ref = Arc::clone(&cap_to_enc);
         let enc_clear_ref = Arc::clone(&enc_to_tx);
         let clear_media_queues: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -681,6 +685,8 @@ impl HostRuntime {
             let sender_need_vcfg = Arc::clone(&sender_need_vcfg_flag);
             let cap_vcfg_gen = Arc::clone(&vcfg_req_gen);
             let idr_flag = Arc::clone(&force_idr_flag);
+            let dxgi_recovery_cap = Arc::clone(&force_dxgi_recovery_flag);
+            let host_locked_cap = Arc::clone(&host_locked_flag);
             let static_cap = Arc::clone(&static_capture);
             let rtt_cap = Arc::clone(&ewma_rtt_ms);
             let cap_pacing_us = Arc::clone(&pacing_interval_us);
@@ -705,6 +711,8 @@ impl HostRuntime {
                         sender_need_vcfg,
                         cap_vcfg_gen,
                         idr_flag,
+                        dxgi_recovery_cap,
+                        host_locked_cap,
                         static_cap,
                         rtt_cap,
                         cap_pacing_us,
@@ -978,6 +986,8 @@ impl HostRuntime {
             let cursor_notify_tx = Arc::clone(&cursor_notify);
             let supports_monitors_ev = Arc::clone(&client_supports_monitors);
             let supports_lock_ev = Arc::clone(&client_supports_lock_state);
+            let host_locked_ev = Arc::clone(&host_locked_flag);
+            let last_lock_hint_ev = Arc::clone(&last_lock_hint);
             let clear_queues_ev = Arc::clone(&clear_media_queues);
             let ipc = Arc::clone(&ipc_state);
             let disp_mgr = Arc::clone(&display_mgr);
@@ -990,6 +1000,7 @@ impl HostRuntime {
             let ev_vcfg_gen = Arc::clone(&vcfg_req_gen);
             let ev_quality_gen = Arc::clone(&quality_reconf_gen);
             let idr_flag = Arc::clone(&force_idr_flag);
+            let dxgi_recovery_ev = Arc::clone(&force_dxgi_recovery_flag);
             let drop_p_gate = Arc::clone(&drop_p_until_idr);
             let skip_p = Arc::clone(&flow_skip_pframe);
             let lan_direct_ev = Arc::clone(&is_lan_direct_atomic);
@@ -1139,6 +1150,39 @@ impl HostRuntime {
                                 st.in_session = true;
                                 st.active_client_name = Some(device_name.clone());
                             });
+                            // Push initial HostLockState immediately on PeerAuthenticated so the
+                            // client knows right away whether the host is locked and starts live
+                            // Winlogon streaming without waiting for a periodic poll tick.
+                            {
+                                *last_lock_hint_ev.lock().unwrap() = None;
+                                let sess_init = handle.session().clone();
+                                let dry_init = ctrl.is_dry_run();
+                                let uipi_init = ctrl.uipi_blocked_seq();
+                                let locked_init_flag = Arc::clone(&host_locked_ev);
+                                tokio::spawn(async move {
+                                    let (locked, svc_ready) = tokio::task::spawn_blocking(move || {
+                                        if dry_init {
+                                            (false, false)
+                                        } else {
+                                            (
+                                                system_ops::is_session_locked(),
+                                                system_ops::cached_service_status().pipe_ready,
+                                            )
+                                        }
+                                    })
+                                    .await
+                                    .unwrap_or((false, false));
+                                    locked_init_flag.store(locked, Ordering::Release);
+                                    let _ = sess_init
+                                        .send_host_lock_state(HostLockState {
+                                            locked,
+                                            service_ready: svc_ready,
+                                            status_hint: None,
+                                            uipi_blocked_seq: uipi_init,
+                                        })
+                                        .await;
+                                });
+                            }
                         }
                         SessionEvent::StateChanged(SessionState::Disconnected)
                         | SessionEvent::StateChanged(SessionState::Failed { .. })
@@ -1315,23 +1359,39 @@ impl HostRuntime {
                                         let need_vcfg_unlock = Arc::clone(&need_vcfg);
                                         let vcfg_gen_unlock = Arc::clone(&ev_vcfg_gen);
                                         let idr_unlock = Arc::clone(&idr_flag);
+                                        let dxgi_recovery_unlock = Arc::clone(&dxgi_recovery_ev);
+                                        let locked_unlock = Arc::clone(&host_locked_ev);
+                                        let hint_unlock = Arc::clone(&last_lock_hint_ev);
                                         tokio::spawn(async move {
                                             let res = tokio::task::spawn_blocking(move || {
                                                 let r = system_ops::request_service_unlock(&credential);
                                                 system_ops::zeroize_string(&mut credential);
-                                                let locked = system_ops::is_session_locked();
-                                                let svc = system_ops::refresh_service_status().pipe_ready;
-                                                (r, locked, svc)
+                                                match r {
+                                                    Ok(()) => {
+                                                        // Service pipe succeeded and session unlocked;
+                                                        // avoid redundant SCM/pipe probe before sending state.
+                                                        (Ok(()), false, true)
+                                                    }
+                                                    Err(msg) => {
+                                                        let locked = system_ops::is_session_locked();
+                                                        let svc = system_ops::refresh_service_status().pipe_ready;
+                                                        (Err(msg), locked, svc)
+                                                    }
+                                                }
                                             })
                                             .await;
                                             let next_state = match res {
                                                 Ok((Ok(()), locked, svc)) => {
+                                                    locked_unlock.store(locked, Ordering::Release);
                                                     if !locked {
+                                                        *hint_unlock.lock().unwrap() = None;
                                                         bump_vcfg_and_idr(
                                                             &vcfg_gen_unlock,
                                                             &need_vcfg_unlock,
                                                             &idr_unlock,
                                                         );
+                                                        dxgi_recovery_unlock
+                                                            .store(true, Ordering::Release);
                                                     }
                                                     HostLockState {
                                                         locked,
@@ -1340,18 +1400,42 @@ impl HostRuntime {
                                                         uipi_blocked_seq: uipi_seq,
                                                     }
                                                 }
-                                                Ok((Err(msg), locked, svc)) => HostLockState {
-                                                    locked,
-                                                    service_ready: svc,
-                                                    status_hint: Some(msg),
-                                                    uipi_blocked_seq: uipi_seq,
-                                                },
-                                                Err(_) => HostLockState {
-                                                    locked: true,
-                                                    service_ready: false,
-                                                    status_hint: Some("解锁任务异常中断，请重试".into()),
-                                                    uipi_blocked_seq: uipi_seq,
-                                                },
+                                                Ok((Err(msg), locked, svc)) => {
+                                                    locked_unlock.store(locked, Ordering::Release);
+                                                    if !locked {
+                                                        *hint_unlock.lock().unwrap() = None;
+                                                        bump_vcfg_and_idr(
+                                                            &vcfg_gen_unlock,
+                                                            &need_vcfg_unlock,
+                                                            &idr_unlock,
+                                                        );
+                                                        dxgi_recovery_unlock
+                                                            .store(true, Ordering::Release);
+                                                    } else {
+                                                        *hint_unlock.lock().unwrap() =
+                                                            Some(msg.clone());
+                                                    }
+                                                    HostLockState {
+                                                        locked,
+                                                        service_ready: svc,
+                                                        status_hint: if locked {
+                                                            Some(msg)
+                                                        } else {
+                                                            None
+                                                        },
+                                                        uipi_blocked_seq: uipi_seq,
+                                                    }
+                                                }
+                                                Err(_) => {
+                                                    let msg = "解锁任务异常中断，请重试".to_owned();
+                                                    *hint_unlock.lock().unwrap() = Some(msg.clone());
+                                                    HostLockState {
+                                                        locked: true,
+                                                        service_ready: false,
+                                                        status_hint: Some(msg),
+                                                        uipi_blocked_seq: uipi_seq,
+                                                    }
+                                                }
                                             };
                                             let _ = unlock_task_sess
                                                 .send_host_lock_state(next_state)
@@ -1551,6 +1635,9 @@ impl HostRuntime {
             let ipc_poll = Arc::clone(&ipc_state);
             let supports_monitors_poll = Arc::clone(&client_supports_monitors);
             let supports_lock_poll = Arc::clone(&client_supports_lock_state);
+            let host_locked_poll = Arc::clone(&host_locked_flag);
+            let last_lock_hint_poll = Arc::clone(&last_lock_hint);
+            let dxgi_recovery_poll = Arc::clone(&force_dxgi_recovery_flag);
             let mon_notify_poll = Arc::clone(&monitor_list_notify);
             let dry_poll = dispatcher.is_dry_run();
             let mut shut_poll = shutdown_rx.clone();
@@ -1560,6 +1647,8 @@ impl HostRuntime {
                 let mut clip_div: u8 = 0;
                 let mut lock_div: u8 = 0;
                 let mut last_sent_lock: Option<(bool, bool, u32)> = None;
+                let lock_poll_busy = Arc::new(AtomicBool::new(false));
+                let lock_poll_state: Arc<Mutex<Option<(bool, bool)>>> = Arc::new(Mutex::new(None));
                 loop {
                     tokio::select! {
                         biased;
@@ -1605,36 +1694,73 @@ impl HostRuntime {
                                 }
                             }
                             lock_div = lock_div.wrapping_add(1);
-                            if lock_div.is_multiple_of(12)
-                                && supports_lock_poll.load(Ordering::Acquire)
-                            {
-                                let locked = if dry_poll {
-                                    false
-                                } else {
-                                    system_ops::is_session_locked()
-                                };
-                                let svc_ready = if dry_poll {
-                                    false
-                                } else {
-                                    system_ops::cached_service_status().pipe_ready
-                                };
-                                let uipi_seq = ctrl_poll.uipi_blocked_seq();
-                                let tuple = (locked, svc_ready, uipi_seq);
-                                if last_sent_lock != Some(tuple) {
-                                    let prev_locked = last_sent_lock.map(|t| t.0).unwrap_or(false);
-                                    last_sent_lock = Some(tuple);
-                                    let _ = sess_poll
-                                        .send_host_lock_state(HostLockState {
-                                            locked,
-                                            service_ready: svc_ready,
-                                            status_hint: None,
-                                            uipi_blocked_seq: uipi_seq,
-                                        })
-                                        .await;
-                                    if prev_locked && !locked {
-                                        // Desktop just unlocked: request fresh VideoConfig + IDR!
-                                        ipc_poll.need_video_config_flag.store(true, Ordering::Release);
-                                        ipc_poll.force_idr_flag.store(true, Ordering::Release);
+                            if lock_div.is_multiple_of(4) {
+                                // Offload lock-state query so Tokio's event loop is never stalled,
+                                // and always keep `host_locked_flag` fresh even before QueryLockState.
+                                if !dry_poll
+                                    && lock_poll_busy
+                                        .compare_exchange(
+                                            false,
+                                            true,
+                                            Ordering::AcqRel,
+                                            Ordering::Acquire,
+                                        )
+                                        .is_ok()
+                                {
+                                    let busy_done = Arc::clone(&lock_poll_busy);
+                                    let out_cell = Arc::clone(&lock_poll_state);
+                                    let locked_flag_bg = Arc::clone(&host_locked_poll);
+                                    tokio::task::spawn_blocking(move || {
+                                        let locked = system_ops::is_session_locked();
+                                        let svc_ready =
+                                            system_ops::cached_service_status().pipe_ready;
+                                        locked_flag_bg.store(locked, Ordering::Release);
+                                        *out_cell.lock().unwrap() = Some((locked, svc_ready));
+                                        busy_done.store(false, Ordering::Release);
+                                    });
+                                } else if dry_poll {
+                                    host_locked_poll.store(false, Ordering::Release);
+                                    *lock_poll_state.lock().unwrap() = Some((false, false));
+                                }
+                                let polled = lock_poll_state.lock().unwrap().take();
+                                if let Some((locked, svc_ready)) = polled {
+                                    if !locked {
+                                        *last_lock_hint_poll.lock().unwrap() = None;
+                                    }
+                                    if supports_lock_poll.load(Ordering::Acquire) {
+                                        let uipi_seq = ctrl_poll.uipi_blocked_seq();
+                                        let tuple = (locked, svc_ready, uipi_seq);
+                                        if last_sent_lock != Some(tuple) {
+                                            let prev_locked =
+                                                last_sent_lock.map(|t| t.0).unwrap_or(false);
+                                            last_sent_lock = Some(tuple);
+                                            // Preserve error status_hint while still locked instead
+                                            // of clobbering it on periodic poll updates.
+                                            let status_hint = if locked {
+                                                last_lock_hint_poll.lock().unwrap().clone()
+                                            } else {
+                                                None
+                                            };
+                                            let _ = sess_poll
+                                                .send_host_lock_state(HostLockState {
+                                                    locked,
+                                                    service_ready: svc_ready,
+                                                    status_hint,
+                                                    uipi_blocked_seq: uipi_seq,
+                                                })
+                                                .await;
+                                            if prev_locked && !locked {
+                                                // Desktop just unlocked: request fresh VideoConfig + IDR
+                                                // and trigger immediate WGC -> DXGI capture recovery!
+                                                ipc_poll
+                                                    .need_video_config_flag
+                                                    .store(true, Ordering::Release);
+                                                ipc_poll
+                                                    .force_idr_flag
+                                                    .store(true, Ordering::Release);
+                                                dxgi_recovery_poll.store(true, Ordering::Release);
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1742,6 +1868,8 @@ fn run_capture_thread(
     sender_need_vcfg: Arc<AtomicBool>,
     vcfg_req_gen: Arc<AtomicU64>,
     force_idr_flag: Arc<AtomicBool>,
+    force_dxgi_recovery: Arc<AtomicBool>,
+    host_locked: Arc<AtomicBool>,
     static_capture: Arc<AtomicBool>,
     ewma_rtt: Arc<AtomicU64>,
     pacing_interval_us: Arc<AtomicU64>,
@@ -1757,6 +1885,9 @@ fn run_capture_thread(
     let mut next_deadline: Option<Instant> = None;
 
     let mut capturer: Option<AutoCapturer> = None;
+    let mut winlogon_reader: Option<crate::winlogon_capture::WinlogonShmReader> = None;
+    let mut was_host_locked = false;
+    let mut last_winlogon_ping: Option<Instant> = None;
     let mut target = CaptureTarget {
         width: (init_target.width.max(2) & !1).max(2),
         height: (init_target.height.max(2) & !1).max(2),
@@ -1817,6 +1948,11 @@ fn run_capture_thread(
             next_deadline = None;
             last_resend_at = None;
             no_frame_since = None;
+            if winlogon_reader.take().is_some() || was_host_locked {
+                system_ops::stop_winlogon_capture();
+                was_host_locked = false;
+                last_winlogon_ping = None;
+            }
             // WIN-03: Release live OS capturers (WGC session/yellow border & DXGI duplication)
             // when no remote client is connected so the next session starts clean on DXGI.
             if mode != crate::config::CaptureMode::Mock && capturer.is_some() {
@@ -1828,6 +1964,97 @@ fn run_capture_thread(
         }
         if boost_guard.is_none() && mode != crate::config::CaptureMode::Mock {
             boost_guard = Some(os_timing::SessionBoostGuard::acquire());
+        }
+
+        // On-demand live `winsta0\Winlogon` capture bridge via RelayDesktopService shared memory.
+        let currently_locked = mode != crate::config::CaptureMode::Mock
+            && host_locked.load(Ordering::Acquire)
+            && system_ops::cached_service_status().pipe_ready;
+        if currently_locked {
+            if !was_host_locked {
+                was_host_locked = true;
+                capturer = None;
+                last_frame = None;
+                last_resend_at = None;
+                no_frame_since = None;
+                last_winlogon_ping = None;
+            }
+            if last_winlogon_ping.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
+                let _ = system_ops::ensure_winlogon_capture_active();
+                last_winlogon_ping = Some(Instant::now());
+            }
+            if winlogon_reader.is_none() {
+                winlogon_reader = crate::winlogon_capture::WinlogonShmReader::open();
+            }
+            if let Some(ref mut reader) = winlogon_reader {
+                if let Some((frame, bounds)) = reader.poll_latest_frame() {
+                    if bounds != last_bounds {
+                        *capture_bounds.write().unwrap() = bounds;
+                        last_bounds = bounds;
+                        info!(?bounds, "winlogon capture bounds updated");
+                    }
+                    resend_seq = frame.seq;
+                    last_frame = Some(frame.clone());
+                    last_resend_at = None;
+                    drain_ipc_vcfg(&ipc_need_vcfg, &vcfg_req_gen, &sender_need_vcfg);
+                    seen_gen = session_gen.load(Ordering::Acquire);
+                    seen_epoch = media_epoch.load(Ordering::Acquire);
+                    seen_vcfg_gen = vcfg_req_gen.load(Ordering::Acquire);
+                    if cap_tx.push(frame).is_err() {
+                        break;
+                    }
+                } else {
+                    drain_ipc_vcfg(&ipc_need_vcfg, &vcfg_req_gen, &sender_need_vcfg);
+                    let cur_gen = session_gen.load(Ordering::Acquire);
+                    let cur_epoch = media_epoch.load(Ordering::Acquire);
+                    let cur_vcfg_gen = vcfg_req_gen.load(Ordering::Acquire);
+                    let boundary_changed = cur_gen != seen_gen
+                        || cur_epoch != seen_epoch
+                        || cur_vcfg_gen != seen_vcfg_gen;
+                    let wants_keyframe =
+                        boundary_changed || force_idr_flag.load(Ordering::Acquire);
+                    if wants_keyframe {
+                        let static_idr_cooldown = Duration::from_millis(
+                            static_idr_resend_cooldown_ms(ewma_rtt.load(Ordering::Acquire)),
+                        );
+                        let cooldown_elapsed = boundary_changed
+                            || last_resend_at
+                                .is_none_or(|t| t.elapsed() >= static_idr_cooldown);
+                        if cooldown_elapsed {
+                            if let Some(ref cached) = last_frame {
+                                resend_seq = resend_seq.saturating_add(1);
+                                let mut replay = cached.clone();
+                                replay.seq = resend_seq;
+                                replay.timestamp_us = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_micros()
+                                    as u64;
+                                seen_gen = cur_gen;
+                                seen_epoch = cur_epoch;
+                                seen_vcfg_gen = cur_vcfg_gen;
+                                last_resend_at = Some(Instant::now());
+                                if cap_tx.push(replay).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            sleeper.sleep_until(Instant::now() + Duration::from_millis(50));
+            continue;
+        } else if was_host_locked {
+            // Desktop just unlocked: tear down Winlogon bridge and re-acquire DXGI cleanly.
+            was_host_locked = false;
+            last_winlogon_ping = None;
+            winlogon_reader = None;
+            system_ops::stop_winlogon_capture();
+            last_frame = None;
+            last_resend_at = None;
+            capturer = None;
+            bump_vcfg_and_idr(&vcfg_req_gen, &sender_need_vcfg, &force_idr_flag);
+            force_dxgi_recovery.store(true, Ordering::Release);
         }
 
         if capturer.is_none() {
@@ -1893,6 +2120,15 @@ fn run_capture_thread(
         let frame_period = Duration::from_micros(base_period_us.max(paced_us).min(200_000));
 
         if let Some(ref mut c) = capturer {
+            if force_dxgi_recovery.swap(false, Ordering::AcqRel) {
+                if c.request_dxgi_recovery() {
+                    info!(
+                        monitor_index = target.monitor_index,
+                        "desktop unlocked: scheduling immediate WGC -> DXGI recovery probe"
+                    );
+                }
+                last_resend_at = None;
+            }
             let cur_static = static_capture.load(Ordering::Acquire);
             if cur_static != last_static {
                 last_static = cur_static;

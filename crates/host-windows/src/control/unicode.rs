@@ -43,7 +43,9 @@ impl UnicodeImeHandler {
         }
         #[cfg(windows)]
         {
-            if crate::system_ops::is_foreground_window_elevated() {
+            let route_locked = crate::system_ops::is_session_locked()
+                && crate::system_ops::cached_service_status().pipe_ready;
+            if route_locked || crate::system_ops::is_foreground_window_elevated() {
                 if crate::system_ops::forward_service_input(
                     &crate::system_ops::ServiceRequest::UnicodeText {
                         text: text.to_owned(),

@@ -54,6 +54,14 @@ struct Args {
     /// Internal SYSTEM worker launched on winsta0\\Default for UIPI-free elevated window control
     #[arg(long, default_value_t = false, hide = true)]
     uipi_input_worker: bool,
+
+    /// Internal SYSTEM worker launched strictly on winsta0\\Winlogon for manual lock-screen input
+    #[arg(long, default_value_t = false, hide = true)]
+    winlogon_input_worker: bool,
+
+    /// Internal SYSTEM worker launched strictly on winsta0\\Winlogon for live lock-screen capture
+    #[arg(long, default_value_t = false, hide = true)]
+    winlogon_capture_worker: bool,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -78,6 +86,17 @@ fn main() -> anyhow::Result<()> {
     if args.uipi_input_worker {
         init_dpi_awareness();
         host_windows::system_ops::run_uipi_input_worker().map_err(|e| anyhow::anyhow!(e))?;
+        return Ok(());
+    }
+    if args.winlogon_input_worker {
+        init_dpi_awareness();
+        host_windows::system_ops::run_winlogon_input_worker().map_err(|e| anyhow::anyhow!(e))?;
+        return Ok(());
+    }
+    if args.winlogon_capture_worker {
+        init_dpi_awareness();
+        host_windows::winlogon_capture::run_winlogon_capture_worker()
+            .map_err(|e| anyhow::anyhow!(e))?;
         return Ok(());
     }
     init_dpi_awareness();

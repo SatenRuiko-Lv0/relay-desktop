@@ -318,6 +318,30 @@ class TouchEngine(
         dispatcher.sendMouseMoveAbs(normalizedToU16(target.first), normalizedToU16(target.second))
     }
 
+    /** Snaps the remote & local cursor directly to normalized `[0, 1]` coordinates for concentric Virtual Mouse expand. */
+    fun setCursorNormalizedForVirtualMouse(normX: Float, normY: Float) {
+        val nx = if (normX.isFinite()) normX.coerceIn(0f, 1f) else 0.5f
+        val ny = if (normY.isFinite()) normY.coerceIn(0f, 1f) else 0.5f
+        fallbackCursorNormX = nx
+        fallbackCursorNormY = ny
+        dispatcher.onLocalCursorAbs(nx, ny)
+        dispatcher.sendMouseMoveAbs(normalizedToU16(nx), normalizedToU16(ny))
+    }
+
+    /** Pans the zoomed viewport (`scale > 1.05x`) by screen-pixel deltas; returns `true` when pan changed. */
+    fun panViewportBy(dxPx: Float, dyPx: Float): Boolean {
+        if (viewportTransform.scale <= ZOOM_PAN_THRESHOLD || !dxPx.isFinite() || !dyPx.isFinite()) {
+            return false
+        }
+        val updated = viewportTransform.panBy(dxPx, dyPx)
+        if (updated != viewportTransform) {
+            viewportTransform = updated
+            dispatcher.onViewportTransformChanged(viewportTransform)
+            return true
+        }
+        return false
+    }
+
     fun setCanvasEdgeOffsets(offsetXPx: Float, offsetYPx: Float) {
         val updated = viewportTransform.withEdgeOffsets(offsetXPx, offsetYPx)
         if (updated != viewportTransform) {
@@ -528,15 +552,33 @@ class TouchEngine(
     }
 
     /**
+     * Returns the most recent user interaction point in un-lifted screen pixels (preferring the
+     * last direct-touch tap when in `DIRECT_TOUCH` mode so opening the soft keyboard lifts the
+     * exact Windows input field the user just tapped cleanly above the IME).
+     */
+    fun lastInteractionUnliftedScreenPos(preferDirectTouch: Boolean): Pair<Float, Float> {
+        val norm = if (preferDirectTouch && mode == InputMode.DIRECT_TOUCH) {
+            lastDirectTouchNorm ?: currentCursorNormalized()
+        } else {
+            currentCursorNormalized()
+        }
+        return viewportTransform.normalizedToUnliftedScreen(norm.first, norm.second)
+    }
+
+    /**
      * Moves the remote cursor directly by screen-pixel delta `(dxPx, dyPx)` (used by the
      * Wujie-style Radial Virtual Mouse Wheel center handle and held-petal drag) with 1:1
      * visual tracking, returning the updated un-lifted screen position and exact applied
      * screen-pixel delta `(appliedDx, appliedDy)` after `[0, 1]` edge clamping.
      */
-    fun moveCursorDirectScreenDeltaApplied(dxPx: Float, dyPx: Float): Pair<Float, Float> {
+    fun moveCursorDirectScreenDeltaApplied(
+        dxPx: Float,
+        dyPx: Float,
+        autoPanZoom: Boolean = true,
+    ): Pair<Float, Float> {
         if (!dxPx.isFinite() || !dyPx.isFinite()) return 0f to 0f
         val (prevSx, prevSy) = currentCursorUnliftedScreenPos()
-        moveCursorDirectScreenDelta(dxPx, dyPx)
+        moveCursorDirectScreenDelta(dxPx, dyPx, autoPanZoom = autoPanZoom)
         val (nextSx, nextSy) = currentCursorUnliftedScreenPos()
         return (nextSx - prevSx) to (nextSy - prevSy)
     }
@@ -546,9 +588,13 @@ class TouchEngine(
      * Wujie-style Radial Virtual Mouse Wheel center handle) with 1:1 visual tracking,
      * returning the updated cursor position in Android screen pixels.
      */
-    fun moveCursorDirectScreenDelta(dxPx: Float, dyPx: Float): Pair<Float, Float> {
+    fun moveCursorDirectScreenDelta(
+        dxPx: Float,
+        dyPx: Float,
+        autoPanZoom: Boolean = true,
+    ): Pair<Float, Float> {
         if (!dxPx.isFinite() || !dyPx.isFinite()) return currentCursorScreenPos()
-        val (nextX, nextY) = applyCursorScreenDeltaAndAutoPan(dxPx, dyPx)
+        val (nextX, nextY) = applyCursorScreenDeltaAndAutoPan(dxPx, dyPx, autoPanZoom = autoPanZoom)
         return viewportTransform.normalizedToScreen(nextX, nextY)
     }
 
@@ -1061,7 +1107,11 @@ class TouchEngine(
         return true
     }
 
-    private fun applyCursorScreenDeltaAndAutoPan(dxPx: Float, dyPx: Float): Pair<Float, Float> {
+    private fun applyCursorScreenDeltaAndAutoPan(
+        dxPx: Float,
+        dyPx: Float,
+        autoPanZoom: Boolean = true,
+    ): Pair<Float, Float> {
         val rect = viewportTransform.aspectFitRect()
         val denomW = (rect.width * viewportTransform.scale).coerceAtLeast(1f)
         val denomH = (rect.height * viewportTransform.scale).coerceAtLeast(1f)
@@ -1074,7 +1124,7 @@ class TouchEngine(
         dispatcher.onLocalCursorAbs(nextX, nextY)
         dispatcher.sendMouseMoveAbs(normalizedToU16(nextX), normalizedToU16(nextY))
 
-        if (settings.cursorFollowOnZoom && viewportTransform.scale > ZOOM_PAN_THRESHOLD) {
+        if (autoPanZoom && settings.cursorFollowOnZoom && viewportTransform.scale > ZOOM_PAN_THRESHOLD) {
             val updated = viewportTransform.ensureNormalizedPointVisible(nextX, nextY)
             if (updated != viewportTransform) {
                 viewportTransform = updated

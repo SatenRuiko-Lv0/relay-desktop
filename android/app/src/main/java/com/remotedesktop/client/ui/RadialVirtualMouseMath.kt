@@ -3,6 +3,7 @@ package com.remotedesktop.client.ui
 import android.os.Build
 import android.view.MotionEvent
 import androidx.compose.ui.geometry.Offset
+import com.remotedesktop.client.input.WheelScrollIntegrator
 import uniffi.core_client_ffi.FfiMouseButton
 import kotlin.math.PI
 import kotlin.math.atan2
@@ -68,6 +69,41 @@ internal object RadialMouseHitTest {
         val midY = scrollTopMidLocalY(centerRadiusPx, outerRadiusPx)
         return if (localY < midY) notchDelta else (-notchDelta).toShort()
     }
+
+    /**
+     * Returns `true` when `(dx, dy)` falls inside the transparent anti-miss guard halo just outside
+     * the circular wheel rim (`outerRadiusPx < dist <= outerRadiusPx + haloPx`).
+     */
+    fun isInsideTouchHalo(
+        dx: Float,
+        dy: Float,
+        outerRadiusPx: Float,
+        haloPx: Float,
+    ): Boolean {
+        if (!dx.isFinite() || !dy.isFinite() || !outerRadiusPx.isFinite() || !haloPx.isFinite() || haloPx <= 0f) {
+            return false
+        }
+        val dist = hypot(dx, dy)
+        return dist.isFinite() && dist > outerRadiusPx && dist <= outerRadiusPx + haloPx
+    }
+
+    /**
+     * Accumulates vertical scroll drag on the `SCROLL_TOP` petal with consistent physical polarity:
+     * - Drag DOWN (`dyPx > 0`) -> negative Windows wheel delta (scrolls page DOWN, matching lower-half tap `-120`).
+     * - Drag UP (`dyPx < 0`) -> positive Windows wheel delta (scrolls page UP, matching upper-half tap `+120`).
+     */
+    fun accumulateScrollTopDrag(
+        prevAccumPx: Float,
+        dyPx: Float,
+        stepPx: Float,
+        scrollSpeed: Float = 1.0f,
+    ): Pair<Short, Float> = WheelScrollIntegrator.accumulate(
+        prevAccumPx = prevAccumPx,
+        dyPx = dyPx,
+        stepPx = stepPx,
+        naturalScroll = false,
+        scrollSpeed = scrollSpeed,
+    )
 }
 
 /**
@@ -171,6 +207,171 @@ internal class RadialMouseButtonRefCounter {
 internal object RadialMouseLayoutHelper {
     const val MAX_SHIFT_X_RATIO = 0.40f
     const val MAX_SHIFT_Y_RATIO = 0.58f
+    const val DEFAULT_EDGE_PUSH_GAIN = 2.4f
+
+    /**
+     * Computes the concentric wheel center when expanding from [orbCenter], clamped strictly
+     * inside the visible safe box `[minX + R .. maxX - R] × [minY + R .. maxY - R]` so zero
+     * petals are clipped and initial edge shift starts cleanly at `Offset.Zero`.
+     */
+    fun computeConcentricExpandWheelCenter(
+        orbCenter: Offset,
+        wheelRadiusPx: Float,
+        minX: Float,
+        minY: Float,
+        maxX: Float,
+        maxY: Float,
+    ): Offset {
+        val safeR = if (wheelRadiusPx.isFinite()) wheelRadiusPx.coerceAtLeast(0f) else 0f
+        val safeMinX = if (minX.isFinite()) minX else 0f
+        val safeMinY = if (minY.isFinite()) minY else 0f
+        val safeMaxX = if (maxX.isFinite()) maxX.coerceAtLeast(safeMinX) else safeMinX
+        val safeMaxY = if (maxY.isFinite()) maxY.coerceAtLeast(safeMinY) else safeMinY
+
+        val lowX = safeMinX + safeR
+        val highX = safeMaxX - safeR
+        val cx = if (orbCenter.x.isFinite()) orbCenter.x else (safeMinX + safeMaxX) * 0.5f
+        val clampedX = if (lowX <= highX) cx.coerceIn(lowX, highX) else (safeMinX + safeMaxX) * 0.5f
+
+        val lowY = safeMinY + safeR
+        val highY = safeMaxY - safeR
+        val cy = if (orbCenter.y.isFinite()) orbCenter.y else (safeMinY + safeMaxY) * 0.5f
+        val clampedY = if (lowY <= highY) cy.coerceIn(lowY, highY) else (safeMinY + safeMaxY) * 0.5f
+
+        return Offset(clampedX, clampedY)
+    }
+
+    /**
+     * Maps the concentric expanded [wheelCenter] to its 10:30 cursor arrow tip screen coordinate:
+     * `arrowTip = Offset(wheelCenter.x - R - leadX, wheelCenter.y - R - leadY)`.
+     */
+    fun computeExpandArrowTip(
+        wheelCenter: Offset,
+        wheelRadiusPx: Float,
+        leadX: Float = 0f,
+        leadY: Float = 0f,
+    ): Offset {
+        val cx = if (wheelCenter.x.isFinite()) wheelCenter.x else 0f
+        val cy = if (wheelCenter.y.isFinite()) wheelCenter.y else 0f
+        val r = if (wheelRadiusPx.isFinite()) wheelRadiusPx.coerceAtLeast(0f) else 0f
+        val lx = if (leadX.isFinite()) leadX else 0f
+        val ly = if (leadY.isFinite()) leadY else 0f
+        return Offset(cx - r - lx, cy - r - ly)
+    }
+
+    /**
+     * Stateful dead-zone camera ("屏幕让路" hysteresis) for the expanded Radial Virtual Mouse.
+     *
+     * - Keeps the desktop 100% stationary while the wheel moves inside `[minX..maxX] × [minY..maxY]`.
+     * - Shifts the desktop only when the wheel crosses an outer safe boundary.
+     * - While shifted, lifting or pulling inward freezes the camera in the dead-zone until the opposite
+     *   wheel/cursor edge reaches the opposite boundary (preventing taskbar snap-back while aiming).
+     * - Clamps strictly to exact desktop geometric bounds (`fitLeft..fitRight`, `fitTop..fitBottom`)
+     *   so portrait viewports never clip at a hardcoded ratio and top/left edges never open black gaps.
+     */
+    fun stepStatefulEdgeShift(
+        currentShift: Offset,
+        cursorUnshiftedX: Float,
+        cursorUnshiftedY: Float,
+        leadX: Float,
+        leadY: Float,
+        wheelSizePx: Float,
+        fitLeft: Float,
+        fitTop: Float,
+        fitRight: Float,
+        fitBottom: Float,
+        minX: Float,
+        minY: Float,
+        maxX: Float,
+        maxY: Float,
+        expanded: Boolean,
+    ): Offset {
+        if (!expanded ||
+            !cursorUnshiftedX.isFinite() ||
+            !cursorUnshiftedY.isFinite() ||
+            !wheelSizePx.isFinite() ||
+            wheelSizePx <= 0f ||
+            !fitLeft.isFinite() ||
+            !fitTop.isFinite() ||
+            !fitRight.isFinite() ||
+            !fitBottom.isFinite() ||
+            !minX.isFinite() ||
+            !minY.isFinite() ||
+            !maxX.isFinite() ||
+            !maxY.isFinite()
+        ) {
+            return Offset.Zero
+        }
+        val safeLeadX = if (leadX.isFinite()) leadX else 0f
+        val safeLeadY = if (leadY.isFinite()) leadY else 0f
+        var nextSx = if (currentShift.x.isFinite()) currentShift.x else 0f
+        var nextSy = if (currentShift.y.isFinite()) currentShift.y else 0f
+
+        val wheelLeft = cursorUnshiftedX + nextSx + safeLeadX
+        val wheelRight = wheelLeft + wheelSizePx
+        val leftEdge = minOf(wheelLeft, cursorUnshiftedX + nextSx)
+        if (wheelRight > maxX) {
+            nextSx -= (wheelRight - maxX)
+        } else if (leftEdge < minX) {
+            nextSx += (minX - leftEdge)
+        }
+
+        val wheelTop = cursorUnshiftedY + nextSy + safeLeadY
+        val wheelBottom = wheelTop + wheelSizePx
+        val topEdge = minOf(wheelTop, cursorUnshiftedY + nextSy)
+        if (wheelBottom > maxY) {
+            nextSy -= (wheelBottom - maxY)
+        } else if (topEdge < minY) {
+            nextSy += (minY - topEdge)
+        }
+
+        val upperShiftX = (minX - (fitLeft + minOf(0f, safeLeadX))).coerceAtLeast(0f)
+        val lowerShiftX = (maxX - (fitRight + safeLeadX + wheelSizePx)).coerceAtMost(0f)
+        val upperShiftY = (minY - (fitTop + minOf(0f, safeLeadY))).coerceAtLeast(0f)
+        val lowerShiftY = (maxY - (fitBottom + safeLeadY + wheelSizePx)).coerceAtMost(0f)
+
+        return Offset(
+            x = nextSx.coerceIn(lowerShiftX, upperShiftX),
+            y = nextSy.coerceIn(lowerShiftY, upperShiftY),
+        )
+    }
+
+    /**
+     * Single-axis edge-push reachability gain (`2.4×`): stays strictly `1:1` inside the screen,
+     * and accelerates only the axis actively pushing into a parked safe boundary while the remote
+     * cursor has not yet reached the desktop border.
+     */
+    fun computeEdgePushGain(
+        delta: Offset,
+        wheelLeft: Float,
+        wheelTop: Float,
+        wheelSizePx: Float,
+        minX: Float,
+        minY: Float,
+        maxX: Float,
+        maxY: Float,
+        cursorNormX: Float,
+        cursorNormY: Float,
+        gain: Float = DEFAULT_EDGE_PUSH_GAIN,
+    ): Offset {
+        if (!delta.x.isFinite() || !delta.y.isFinite() ||
+            !wheelLeft.isFinite() || !wheelTop.isFinite() || !wheelSizePx.isFinite()
+        ) {
+            return Offset.Zero
+        }
+        val safeGain = if (gain.isFinite() && gain >= 1f) gain else 1f
+        val safeNormX = if (cursorNormX.isFinite()) cursorNormX.coerceIn(0f, 1f) else 0.5f
+        val safeNormY = if (cursorNormY.isFinite()) cursorNormY.coerceIn(0f, 1f) else 0.5f
+        val edgeTol = 2f
+        val pushRight = (wheelLeft + wheelSizePx >= maxX - edgeTol) && delta.x > 0f && safeNormX < 0.999f
+        val pushLeft = (wheelLeft <= minX + edgeTol) && delta.x < 0f && safeNormX > 0.001f
+        val pushBottom = (wheelTop + wheelSizePx >= maxY - edgeTol) && delta.y > 0f && safeNormY < 0.999f
+        val pushTop = (wheelTop <= minY + edgeTol) && delta.y < 0f && safeNormY > 0.001f
+        return Offset(
+            x = delta.x * if (pushRight || pushLeft) safeGain else 1f,
+            y = delta.y * if (pushBottom || pushTop) safeGain else 1f,
+        )
+    }
 
     fun computeEdgeShift(
         cursorUnshiftedX: Float,
@@ -272,7 +473,7 @@ internal object RadialMouseLayoutHelper {
         val safeRight = (containerWidthPx - rightSidebarWidthPx.coerceAtLeast(0f))
             .coerceAtLeast(collapsedSizePx + safeMargin)
         val safeBottom = containerHeightPx.coerceAtLeast(collapsedSizePx + safeMargin)
-        val maxX = (safeRight - collapsedSizePx - 4f).coerceAtLeast(safeMargin)
+        val maxX = (safeRight - collapsedSizePx - safeMargin).coerceAtLeast(safeMargin)
         val minX = (safeLeft + safeMargin).coerceAtMost(maxX)
         return Offset(
             x = (if (pos.x.isFinite()) pos.x else minX).coerceIn(minX, maxX),
@@ -297,7 +498,7 @@ internal object RadialMouseLayoutHelper {
         val safeRight = (containerWidthPx - rightSidebarWidthPx.coerceAtLeast(0f))
             .coerceAtLeast(collapsedSizePx + safeMargin)
         val safeBottom = containerHeightPx.coerceAtLeast(collapsedSizePx + safeMargin)
-        val maxX = (safeRight - collapsedSizePx - 4f).coerceAtLeast(safeMargin)
+        val maxX = (safeRight - collapsedSizePx - safeMargin).coerceAtLeast(safeMargin)
         val minX = (safeLeft + safeMargin).coerceAtMost(maxX)
         val minY = safeMargin
         val maxY = (safeBottom - collapsedSizePx - safeMargin).coerceAtLeast(minY)
@@ -322,7 +523,7 @@ internal object RadialMouseLayoutHelper {
         val safeRight = (containerWidthPx - rightSidebarWidthPx.coerceAtLeast(0f))
             .coerceAtLeast(collapsedSizePx + safeMargin)
         val safeBottom = containerHeightPx.coerceAtLeast(collapsedSizePx + safeMargin)
-        val maxX = (safeRight - collapsedSizePx - 4f).coerceAtLeast(safeMargin)
+        val maxX = (safeRight - collapsedSizePx - safeMargin).coerceAtLeast(safeMargin)
         val minX = (safeLeft + safeMargin).coerceAtMost(maxX)
         val minY = safeMargin
         val maxY = (safeBottom - collapsedSizePx - safeMargin).coerceAtLeast(minY)
@@ -346,7 +547,7 @@ internal object RadialMouseLayoutHelper {
         val safeRight = (containerWidthPx - rightSidebarWidthPx.coerceAtLeast(0f))
             .coerceAtLeast(collapsedSizePx + safeMargin)
         val safeBottom = containerHeightPx.coerceAtLeast(collapsedSizePx + safeMargin)
-        val maxX = (safeRight - collapsedSizePx - 4f).coerceAtLeast(safeMargin)
+        val maxX = (safeRight - collapsedSizePx - safeMargin).coerceAtLeast(safeMargin)
         val minX = (safeLeft + safeMargin).coerceAtMost(maxX)
         val minY = safeMargin
         val maxY = (safeBottom - collapsedSizePx - safeMargin).coerceAtLeast(minY)
@@ -356,6 +557,36 @@ internal object RadialMouseLayoutHelper {
             x = minX + (maxX - minX) * nx,
             y = minY + (maxY - minY) * ny,
         )
+    }
+
+    /**
+     * Computes the negative vertical canvas shift (`<= 0f`) needed to lift the active Windows
+     * input target (`focusUnliftedY`) cleanly above the Android soft keyboard (`imeBottomPx`),
+     * leaving the screen untouched (`0f`) when the target is already comfortably visible above IME.
+     */
+    fun computeImeCanvasLiftY(
+        focusUnliftedY: Float,
+        viewHeightPx: Float,
+        imeBottomPx: Float,
+        clearancePx: Float,
+    ): Float {
+        if (!focusUnliftedY.isFinite() ||
+            !viewHeightPx.isFinite() ||
+            !imeBottomPx.isFinite() ||
+            !clearancePx.isFinite() ||
+            viewHeightPx <= 0f ||
+            imeBottomPx <= 0f
+        ) {
+            return 0f
+        }
+        val safeClearance = clearancePx.coerceAtLeast(0f)
+        val visibleBottom = (viewHeightPx - imeBottomPx - safeClearance)
+            .coerceAtLeast(safeClearance.coerceAtMost(viewHeightPx * 0.5f))
+        if (focusUnliftedY <= visibleBottom) {
+            return 0f
+        }
+        val neededLift = focusUnliftedY - visibleBottom
+        return -neededLift.coerceIn(0f, imeBottomPx)
     }
 }
 

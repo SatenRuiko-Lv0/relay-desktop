@@ -210,7 +210,7 @@ fun FloatingOrbAndControls(
             )
         }
 
-        // Transient bottom Liquid Glass toast (automatically lifted above LockScreenUnlockOverlay when locked)
+        // Transient bottom Liquid Glass toast (elevated cleanly above BottomCenter unlock capsule when locked)
         AnimatedVisibility(
             visible = !bannerText.isNullOrEmpty() && !drawerExpanded,
             enter = fadeIn(),
@@ -220,7 +220,7 @@ fun FloatingOrbAndControls(
                 .padding(
                     start = safeInsets.start + 12.dp,
                     end = rightReservedEndDp + 12.dp,
-                    bottom = safeInsets.bottom + if (isHostLocked) 84.dp else 18.dp,
+                    bottom = safeInsets.bottom + if (isHostLocked) 82.dp else 18.dp,
                 ),
         ) {
             RemoteLiquidGlassSurface(

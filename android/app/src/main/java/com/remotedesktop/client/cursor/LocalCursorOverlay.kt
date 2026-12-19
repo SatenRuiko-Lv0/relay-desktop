@@ -121,6 +121,17 @@ class LocalCursorOverlayView(
         }
     }
 
+    /** Immediately invalidates on the main looper for zero-frame-lag trackpad transform sync. */
+    fun invalidateNow() {
+        if (!attached) return
+        if (Looper.myLooper() === Looper.getMainLooper()) {
+            dirty.set(false)
+            invalidate()
+        } else {
+            requestCursorRedraw()
+        }
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         attached = true

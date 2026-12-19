@@ -12,6 +12,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
@@ -24,6 +27,8 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
+import com.remotedesktop.client.bridge.RustBridge
+import com.remotedesktop.client.bridge.SessionControllerFactory
 import com.remotedesktop.client.input.InputMode
 import com.remotedesktop.client.input.PointerSample
 import com.remotedesktop.client.input.TouchActionType
@@ -35,6 +40,13 @@ import com.remotedesktop.client.input.TouchSettings
 import com.remotedesktop.client.input.ViewportTransform
 import com.remotedesktop.client.ui.theme.AppTheme
 import com.remotedesktop.client.ui.theme.ThemeMode
+import io.mockk.every
+import io.mockk.mockk
+import io.mockk.verify
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -45,13 +57,16 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import uniffi.core_client_ffi.FfiDirectPathKind
+import uniffi.core_client_ffi.FfiException
 import uniffi.core_client_ffi.FfiHostLockState
 import uniffi.core_client_ffi.FfiMouseButton
 import uniffi.core_client_ffi.FfiSessionState
 import uniffi.core_client_ffi.FfiSessionStats
+import uniffi.core_client_ffi.FfiSystemAction
 import uniffi.core_client_ffi.FfiTouchPoint
 import uniffi.core_client_ffi.FfiTransportKind
 import uniffi.core_client_ffi.FfiTransportMode
+import uniffi.core_client_ffi.SessionControllerInterface
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], qualifiers = "w891dp-h411dp-xxhdpi")
@@ -419,8 +434,10 @@ class V062UxAndLiquidGlassTest {
             ),
         )
         var hasSaved by mutableStateOf(true)
+        var isUnlocking by mutableStateOf(false)
         var unlockClicks by mutableIntStateOf(0)
         var editClicks by mutableIntStateOf(0)
+        var notReadyClicks by mutableIntStateOf(0)
 
         composeRule.setContent {
             AppTheme(themeMode = ThemeMode.DARK, useMonet = false, enableFloatingBottomBar = false) {
@@ -428,15 +445,16 @@ class V062UxAndLiquidGlassTest {
                     LockScreenUnlockOverlay(
                         hostLockState = lockState,
                         hasSavedPassword = hasSaved,
-                        isUnlocking = false,
+                        isUnlocking = isUnlocking,
                         onOneTapUnlock = { unlockClicks++ },
                         onEditPassword = { editClicks++ },
+                        onServiceNotReadyClick = { notReadyClicks++ },
                     )
                 }
             }
         }
 
-        // Locked + saved password -> shows `一键解锁电脑` hero pill + key edit button
+        // Locked + saved password -> shows unified `[ 🔓 一键解锁电脑 | ⚙ ]` capsule
         composeRule.onNodeWithText("一键解锁电脑").assertIsDisplayed().performClick()
         composeRule.waitForIdle()
         assertEquals(1, unlockClicks)
@@ -445,15 +463,117 @@ class V062UxAndLiquidGlassTest {
         composeRule.waitForIdle()
         assertEquals(1, editClicks)
 
-        // No saved password -> shows `设置密码并解锁电脑`
+        // While unlocking -> concise text, no fixed spinner, Unlock button disabled, gear remains clickable
+        isUnlocking = true
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("解锁中...").assertIsDisplayed()
+        composeRule.onNodeWithTag("UnlockComputerButton").assertIsNotEnabled()
+        composeRule.onNodeWithTag("EditUnlockPasswordBtn").assertIsEnabled().performClick()
+        composeRule.waitForIdle()
+        assertEquals(2, editClicks)
+
+        // Back to idle -> status hint pill renders ABOVE the unlock capsule
+        isUnlocking = false
+        lockState = lockState.copy(statusHint = "密码错误，请重试")
+        composeRule.waitForIdle()
+        val hintBounds = composeRule.onNodeWithText("密码错误，请重试").getUnclippedBoundsInRoot()
+        val capsuleBounds = composeRule.onNodeWithTag("UnlockComputerButton").getUnclippedBoundsInRoot()
+        assertTrue(
+            "Expected status hint above unlock capsule, got hint=$hintBounds capsule=$capsuleBounds",
+            hintBounds.bottom <= capsuleBounds.top,
+        )
+
+        // No saved password -> shows `设置密码并解锁` and inline gear stays accessible
         hasSaved = false
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("设置密码并解锁电脑").assertIsDisplayed()
+        composeRule.onNodeWithText("设置密码并解锁").assertIsDisplayed()
+        composeRule.onNodeWithTag("EditUnlockPasswordBtn").assertIsDisplayed()
+
+        // Service not ready -> shows non-misleading `电脑已锁屏` + calm sub-pill ABOVE the capsule
+        lockState = lockState.copy(serviceReady = false, statusHint = null)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("电脑已锁屏").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, notReadyClicks)
+        assertEquals(2, editClicks)
+        val notReadyBounds = composeRule
+            .onNodeWithText("需在电脑端开启系统增强服务以支持一键解锁")
+            .assertIsDisplayed()
+            .getUnclippedBoundsInRoot()
+        val notReadyCapsuleBounds = composeRule.onNodeWithTag("UnlockComputerButton").getUnclippedBoundsInRoot()
+        assertTrue(
+            "Expected service-not-ready pill above unlock capsule, got pill=$notReadyBounds capsule=$notReadyCapsuleBounds",
+            notReadyBounds.bottom <= notReadyCapsuleBounds.top,
+        )
 
         // Host unlocks -> overlay vanishes completely!
         lockState = lockState.copy(locked = false)
         composeRule.waitForIdle()
         assertTrue(composeRule.onAllNodesWithTag("LockScreenUnlockOverlay").fetchSemanticsNodes().isEmpty())
+    }
+
+    private interface CloseableUnlockController : SessionControllerInterface, AutoCloseable
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `hostLockEvent increments seq for duplicate failures rejects control chars and recovers on send error`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val controller = mockk<CloseableUnlockController>(relaxed = true)
+        every { controller.deviceId() } returns "dev-unlock-test"
+        every { controller.listPairedHosts() } returns emptyList()
+        every { controller.transportMode() } returns FfiTransportMode.AUTO
+        every { controller.state() } returns FfiSessionState.Connected(FfiTransportKind.WSS)
+
+        val bridge = RustBridge(
+            controllerFactory = SessionControllerFactory { _, _ -> controller },
+            ioDispatcher = dispatcher,
+        )
+        bridge.initialize("/tmp/test-unlock")
+        advanceUntilIdle()
+
+        val initialSeq = bridge.hostLockEvent.value.seq
+        val failState = FfiHostLockState(
+            locked = true,
+            serviceReady = true,
+            statusHint = "密码错误",
+            uipiBlockedSeq = 0u,
+        )
+        bridge.listener.onHostLockState(failState)
+        val firstSeq = bridge.hostLockEvent.value.seq
+        assertTrue(firstSeq > initialSeq)
+        assertEquals("密码错误", bridge.hostLockEvent.value.state.statusHint)
+
+        // Exact duplicate failure state MUST still increment seq so UI never drops it
+        bridge.listener.onHostLockState(failState)
+        val secondSeq = bridge.hostLockEvent.value.seq
+        assertEquals(firstSeq + 1L, secondSeq)
+        assertEquals(failState, bridge.hostLockEvent.value.state)
+
+        // Control chars rejected synchronously without hitting controller
+        bridge.unlockRemoteHost("1234\n5678")
+        val invalidSeq = bridge.hostLockEvent.value.seq
+        assertEquals(secondSeq + 1L, invalidSeq)
+        assertEquals("解锁密码不能包含换行或非法控制字符", bridge.hostLockEvent.value.state.statusHint)
+        verify(exactly = 0) { controller.sendSystemAction(any()) }
+
+        // sendSystemAction exception emits synthetic recovery event
+        every { controller.sendSystemAction(any<FfiSystemAction.UnlockScreen>()) } throws
+            FfiException.NotConnected()
+        bridge.unlockRemoteHost("valid-pin")
+        advanceUntilIdle()
+        val errorSeq = bridge.hostLockEvent.value.seq
+        assertEquals(invalidSeq + 1L, errorSeq)
+        assertEquals("发送解锁指令失败，请检查连接后重试", bridge.hostLockEvent.value.state.statusHint)
+
+        // Disconnect resets lock state AND increments seq
+        bridge.disconnect()
+        advanceUntilIdle()
+        assertEquals(errorSeq + 1L, bridge.hostLockEvent.value.seq)
+        assertFalse(bridge.hostLockEvent.value.state.locked)
+        assertNull(bridge.hostLockEvent.value.state.statusHint)
+
+        bridge.close()
+        advanceUntilIdle()
     }
 
     @Test

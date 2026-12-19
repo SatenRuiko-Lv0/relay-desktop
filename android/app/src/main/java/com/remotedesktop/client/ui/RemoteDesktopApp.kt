@@ -8,11 +8,17 @@ import android.view.MotionEvent
 import android.view.SurfaceView
 import android.view.View
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -70,6 +76,7 @@ import com.remotedesktop.client.ui.liquid.LiquidGlassDialog
 import com.remotedesktop.client.ui.theme.AppTheme
 import com.remotedesktop.client.ui.theme.ThemeMode
 import com.remotedesktop.client.ui.theme.isInDarkTheme
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharedFlow
@@ -424,6 +431,7 @@ private fun RemoteSessionScreen(
     var sidebarVisible by remember { mutableStateOf(true) }
     var virtualMouseExpanded by remember { mutableStateOf(false) }
     var virtualMouseBtnPressed by remember { mutableStateOf(false) }
+    var virtualMouseInteracting by remember { mutableStateOf(false) }
     var leftMouseTriggersVisible by remember { mutableStateOf(false) }
     var lastBackPressMs by remember { mutableLongStateOf(0L) }
     val cursorUnshiftedPosState = remember { mutableStateOf(touchEngine.currentCursorUnliftedScreenPos()) }
@@ -470,23 +478,80 @@ private fun RemoteSessionScreen(
             }
         }
         surfaceViewRef?.let { sv -> applySurfaceViewTransform(sv, vp) }
-        cursorViewRef?.requestCursorRedraw()
+        cursorViewRef?.invalidateNow()
     }
 
-    // Preserve smooth 170ms collapse animation from RadialVirtualMouseOverlay (no premature snap to 0f).
-    fun applyEdgeShiftImmediately(shift: Offset) {
-        val targetX = if (showVirtualMouseWheel) shift.x else 0f
-        val targetY = if (showVirtualMouseWheel) shift.y else 0f
+    var virtualMouseShiftState by remember { mutableStateOf(Offset.Zero) }
+    var imeLiftYState by remember { mutableFloatStateOf(0f) }
+
+    fun applyCombinedCanvasShift() {
+        val targetX = if (showVirtualMouseWheel) virtualMouseShiftState.x else 0f
+        val wheelY = if (showVirtualMouseWheel) virtualMouseShiftState.y else 0f
+        val targetY = minOf(wheelY, imeLiftYState)
         touchEngine.setCanvasEdgeOffsets(targetX, targetY)
-        syncTransformAndCursorImmediately()
+        val vp = touchEngine.viewportTransform
+        surfaceViewRef?.let { sv -> applySurfaceViewTransform(sv, vp) }
+        cursorViewRef?.invalidateNow()
+    }
+
+    // Single-source atomic edge-shift propagation synchronized with Compose Choreographer frames.
+    fun applyEdgeShiftImmediately(shift: Offset) {
+        virtualMouseShiftState = shift
+        applyCombinedCanvasShift()
     }
 
     LaunchedEffect(showVirtualMouseWheel) {
         if (!showVirtualMouseWheel) {
             virtualMouseExpanded = false
             virtualMouseBtnPressed = false
-            touchEngine.setCanvasEdgeOffsets(0f, 0f)
-            syncTransformAndCursorImmediately()
+            virtualMouseShiftState = Offset.Zero
+            applyCombinedCanvasShift()
+        }
+    }
+
+    val imeDensity = LocalDensity.current
+    val imeBottomPx = WindowInsets.ime.getBottom(imeDensity).toFloat()
+    val imeClearancePx = with(imeDensity) { 40.dp.toPx() }
+    var prevImeBottomPx by remember { mutableFloatStateOf(0f) }
+    var imeLockedFocusY by remember { mutableFloatStateOf(-1f) }
+    val sessionConnected = sessionState is FfiSessionState.Connected
+
+    LaunchedEffect(imeBottomPx, viewSizeH, sessionConnected, showUnlockPasswordDialog) {
+        if (!sessionConnected || showUnlockPasswordDialog) {
+            imeLockedFocusY = -1f
+            if (imeLiftYState != 0f) {
+                imeLiftYState = 0f
+                applyCombinedCanvasShift()
+            }
+            prevImeBottomPx = imeBottomPx
+            return@LaunchedEffect
+        }
+        if (imeBottomPx > 0f && prevImeBottomPx <= 0f) {
+            // Capture focus Y once when IME opens so typing never jitters the viewport
+            imeLockedFocusY = touchEngine
+                .lastInteractionUnliftedScreenPos(preferDirectTouch = !virtualMouseExpanded)
+                .second
+            if (virtualMouseExpanded) {
+                virtualMouseExpanded = false
+            }
+        } else if (imeBottomPx <= 0f && prevImeBottomPx > 0f) {
+            imeLockedFocusY = -1f
+            if (keyboardBarVisible) {
+                keyboardBarVisible = false
+            }
+        }
+        prevImeBottomPx = imeBottomPx
+
+        val focusY = if (imeLockedFocusY >= 0f) imeLockedFocusY else viewSizeH * 0.85f
+        val nextLiftY = RadialMouseLayoutHelper.computeImeCanvasLiftY(
+            focusUnliftedY = focusY,
+            viewHeightPx = viewSizeH,
+            imeBottomPx = imeBottomPx,
+            clearancePx = imeClearancePx,
+        )
+        if (imeLiftYState != nextLiftY) {
+            imeLiftYState = nextLiftY
+            applyCombinedCanvasShift()
         }
     }
 
@@ -517,13 +582,6 @@ private fun RemoteSessionScreen(
         lastSeenUipiSeq = 0u
     }
 
-    LaunchedEffect(isUnlocking) {
-        if (isUnlocking) {
-            delay(5_000L)
-            isUnlocking = false
-        }
-    }
-
     LaunchedEffect(sessionState is FfiSessionState.Connected) {
         if (sessionState !is FfiSessionState.Connected) {
             effectiveStickyTracker.releaseAll()
@@ -532,6 +590,7 @@ private fun RemoteSessionScreen(
             keyboardBarVisible = false
             virtualMouseExpanded = false
             virtualMouseBtnPressed = false
+            virtualMouseInteracting = false
             leftMouseTriggersVisible = false
             isUnlocking = false
             touchEngine.setCanvasEdgeOffsets(0f, 0f)
@@ -596,12 +655,19 @@ private fun RemoteSessionScreen(
     }
 
     DisposableEffect(cursorModel) {
-        cursorModel.setHostJumpListener { _, _ ->
+        cursorModel.setHostJumpListener { jx, jy ->
             mainHandler.post {
-                if (virtualMouseExpanded) {
-                    val nextPos = touchEngine.currentCursorUnliftedScreenPos()
-                    if (cursorUnshiftedPosState.value != nextPos) {
-                        cursorUnshiftedPosState.value = nextPos
+                if (virtualMouseExpanded && !virtualMouseInteracting) {
+                    val vp = touchEngine.viewportTransform
+                    val (prevSx, prevSy) = cursorUnshiftedPosState.value
+                    val (nextSx, nextSy) = vp.normalizedToUnliftedScreen(jx, jy)
+                    val rect = vp.aspectFitRect()
+                    val denomW = (rect.width * vp.scale).coerceAtLeast(1f)
+                    val denomH = (rect.height * vp.scale).coerceAtLeast(1f)
+                    val normDist = hypot((nextSx - prevSx) / denomW, (nextSy - prevSy) / denomH)
+                    // Suppress Windows u16 coordinate rounding micro-twitches while expanded
+                    if (normDist > 0.018f) {
+                        cursorUnshiftedPosState.value = nextSx to nextSy
                     }
                 }
             }
@@ -618,6 +684,7 @@ private fun RemoteSessionScreen(
         keyboardBarVisible = false
         virtualMouseExpanded = false
         virtualMouseBtnPressed = false
+        virtualMouseInteracting = false
         leftMouseTriggersVisible = false
         touchEngine.setCanvasEdgeOffsets(0f, 0f)
         syncTransformAndCursorImmediately()
@@ -767,8 +834,8 @@ private fun RemoteSessionScreen(
                 .zIndex(0f),
         )
 
-        // 120Hz local cursor overlay rendered at z = 6f strictly ABOVE radial virtual mouse (z = 5f)
-        val showLocalCursor = inputMode == InputMode.TRACKPAD || (showVirtualMouseWheel && virtualMouseExpanded)
+        // 120Hz local trackpad cursor overlay (hidden while radial virtual mouse renders its built-in 0-lag arrow)
+        val showLocalCursor = inputMode == InputMode.TRACKPAD && !(showVirtualMouseWheel && virtualMouseExpanded)
         if (showLocalCursor) {
             AndroidView(
                 factory = { ctx ->
@@ -870,8 +937,8 @@ private fun RemoteSessionScreen(
             },
         )
 
-        // Rigid 5-zone radial virtual mouse wheel: remains mounted while showVirtualMouseWheel == true
-        // so drawer open/close never tears down wheel drag state or edge-shift animations.
+        // Mode A Wujie 5-zone radial virtual mouse wheel at z = 7.5f (above RightRemoteSidebar at z = 7f,
+        // below RightControlDrawer at z = 8f). Remains mounted so drawer open/close never tears down state.
         if (isConnected && showVirtualMouseWheel) {
             RadialVirtualMouseOverlay(
                 containerWidthPx = viewSizeW,
@@ -890,22 +957,39 @@ private fun RemoteSessionScreen(
                 verticalBias = sidebarVerticalBias,
                 onCollapsedPosNormChanged = onUpdateRadialMouseNormPos,
                 onCanvasEdgeShiftChange = { shift -> applyEdgeShiftImmediately(shift) },
+                onExpandAtArrowTipScreenPos = { arrowTip ->
+                    touchEngine.setCanvasEdgeOffsets(0f, 0f)
+                    val norm = touchEngine.viewportTransform.screenToNormalized(arrowTip.x, arrowTip.y)
+                    touchEngine.setCursorNormalizedForVirtualMouse(norm.normX, norm.normY)
+                    cursorUnshiftedPosState.value = touchEngine.currentCursorUnliftedScreenPos()
+                    syncTransformAndCursorImmediately()
+                },
                 onExpandedChange = { expanded ->
                     virtualMouseExpanded = expanded
-                    if (expanded) {
-                        touchEngine.syncCursorForVirtualMouseOpen()
-                        cursorUnshiftedPosState.value = touchEngine.currentCursorUnliftedScreenPos()
-                        syncTransformAndCursorImmediately()
-                    }
                 },
                 onAnyButtonPressedChange = { pressed -> virtualMouseBtnPressed = pressed },
                 onPointerDragActiveChange = {},
                 onLeftBarTriggersVisibleChange = { visible -> leftMouseTriggersVisible = visible },
+                onInteractingChange = { interacting -> virtualMouseInteracting = interacting },
                 hasActiveLeftDrawer = leftQuickRailExpanded,
                 getCursorUnliftedScreenPos = { touchEngine.currentCursorUnliftedScreenPos() },
+                getCursorNormalizedPos = { touchEngine.currentCursorNormalized() },
+                getDesktopUnshiftedBounds = {
+                    val vp = touchEngine.viewportTransform
+                    val (tlX, tlY) = vp.normalizedToUnliftedScreen(0f, 0f)
+                    val (brX, brY) = vp.normalizedToUnliftedScreen(1f, 1f)
+                    Offset(tlX, tlY) to Offset(brX, brY)
+                },
+                onPanZoomedViewport = { dx, dy ->
+                    val panned = touchEngine.panViewportBy(dx, dy)
+                    if (panned) {
+                        syncTransformAndCursorImmediately()
+                    }
+                    panned
+                },
                 onMoveCursorByScreenDeltaApplied = { dx, dy ->
-                    val applied = touchEngine.moveCursorDirectScreenDeltaApplied(dx, dy)
-                    syncTransformAndCursorImmediately()
+                    val applied = touchEngine.moveCursorDirectScreenDeltaApplied(dx, dy, autoPanZoom = false)
+                    cursorUnshiftedPosState.value = touchEngine.currentCursorUnliftedScreenPos()
                     applied
                 },
                 onSendMouseButton = { btn, pressed ->
@@ -916,7 +1000,7 @@ private fun RemoteSessionScreen(
                 },
                 modifier = Modifier
                     .fillMaxSize()
-                    .zIndex(5f),
+                    .zIndex(7.5f),
             )
         }
 
@@ -1041,6 +1125,7 @@ private fun RemoteSessionScreen(
                 keyboardBarVisible = false
                 virtualMouseExpanded = false
                 virtualMouseBtnPressed = false
+                virtualMouseInteracting = false
                 leftMouseTriggersVisible = false
                 panelUiState = ControlPanelUiState(directCommitEnabled = panelUiState.directCommitEnabled)
                 touchEngine.setCanvasEdgeOffsets(0f, 0f)
@@ -1138,11 +1223,14 @@ private fun RemoteSessionScreen(
         // Lock screen unlock overlay & UIPI notice in isolated state consumer
         SessionLockOverlayLayer(
             rustBridge = rustBridge,
+            activeRoomId = activeRoomId,
             isConnected = isConnected,
+            drawerExpanded = drawerExpanded,
             hasSavedUnlockPassword = hasSavedUnlockPassword,
             isUnlocking = isUnlocking,
             lastSeenUipiSeq = lastSeenUipiSeq,
             safeInsets = safeInsets,
+            leftStripWidthDp = leftStripWidthDp,
             rightReservedEndDp = rightReservedEndDp,
             showUnlockPasswordDialog = showUnlockPasswordDialog,
             unlockDialogShouldSubmit = unlockDialogShouldSubmit,
@@ -1156,9 +1244,12 @@ private fun RemoteSessionScreen(
             },
             onDismissUnlockDialog = { showUnlockPasswordDialog = false },
             onSavePassword = { pwd ->
-                unlockStore.saveCredential(hostCredKey, pwd)
-                localCredVersion++
-                onUnlockStoreChanged()
+                val saved = unlockStore.saveCredential(hostCredKey, pwd)
+                if (saved) {
+                    localCredVersion++
+                    onUnlockStoreChanged()
+                }
+                saved
             },
             onLoadPassword = { unlockStore.loadCredential(hostCredKey) },
             onClearPassword = {
@@ -1204,31 +1295,38 @@ private fun SessionStatusAndTelemetryLayer(
         }
         if (isConnected) {
             if (firstFrameRendered && renderStalled) {
-                Surface(
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .zIndex(4f)
-                        .padding(top = safeInsets.top + 10.dp),
-                    shape = RoundedCornerShape(999.dp),
-                    color = Color(0xCC0C1018),
-                ) {
-                    Text(
-                        text = "画面同步中...",
-                        color = Color(0xFFFBBF24),
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
-                    )
+                val hostLockState by rustBridge.hostLockState.collectAsState()
+                if (!hostLockState.locked) {
+                    Surface(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .zIndex(4f)
+                            .padding(top = safeInsets.top + 10.dp),
+                        shape = RoundedCornerShape(999.dp),
+                        color = Color(0xCC0C1018),
+                    ) {
+                        Text(
+                            text = "画面同步中...",
+                            color = Color(0xFFFBBF24),
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                        )
+                    }
                 }
             }
-            if (!leftQuickRailExpanded && (showConnectionHud || !leftMouseTriggersVisible)) {
-                val leftBlackBarDp = with(density) { fitLeftPx.toDp() }
-                val maxHudWidthDp = (leftBlackBarDp - 8.dp).coerceIn(50.dp, 64.dp)
+            val leftBlackBarDp = with(density) { fitLeftPx.toDp() }
+            val maxHudWidthDp = (leftBlackBarDp - 8.dp).coerceIn(50.dp, 64.dp)
+            AnimatedVisibility(
+                visible = !leftQuickRailExpanded && !leftMouseTriggersVisible,
+                enter = fadeIn(tween(140)),
+                exit = fadeOut(tween(100)),
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .zIndex(4f)
+                    .padding(start = 4.dp, top = safeInsets.top + 6.dp),
+            ) {
                 Column(
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .zIndex(4f)
-                        .padding(start = 4.dp, top = safeInsets.top + 6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                     horizontalAlignment = Alignment.Start,
                 ) {
@@ -1246,14 +1344,12 @@ private fun SessionStatusAndTelemetryLayer(
                             modifier = Modifier.widthIn(min = 50.dp, max = maxHudWidthDp),
                         )
                     }
-                    if (!leftMouseTriggersVisible) {
-                        LeftMonitorSwitchPill(
-                            displays = effectiveDisplays,
-                            activeMonitorIndex = activeMonitorIndex,
-                            onCycleMonitor = onCycleMonitor,
-                            modifier = Modifier.width(54.dp),
-                        )
-                    }
+                    LeftMonitorSwitchPill(
+                        displays = effectiveDisplays,
+                        activeMonitorIndex = activeMonitorIndex,
+                        onCycleMonitor = onCycleMonitor,
+                        modifier = Modifier.width(54.dp),
+                    )
                 }
             }
             if (zoomScale > 1.05f) {
@@ -1404,18 +1500,21 @@ private fun SessionRightControlsLayer(
         rightBlackBarDp = rightBlackBarDp,
         modifier = Modifier
             .fillMaxSize()
-            .zIndex(7f),
+            .zIndex(if (drawerExpandedOverride) 8f else 7f),
     )
 }
 
 @Composable
 private fun SessionLockOverlayLayer(
     rustBridge: RustBridge,
+    activeRoomId: String?,
     isConnected: Boolean,
+    drawerExpanded: Boolean,
     hasSavedUnlockPassword: Boolean,
     isUnlocking: Boolean,
     lastSeenUipiSeq: UInt,
     safeInsets: SafeEdgeInsets,
+    leftStripWidthDp: Dp,
     rightReservedEndDp: Dp,
     showUnlockPasswordDialog: Boolean,
     unlockDialogShouldSubmit: Boolean,
@@ -1425,43 +1524,84 @@ private fun SessionLockOverlayLayer(
     onSetUnlocking: (Boolean) -> Unit,
     onOpenUnlockDialog: (submitImmediately: Boolean) -> Unit,
     onDismissUnlockDialog: () -> Unit,
-    onSavePassword: (String) -> Unit,
+    onSavePassword: (String) -> Boolean,
     onLoadPassword: () -> String?,
     onClearPassword: () -> Unit,
 ) {
-    val hostLockState by rustBridge.hostLockState.collectAsState()
+    val hostLockEvent by rustBridge.hostLockEvent.collectAsState()
+    val hostLockState = hostLockEvent.state
+    var suppressStaleUnlockHint by remember(activeRoomId) { mutableStateOf(false) }
+    var unlockAttemptAtSeq by remember(activeRoomId) { mutableLongStateOf(-1L) }
 
-    LaunchedEffect(hostLockState) {
-        if (!hostLockState.locked || !hostLockState.statusHint.isNullOrBlank()) {
+    LaunchedEffect(hostLockEvent.seq) {
+        val state = hostLockEvent.state
+        if (unlockAttemptAtSeq >= 0L && hostLockEvent.seq > unlockAttemptAtSeq) {
+            suppressStaleUnlockHint = false
+            unlockAttemptAtSeq = -1L
+            if (!state.locked || !state.statusHint.isNullOrBlank()) {
+                onSetUnlocking(false)
+            }
+        } else if (!state.locked) {
+            onSetUnlocking(false)
+        } else if (!state.statusHint.isNullOrBlank() && !suppressStaleUnlockHint) {
             onSetUnlocking(false)
         }
-        if (hostLockState.uipiBlockedSeq > lastSeenUipiSeq) {
-            onUpdateLastSeenUipiSeq(hostLockState.uipiBlockedSeq)
+        if (state.uipiBlockedSeq > lastSeenUipiSeq) {
+            onUpdateLastSeenUipiSeq(state.uipiBlockedSeq)
             onShowBanner("该窗口为管理员权限，请在电脑端开启「系统增强服务」即可点击")
         }
     }
 
-    if (isConnected) {
+    LaunchedEffect(isUnlocking, unlockAttemptAtSeq) {
+        if (isUnlocking) {
+            val attemptSeq = unlockAttemptAtSeq
+            delay(17_500L)
+            if (unlockAttemptAtSeq == attemptSeq) {
+                suppressStaleUnlockHint = false
+                unlockAttemptAtSeq = -1L
+                onSetUnlocking(false)
+                onShowBanner("等待主机响应超时，请确认电脑端服务运行后重试")
+            }
+        } else {
+            suppressStaleUnlockHint = false
+            unlockAttemptAtSeq = -1L
+        }
+    }
+
+    if (isConnected && !drawerExpanded) {
         Box(modifier = Modifier.fillMaxSize().zIndex(9f)) {
             LockScreenUnlockOverlay(
                 hostLockState = hostLockState,
                 hasSavedPassword = hasSavedUnlockPassword,
                 isUnlocking = isUnlocking,
+                suppressStatusHint = suppressStaleUnlockHint,
                 onOneTapUnlock = {
                     val saved = onLoadPassword()
                     if (!saved.isNullOrEmpty()) {
+                        suppressStaleUnlockHint = true
+                        unlockAttemptAtSeq = hostLockEvent.seq
                         onSetUnlocking(true)
                         rustBridge.unlockRemoteHost(saved)
                     } else {
+                        if (hasSavedUnlockPassword) {
+                            onShowBanner("本地保存的解锁密码已失效，请重新输入")
+                        }
                         onOpenUnlockDialog(true)
                     }
+                },
+                onServiceNotReadyClick = {
+                    onShowBanner("需在电脑端开启「系统增强服务」后才可使用一键解锁")
                 },
                 onEditPassword = {
                     onOpenUnlockDialog(hostLockState.locked && hostLockState.serviceReady)
                 },
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = safeInsets.bottom + 24.dp, end = rightReservedEndDp),
+                    .padding(
+                        bottom = safeInsets.bottom + 20.dp,
+                        start = leftStripWidthDp,
+                        end = rightReservedEndDp,
+                    ),
             )
         }
     }
@@ -1473,9 +1613,14 @@ private fun SessionLockOverlayLayer(
             unlockImmediately = unlockDialogShouldSubmit,
             onDismiss = onDismissUnlockDialog,
             onSaveAndMaybeUnlock = { pwd ->
-                onSavePassword(pwd)
+                if (!onSavePassword(pwd)) {
+                    onShowBanner("保存解锁密码失败（本机密钥库异常）")
+                    return@UnlockPasswordSetupDialog
+                }
                 onDismissUnlockDialog()
                 if (unlockDialogShouldSubmit && hostLockState.locked && hostLockState.serviceReady) {
+                    suppressStaleUnlockHint = true
+                    unlockAttemptAtSeq = hostLockEvent.seq
                     onSetUnlocking(true)
                     rustBridge.unlockRemoteHost(pwd)
                 } else {

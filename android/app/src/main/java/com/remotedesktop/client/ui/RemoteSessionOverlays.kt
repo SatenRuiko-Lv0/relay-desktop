@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -24,7 +25,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -301,8 +301,9 @@ fun LeftMonitorSwitchPill(
 }
 
 /**
- * Floating Liquid Glass Hero Pill shown automatically when the Windows host is on the Lock Screen
- * (`hostLockState.locked == true`). Disappears immediately the instant Windows unlocks!
+ * Integrated Bottom-Center Liquid Glass Split Capsule (`[ 🔓 一键解锁电脑 | ⚙ ]`) shown automatically
+ * when the Windows host is on the Lock Screen (`hostLockState.locked == true`). Disappears
+ * immediately the instant Windows unlocks.
  */
 @Composable
 fun LockScreenUnlockOverlay(
@@ -312,6 +313,8 @@ fun LockScreenUnlockOverlay(
     onOneTapUnlock: () -> Unit,
     onEditPassword: () -> Unit,
     modifier: Modifier = Modifier,
+    suppressStatusHint: Boolean = false,
+    onServiceNotReadyClick: (() -> Unit)? = null,
 ) {
     AnimatedVisibility(
         visible = hostLockState.locked,
@@ -321,95 +324,33 @@ fun LockScreenUnlockOverlay(
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
             modifier = Modifier
-                .widthIn(max = 320.dp)
+                .widthIn(max = 336.dp)
                 .testTag("LockScreenUnlockOverlay"),
         ) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+            if (!hostLockState.serviceReady) {
                 RemoteLiquidGlassSurface(
                     shape = ContinuousCapsule,
-                    alphaScale = 0.96f,
-                    modifier = Modifier
-                        .weight(1f, fill = false)
-                        .liquidPressScale(enabled = !isUnlocking)
-                        .testTag("UnlockComputerButton")
-                        .clickable(enabled = !isUnlocking) {
-                            if (hostLockState.serviceReady) {
-                                onOneTapUnlock()
-                            } else {
-                                onEditPassword()
-                            }
-                        },
+                    alphaScale = 0.84f,
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(9.dp),
-                    ) {
-                        if (isUnlocking) {
-                            CircularProgressIndicator(
-                                color = Color.White,
-                                strokeWidth = 2.dp,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        } else {
-                            Icon(
-                                imageVector = GlassIcons.Unlock,
-                                contentDescription = "解锁电脑",
-                                tint = Color.White,
-                                modifier = Modifier.size(19.dp),
-                            )
-                        }
-                        Text(
-                            text = when {
-                                isUnlocking -> "正在解锁电脑..."
-                                !hostLockState.serviceReady -> "电脑已锁屏（需在电脑端开启系统增强服务）"
-                                hasSavedPassword -> "一键解锁电脑"
-                                else -> "设置密码并解锁电脑"
-                            },
-                            color = Color.White,
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                    Text(
+                        text = "需在电脑端开启系统增强服务以支持一键解锁",
+                        color = Color(0xFFE2E8F0),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                    )
                 }
-
-                if (hostLockState.serviceReady && hasSavedPassword && !isUnlocking) {
-                    RemoteLiquidGlassSurface(
-                        shape = CircleShape,
-                        alphaScale = 0.88f,
-                        modifier = Modifier
-                            .size(44.dp)
-                            .liquidPressScale()
-                            .testTag("EditUnlockPasswordBtn")
-                            .clickable(onClick = onEditPassword),
-                    ) {
-                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = GlassIcons.Key,
-                                contentDescription = "修改解锁密码",
-                                tint = Color(0xFFE5E7EB),
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
-                    }
-                }
-            }
-
-            val hint = hostLockState.statusHint
-            if (!hint.isNullOrBlank()) {
+            } else if (!suppressStatusHint && !hostLockState.statusHint.isNullOrBlank()) {
                 RemoteLiquidGlassSurface(
                     shape = ContinuousCapsule,
                     alphaScale = 0.85f,
                 ) {
                     Text(
-                        text = hint,
+                        text = hostLockState.statusHint.orEmpty(),
                         color = Color(0xFFFDE68A),
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.Medium,
@@ -417,6 +358,75 @@ fun LockScreenUnlockOverlay(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
                     )
+                }
+            }
+
+            RemoteLiquidGlassSurface(
+                shape = ContinuousCapsule,
+                alphaScale = 0.94f,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .liquidPressScale(enabled = !isUnlocking)
+                            .testTag("UnlockComputerButton")
+                            .clickable(enabled = !isUnlocking) {
+                                if (hostLockState.serviceReady) {
+                                    onOneTapUnlock()
+                                } else {
+                                    onServiceNotReadyClick?.invoke()
+                                }
+                            }
+                            .padding(start = 16.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = GlassIcons.Unlock,
+                            contentDescription = "解锁电脑",
+                            tint = if (isUnlocking) Color.White.copy(alpha = 0.65f) else Color.White,
+                            modifier = Modifier.size(17.dp),
+                        )
+                        Text(
+                            text = when {
+                                isUnlocking -> "解锁中..."
+                                !hostLockState.serviceReady -> "电脑已锁屏"
+                                hasSavedPassword -> "一键解锁电脑"
+                                else -> "设置密码并解锁"
+                            },
+                            color = if (isUnlocking) Color.White.copy(alpha = 0.82f) else Color.White,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .width(0.75.dp)
+                            .height(18.dp)
+                            .background(Color.White.copy(alpha = 0.24f)),
+                    )
+
+                    Box(
+                        modifier = Modifier
+                            .size(width = 42.dp, height = 38.dp)
+                            .liquidPressScale(enabled = true)
+                            .testTag("EditUnlockPasswordBtn")
+                            .clickable(enabled = true, onClick = onEditPassword),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = GlassIcons.Settings,
+                            contentDescription = "设置解锁密码",
+                            tint = Color(0xFFE5E7EB),
+                            modifier = Modifier.size(17.dp),
+                        )
+                    }
                 }
             }
         }
