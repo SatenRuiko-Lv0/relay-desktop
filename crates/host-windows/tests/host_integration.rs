@@ -2202,12 +2202,12 @@ fn adaptive_idr_cooldown_and_60fps_pre_encode_pacing_math() {
     assert_eq!(static_idr_resend_cooldown_ms(160), 350);
     assert_eq!(static_idr_resend_cooldown_ms(500), 600);
 
-    // 3. WAN defaults to gentle 15fps startup (66.67ms - 4ms jitter margin = 62.67ms -> 62ms),
+    // 3. WAN defaults to smooth 30fps startup (33.33ms - 4ms jitter margin = 29.33ms -> 29ms),
     //    while LAN direct immediately allows 60fps capture-encode pacing with bounded jitter margin
     //    min(interval/6, 4ms) (16.67ms - 2.78ms = 13.89ms -> 13ms) so 6ms encode duration + ±3ms
     //    capture jitter must NOT halve 60->30fps.
     let mut bridge = HostFlowBridge::new(FlowConfig::default()).unwrap();
-    assert_eq!(bridge.pre_encode_pacing(60, false).effective_min_interval_ms(60), 62);
+    assert_eq!(bridge.pre_encode_pacing(60, false).effective_min_interval_ms(60), 29);
     bridge.apply_transport_profile(true);
     let pacing = bridge.pre_encode_pacing(60, true);
     let min_iv = pacing.effective_min_interval_ms(60);

@@ -366,7 +366,7 @@ impl ExcessDelayQosConfig {
     }
 
     pub fn p2p_wan_default(ceiling_fps: u8) -> Self {
-        let cap = ceiling_fps.clamp(15, 60);
+        let cap = ceiling_fps.clamp(15, 120);
         Self {
             min_bitrate_kbps: 1_500,
             max_bitrate_kbps: 20_000,
@@ -456,7 +456,7 @@ pub struct ExcessDelayQos {
 impl ExcessDelayQos {
     pub const MIN_AUTO_FPS: u8 = 5;
     pub const MIN_DECODER_CAP_FPS: u8 = 10;
-    pub const WAN_STARTUP_FPS: u8 = 15;
+    pub const WAN_STARTUP_FPS: u8 = 30;
     pub const EXCESS_STARTUP_FAST_MS: u64 = 50;
     pub const EXCESS_YELLOW_DISPLAY_MS: u64 = 60;
     pub const EXCESS_CONGESTION_MS: u64 = 150;
@@ -831,7 +831,14 @@ impl ExcessDelayQos {
                         }
                     }
                 } else {
+                    // Normal non-congested jitter (50..149ms): reset fast-double streak, but still
+                    // climb gently (+5 fps per clean eval window) so WAN/proxy sessions never freeze
+                    // at startup FPS.
                     self.startup_clean_streak = 0;
+                    self.network_fps = self.network_fps.saturating_add(5).min(self.ceiling_fps);
+                    if self.network_fps >= self.ceiling_fps {
+                        self.startup_ramping = false;
+                    }
                 }
             } else if let Some(saved) = self.fps_before_congestion {
                 let goal = saved.min(self.ceiling_fps);
@@ -873,6 +880,8 @@ impl ExcessDelayQos {
                     };
                     let max_step = if fast_lan_ramp {
                         (self.target_bitrate_kbps as u64 / 4).max(1_500)
+                    } else if avg_excess < 50 {
+                        ((self.target_bitrate_kbps as u64) * 15 / 100).clamp(300, 1_500)
                     } else if self.target_bitrate_kbps >= 2_000 {
                         300
                     } else {
@@ -969,9 +978,9 @@ mod excess_delay_tests {
 
     #[test]
     fn periodic_one_in_four_proxy_spikes_never_back_off() {
-        let mut qos = ExcessDelayQos::new(ExcessDelayQosConfig::wan_default(30));
+        let mut qos = ExcessDelayQos::new(ExcessDelayQosConfig::wan_default(60));
         assert_eq!(qos.target_bitrate_kbps(), 1_500);
-        assert_eq!(qos.effective_target_fps(), 15);
+        assert_eq!(qos.effective_target_fps(), 30);
 
         let pattern = [148u64, 152, 145, 488];
         for i in 0..40u64 {
@@ -986,8 +995,21 @@ mod excess_delay_tests {
                 d.target_bitrate_kbps
             );
         }
-        assert_eq!(qos.effective_target_fps(), 30);
+        assert_eq!(qos.effective_target_fps(), 60);
         assert!(qos.target_bitrate_kbps() > 1_500);
+    }
+
+    #[test]
+    fn moderate_proxy_jitter_never_freezes_startup_fps() {
+        let mut qos = ExcessDelayQos::new(ExcessDelayQosConfig::wan_default(60));
+        assert_eq!(qos.effective_target_fps(), 30);
+        // Seed 100ms baseline, then feed steady 180ms RTTs (80ms excess: in 50..149ms jitter band).
+        qos.on_rtt_sample(100, 0);
+        let mut d = qos.snapshot();
+        for i in 1..=8u64 {
+            d = qos.on_rtt_sample(180, i * 1_100);
+        }
+        assert_eq!(d.target_fps, 60);
     }
 
     #[test]
@@ -1132,6 +1154,6 @@ mod excess_delay_tests {
         assert!(!low.is_lan_direct);
 
         let high = ExcessDelayQosConfig::p2p_wan_default(120);
-        assert_eq!(high.ceiling_fps, 60);
+        assert_eq!(high.ceiling_fps, 120);
     }
 }

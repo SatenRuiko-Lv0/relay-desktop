@@ -276,6 +276,25 @@ data class ViewportTransform(
     }
 
     /**
+     * Returns `true` when `(screenX, screenY)` falls inside the currently rendered remote desktop
+     * video area (accounting for aspect-fit letterbox black bars, zoom, pan, and edge/IME shifts).
+     */
+    fun isScreenPointInsideVideo(screenX: Float, screenY: Float): Boolean {
+        if (!screenX.isFinite() || !screenY.isFinite()) return false
+        val current = clamped()
+        val rect = current.aspectFitRect()
+        val cx = current.viewWidth * 0.5f
+        val cy = current.viewHeight * 0.5f
+
+        val unscaledX = (screenX - current.horizontalOffsetPx - cx - current.panX) / current.scale + cx
+        val unscaledY = (screenY - current.verticalOffsetPx - cy - current.panY) / current.scale + cy
+        val rawNormX = (unscaledX - rect.left) / rect.width
+        val rawNormY = (unscaledY - rect.top) / rect.height
+        return rawNormX.isFinite() && rawNormY.isFinite() &&
+            rawNormX in 0f..1f && rawNormY in 0f..1f
+    }
+
+    /**
      * Applies inverse viewport transform & aspect-fit mapping BEFORE clamping to `[0, 1]`
      * and normalizing to `0..=65535` (`UShort`).
      */

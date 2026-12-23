@@ -72,14 +72,14 @@ class AuditInputAndViewportFixesTest {
         )
         engine.setInputMode(InputMode.DIRECT_TOUCH)
 
-        // Finger 0 touches down, palm touches as pointer 1, OS cancels pointer 1 via POINTER_CANCEL
+        // Finger 0 touches down, palm touches inside desktop right edge as pointer 1, OS cancels pointer 1 via POINTER_CANCEL
         engine.onTouchFrame(TouchFrame(TouchActionType.DOWN, 0, 10L, listOf(PointerSample(0, 800f, 540f))))
         engine.onTouchFrame(
             TouchFrame(
                 TouchActionType.POINTER_DOWN,
                 1,
                 20L,
-                listOf(PointerSample(0, 800f, 540f), PointerSample(1, 2200f, 900f)),
+                listOf(PointerSample(0, 800f, 540f), PointerSample(1, 2100f, 900f)),
             )
         )
         disp.touchBatches.clear()
@@ -89,7 +89,7 @@ class AuditInputAndViewportFixesTest {
                 TouchActionType.POINTER_CANCEL,
                 1,
                 30L,
-                listOf(PointerSample(0, 810f, 540f), PointerSample(1, 2200f, 900f)),
+                listOf(PointerSample(0, 810f, 540f), PointerSample(1, 2100f, 900f)),
             )
         )
         assertEquals(1, disp.touchBatches.size)

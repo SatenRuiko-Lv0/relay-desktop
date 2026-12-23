@@ -1,10 +1,13 @@
 package com.remotedesktop.client.bridge
 
 import android.content.SharedPreferences
+import android.graphics.BitmapFactory
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
 import android.util.Log
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import com.remotedesktop.client.ui.RemoteDisplayInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -26,6 +29,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import uniffi.core_client_ffi.DirectoryWatcherListener
 import uniffi.core_client_ffi.FfiAudioConfig
 import uniffi.core_client_ffi.FfiAudioFrame
 import uniffi.core_client_ffi.FfiAuthRejectCode
@@ -37,6 +41,8 @@ import uniffi.core_client_ffi.FfiDisplayConfig
 import uniffi.core_client_ffi.FfiException
 import uniffi.core_client_ffi.FfiGeoPolicyMode
 import uniffi.core_client_ffi.FfiHostLockState
+import uniffi.core_client_ffi.FfiHostPreview
+import uniffi.core_client_ffi.FfiHostScreenState
 import uniffi.core_client_ffi.FfiIdrReason
 import uniffi.core_client_ffi.FfiMonitorList
 import uniffi.core_client_ffi.FfiMouseButton
@@ -61,6 +67,7 @@ import uniffi.core_client_ffi.SessionListener
 import uniffi.core_client_ffi.parsePairingBundle as ffiParsePairingBundle
 import uniffi.core_client_ffi.parseRelayConfig as ffiParseRelayConfig
 import uniffi.core_client_ffi.parseTransportMode as ffiParseTransportMode
+import java.io.File
 import java.net.URI
 import java.util.EnumMap
 import java.util.concurrent.Executor
@@ -131,6 +138,17 @@ data class RelayGeoPolicyUiState(
     val supported: Boolean = true,
     val status: FfiRelayGeoPolicyStatus? = null,
     val error: String? = null,
+)
+
+data class HostPreviewUiState(
+    val roomId: String,
+    val screenState: FfiHostScreenState = FfiHostScreenState.UNKNOWN,
+    val locked: Boolean = false,
+    val width: Int = 0,
+    val height: Int = 0,
+    val capturedAtMs: Long = 0L,
+    val bitmap: ImageBitmap? = null,
+    val isCachedFallback: Boolean = false,
 )
 
 /**
@@ -333,6 +351,14 @@ class RustBridge internal constructor(
 
     private val _onlineHosts = MutableStateFlow<List<FfiOnlineHost>>(emptyList())
     val onlineHosts: StateFlow<List<FfiOnlineHost>> = _onlineHosts.asStateFlow()
+
+    private val _hostPreviews = MutableStateFlow<Map<String, HostPreviewUiState>>(emptyMap())
+    val hostPreviews: StateFlow<Map<String, HostPreviewUiState>> = _hostPreviews.asStateFlow()
+
+    private val directoryWatchLock = Any()
+    private var activeWatchRelayConfig: FfiRelayConfig? = null
+    private var previewCacheDir: File? = null
+    private val previewCacheLoaded = AtomicBoolean(false)
 
     private val _isDiscoveringHosts = MutableStateFlow(false)
     val isDiscoveringHosts: StateFlow<Boolean> = _isDiscoveringHosts.asStateFlow()
@@ -698,6 +724,7 @@ class RustBridge internal constructor(
     ) {
         defaultDeviceName = deviceName
         if (closed.get()) return
+        previewCacheDir = File(storageDir, "host_previews")
         scope.launch {
             var pendingDeviceName: String? = null
             var pendingSessionGen = 0L
@@ -1053,10 +1080,14 @@ class RustBridge internal constructor(
                 try {
                     lastAutoEnrollHost = null
                     autoReEnrollAttemptedForRoom = null
+                    stopDirectoryWatch()
                     ctrl.clearSavedRelayConfig()
                     _savedRelayUri.value = null
                     _importedRelayConfig.value = null
                     _onlineHosts.value = emptyList()
+                    _hostPreviews.value = emptyMap()
+                    previewCacheLoaded.set(false)
+                    runCatching { previewCacheDir?.listFiles()?.forEach { it.delete() } }
                     geoPolicyGen.incrementAndGet()
                     _relayGeoPolicy.value = RelayGeoPolicyUiState(
                         loading = false,
@@ -1073,6 +1104,147 @@ class RustBridge internal constructor(
                 }
             }
         }
+    }
+
+    private fun safePreviewFile(roomId: String): File? {
+        val dir = previewCacheDir ?: return null
+        val safe = roomId.replace(Regex("[^A-Za-z0-9_-]"), "_").take(64)
+        if (safe.isEmpty()) return null
+        return File(dir, "$safe.jpg")
+    }
+
+    private fun loadCachedPreviewsIfNeeded() {
+        if (!previewCacheLoaded.compareAndSet(false, true)) return
+        val dir = previewCacheDir ?: return
+        if (!dir.exists() || !dir.isDirectory) return
+        val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".jpg") && f.length() in 1L..65_536L }
+            ?: return
+        val current = _hostPreviews.value.toMutableMap()
+        var changed = false
+        for (file in files) {
+            val roomId = file.name.removeSuffix(".jpg")
+            if (roomId in current) continue
+            val bytes = runCatching { file.readBytes() }.getOrNull() ?: continue
+            val bmp = runCatching {
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+            }.getOrNull() ?: continue
+            current[roomId] = HostPreviewUiState(
+                roomId = roomId,
+                screenState = FfiHostScreenState.UNKNOWN,
+                locked = false,
+                width = bmp.width,
+                height = bmp.height,
+                capturedAtMs = file.lastModified(),
+                bitmap = bmp,
+                isCachedFallback = true,
+            )
+            changed = true
+        }
+        if (changed) {
+            _hostPreviews.value = current
+        }
+    }
+
+    internal fun applyHostPreviewUpdate(preview: FfiHostPreview) {
+        val clearsBitmap = preview.screenState == FfiHostScreenState.SCREEN_OFF ||
+            preview.screenState == FfiHostScreenState.PRIVACY_BLACKOUT
+        val prev = _hostPreviews.value[preview.roomId]
+        val decoded: ImageBitmap? = when {
+            clearsBitmap -> null
+            preview.jpegBytes.isNotEmpty() && preview.jpegBytes.size <= 65_536 -> {
+                val bmp = runCatching {
+                    BitmapFactory.decodeByteArray(preview.jpegBytes, 0, preview.jpegBytes.size)?.asImageBitmap()
+                }.getOrNull()
+                if (bmp != null &&
+                    (preview.screenState == FfiHostScreenState.ACTIVE ||
+                        preview.screenState == FfiHostScreenState.LOCKED)
+                ) {
+                    runCatching {
+                        val target = safePreviewFile(preview.roomId)
+                        if (target != null) {
+                            target.parentFile?.mkdirs()
+                            val tmp = File(target.parentFile, "${target.name}.tmp")
+                            tmp.writeBytes(preview.jpegBytes)
+                            if (!tmp.renameTo(target)) {
+                                target.writeBytes(preview.jpegBytes)
+                                tmp.delete()
+                            }
+                        }
+                    }
+                }
+                bmp ?: prev?.bitmap
+            }
+            preview.screenState == FfiHostScreenState.LOCKED ->
+                if (prev?.screenState == FfiHostScreenState.LOCKED && !prev.isCachedFallback) prev.bitmap else null
+            else -> prev?.bitmap
+        }
+        val next = HostPreviewUiState(
+            roomId = preview.roomId,
+            screenState = preview.screenState,
+            locked = preview.locked,
+            width = preview.width.toInt(),
+            height = preview.height.toInt(),
+            capturedAtMs = preview.capturedAtMs.toLong(),
+            bitmap = decoded,
+            isCachedFallback = false,
+        )
+        _hostPreviews.value = _hostPreviews.value + (preview.roomId to next)
+    }
+
+    private val directoryWatchListener = object : DirectoryWatcherListener {
+        override fun onOnlineHosts(hosts: List<FfiOnlineHost>) {
+            safeCallback("onOnlineHosts") {
+                _onlineHosts.value = hosts
+                _isDiscoveringHosts.value = false
+            }
+        }
+
+        override fun onHostPreview(preview: FfiHostPreview) {
+            safeCallback("onHostPreview") {
+                scope.launch {
+                    applyHostPreviewUpdate(preview)
+                }
+            }
+        }
+    }
+
+    fun startDirectoryWatch() {
+        scope.launch {
+            if (closed.get()) return@launch
+            val ctrl = controller ?: return@launch
+            val cfg = _importedRelayConfig.value ?: return@launch
+            loadCachedPreviewsIfNeeded()
+            val shouldStart = synchronized(directoryWatchLock) {
+                if (activeWatchRelayConfig == cfg) {
+                    false
+                } else {
+                    activeWatchRelayConfig = cfg
+                    true
+                }
+            }
+            if (!shouldStart) return@launch
+            try {
+                ctrl.startDirectoryWatch(cfg, directoryWatchListener)
+            } catch (t: Throwable) {
+                synchronized(directoryWatchLock) {
+                    if (activeWatchRelayConfig == cfg) {
+                        activeWatchRelayConfig = null
+                    }
+                }
+                Log.w(TAG, "startDirectoryWatch failed: ${t.message}")
+            }
+        }
+    }
+
+    fun stopDirectoryWatch() {
+        val hadActive = synchronized(directoryWatchLock) {
+            val prev = activeWatchRelayConfig != null
+            activeWatchRelayConfig = null
+            prev
+        }
+        if (!hadActive) return
+        val ctrl = controllerRef.get() ?: return
+        runCatching { ctrl.stopDirectoryWatch() }
     }
 
     fun refreshOnlineHosts() {
@@ -1113,6 +1285,7 @@ class RustBridge internal constructor(
         forceEnroll: Boolean,
     ) {
         try {
+            stopDirectoryWatch()
             lastAutoEnrollHost = host
             if (!forceEnroll) {
                 autoReEnrollAttemptedForRoom = null
@@ -1211,6 +1384,7 @@ class RustBridge internal constructor(
                 _pairedHosts.value = ctrl.listPairedHosts()
                 sessionOpMutex.withLock {
                     if (closed.get() || sessionOpGen.get() != startSessionGen) return@withLock
+                    stopDirectoryWatch()
                     lastAutoEnrollHost = null
                     autoReEnrollAttemptedForRoom = null
                     _activeRoomId.value = host.roomId
@@ -1238,6 +1412,7 @@ class RustBridge internal constructor(
                     return@withLock
                 }
                 try {
+                    stopDirectoryWatch()
                     lastAutoEnrollHost = null
                     autoReEnrollAttemptedForRoom = null
                     _lastError.value = null
@@ -1786,6 +1961,7 @@ class RustBridge internal constructor(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
+        stopDirectoryWatch()
         synchronized(networkChangedLock) {
             networkChangedJob?.cancel()
             networkChangedJob = null

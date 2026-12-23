@@ -282,19 +282,28 @@ internal class DirectRemoteImeView(
         return super.onKeyPreIme(keyCode, event)
     }
 
-    fun showSoftKeyboard() {
+    private val showImeRunnable = Runnable {
         requestFocus()
         val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-        post {
-            requestFocus()
-            imm?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
-        }
+        imm?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+    }
+
+    fun showSoftKeyboard() {
+        removeCallbacks(showImeRunnable)
+        requestFocus()
+        post(showImeRunnable)
     }
 
     fun hideSoftKeyboard() {
+        removeCallbacks(showImeRunnable)
         val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
         imm?.hideSoftInputFromWindow(windowToken, 0)
         clearFocus()
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(showImeRunnable)
+        super.onDetachedFromWindow()
     }
 }
 

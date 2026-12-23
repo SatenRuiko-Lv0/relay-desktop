@@ -1,8 +1,16 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+use hkdf::Hkdf;
+use rand::rngs::OsRng;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::Sha256;
 use tokio::sync::watch;
 
 use core_proto::{IdentityKeypair, PairingBundle, RelayEndpointConfig, VPS_KEY_AUTO_PAIR_CODE};
@@ -14,12 +22,75 @@ use crate::pairing::pair_with_bundle;
 
 /// WebSocket path exposed on the relay server's TLS WSS listener for host presence discovery.
 pub const VPS_DIRECTORY_PATH: &str = "/v1/directory";
+pub const MAX_PREVIEW_JPEG_BYTES: usize = 64 * 1024;
+pub const MAX_PREVIEW_B64_LEN: usize = 96 * 1024;
+const PREVIEW_NONCE_LEN: usize = 12;
+const PREVIEW_TAG_LEN: usize = 16;
+const PREVIEW_KEY_INFO: &[u8] = b"relay-desktop-host-preview-v1";
 
 const DIRECTORY_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const DIRECTORY_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const DIRECTORY_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
 const DIRECTORY_RECONNECT_DELAY: Duration = Duration::from_secs(2);
 const DIRECTORY_AUTH_RETRY_DELAY: Duration = Duration::from_secs(5);
+const DIRECTORY_LEGACY_POLL_INTERVAL: Duration = Duration::from_secs(12);
+
+/// Screen/display state reported by a host for out-of-session status cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostScreenState {
+    #[default]
+    Unknown,
+    Active,
+    Locked,
+    ScreenOff,
+    PrivacyBlackout,
+}
+
+impl HostScreenState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Active => "active",
+            Self::Locked => "locked",
+            Self::ScreenOff => "screen_off",
+            Self::PrivacyBlackout => "privacy_blackout",
+        }
+    }
+
+    pub fn from_wire_str(raw: &str) -> Self {
+        match raw.trim() {
+            "active" => Self::Active,
+            "locked" => Self::Locked,
+            "screen_off" => Self::ScreenOff,
+            "privacy_blackout" => Self::PrivacyBlackout,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Decrypted out-of-session host preview thumbnail delivered to directory watchers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostPreviewFrame {
+    pub room_id: String,
+    pub screen_state: HostScreenState,
+    pub locked: bool,
+    pub width: u16,
+    pub height: u16,
+    pub captured_at_ms: u64,
+    pub jpeg_bytes: Vec<u8>,
+}
+
+/// Host-side plaintext preview thumbnail ready to be encrypted and uploaded over `/v1/directory`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostPreviewUpload {
+    pub screen_state: HostScreenState,
+    pub locked: bool,
+    pub width: u16,
+    pub height: u16,
+    pub captured_at_ms: u64,
+    pub jpeg_bytes: Option<Vec<u8>>,
+}
 
 /// An online host announced to the personal VPS directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +105,8 @@ pub struct OnlineHostEntry {
     pub in_session: bool,
     pub active_client_name: Option<String>,
     pub online_since_ms: u64,
+    pub locked: bool,
+    pub screen_state: HostScreenState,
 }
 
 /// Live presence snapshot published by a Windows host to the VPS directory.
@@ -47,6 +120,8 @@ pub struct HostAnnounceStatus {
     pub fps: u8,
     pub in_session: bool,
     pub active_client_name: Option<String>,
+    pub locked: bool,
+    pub screen_state: HostScreenState,
 }
 
 #[derive(Debug, Deserialize)]
@@ -66,6 +141,28 @@ struct WireOnlineHost {
     active_client_name: Option<String>,
     #[serde(default)]
     online_since_ms: u64,
+    #[serde(default)]
+    locked: bool,
+    #[serde(default)]
+    screen_state: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireHostPreview {
+    room_id: String,
+    host_id_pub_hex: String,
+    #[serde(default)]
+    screen_state: String,
+    #[serde(default)]
+    locked: bool,
+    #[serde(default)]
+    width: u16,
+    #[serde(default)]
+    height: u16,
+    #[serde(default)]
+    captured_at_ms: u64,
+    #[serde(default)]
+    preview_b64: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -78,10 +175,160 @@ struct ListHostsResponse {
 }
 
 #[derive(Debug, Deserialize)]
-struct AnnounceAckResponse {
-    ok: bool,
+struct DirectoryServerMsg {
+    #[serde(default)]
+    ok: Option<bool>,
     #[serde(default)]
     error: Option<String>,
+    #[serde(default)]
+    event: Option<String>,
+    #[serde(default)]
+    active: Option<bool>,
+    #[serde(default)]
+    preview_watch: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WatcherServerMsg {
+    #[serde(default)]
+    ok: Option<bool>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    event: Option<String>,
+    #[serde(default)]
+    hosts: Option<Vec<WireOnlineHost>>,
+    #[serde(default)]
+    preview: Option<WireHostPreview>,
+}
+
+fn derive_preview_key(relay_token: &str, host_id_pub: &[u8; 32]) -> [u8; 32] {
+    let hk = Hkdf::<Sha256>::new(Some(host_id_pub), relay_token.as_bytes());
+    let mut key = [0u8; 32];
+    hk.expand(PREVIEW_KEY_INFO, &mut key)
+        .expect("HKDF expand for 32-byte key");
+    key
+}
+
+fn build_preview_aad(
+    room_id: &str,
+    width: u16,
+    height: u16,
+    screen_state: HostScreenState,
+    locked: bool,
+    captured_at_ms: u64,
+) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(room_id.len() + 32);
+    aad.extend_from_slice(b"preview-v1|");
+    aad.extend_from_slice(room_id.as_bytes());
+    aad.push(b'|');
+    aad.extend_from_slice(&width.to_be_bytes());
+    aad.extend_from_slice(&height.to_be_bytes());
+    aad.extend_from_slice(screen_state.as_str().as_bytes());
+    aad.push(if locked { 1 } else { 0 });
+    aad.extend_from_slice(&captured_at_ms.to_be_bytes());
+    aad
+}
+
+/// Encrypts a host preview JPEG thumbnail with `ChaCha20-Poly1305` under a key derived from
+/// `relay_token` and `host_id_pub` so the relay VPS only ever forwards/caches opaque ciphertext.
+pub fn encrypt_host_preview(
+    relay_token: &str,
+    host_id_pub: &[u8; 32],
+    room_id: &str,
+    upload: &HostPreviewUpload,
+) -> Result<Option<String>, ClientError> {
+    let Some(ref jpeg) = upload.jpeg_bytes else {
+        return Ok(None);
+    };
+    if jpeg.is_empty() {
+        return Ok(None);
+    }
+    if jpeg.len() > MAX_PREVIEW_JPEG_BYTES {
+        return Err(ClientError::Transport(format!(
+            "preview jpeg too large: {} bytes",
+            jpeg.len()
+        )));
+    }
+    let key = derive_preview_key(relay_token, host_id_pub);
+    let cipher = ChaCha20Poly1305::new_from_slice(&key)
+        .map_err(|e| ClientError::Transport(format!("preview cipher init failed: {e}")))?;
+    let mut nonce_bytes = [0u8; PREVIEW_NONCE_LEN];
+    OsRng.fill_bytes(&mut nonce_bytes);
+    let aad = build_preview_aad(
+        room_id,
+        upload.width,
+        upload.height,
+        upload.screen_state,
+        upload.locked,
+        upload.captured_at_ms,
+    );
+    let ciphertext = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: jpeg.as_slice(),
+                aad: aad.as_slice(),
+            },
+        )
+        .map_err(|e| ClientError::Transport(format!("preview encrypt failed: {e}")))?;
+    let mut wire = Vec::with_capacity(PREVIEW_NONCE_LEN + ciphertext.len());
+    wire.extend_from_slice(&nonce_bytes);
+    wire.extend_from_slice(&ciphertext);
+    let b64 = BASE64_STANDARD.encode(&wire);
+    if b64.len() > MAX_PREVIEW_B64_LEN {
+        return Err(ClientError::Transport(format!(
+            "encoded preview exceeds limit: {}",
+            b64.len()
+        )));
+    }
+    Ok(Some(b64))
+}
+
+/// Decrypts and authenticates an encrypted host preview JPEG received from `/v1/directory`.
+#[allow(clippy::too_many_arguments)]
+pub fn decrypt_host_preview(
+    relay_token: &str,
+    host_id_pub: &[u8; 32],
+    room_id: &str,
+    screen_state: HostScreenState,
+    locked: bool,
+    width: u16,
+    height: u16,
+    captured_at_ms: u64,
+    preview_b64: &str,
+) -> Result<Vec<u8>, ClientError> {
+    if preview_b64.len() > MAX_PREVIEW_B64_LEN {
+        return Err(ClientError::Transport(
+            "preview base64 payload exceeds limit".into(),
+        ));
+    }
+    let raw = BASE64_STANDARD
+        .decode(preview_b64.as_bytes())
+        .map_err(|e| ClientError::Transport(format!("invalid preview base64: {e}")))?;
+    if raw.len() < PREVIEW_NONCE_LEN + PREVIEW_TAG_LEN {
+        return Err(ClientError::Transport("preview ciphertext truncated".into()));
+    }
+    let (nonce_bytes, ct) = raw.split_at(PREVIEW_NONCE_LEN);
+    let key = derive_preview_key(relay_token, host_id_pub);
+    let cipher = ChaCha20Poly1305::new_from_slice(&key)
+        .map_err(|e| ClientError::Transport(format!("preview cipher init failed: {e}")))?;
+    let aad = build_preview_aad(room_id, width, height, screen_state, locked, captured_at_ms);
+    let plaintext = cipher
+        .decrypt(
+            Nonce::from_slice(nonce_bytes),
+            Payload {
+                msg: ct,
+                aad: aad.as_slice(),
+            },
+        )
+        .map_err(|_| ClientError::Transport("preview authentication failed".into()))?;
+    if plaintext.len() > MAX_PREVIEW_JPEG_BYTES {
+        return Err(ClientError::Transport(
+            "decrypted preview jpeg exceeds limit".into(),
+        ));
+    }
+    Ok(plaintext)
 }
 
 /// GeoIP access-guard enforcement mode configured on a relay server.
@@ -264,9 +511,12 @@ pub async fn discover_online_hosts(
         }
         return Err(ClientError::Transport(msg));
     }
+    Ok(parse_wire_hosts(resp.hosts))
+}
 
-    let mut out = Vec::with_capacity(resp.hosts.len());
-    for h in resp.hosts {
+fn parse_wire_hosts(raw_hosts: Vec<WireOnlineHost>) -> Vec<OnlineHostEntry> {
+    let mut out = Vec::with_capacity(raw_hosts.len());
+    for h in raw_hosts {
         let Ok(bytes) = hex::decode(&h.host_id_pub_hex) else {
             continue;
         };
@@ -284,9 +534,11 @@ pub async fn discover_online_hosts(
             in_session: h.in_session,
             active_client_name: h.active_client_name,
             online_since_ms: h.online_since_ms,
+            locked: h.locked,
+            screen_state: HostScreenState::from_wire_str(&h.screen_state),
         });
     }
-    Ok(out)
+    out
 }
 
 fn build_announce_json(relay_token: &str, st: &HostAnnounceStatus) -> String {
@@ -301,8 +553,23 @@ fn build_announce_json(relay_token: &str, st: &HostAnnounceStatus) -> String {
         "fps": st.fps,
         "in_session": st.in_session,
         "active_client_name": st.active_client_name,
+        "locked": st.locked,
+        "screen_state": st.screen_state.as_str(),
     })
     .to_string()
+}
+
+fn set_preview_watch(tx: Option<&watch::Sender<bool>>, active: bool) {
+    if let Some(sender) = tx {
+        sender.send_if_modified(|v| {
+            if *v != active {
+                *v = active;
+                true
+            } else {
+                false
+            }
+        });
+    }
 }
 
 /// Long-running Host task that announces this machine to the personal VPS `/v1/directory`,
@@ -313,9 +580,33 @@ pub async fn run_host_directory_announcer(
     status_rx: watch::Receiver<HostAnnounceStatus>,
     shutdown_rx: watch::Receiver<bool>,
 ) {
-    run_host_directory_announcer_with_timeouts(
+    run_host_directory_announcer_impl(
         endpoint,
         status_rx,
+        None,
+        None,
+        shutdown_rx,
+        DIRECTORY_CONNECT_TIMEOUT,
+        DIRECTORY_IO_TIMEOUT,
+        DIRECTORY_KEEPALIVE_INTERVAL,
+        DIRECTORY_RECONNECT_DELAY,
+    )
+    .await;
+}
+
+/// Host directory announcer with watcher-driven encrypted preview thumbnail uploads.
+pub async fn run_host_directory_announcer_with_preview(
+    endpoint: RelayEndpointConfig,
+    status_rx: watch::Receiver<HostAnnounceStatus>,
+    preview_watch_tx: watch::Sender<bool>,
+    preview_rx: watch::Receiver<Option<HostPreviewUpload>>,
+    shutdown_rx: watch::Receiver<bool>,
+) {
+    run_host_directory_announcer_impl(
+        endpoint,
+        status_rx,
+        Some(preview_watch_tx),
+        Some(preview_rx),
         shutdown_rx,
         DIRECTORY_CONNECT_TIMEOUT,
         DIRECTORY_IO_TIMEOUT,
@@ -328,7 +619,33 @@ pub async fn run_host_directory_announcer(
 /// Configurable variant of [`run_host_directory_announcer`] allowing deterministic liveness tests.
 pub async fn run_host_directory_announcer_with_timeouts(
     endpoint: RelayEndpointConfig,
+    status_rx: watch::Receiver<HostAnnounceStatus>,
+    shutdown_rx: watch::Receiver<bool>,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+    keepalive_interval: Duration,
+    reconnect_delay: Duration,
+) {
+    run_host_directory_announcer_impl(
+        endpoint,
+        status_rx,
+        None,
+        None,
+        shutdown_rx,
+        connect_timeout,
+        io_timeout,
+        keepalive_interval,
+        reconnect_delay,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_host_directory_announcer_impl(
+    endpoint: RelayEndpointConfig,
     mut status_rx: watch::Receiver<HostAnnounceStatus>,
+    preview_watch_tx: Option<watch::Sender<bool>>,
+    mut preview_rx: Option<watch::Receiver<Option<HostPreviewUpload>>>,
     mut shutdown_rx: watch::Receiver<bool>,
     connect_timeout: Duration,
     io_timeout: Duration,
@@ -336,6 +653,7 @@ pub async fn run_host_directory_announcer_with_timeouts(
     reconnect_delay: Duration,
 ) {
     loop {
+        set_preview_watch(preview_watch_tx.as_ref(), false);
         if *shutdown_rx.borrow() {
             return;
         }
@@ -362,9 +680,13 @@ pub async fn run_host_directory_announcer_with_timeouts(
             }
         };
 
-        let init_payload = {
+        let (init_room_id, init_host_pub, init_payload) = {
             let st = status_rx.borrow_and_update();
-            build_announce_json(&endpoint.relay_token, &st)
+            (
+                st.room_id.clone(),
+                st.host_id_pub,
+                build_announce_json(&endpoint.relay_token, &st),
+            )
         };
         if !matches!(
             tokio::time::timeout(io_timeout, ch.send_text(init_payload)).await,
@@ -380,13 +702,14 @@ pub async fn run_host_directory_announcer_with_timeouts(
         let ack_raw = tokio::time::timeout(io_timeout, ch.recv_text()).await;
         match ack_raw {
             Ok(Ok(Some(txt))) => {
-                if let Ok(ack) = serde_json::from_str::<AnnounceAckResponse>(&txt) {
-                    if !ack.ok {
-                        let msg = ack.error.unwrap_or_default();
-                        tracing::warn!(error = %msg, "vps directory announce rejected");
+                if let Ok(msg) = serde_json::from_str::<DirectoryServerMsg>(&txt) {
+                    if msg.ok == Some(false) {
+                        let msg_err = msg.error.unwrap_or_default();
+                        tracing::warn!(error = %msg_err, "vps directory announce rejected");
                         ch.close().await;
-                        let delay = if msg.contains("relay_token") {
-                            DIRECTORY_AUTH_RETRY_DELAY.min(reconnect_delay.max(Duration::from_millis(100)) * 3)
+                        let delay = if msg_err.contains("relay_token") {
+                            DIRECTORY_AUTH_RETRY_DELAY
+                                .min(reconnect_delay.max(Duration::from_millis(100)) * 3)
                         } else {
                             reconnect_delay
                         };
@@ -394,6 +717,9 @@ pub async fn run_host_directory_announcer_with_timeouts(
                             return;
                         }
                         continue;
+                    }
+                    if let Some(active) = msg.preview_watch {
+                        set_preview_watch(preview_watch_tx.as_ref(), active);
                     }
                 }
             }
@@ -419,10 +745,17 @@ pub async fn run_host_directory_announcer_with_timeouts(
                     None => std::future::pending().await,
                 }
             };
+            let preview_changed = async {
+                match preview_rx.as_mut() {
+                    Some(rx) => rx.changed().await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 biased;
                 res = shutdown_rx.changed() => {
                     if res.is_err() || *shutdown_rx.borrow() {
+                        set_preview_watch(preview_watch_tx.as_ref(), false);
                         ch.close().await;
                         return;
                     }
@@ -433,6 +766,7 @@ pub async fn run_host_directory_announcer_with_timeouts(
                 }
                 changed = status_rx.changed() => {
                     if changed.is_err() {
+                        set_preview_watch(preview_watch_tx.as_ref(), false);
                         ch.close().await;
                         return;
                     }
@@ -447,6 +781,51 @@ pub async fn run_host_directory_announcer_with_timeouts(
                         break;
                     }
                     awaiting_ack_deadline.get_or_insert_with(|| tokio::time::Instant::now() + io_timeout);
+                }
+                p_chg = preview_changed => {
+                    if p_chg.is_ok() {
+                        let maybe_upload = preview_rx
+                            .as_mut()
+                            .and_then(|rx| rx.borrow_and_update().clone());
+                        let watch_on = preview_watch_tx
+                            .as_ref()
+                            .is_some_and(|tx| *tx.borrow());
+                        if watch_on {
+                            if let Some(upload) = maybe_upload {
+                                match encrypt_host_preview(
+                                    &endpoint.relay_token,
+                                    &init_host_pub,
+                                    &init_room_id,
+                                    &upload,
+                                ) {
+                                    Ok(preview_b64) => {
+                                        let payload = json!({
+                                            "relay_token": endpoint.relay_token,
+                                            "action": "preview_frame",
+                                            "room_id": init_room_id,
+                                            "screen_state": upload.screen_state.as_str(),
+                                            "locked": upload.locked,
+                                            "width": upload.width,
+                                            "height": upload.height,
+                                            "captured_at_ms": upload.captured_at_ms,
+                                            "preview_b64": preview_b64,
+                                        })
+                                        .to_string();
+                                        if !matches!(
+                                            tokio::time::timeout(io_timeout, ch.send_text(payload)).await,
+                                            Ok(Ok(()))
+                                        ) {
+                                            break;
+                                        }
+                                        awaiting_ack_deadline.get_or_insert_with(|| tokio::time::Instant::now() + io_timeout);
+                                    }
+                                    Err(err) => {
+                                        tracing::debug!(error = %err, "skipped preview upload");
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 _ = keepalive.tick() => {
                     let payload = {
@@ -464,11 +843,211 @@ pub async fn run_host_directory_announcer_with_timeouts(
                 incoming = ch.recv_text() => {
                     match incoming {
                         Ok(Some(txt)) => {
-                            awaiting_ack_deadline = None;
-                            if let Ok(ack) = serde_json::from_str::<AnnounceAckResponse>(&txt) {
-                                if !ack.ok {
-                                    tracing::warn!(error = ?ack.error, "vps directory update rejected; reconnecting");
-                                    break;
+                            if let Ok(msg) = serde_json::from_str::<DirectoryServerMsg>(&txt) {
+                                if msg.event.as_deref() == Some("preview_watch") {
+                                    if let Some(active) = msg.active {
+                                        set_preview_watch(preview_watch_tx.as_ref(), active);
+                                    }
+                                }
+                                if let Some(ok) = msg.ok {
+                                    awaiting_ack_deadline = None;
+                                    if !ok {
+                                        tracing::warn!(error = ?msg.error, "vps directory update rejected; reconnecting");
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+            }
+        }
+
+        set_preview_watch(preview_watch_tx.as_ref(), false);
+        ch.close().await;
+        if sleep_or_shutdown(reconnect_delay, &mut shutdown_rx).await {
+            return;
+        }
+    }
+}
+
+/// Long-running client watcher subscribing to `/v1/directory` (`watch_directory`) for real-time
+/// host online/lock/screen state and encrypted desktop preview thumbnails.
+///
+/// Automatically falls back to periodic `list_hosts` polling against older relay servers that
+/// respond with `unknown action`.
+pub async fn run_directory_watcher<FHosts, FPreview>(
+    endpoint: RelayEndpointConfig,
+    mut shutdown_rx: watch::Receiver<bool>,
+    mut on_hosts: FHosts,
+    mut on_preview: FPreview,
+) where
+    FHosts: FnMut(Vec<OnlineHostEntry>) + Send + 'static,
+    FPreview: FnMut(HostPreviewFrame) + Send + 'static,
+{
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        if *shutdown_rx.borrow() {
+            return;
+        }
+
+        let conn_res = tokio::select! {
+            biased;
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    return;
+                }
+                continue;
+            }
+            r = WssTextChannel::connect(&endpoint, VPS_DIRECTORY_PATH, DIRECTORY_CONNECT_TIMEOUT) => r,
+        };
+
+        let mut ch = match conn_res {
+            Ok(c) => c,
+            Err(err) => {
+                tracing::debug!(error = %err, "directory watcher connect failed; retrying");
+                if sleep_or_shutdown(backoff, &mut shutdown_rx).await {
+                    return;
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(8));
+                continue;
+            }
+        };
+
+        let sub_req = json!({
+            "relay_token": endpoint.relay_token,
+            "action": "watch_directory",
+        })
+        .to_string();
+        if !matches!(
+            tokio::time::timeout(DIRECTORY_IO_TIMEOUT, ch.send_text(sub_req)).await,
+            Ok(Ok(()))
+        ) {
+            ch.close().await;
+            if sleep_or_shutdown(backoff, &mut shutdown_rx).await {
+                return;
+            }
+            backoff = (backoff * 2).min(Duration::from_secs(8));
+            continue;
+        }
+
+        let first = tokio::time::timeout(DIRECTORY_IO_TIMEOUT, ch.recv_text()).await;
+        match first {
+            Ok(Ok(Some(txt))) => match serde_json::from_str::<WatcherServerMsg>(&txt) {
+                Ok(msg) if msg.ok == Some(false) => {
+                    let err_msg = msg.error.unwrap_or_default();
+                    ch.close().await;
+                    if err_msg.contains("unknown action") {
+                        tracing::info!("relay server lacks watch_directory; falling back to list_hosts polling");
+                        loop {
+                            if let Ok(hosts) =
+                                discover_online_hosts(&endpoint, DIRECTORY_IO_TIMEOUT).await
+                            {
+                                on_hosts(hosts);
+                            }
+                            if sleep_or_shutdown(DIRECTORY_LEGACY_POLL_INTERVAL, &mut shutdown_rx)
+                                .await
+                            {
+                                return;
+                            }
+                        }
+                    }
+                    let delay = if err_msg.contains("relay_token") {
+                        DIRECTORY_AUTH_RETRY_DELAY
+                    } else {
+                        backoff
+                    };
+                    if sleep_or_shutdown(delay, &mut shutdown_rx).await {
+                        return;
+                    }
+                    backoff = (backoff * 2).min(Duration::from_secs(8));
+                    continue;
+                }
+                Ok(msg) if msg.event.as_deref() == Some("hosts") => {
+                    backoff = Duration::from_secs(1);
+                    if let Some(raw_hosts) = msg.hosts {
+                        on_hosts(parse_wire_hosts(raw_hosts));
+                    }
+                }
+                _ => {
+                    ch.close().await;
+                    if sleep_or_shutdown(backoff, &mut shutdown_rx).await {
+                        return;
+                    }
+                    backoff = (backoff * 2).min(Duration::from_secs(8));
+                    continue;
+                }
+            },
+            _ => {
+                ch.close().await;
+                if sleep_or_shutdown(backoff, &mut shutdown_rx).await {
+                    return;
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(8));
+                continue;
+            }
+        }
+
+        let mut keepalive = tokio::time::interval(DIRECTORY_KEEPALIVE_INTERVAL);
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        keepalive.tick().await;
+        let mut awaiting_ack_deadline: Option<tokio::time::Instant> = None;
+
+        loop {
+            let ack_sleep = async {
+                match awaiting_ack_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        ch.close().await;
+                        return;
+                    }
+                }
+                _ = ack_sleep => {
+                    tracing::debug!("directory watcher keepalive pong timed out; reconnecting");
+                    break;
+                }
+                _ = keepalive.tick() => {
+                    let ping = json!({
+                        "relay_token": endpoint.relay_token,
+                        "action": "ping",
+                    })
+                    .to_string();
+                    if !matches!(
+                        tokio::time::timeout(DIRECTORY_IO_TIMEOUT, ch.send_text(ping)).await,
+                        Ok(Ok(()))
+                    ) {
+                        break;
+                    }
+                    awaiting_ack_deadline.get_or_insert_with(|| tokio::time::Instant::now() + DIRECTORY_IO_TIMEOUT);
+                }
+                incoming = ch.recv_text() => {
+                    match incoming {
+                        Ok(Some(txt)) => {
+                            if let Ok(msg) = serde_json::from_str::<WatcherServerMsg>(&txt) {
+                                if msg.ok == Some(true) || msg.event.as_deref() == Some("pong") {
+                                    awaiting_ack_deadline = None;
+                                }
+                                match msg.event.as_deref() {
+                                    Some("hosts") => {
+                                        if let Some(raw_hosts) = msg.hosts {
+                                            on_hosts(parse_wire_hosts(raw_hosts));
+                                        }
+                                    }
+                                    Some("preview") => {
+                                        if let Some(prev) = msg.preview {
+                                            if let Some(frame) = decode_wire_preview(&endpoint.relay_token, prev) {
+                                                on_preview(frame);
+                                            }
+                                        }
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
@@ -479,10 +1058,46 @@ pub async fn run_host_directory_announcer_with_timeouts(
         }
 
         ch.close().await;
-        if sleep_or_shutdown(reconnect_delay, &mut shutdown_rx).await {
+        if sleep_or_shutdown(backoff, &mut shutdown_rx).await {
             return;
         }
+        backoff = (backoff * 2).min(Duration::from_secs(8));
     }
+}
+
+fn decode_wire_preview(relay_token: &str, prev: WireHostPreview) -> Option<HostPreviewFrame> {
+    let pub_bytes = hex::decode(&prev.host_id_pub_hex).ok()?;
+    let host_id_pub = <[u8; 32]>::try_from(pub_bytes.as_slice()).ok()?;
+    let screen_state = HostScreenState::from_wire_str(&prev.screen_state);
+    let jpeg_bytes = match prev.preview_b64.as_deref().filter(|s| !s.is_empty()) {
+        Some(b64) => match decrypt_host_preview(
+            relay_token,
+            &host_id_pub,
+            &prev.room_id,
+            screen_state,
+            prev.locked,
+            prev.width,
+            prev.height,
+            prev.captured_at_ms,
+            b64,
+        ) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                tracing::debug!(room_id = %prev.room_id, error = %err, "dropped invalid preview frame");
+                return None;
+            }
+        },
+        None => Vec::new(),
+    };
+    Some(HostPreviewFrame {
+        room_id: prev.room_id,
+        screen_state,
+        locked: prev.locked,
+        width: prev.width,
+        height: prev.height,
+        captured_at_ms: prev.captured_at_ms,
+        jpeg_bytes,
+    })
 }
 
 async fn sleep_or_shutdown(delay: Duration, shutdown_rx: &mut watch::Receiver<bool>) -> bool {

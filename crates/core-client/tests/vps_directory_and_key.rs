@@ -121,6 +121,8 @@ async fn vps_directory_announce_discover_vps_key_enroll_block_and_unblock() {
         fps: 60,
         in_session: false,
         active_client_name: None,
+        locked: false,
+        screen_state: core_client::HostScreenState::Unknown,
     });
     let (ann_stop_tx, ann_stop_rx) = watch::channel(false);
     let ann_ep = relay.endpoint.clone();
@@ -252,6 +254,196 @@ async fn vps_directory_announce_discover_vps_key_enroll_block_and_unblock() {
     let _ = ann_task.await;
     host_handle.shutdown().await;
     let _ = host_events.try_recv();
+    let _ = relay.shutdown_tx.send(true);
+}
+
+#[test]
+fn preview_crypto_roundtrip_and_tamper_rejection() {
+    let host_id = IdentityKeypair::generate();
+    let other_host = IdentityKeypair::generate();
+    let upload = core_client::HostPreviewUpload {
+        screen_state: core_client::HostScreenState::Locked,
+        locked: true,
+        width: 576,
+        height: 360,
+        captured_at_ms: 123_456,
+        jpeg_bytes: Some(vec![0xFF, 0xD8, 0xFF, 0xE0, 0x01, 0x02, 0xFF, 0xD9]),
+    };
+    let b64 = core_client::encrypt_host_preview(
+        "tok-preview-test",
+        &host_id.public_bytes(),
+        "room-prev-1",
+        &upload,
+    )
+    .expect("encrypt")
+    .expect("some b64");
+
+    let pt = core_client::decrypt_host_preview(
+        "tok-preview-test",
+        &host_id.public_bytes(),
+        "room-prev-1",
+        core_client::HostScreenState::Locked,
+        true,
+        576,
+        360,
+        123_456,
+        &b64,
+    )
+    .expect("decrypt");
+    assert_eq!(pt, upload.jpeg_bytes.unwrap());
+
+    assert!(core_client::decrypt_host_preview(
+        "wrong-token",
+        &host_id.public_bytes(),
+        "room-prev-1",
+        core_client::HostScreenState::Locked,
+        true,
+        576,
+        360,
+        123_456,
+        &b64,
+    )
+    .is_err());
+
+    assert!(core_client::decrypt_host_preview(
+        "tok-preview-test",
+        &other_host.public_bytes(),
+        "room-prev-1",
+        core_client::HostScreenState::Locked,
+        true,
+        576,
+        360,
+        123_456,
+        &b64,
+    )
+    .is_err());
+
+    assert!(core_client::decrypt_host_preview(
+        "tok-preview-test",
+        &host_id.public_bytes(),
+        "room-prev-1",
+        core_client::HostScreenState::Active,
+        false,
+        576,
+        360,
+        123_456,
+        &b64,
+    )
+    .is_err());
+}
+
+#[tokio::test]
+async fn directory_watcher_drives_host_preview_toggle_and_delivers_e2ee_jpeg() {
+    let relay = start_test_relay("tok-watch-preview-0123456789abcdef").await;
+    let host_id = IdentityKeypair::generate();
+    let (_st_tx, st_rx) = watch::channel(HostAnnounceStatus {
+        room_id: "room-watch-1".to_string(),
+        host_name: "Preview-PC".to_string(),
+        host_id_pub: host_id.public_bytes(),
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        in_session: false,
+        active_client_name: None,
+        locked: false,
+        screen_state: core_client::HostScreenState::Active,
+    });
+    let (pw_tx, mut pw_rx) = watch::channel(false);
+    let (upload_tx, upload_rx) = watch::channel::<Option<core_client::HostPreviewUpload>>(None);
+    let (ann_stop_tx, ann_stop_rx) = watch::channel(false);
+    let ann_ep = relay.endpoint.clone();
+    let ann_task = tokio::spawn(async move {
+        core_client::run_host_directory_announcer_with_preview(
+            ann_ep,
+            st_rx,
+            pw_tx,
+            upload_rx,
+            ann_stop_rx,
+        )
+        .await;
+    });
+
+    // Wait for host announcement
+    loop {
+        if let Ok(hosts) = discover_online_hosts(&relay.endpoint, Duration::from_secs(3)).await {
+            if !hosts.is_empty() {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert!(!*pw_rx.borrow(), "preview_watch must start false with 0 watchers");
+
+    // Start directory watcher
+    let (watch_stop_tx, watch_stop_rx) = watch::channel(false);
+    let (hosts_tx, mut hosts_rx) = tokio::sync::mpsc::channel(8);
+    let (prev_tx, mut prev_rx) = tokio::sync::mpsc::channel(8);
+    let watch_ep = relay.endpoint.clone();
+    let watch_task = tokio::spawn(async move {
+        core_client::run_directory_watcher(
+            watch_ep,
+            watch_stop_rx,
+            move |h| {
+                let _ = hosts_tx.try_send(h);
+            },
+            move |p| {
+                let _ = prev_tx.try_send(p);
+            },
+        )
+        .await;
+    });
+
+    let initial_hosts = tokio::time::timeout(Duration::from_secs(3), hosts_rx.recv())
+        .await
+        .expect("hosts timeout")
+        .expect("hosts closed");
+    assert_eq!(initial_hosts.len(), 1);
+    assert_eq!(initial_hosts[0].room_id, "room-watch-1");
+
+    // Host must see preview_watch flip true
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !*pw_rx.borrow() {
+            pw_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("host preview_watch did not turn true");
+
+    // Host pushes encrypted preview frame
+    let sample_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x11, 0x22, 0x33, 0xFF, 0xD9];
+    upload_tx
+        .send(Some(core_client::HostPreviewUpload {
+            screen_state: core_client::HostScreenState::Locked,
+            locked: true,
+            width: 640,
+            height: 360,
+            captured_at_ms: 999_001,
+            jpeg_bytes: Some(sample_jpeg.clone()),
+        }))
+        .unwrap();
+
+    let got_prev = tokio::time::timeout(Duration::from_secs(3), prev_rx.recv())
+        .await
+        .expect("preview timeout")
+        .expect("preview closed");
+    assert_eq!(got_prev.room_id, "room-watch-1");
+    assert_eq!(got_prev.screen_state, core_client::HostScreenState::Locked);
+    assert!(got_prev.locked);
+    assert_eq!(got_prev.jpeg_bytes, sample_jpeg);
+
+    // Stopping watcher flips host preview_watch back to false
+    let _ = watch_stop_tx.send(true);
+    let _ = watch_task.await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while *pw_rx.borrow() {
+            pw_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("host preview_watch did not turn false");
+
+    let _ = ann_stop_tx.send(true);
+    let _ = ann_task.await;
     let _ = relay.shutdown_tx.send(true);
 }
 

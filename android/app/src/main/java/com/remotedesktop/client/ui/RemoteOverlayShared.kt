@@ -148,6 +148,7 @@ data class ControlPanelUiState(
     val selectedWidth: Int = 0,
     val selectedHeight: Int = 0,
     val selectedFps: Int = 60,
+    val maxFpsMode: Boolean = false,
     val selectedMaxBitrate: UInt = 8000u,
     val selectedCodec: FfiVideoCodec = FfiVideoCodec.H264,
     val directCommitEnabled: Boolean = true,
@@ -156,10 +157,21 @@ data class ControlPanelUiState(
 internal fun buildDisplayConfig(state: ControlPanelUiState): FfiDisplayConfig = FfiDisplayConfig(
     targetWidth = state.selectedWidth.coerceAtLeast(0).toUShort(),
     targetHeight = state.selectedHeight.coerceAtLeast(0).toUShort(),
-    fps = state.selectedFps.coerceIn(1, 240).toUByte(),
+    fps = if (state.maxFpsMode) 0u else state.selectedFps.coerceIn(1, 240).toUByte(),
     privacyScreen = state.privacyScreen,
     virtualDisplay = state.virtualDisplay,
 )
+
+internal fun formatDrawerFpsSummary(
+    panelUiState: ControlPanelUiState,
+    activeVideoFps: Int,
+): String = if (panelUiState.maxFpsMode) {
+    val resolved = activeVideoFps.takeIf { it in 15..240 }
+        ?: panelUiState.selectedFps.takeIf { it in 15..240 }
+    if (resolved != null) "Max (${resolved}帧)" else "Max"
+} else {
+    "${panelUiState.selectedFps}帧"
+}
 
 internal fun computePresetMinBitrateKbps(maxBitrateKbps: UInt): UInt =
     (maxBitrateKbps / 4u).coerceIn(500u, 4000u)

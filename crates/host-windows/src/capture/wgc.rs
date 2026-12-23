@@ -287,6 +287,11 @@ mod win_impl {
             self.bounds
         }
 
+        fn set_target_mode(&mut self, _width: u16, _height: u16, fps: u8) -> Result<(), HostError> {
+            self.fps = fps.max(1);
+            Ok(())
+        }
+
         fn capture_next(&mut self) -> Result<Option<CapturedFrame>, HostError> {
             if self.closed.load(Ordering::Acquire) {
                 return Err(HostError::Capture(
@@ -300,6 +305,11 @@ mod win_impl {
                 )));
             }
 
+            let poll_sleep = if self.fps > 60 {
+                Duration::from_millis(1)
+            } else {
+                Duration::from_millis(4)
+            };
             let mut maybe_frame = None;
             for _ in 0..4 {
                 match self.pool.TryGetNextFrame() {
@@ -308,7 +318,7 @@ mod win_impl {
                         break;
                     }
                     Err(e) if is_wgc_no_frame_hresult(e.code().0) => {
-                        std::thread::sleep(Duration::from_millis(4));
+                        std::thread::sleep(poll_sleep);
                     }
                     Err(e) => {
                         return Err(HostError::Capture(format!(

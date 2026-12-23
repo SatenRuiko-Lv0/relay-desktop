@@ -2609,6 +2609,35 @@ mod win_impl {
                 .write_all(line.as_bytes())
                 .and_then(|_| self.stdin_write.flush())
                 .map_err(|e| format!("worker stdin write failed: {e}"))?;
+            // Wait up to 800ms for the worker reply using non-blocking pipe polling so a wedged
+            // UIPI/Winlogon helper can never deadlock the single-instance service pipe loop.
+            use std::os::windows::io::AsRawHandle;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+            let pipe_handle = HANDLE(self.stdout_read.get_ref().as_raw_handle());
+            loop {
+                let mut avail = 0u32;
+                let peek_ok = unsafe {
+                    windows::Win32::System::Pipes::PeekNamedPipe(
+                        pipe_handle,
+                        None,
+                        0,
+                        None,
+                        Some(&mut avail),
+                        None,
+                    )
+                    .is_ok()
+                };
+                if !peek_ok {
+                    return Err("worker exited".into());
+                }
+                if avail > 0 {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err("worker stdout read timed out".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
             let mut resp = String::new();
             let n = self
                 .stdout_read

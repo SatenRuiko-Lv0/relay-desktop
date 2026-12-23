@@ -36,4 +36,9 @@ pub trait DisplayManager: Send + Sync {
     fn apply_config(&self, cfg: DisplayConfig) -> Result<DisplayState, HostError>;
     fn restore(&self) -> Result<(), HostError>;
     fn set_active_monitor_device(&self, _device_name: Option<String>) {}
+    /// Returns the active physical monitor's native refresh rate in Hz when known.
+    /// Mock/headless managers return `None` so callers fall back to configured host FPS.
+    fn active_monitor_refresh_hz(&self) -> Option<u8> {
+        None
+    }
 }

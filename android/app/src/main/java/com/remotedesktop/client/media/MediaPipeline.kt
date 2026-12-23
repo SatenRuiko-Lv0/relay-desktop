@@ -288,8 +288,8 @@ class MediaPipeline internal constructor(
         private const val INPUT_TIMEOUT_US = 8_000L
         private const val INPUT_RETRY_BUDGET_MS = 100L
         private const val MAX_INPUT_RETRY_ATTEMPTS = 12
-        private const val OUTPUT_TIMEOUT_IDLE_US = 1_500L
-        private const val OUTPUT_RETRY_POLL_MS = 8L
+        private const val OUTPUT_TIMEOUT_IDLE_US = 3_000L
+        private const val OUTPUT_RETRY_POLL_MS = 2L
         private const val DEFAULT_OUTPUT_DRAIN_WINDOW_MS = 500L
         private const val DEFAULT_SURFACE_DESTROY_SYNC_TIMEOUT_MS = 200L
         private const val IDR_REQUEST_MIN_COOLDOWN_MS = 5_000L
@@ -973,6 +973,27 @@ class MediaPipeline internal constructor(
                 (nowMs - lastRenderedMs) >= RENDER_STALL_THRESHOLD_MS
         }
 
+        fun applySurfaceFrameRateHint(surface: Surface?, fps: Float) {
+            if (surface == null || !surfaceValidator(surface)) return
+            val safeFps = if (fps.isFinite() && fps > 0f) fps.coerceIn(1f, 240f) else 0f
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                runCatching {
+                    surface.setFrameRate(
+                        safeFps,
+                        Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                        Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
+                    )
+                }
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                runCatching {
+                    surface.setFrameRate(
+                        safeFps,
+                        Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                    )
+                }
+            }
+        }
+
         fun ensureConfigured(config: FfiVideoConfig, surface: Surface): VideoCodecAdapter? {
             awaitingIdrAfterReset = true
             hasRenderedFrame = false
@@ -985,6 +1006,7 @@ class MediaPipeline internal constructor(
             return try {
                 val created = codecFactory.createAndStart(config, surface)
                 codec = created
+                applySurfaceFrameRateHint(surface, config.fps.toFloat())
                 Log.i(TAG, "MediaCodec configured: ${config.codec} ${config.width}x${config.height} @${config.fps}fps")
                 created
             } catch (t: Throwable) {
@@ -1177,6 +1199,7 @@ class MediaPipeline internal constructor(
                     }
 
                     is DecodeItem.Reset -> {
+                        applySurfaceFrameRateHint(activeSurface, 0f)
                         releaseCodec()
                         activeConfig = null
                         updateCachedParameterSets(null)
@@ -1198,6 +1221,7 @@ class MediaPipeline internal constructor(
                             val nextSurface = item.surface
                             activeSurface = nextSurface
                             if (nextSurface == null) {
+                                applySurfaceFrameRateHint(prevSurface, 0f)
                                 releaseCodec()
                                 hasRenderedFrame = false
                                 fpsWindowStartMs = NO_TIMESTAMP_YET
@@ -1305,12 +1329,12 @@ class MediaPipeline internal constructor(
                                             "Dropping oversized frame (${item.frame.data.size} bytes, isIdr=${item.frame.isIdr}) exceeding MediaCodec input capacity (${inputBuf.capacity()})",
                                         )
                                         droppedOversized = true
-                                        if (!item.frame.isIdr || awaitingIdrAfterReset) {
-                                            awaitingIdrAfterReset = true
-                                            requestIdrThrottled(
-                                                if (item.frame.isIdr) FfiIdrReason.DECODE_ERROR else FfiIdrReason.RECOVERY,
-                                            )
-                                        }
+                                        // Any oversized dropped frame (including mid-stream IDR)
+                                        // breaks GOP reference integrity; always request recovery.
+                                        awaitingIdrAfterReset = true
+                                        requestIdrThrottled(
+                                            if (item.frame.isIdr) FfiIdrReason.DECODE_ERROR else FfiIdrReason.RECOVERY,
+                                        )
                                     } else if (writtenLen == 0) {
                                         c.queueInputBuffer(inIdx, 0, 0, 0L, 0)
                                         droppedOversized = true

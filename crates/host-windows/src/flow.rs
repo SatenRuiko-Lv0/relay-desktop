@@ -80,6 +80,7 @@ pub struct HostFlowBridge {
     pending_force_idr: bool,
     quality_config: QualityConfig,
     user_quality_override: bool,
+    user_ceiling_fps: Option<u8>,
     is_lan_direct: bool,
     direct_path: DirectPathKind,
 }
@@ -91,7 +92,7 @@ impl HostFlowBridge {
             min_bitrate_kbps: initial_cfg.min_bitrate_kbps,
             max_bitrate_kbps: initial_cfg.max_bitrate_kbps,
             initial_bitrate_kbps: initial_cfg.initial_bitrate_kbps,
-            ceiling_fps: 30,
+            ceiling_fps: 60,
             startup_fps: ExcessDelayQos::WAN_STARTUP_FPS,
             is_lan_direct: false,
         });
@@ -116,6 +117,7 @@ impl HostFlowBridge {
             pending_force_idr: true,
             quality_config,
             user_quality_override: false,
+            user_ceiling_fps: None,
             is_lan_direct: false,
             direct_path: DirectPathKind::None,
         })
@@ -171,8 +173,21 @@ impl HostFlowBridge {
         self.direct_path != DirectPathKind::None
     }
 
+    pub fn has_user_ceiling_fps(&self) -> bool {
+        self.user_ceiling_fps.is_some()
+    }
+
+    pub fn set_auto_ceiling_fps(&mut self, ceiling_fps: u8, immediate_lift: bool) {
+        let cap = ceiling_fps.max(ExcessDelayQos::MIN_AUTO_FPS);
+        self.qos.set_ceiling_fps(cap, immediate_lift);
+    }
+
     pub fn set_ceiling_fps(&mut self, ceiling_fps: u8, immediate_lift: bool) {
-        self.qos.set_ceiling_fps(ceiling_fps, immediate_lift);
+        let cap = ceiling_fps.max(ExcessDelayQos::MIN_AUTO_FPS);
+        if immediate_lift {
+            self.user_ceiling_fps = Some(cap);
+        }
+        self.qos.set_ceiling_fps(cap, immediate_lift);
     }
 
     fn record_display_rtt(&mut self, rtt_ms: u64) {
@@ -352,9 +367,11 @@ impl HostFlowBridge {
     }
 
     /// Configures the active `ExcessDelayQosConfig` profile by [`DirectPathKind`]:
-    /// - `DirectPathKind::LanDirect`: `lan_default(60)` (`8-35 Mbps`, 60 fps)
-    /// - `DirectPathKind::P2pIpv6 | DirectPathKind::P2pIpv4`: `p2p_wan_default(60)` (`1.5-20 Mbps`, 60 fps)
-    /// - `DirectPathKind::None` (relay): `wan_default(30)` (`800 kbps-12 Mbps`, 30 fps)
+    /// - `DirectPathKind::LanDirect`: `lan_default(60)` (`8-35 Mbps`, 60 fps default)
+    /// - `DirectPathKind::P2pIpv6 | DirectPathKind::P2pIpv4`: `p2p_wan_default(60)` (`1.5-20 Mbps`, 60 fps default)
+    /// - `DirectPathKind::None` (relay): `wan_default(60)` (`800 kbps-12 Mbps`, 60 fps default)
+    ///
+    /// Preserves any explicit `user_ceiling_fps` (e.g. 30/90/120 fps) across path transitions.
     pub fn apply_direct_path_profile(&mut self, path: DirectPathKind) {
         let path_changed = self.direct_path != path;
         self.direct_path = path;
@@ -365,14 +382,16 @@ impl HostFlowBridge {
             self.ewma_rtt_f64 = 0.0;
             self.raw_rtt_ms = 0;
         }
+        let target_ceiling = self.user_ceiling_fps.unwrap_or(60);
         if self.user_quality_override {
             match path {
                 DirectPathKind::LanDirect | DirectPathKind::P2pIpv6 | DirectPathKind::P2pIpv4 => {
-                    self.qos.set_ceiling_fps(60, true);
+                    self.qos.set_ceiling_fps(target_ceiling, true);
                 }
                 DirectPathKind::None => {
                     if path_changed {
-                        self.qos.set_ceiling_fps(30, false);
+                        self.qos
+                            .set_ceiling_fps(target_ceiling, self.user_ceiling_fps.is_some());
                     }
                 }
             }
@@ -384,11 +403,11 @@ impl HostFlowBridge {
         }
 
         let cfg = match path {
-            DirectPathKind::LanDirect => ExcessDelayQosConfig::lan_default(60),
+            DirectPathKind::LanDirect => ExcessDelayQosConfig::lan_default(target_ceiling),
             DirectPathKind::P2pIpv6 | DirectPathKind::P2pIpv4 => {
-                ExcessDelayQosConfig::p2p_wan_default(60)
+                ExcessDelayQosConfig::p2p_wan_default(target_ceiling)
             }
-            DirectPathKind::None => ExcessDelayQosConfig::wan_default(30),
+            DirectPathKind::None => ExcessDelayQosConfig::wan_default(target_ceiling),
         };
         let prev_target = self.qos.target_bitrate_kbps();
         let _ = self
@@ -418,7 +437,8 @@ impl HostFlowBridge {
                 {
                     self.qos.set_target_bitrate_kbps(cfg.initial_bitrate_kbps);
                 }
-                self.qos.set_ceiling_fps(cfg.ceiling_fps, false);
+                self.qos
+                    .set_ceiling_fps(cfg.ceiling_fps, self.user_ceiling_fps.is_some());
             }
         }
         self.quality_config.min_bitrate_kbps = cfg.min_bitrate_kbps;
@@ -484,7 +504,7 @@ impl HostFlowBridge {
 
     /// Resets per-session queues, baseline RTT, and QoS state cleanly for a new connection.
     pub fn reset_for_new_session(&mut self) {
-        let wan = ExcessDelayQosConfig::wan_default(30);
+        let wan = ExcessDelayQosConfig::wan_default(60);
         self.qos = ExcessDelayQos::new(wan);
         self.quality_config = QualityConfig {
             max_bitrate_kbps: wan.max_bitrate_kbps,
@@ -492,6 +512,7 @@ impl HostFlowBridge {
             prefer_codec: self.quality_config.prefer_codec,
         };
         self.user_quality_override = false;
+        self.user_ceiling_fps = None;
         self.is_lan_direct = false;
         self.direct_path = DirectPathKind::None;
         self.sent_video_frames.clear();
@@ -544,7 +565,7 @@ mod tests {
         bridge.reset_for_new_session();
         bridge.apply_transport_profile(false);
         assert_eq!(bridge.target_bitrate_kbps(), 1_500);
-        assert_eq!(bridge.target_fps(), 15);
+        assert_eq!(bridge.target_fps(), 30);
 
         let rtts = [148u64, 152, 144, 486];
         let mut seq = 1u32;
@@ -573,7 +594,7 @@ mod tests {
                 d.target_bitrate_kbps
             );
         }
-        assert_eq!(bridge.target_fps(), 30);
+        assert_eq!(bridge.target_fps(), 60);
         assert!(bridge.target_bitrate_kbps() > 1_500);
     }
 
@@ -649,7 +670,7 @@ mod tests {
         assert_eq!(bridge.quality_config().min_bitrate_kbps, 800);
         assert_eq!(bridge.quality_config().max_bitrate_kbps, 12_000);
         assert_eq!(bridge.target_bitrate_kbps(), 1_500);
-        assert_eq!(bridge.target_fps(), 15);
+        assert_eq!(bridge.target_fps(), 30);
     }
 
     #[test]
@@ -663,7 +684,7 @@ mod tests {
         assert_eq!(bridge.quality_config().min_bitrate_kbps, 800);
         assert_eq!(bridge.quality_config().max_bitrate_kbps, 12_000);
         assert_eq!(bridge.target_bitrate_kbps(), 1_500);
-        assert_eq!(bridge.target_fps(), 15);
+        assert_eq!(bridge.target_fps(), 30);
         bridge.on_control_rtt_sample(160, 1_000);
         assert_eq!(bridge.baseline_rtt_ms(), 160);
 
@@ -755,5 +776,34 @@ mod tests {
             .unwrap();
         assert_eq!(bridge.target_bitrate_kbps(), 21_250);
         assert_eq!(bridge.target_fps(), 60);
+    }
+
+    #[test]
+    fn user_ceiling_fps_survives_path_transitions_and_wan_defaults_to_60() {
+        let mut bridge = HostFlowBridge::new(FlowConfig::default()).unwrap();
+        bridge.apply_direct_path_profile(DirectPathKind::None);
+        // WAN Relay starts at 30fps and climbs to 60fps default ceiling.
+        assert_eq!(bridge.target_fps(), 30);
+        for i in 0..4u64 {
+            bridge.on_control_rtt_sample(120, i * 1_100);
+        }
+        assert_eq!(bridge.target_fps(), 60);
+
+        bridge.set_ceiling_fps(120, true);
+        assert_eq!(bridge.target_fps(), 120);
+
+        bridge.apply_direct_path_profile(DirectPathKind::LanDirect);
+        assert_eq!(bridge.target_fps(), 120);
+        bridge
+            .apply_quality_config(QualityConfig {
+                min_bitrate_kbps: 2_000,
+                max_bitrate_kbps: 25_000,
+                prefer_codec: VideoCodec::H264,
+            })
+            .unwrap();
+        bridge.apply_direct_path_profile(DirectPathKind::P2pIpv6);
+        assert_eq!(bridge.target_fps(), 120);
+        bridge.apply_direct_path_profile(DirectPathKind::None);
+        assert_eq!(bridge.target_fps(), 120);
     }
 }

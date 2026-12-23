@@ -579,6 +579,8 @@ class V100DaybreakAuditFixesTest {
             inSession = false,
             activeClientName = null,
             onlineSinceMs = 1000uL,
+            locked = false,
+            screenState = uniffi.core_client_ffi.FfiHostScreenState.ACTIVE,
         )
         val pairedAlpha = FfiPairedHost("room-alpha", ByteArray(32), relayCfg, 1000uL)
 

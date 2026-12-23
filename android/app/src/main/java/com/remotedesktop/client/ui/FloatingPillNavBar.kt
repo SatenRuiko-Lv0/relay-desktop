@@ -71,6 +71,8 @@ import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
@@ -444,7 +446,7 @@ fun FloatingPillNavBar(
                     }
                 )
                 .then(dampedDragAnimation.modifier)
-                .height(64.dp)
+                .height(66.dp)
                 .padding(4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -465,7 +467,7 @@ fun FloatingPillNavBar(
         if (activeGlass) {
             CompositionLocalProvider(
                 LocalFloatingNavTabScale provides {
-                    lerp(1f, 1.2f, dampedDragAnimation.pressProgress)
+                    lerp(1f, 1.10f, dampedDragAnimation.pressProgress)
                 },
                 LocalContentColor provides accentColor,
             ) {
@@ -480,7 +482,7 @@ fun FloatingPillNavBar(
                             translationY = panelRubberOffset.y
                         }
                         .then(interactiveHighlight.modifier)
-                        .height(56.dp)
+                        .height(58.dp)
                         .padding(horizontal = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -517,10 +519,10 @@ fun FloatingPillNavBar(
                                 val progress = dampedDragAnimation.pressProgress
                                 val tension = pullTension
                                 lens(
-                                    refractionHeight = lerp(6.dp.toPx(), 13.dp.toPx(), progress) + 4.dp.toPx() * tension,
-                                    refractionAmount = lerp(10.dp.toPx(), 20.dp.toPx(), progress) + 7.dp.toPx() * tension,
+                                    refractionHeight = lerp(4.dp.toPx(), 8.dp.toPx(), progress) + 3.dp.toPx() * tension,
+                                    refractionAmount = lerp(6.dp.toPx(), 12.dp.toPx(), progress) + 5.dp.toPx() * tension,
                                     depthEffect = true,
-                                    chromaticAberration = lerp(0.18f, 0.60f, progress) + 0.28f * tension,
+                                    chromaticAberration = lerp(0.18f, 0.55f, progress) + 0.24f * tension,
                                 )
                             },
                             highlight = {
@@ -555,7 +557,7 @@ fun FloatingPillNavBar(
                                 alpha = lerp(0.32f, 1f, progress),
                             )
                         }
-                        .height(56.dp)
+                        .height(58.dp)
                         .width(tabWidthDp),
                 )
             } else {
@@ -570,7 +572,7 @@ fun FloatingPillNavBar(
                         }
                         .clip(pillShape)
                         .background(accentColor.copy(alpha = 0.16f), pillShape)
-                        .height(56.dp)
+                        .height(58.dp)
                         .width(tabWidthDp),
                     contentAlignment = Alignment.CenterStart,
                 ) {
@@ -580,7 +582,7 @@ fun FloatingPillNavBar(
                                 .clearAndSetSemantics {}
                                 .wrapContentWidth(align = Alignment.Start, unbounded = true)
                                 .requiredWidth(with(density) { (totalWidthPx - 8.dp.toPx()).coerceAtLeast(0f).toDp() })
-                                .height(56.dp)
+                                .height(58.dp)
                                 .graphicsLayer {
                                     val progressOffset = dampedDragAnimation.value * tabWidthPx
                                     translationX = if (isLtr) -progressOffset else progressOffset
@@ -647,6 +649,7 @@ private fun androidx.compose.foundation.layout.RowScope.PillNavTabContent(
             )
             .fillMaxHeight()
             .weight(1f)
+            .padding(horizontal = 6.dp, vertical = 5.dp)
             .graphicsLayer {
                 val s = scale()
                 scaleX = s
@@ -659,12 +662,14 @@ private fun androidx.compose.foundation.layout.RowScope.PillNavTabContent(
             imageVector = tab.icon,
             contentDescription = if (isAccentLayer) null else tab.label,
             tint = tint,
-            modifier = Modifier.size(21.dp),
+            modifier = Modifier.size(19.dp),
         )
         Text(
             text = tab.label,
             color = tint,
-            fontSize = 11.sp,
+            fontSize = 10.5.sp,
+            lineHeight = 13.sp,
+            style = TextStyle(platformStyle = PlatformTextStyle(includeFontPadding = false)),
             fontWeight = if (isAccentLayer || selected) FontWeight.SemiBold else FontWeight.Medium,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,

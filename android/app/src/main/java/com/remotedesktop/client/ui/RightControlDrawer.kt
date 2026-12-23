@@ -115,6 +115,9 @@ internal fun UuRightControlDrawer(
     onToggleInputMode: (InputMode) -> Unit,
     onUpdateTouchSettings: (TouchSettings) -> Unit,
     onToggleOrientation: () -> Unit,
+    maxDisplayRefreshHz: Int = 60,
+    activeVideoFps: Int = 0,
+    onTargetFpsChanged: (Int) -> Unit = {},
     onSendQualityConfig: (FfiQualityConfig) -> Unit,
     onSendDisplayConfig: (FfiDisplayConfig) -> Unit,
     onSetTransportMode: (FfiTransportMode) -> Unit,
@@ -481,11 +484,12 @@ internal fun UuRightControlDrawer(
                             ) {
                                 Column(modifier = Modifier.fillMaxWidth()) {
                                     val resSummary = formatDrawerResolutionSummary(panelUiState, videoWidth, videoHeight)
+                                    val fpsSummary = formatDrawerFpsSummary(panelUiState, activeVideoFps)
                                     val brSummary = "${panelUiState.selectedMaxBitrate / 1000u}M"
                                     UuDrawerNavRow(
                                         icon = GlassIcons.Display,
                                         title = "显示与画质",
-                                        subtitle = "$resSummary · ${panelUiState.selectedFps}帧 · $brSummary",
+                                        subtitle = "$resSummary · $fpsSummary · $brSummary",
                                         onClick = { currentPage = DrawerPage.DISPLAY },
                                     )
                                     HorizontalDivider(
@@ -519,22 +523,56 @@ internal fun UuRightControlDrawer(
                                 onClose = onClose,
                             )
 
-                            Text("目标帧率", color = Color(0xFF94A3B8), fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            Text(
+                                text = "目标帧率 · 本机最高 ${maxDisplayRefreshHz}Hz",
+                                color = Color(0xFF94A3B8),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .horizontalScroll(rememberScrollState()),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                listOf(30, 60, 90, 120).forEach { fps ->
+                                listOf(60, 90, 120).forEach { fps ->
                                     FilterChip(
-                                        selected = panelUiState.selectedFps == fps,
-                                        onClick = { applyDisplayUpdate(panelUiState.copy(selectedFps = fps)) },
+                                        selected = !panelUiState.maxFpsMode && panelUiState.selectedFps == fps,
+                                        onClick = {
+                                            onTargetFpsChanged(fps)
+                                            applyDisplayUpdate(
+                                                panelUiState.copy(
+                                                    selectedFps = fps,
+                                                    maxFpsMode = false,
+                                                )
+                                            )
+                                        },
                                         label = { Text("${fps} 帧", fontSize = 11.5.sp) },
                                         colors = drawerChipColors,
                                     )
                                 }
+                                val maxChipLabel = if (panelUiState.maxFpsMode && activeVideoFps in 15..240) {
+                                    "Max (${activeVideoFps}帧)"
+                                } else {
+                                    "Max"
+                                }
+                                FilterChip(
+                                    selected = panelUiState.maxFpsMode,
+                                    onClick = {
+                                        val targetRefresh = activeVideoFps.takeIf { it in 15..240 } ?: maxDisplayRefreshHz
+                                        onTargetFpsChanged(targetRefresh)
+                                        applyDisplayUpdate(panelUiState.copy(maxFpsMode = true))
+                                    },
+                                    label = { Text(maxChipLabel, fontSize = 11.5.sp) },
+                                    colors = drawerChipColors,
+                                )
                             }
+                            Text(
+                                text = "Max 取电脑当前屏与本机刷新率的较小值；局域网默认 Max，公网默认 60 帧",
+                                color = Color(0xFF64748B),
+                                fontSize = 10.5.sp,
+                                lineHeight = 14.sp,
+                            )
 
                             Text("画质与码率上限", color = Color(0xFF94A3B8), fontSize = 12.sp, fontWeight = FontWeight.Medium)
                             Row(

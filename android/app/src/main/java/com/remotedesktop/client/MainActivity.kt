@@ -47,6 +47,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 import uniffi.core_client_ffi.FfiCursorImage
 import uniffi.core_client_ffi.FfiCursorState
 import uniffi.core_client_ffi.FfiIdrReason
@@ -171,6 +172,56 @@ internal class SessionOrientationController {
     fun shouldReapplyImmersiveSystemBarsOnFocus(): Boolean = sessionActive
 }
 
+internal data class DisplayModeCandidate(
+    val modeId: Int,
+    val width: Int,
+    val height: Int,
+    val refreshRate: Float,
+)
+
+internal object DisplayRefreshRateHelper {
+    fun detectMaxRefreshHz(supportedRefreshRates: List<Float>, fallbackHz: Float): Int {
+        val bestSupported = supportedRefreshRates
+            .filter { it.isFinite() && it > 0f }
+            .maxOrNull()
+        val best = bestSupported ?: if (fallbackHz.isFinite() && fallbackHz > 0f) fallbackHz else 60f
+        return best.roundToInt().coerceIn(60, 240)
+    }
+
+    /**
+     * Picks the best display mode matching `(currentWidth, currentHeight)` for `targetFps`:
+     * prefers the lowest refresh rate `>= targetFps` that is a near-integer multiple of `targetFps`
+     * (within `2.5 Hz`, e.g., 120Hz for 120fps, 90Hz for 90fps, 60Hz or 120Hz for 60fps), falling
+     * back to the highest refresh rate mode at that resolution.
+     */
+    fun selectBestModeId(
+        modes: List<DisplayModeCandidate>,
+        currentWidth: Int,
+        currentHeight: Int,
+        targetFps: Int,
+    ): Int? {
+        if (modes.isEmpty() || targetFps <= 0) return null
+        val sameRes = if (currentWidth > 0 && currentHeight > 0) {
+            modes.filter { it.width == currentWidth && it.height == currentHeight }
+                .ifEmpty { modes }
+        } else {
+            modes
+        }
+        val valid = sameRes.filter { it.refreshRate.isFinite() && it.refreshRate > 0f }
+        if (valid.isEmpty()) return null
+        val target = targetFps.toFloat()
+        val exactOrMultiple = valid
+            .filter { candidate ->
+                val hz = candidate.refreshRate
+                if (hz + 2.5f < target) return@filter false
+                val ratio = hz / target
+                kotlin.math.abs(ratio - ratio.roundToInt()) * target <= 2.5f
+            }
+            .minByOrNull { it.refreshRate }
+        return (exactOrMultiple ?: valid.maxByOrNull { it.refreshRate })?.modeId
+    }
+}
+
 class MainActivity : ComponentActivity() {
 
     private lateinit var rustBridge: RustBridge
@@ -184,6 +235,9 @@ class MainActivity : ComponentActivity() {
     private val touchFeedbackFlow = MutableSharedFlow<TouchFeedbackEvent>(extraBufferCapacity = 16)
     private val decodedVideoSizeFlow = MutableStateFlow<Pair<Int, Int>?>(null)
     private var isLandscapeUi by mutableStateOf(false)
+    private var maxDisplayRefreshHz by mutableStateOf(60)
+    private var desiredSessionFps: Int = 60
+    private var isSessionActiveForRefresh: Boolean = false
     private var pendingDeepLinkUri by mutableStateOf<String?>(null)
     private val orientationController = SessionOrientationController()
     private var keepScreenOnTimeoutJob: Job? = null
@@ -452,10 +506,13 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        val displayInfo = queryDisplayRefreshRates()
+        maxDisplayRefreshHz = displayInfo.maxHz
+
         val caps = rustBridge.defaultCapabilities(
             width = dm.widthPixels,
             height = dm.heightPixels,
-            refreshHz = 60,
+            refreshHz = maxDisplayRefreshHz,
             dpi = dm.densityDpi,
             supportedCodecs = listOf(FfiVideoCodec.H264),
         )
@@ -479,6 +536,13 @@ class MainActivity : ComponentActivity() {
                 touchFeedbackEvents = touchFeedbackFlow.asSharedFlow(),
                 decodedVideoSizeFlow = decodedVideoSizeFlow.asStateFlow(),
                 isLandscape = isLandscapeUi,
+                maxDisplayRefreshHz = maxDisplayRefreshHz,
+                onTargetFpsChanged = { fps ->
+                    desiredSessionFps = fps.coerceIn(1, 240)
+                    if (isSessionActiveForRefresh) {
+                        applyPreferredDisplayRefreshRate(true, desiredSessionFps)
+                    }
+                },
                 onToggleOrientation = { toggleScreenOrientation() },
                 onSessionActiveChanged = { active, autoLandscape ->
                     applyImmersiveMode(active, autoLandscape)
@@ -545,8 +609,71 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private data class DisplayRefreshSnapshot(
+        val maxHz: Int,
+        val currentWidth: Int,
+        val currentHeight: Int,
+        val modes: List<DisplayModeCandidate>,
+    )
+
+    private fun queryDisplayRefreshRates(): DisplayRefreshSnapshot {
+        val activeDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display
+        } else {
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay
+        } ?: return DisplayRefreshSnapshot(60, 0, 0, emptyList())
+        val fallbackHz = activeDisplay.refreshRate
+        val supported = runCatching { activeDisplay.supportedModes }.getOrNull().orEmpty()
+        val curMode = runCatching { activeDisplay.mode }.getOrNull()
+        val curW = curMode?.physicalWidth ?: 0
+        val curH = curMode?.physicalHeight ?: 0
+        val candidates = supported.map {
+            DisplayModeCandidate(
+                modeId = it.modeId,
+                width = it.physicalWidth,
+                height = it.physicalHeight,
+                refreshRate = it.refreshRate,
+            )
+        }
+        val maxHz = DisplayRefreshRateHelper.detectMaxRefreshHz(
+            supportedRefreshRates = candidates.map { it.refreshRate },
+            fallbackHz = fallbackHz,
+        )
+        return DisplayRefreshSnapshot(maxHz, curW, curH, candidates)
+    }
+
+    private fun applyPreferredDisplayRefreshRate(active: Boolean, targetFps: Int) {
+        val attrs = window.attributes
+        if (!active) {
+            if (attrs.preferredDisplayModeId != 0 || attrs.preferredRefreshRate != 0f) {
+                attrs.preferredDisplayModeId = 0
+                attrs.preferredRefreshRate = 0f
+                window.attributes = attrs
+            }
+            return
+        }
+        val snap = queryDisplayRefreshRates()
+        maxDisplayRefreshHz = snap.maxHz
+        val clampedFps = targetFps.coerceIn(30, snap.maxHz)
+        val bestModeId = DisplayRefreshRateHelper.selectBestModeId(
+            modes = snap.modes,
+            currentWidth = snap.currentWidth,
+            currentHeight = snap.currentHeight,
+            targetFps = clampedFps,
+        ) ?: 0
+        val targetRate = clampedFps.toFloat().coerceAtMost(snap.maxHz.toFloat())
+        if (attrs.preferredDisplayModeId != bestModeId || attrs.preferredRefreshRate != targetRate) {
+            attrs.preferredDisplayModeId = bestModeId
+            attrs.preferredRefreshRate = targetRate
+            window.attributes = attrs
+        }
+    }
+
     private fun applyImmersiveMode(enabled: Boolean, autoLandscape: Boolean) {
+        isSessionActiveForRefresh = enabled
         applySystemBarsImmersive(enabled)
+        applyPreferredDisplayRefreshRate(enabled, desiredSessionFps)
         val targetOrientation = orientationController.onSessionActiveChanged(enabled, autoLandscape)
         if (targetOrientation != null && requestedOrientation != targetOrientation) {
             requestedOrientation = targetOrientation

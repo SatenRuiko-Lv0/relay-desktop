@@ -1307,13 +1307,31 @@ impl AsyncUdpSocket for LanProbeDemuxSocket {
     }
 }
 
+/// Best-effort tuning of OS UDP `SO_SNDBUF`/`SO_RCVBUF` for high-bitrate 60–120fps QUIC media.
+/// Windows defaults to 64 KiB which drops packets on 100–250 KiB I-frames and fast desktop motion.
+pub(crate) fn configure_high_throughput_udp_socket(sock: &std::net::UdpSocket) {
+    let sock_ref = socket2::SockRef::from(sock);
+    for size in [2 * 1024 * 1024, 1024 * 1024, 512 * 1024] {
+        if sock_ref.set_send_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    for size in [2 * 1024 * 1024, 1024 * 1024, 512 * 1024] {
+        if sock_ref.set_recv_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+}
+
 fn bind_ipv6_only_udp() -> io::Result<std::net::UdpSocket> {
     let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
     let _ = sock.set_only_v6(true);
     sock.set_nonblocking(true)?;
     let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
     sock.bind(&addr.into())?;
-    Ok(sock.into())
+    let std_sock: std::net::UdpSocket = sock.into();
+    configure_high_throughput_udp_socket(&std_sock);
+    Ok(std_sock)
 }
 
 /// Classifies an active direct QUIC remote IP as `LanDirect`, `P2pIpv6`, or `P2pIpv4`.
@@ -1861,8 +1879,11 @@ impl LanDirectListener {
         let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
         let mut tcfg = quinn::TransportConfig::default();
         let mut cubic = quinn::congestion::CubicConfig::default();
-        cubic.initial_window(512 * 1024);
+        cubic.initial_window(1024 * 1024);
         tcfg.congestion_controller_factory(Arc::new(cubic));
+        tcfg.stream_receive_window((4 * 1024 * 1024u32).into());
+        tcfg.receive_window((8 * 1024 * 1024u32).into());
+        tcfg.send_window(8 * 1024 * 1024);
         tcfg.keep_alive_interval(Some(LAN_MEDIA_KEEPALIVE));
         if let Ok(idle) = LAN_MEDIA_IDLE_TIMEOUT.try_into() {
             tcfg.max_idle_timeout(Some(idle));
@@ -1870,6 +1891,7 @@ impl LanDirectListener {
         server_cfg.transport_config(Arc::new(tcfg));
 
         let std_sock = std::net::UdpSocket::bind(bind_addr)?;
+        configure_high_throughput_udp_socket(&std_sock);
         let local_addr = std_sock.local_addr()?;
 
         let mut probe_token = [0u8; 16];
@@ -2468,8 +2490,11 @@ impl QuicDirectMedia {
         let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
         let mut tcfg = quinn::TransportConfig::default();
         let mut cubic = quinn::congestion::CubicConfig::default();
-        cubic.initial_window(512 * 1024);
+        cubic.initial_window(1024 * 1024);
         tcfg.congestion_controller_factory(Arc::new(cubic));
+        tcfg.stream_receive_window((4 * 1024 * 1024u32).into());
+        tcfg.receive_window((8 * 1024 * 1024u32).into());
+        tcfg.send_window(8 * 1024 * 1024);
         tcfg.keep_alive_interval(Some(LAN_MEDIA_KEEPALIVE));
         if let Ok(idle) = LAN_MEDIA_IDLE_TIMEOUT.try_into() {
             tcfg.max_idle_timeout(Some(idle));
@@ -2601,6 +2626,7 @@ impl QuicDirectMedia {
                 }
             };
             let _ = std_sock.set_nonblocking(true);
+            configure_high_throughput_udp_socket(&std_sock);
             let runtime = quinn::default_runtime().ok_or_else(|| {
                 TransportError::Quic("no active tokio runtime for QuicDirectMedia".into())
             })?;
@@ -3087,6 +3113,7 @@ impl ClientPunchState {
         let std_v4 =
             std::net::UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
                 .ok()?;
+        configure_high_throughput_udp_socket(&std_v4);
         let v4 = Self::wrap_std_socket(std_v4, probe_token, Arc::clone(&runtime))?;
         let v6 = bind_ipv6_only_udp()
             .ok()
@@ -4530,5 +4557,14 @@ mod tests {
         assert_eq!(amsg.1, b"still-active-ack");
         drop(aguard2);
         assert!(demux.ack_sink.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn high_throughput_udp_socket_tuning_succeeds_cleanly() {
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind ipv4 udp socket");
+        configure_high_throughput_udp_socket(&sock);
+        let sock_ref = socket2::SockRef::from(&sock);
+        assert!(sock_ref.send_buffer_size().unwrap_or(0) > 0);
+        assert!(sock_ref.recv_buffer_size().unwrap_or(0) > 0);
     }
 }

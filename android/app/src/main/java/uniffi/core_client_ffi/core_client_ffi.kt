@@ -710,6 +710,12 @@ internal open class UniffiForeignFutureResultVoid(
 internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
     fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultVoid.UniffiByValue,)
 }
+internal interface UniffiCallbackInterfaceDirectoryWatcherListenerMethod0 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`hosts`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfaceDirectoryWatcherListenerMethod1 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`preview`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
 internal interface UniffiCallbackInterfaceSessionListenerMethod0 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`state`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
@@ -745,6 +751,28 @@ internal interface UniffiCallbackInterfaceSessionListenerMethod10 : com.sun.jna.
 }
 internal interface UniffiCallbackInterfaceSessionListenerMethod11 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`error`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+@Structure.FieldOrder("uniffiFree", "uniffiClone", "onOnlineHosts", "onHostPreview")
+internal open class UniffiVTableCallbackInterfaceDirectoryWatcherListener(
+    @JvmField internal var `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+    @JvmField internal var `uniffiClone`: UniffiCallbackInterfaceClone? = null,
+    @JvmField internal var `onOnlineHosts`: UniffiCallbackInterfaceDirectoryWatcherListenerMethod0? = null,
+    @JvmField internal var `onHostPreview`: UniffiCallbackInterfaceDirectoryWatcherListenerMethod1? = null,
+) : Structure() {
+    class UniffiByValue(
+        `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+        `uniffiClone`: UniffiCallbackInterfaceClone? = null,
+        `onOnlineHosts`: UniffiCallbackInterfaceDirectoryWatcherListenerMethod0? = null,
+        `onHostPreview`: UniffiCallbackInterfaceDirectoryWatcherListenerMethod1? = null,
+    ): UniffiVTableCallbackInterfaceDirectoryWatcherListener(`uniffiFree`,`uniffiClone`,`onOnlineHosts`,`onHostPreview`,), Structure.ByValue
+
+   internal fun uniffiSetValue(other: UniffiVTableCallbackInterfaceDirectoryWatcherListener) {
+        `uniffiFree` = other.`uniffiFree`
+        `uniffiClone` = other.`uniffiClone`
+        `onOnlineHosts` = other.`onOnlineHosts`
+        `onHostPreview` = other.`onHostPreview`
+    }
+
 }
 @Structure.FieldOrder("uniffiFree", "uniffiClone", "onStateChanged", "onVideoConfig", "onVideoFrame", "onAudioConfig", "onAudioFrame", "onCursorState", "onCursorImage", "onClipboard", "onMonitorList", "onHostLockState", "onStats", "onError")
 internal open class UniffiVTableCallbackInterfaceSessionListener(
@@ -909,9 +937,13 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_set_transport_mode_raw(
     ): Int
+    external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_start_directory_watch(
+    ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_state(
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_stats(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_stop_directory_watch(
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_switch_monitor(
     ): Int
@@ -920,6 +952,10 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_core_client_ffi_checksum_constructor_sessioncontroller_new(
     ): Int
     external fun uniffi_core_client_ffi_checksum_constructor_sessioncontroller_new_in_memory(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_directorywatcherlistener_on_online_hosts(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_directorywatcherlistener_on_host_preview(
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessionlistener_on_state_changed(
     ): Int
@@ -962,6 +998,7 @@ internal object UniffiLib {
     init {
         Native.register(UniffiLib::class.java, findLibraryName(componentName = "core_client_ffi"))
         uniffiEnsureInitialized()
+        uniffiCallbackInterfaceDirectoryWatcherListener.register(this)
         uniffiCallbackInterfaceSessionListener.register(this)
         
     }
@@ -1055,14 +1092,20 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_set_transport_mode_raw(`ptr`: Long,`raw`: Int,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_core_client_ffi_fn_method_sessioncontroller_start_directory_watch(`ptr`: Long,`relayConfig`: RustBuffer.ByValue,`listener`: Long,uniffi_out_err: Pointer, 
+    ): Unit
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_state(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_stats(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_core_client_ffi_fn_method_sessioncontroller_stop_directory_watch(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): Unit
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_switch_monitor(`ptr`: Long,`monitorIndex`: Int,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_transport_mode(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_core_client_ffi_fn_init_callback_vtable_directorywatcherlistener(`vtable`: UniffiVTableCallbackInterfaceDirectoryWatcherListener,
+    ): Unit
     external fun uniffi_core_client_ffi_fn_init_callback_vtable_sessionlistener(`vtable`: UniffiVTableCallbackInterfaceSessionListener,
     ): Unit
     external fun uniffi_core_client_ffi_fn_func_parse_pairing_bundle(`uri`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
@@ -1319,10 +1362,16 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_set_transport_mode_raw() and 0xFFFF) != 15412) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_start_directory_watch() and 0xFFFF) != 43826) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_state() and 0xFFFF) != 21891) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_stats() and 0xFFFF) != 62123) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_stop_directory_watch() and 0xFFFF) != 40578) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_switch_monitor() and 0xFFFF) != 15185) {
@@ -1335,6 +1384,12 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_core_client_ffi_checksum_constructor_sessioncontroller_new_in_memory() and 0xFFFF) != 30472) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_directorywatcherlistener_on_online_hosts() and 0xFFFF) != 4650) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_directorywatcherlistener_on_host_preview() and 0xFFFF) != 1316) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_core_client_ffi_checksum_method_sessionlistener_on_state_changed() and 0xFFFF) != 29631) {
@@ -2108,6 +2163,12 @@ public interface SessionControllerInterface {
     fun `setTransportModeRaw`(`raw`: kotlin.Int)
     
     /**
+     * Starts a live `/v1/directory` watcher streaming online host updates and decrypted preview
+     * thumbnails to `listener`. Stops any previously active watcher first.
+     */
+    fun `startDirectoryWatch`(`relayConfig`: FfiRelayConfig, `listener`: DirectoryWatcherListener)
+    
+    /**
      * Returns the current session state.
      */
     fun `state`(): FfiSessionState
@@ -2116,6 +2177,11 @@ public interface SessionControllerInterface {
      * Returns the latest session statistics including computed `rx_bitrate_kbps` and `rx_fps`.
      */
     fun `stats`(): FfiSessionStats
+    
+    /**
+     * Stops any active `/v1/directory` live watcher immediately.
+     */
+    fun `stopDirectoryWatch`()
     
     /**
      * Live-switches the actively captured host monitor to `monitor_index` (`0` = primary).
@@ -2927,6 +2993,25 @@ open class SessionController: Disposable, AutoCloseable, SessionControllerInterf
 
     
     /**
+     * Starts a live `/v1/directory` watcher streaming online host updates and decrypted preview
+     * thumbnails to `listener`. Stops any previously active watcher first.
+     */
+    @Throws(FfiException::class)override fun `startDirectoryWatch`(`relayConfig`: FfiRelayConfig, `listener`: DirectoryWatcherListener)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_core_client_ffi_fn_method_sessioncontroller_start_directory_watch(
+        it,
+        
+        FfiConverterTypeFfiRelayConfig.lower(`relayConfig`),
+        FfiConverterTypeDirectoryWatcherListener.lower(`listener`),_status)
+}
+    }
+    
+    
+
+    
+    /**
      * Returns the current session state.
      */override fun `state`(): FfiSessionState {
             return FfiConverterTypeFfiSessionState.lift(
@@ -2955,6 +3040,21 @@ open class SessionController: Disposable, AutoCloseable, SessionControllerInterf
     }
     )
     }
+    
+
+    
+    /**
+     * Stops any active `/v1/directory` live watcher immediately.
+     */override fun `stopDirectoryWatch`()
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_core_client_ffi_fn_method_sessioncontroller_stop_directory_watch(
+        it,
+        _status)
+}
+    }
+    
     
 
     
@@ -3389,6 +3489,69 @@ public object FfiConverterTypeFfiHostLockState: FfiConverterRustBuffer<FfiHostLo
 
 
 
+data class FfiHostPreview (
+    var `roomId`: kotlin.String
+    , 
+    var `screenState`: FfiHostScreenState
+    , 
+    var `locked`: kotlin.Boolean
+    , 
+    var `width`: kotlin.UShort
+    , 
+    var `height`: kotlin.UShort
+    , 
+    var `capturedAtMs`: kotlin.ULong
+    , 
+    var `jpegBytes`: kotlin.ByteArray
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiHostPreview: FfiConverterRustBuffer<FfiHostPreview> {
+    override fun read(buf: ByteBuffer): FfiHostPreview {
+        return FfiHostPreview(
+            FfiConverterString.read(buf),
+            FfiConverterTypeFfiHostScreenState.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterUShort.read(buf),
+            FfiConverterUShort.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterByteArray.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiHostPreview) = (
+            FfiConverterString.allocationSize(value.`roomId`) +
+            FfiConverterTypeFfiHostScreenState.allocationSize(value.`screenState`) +
+            FfiConverterBoolean.allocationSize(value.`locked`) +
+            FfiConverterUShort.allocationSize(value.`width`) +
+            FfiConverterUShort.allocationSize(value.`height`) +
+            FfiConverterULong.allocationSize(value.`capturedAtMs`) +
+            FfiConverterByteArray.allocationSize(value.`jpegBytes`)
+    )
+
+    override fun write(value: FfiHostPreview, buf: ByteBuffer) {
+            FfiConverterString.write(value.`roomId`, buf)
+            FfiConverterTypeFfiHostScreenState.write(value.`screenState`, buf)
+            FfiConverterBoolean.write(value.`locked`, buf)
+            FfiConverterUShort.write(value.`width`, buf)
+            FfiConverterUShort.write(value.`height`, buf)
+            FfiConverterULong.write(value.`capturedAtMs`, buf)
+            FfiConverterByteArray.write(value.`jpegBytes`, buf)
+    }
+}
+
+
+
 data class FfiMonitorInfo (
     var `index`: kotlin.UInt
     , 
@@ -3508,6 +3671,10 @@ data class FfiOnlineHost (
     var `activeClientName`: kotlin.String?
     , 
     var `onlineSinceMs`: kotlin.ULong
+    , 
+    var `locked`: kotlin.Boolean
+    , 
+    var `screenState`: FfiHostScreenState
     
 ){
     
@@ -3533,6 +3700,8 @@ public object FfiConverterTypeFfiOnlineHost: FfiConverterRustBuffer<FfiOnlineHos
             FfiConverterBoolean.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterULong.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterTypeFfiHostScreenState.read(buf),
         )
     }
 
@@ -3545,7 +3714,9 @@ public object FfiConverterTypeFfiOnlineHost: FfiConverterRustBuffer<FfiOnlineHos
             FfiConverterUByte.allocationSize(value.`fps`) +
             FfiConverterBoolean.allocationSize(value.`inSession`) +
             FfiConverterOptionalString.allocationSize(value.`activeClientName`) +
-            FfiConverterULong.allocationSize(value.`onlineSinceMs`)
+            FfiConverterULong.allocationSize(value.`onlineSinceMs`) +
+            FfiConverterBoolean.allocationSize(value.`locked`) +
+            FfiConverterTypeFfiHostScreenState.allocationSize(value.`screenState`)
     )
 
     override fun write(value: FfiOnlineHost, buf: ByteBuffer) {
@@ -3558,6 +3729,8 @@ public object FfiConverterTypeFfiOnlineHost: FfiConverterRustBuffer<FfiOnlineHos
             FfiConverterBoolean.write(value.`inSession`, buf)
             FfiConverterOptionalString.write(value.`activeClientName`, buf)
             FfiConverterULong.write(value.`onlineSinceMs`, buf)
+            FfiConverterBoolean.write(value.`locked`, buf)
+            FfiConverterTypeFfiHostScreenState.write(value.`screenState`, buf)
     }
 }
 
@@ -4546,6 +4719,43 @@ public object FfiConverterTypeFfiGeoPolicyMode: FfiConverterRustBuffer<FfiGeoPol
 
 
 
+enum class FfiHostScreenState {
+    
+    UNKNOWN,
+    ACTIVE,
+    LOCKED,
+    SCREEN_OFF,
+    PRIVACY_BLACKOUT;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiHostScreenState: FfiConverterRustBuffer<FfiHostScreenState> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiHostScreenState.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiHostScreenState) = 4UL
+
+    override fun write(value: FfiHostScreenState, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
 enum class FfiIdrReason {
     
     INITIAL,
@@ -5135,6 +5345,84 @@ public object FfiConverterTypeFfiVpsRegion: FfiConverterRustBuffer<FfiVpsRegion>
 }
 
 
+
+
+
+
+
+/**
+ * UniFFI callback interface for real-time `/v1/directory` host list and encrypted preview updates.
+ */
+public interface DirectoryWatcherListener {
+    
+    fun `onOnlineHosts`(`hosts`: List<FfiOnlineHost>)
+    
+    fun `onHostPreview`(`preview`: FfiHostPreview)
+    
+    companion object
+}
+
+
+
+// Put the implementation in an object so we don't pollute the top-level namespace
+internal object uniffiCallbackInterfaceDirectoryWatcherListener {
+    internal object `onOnlineHosts`: UniffiCallbackInterfaceDirectoryWatcherListenerMethod0 {
+        override fun callback(`uniffiHandle`: Long,`hosts`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeDirectoryWatcherListener.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onOnlineHosts`(
+                    FfiConverterSequenceTypeFfiOnlineHost.lift(`hosts`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `onHostPreview`: UniffiCallbackInterfaceDirectoryWatcherListenerMethod1 {
+        override fun callback(`uniffiHandle`: Long,`preview`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeDirectoryWatcherListener.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onHostPreview`(
+                    FfiConverterTypeFfiHostPreview.lift(`preview`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+
+    internal object uniffiFree: UniffiCallbackInterfaceFree {
+        override fun callback(handle: Long) {
+            FfiConverterTypeDirectoryWatcherListener.handleMap.remove(handle)
+        }
+    }
+
+    internal object uniffiClone: UniffiCallbackInterfaceClone {
+        override fun callback(handle: Long): Long {
+            return FfiConverterTypeDirectoryWatcherListener.handleMap.clone(handle)
+        }
+    }
+
+    internal var vtable = UniffiVTableCallbackInterfaceDirectoryWatcherListener.UniffiByValue(
+        uniffiFree,
+        uniffiClone,
+        `onOnlineHosts`,
+        `onHostPreview`,
+    )
+
+    // Registers the foreign callback with the Rust side.
+    // This method is generated for each callback interface.
+    internal fun register(lib: UniffiLib) {
+        lib.uniffi_core_client_ffi_fn_init_callback_vtable_directorywatcherlistener(vtable)
+    }
+}
+
+/**
+ * The ffiConverter which transforms the Callbacks in to handles to pass to Rust.
+ *
+ * @suppress
+ */
+public object FfiConverterTypeDirectoryWatcherListener: FfiConverterCallbackInterface<DirectoryWatcherListener>()
 
 
 

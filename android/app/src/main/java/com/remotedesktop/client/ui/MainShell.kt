@@ -41,6 +41,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import com.remotedesktop.client.bridge.HostPreviewUiState
 import com.remotedesktop.client.bridge.RelayGeoPolicyUiState
 import com.remotedesktop.client.ui.icons.GlassIcons
 import com.remotedesktop.client.ui.liquid.LiquidGlassAmbientBackground
@@ -51,7 +52,7 @@ import com.remotedesktop.client.ui.theme.LocalEnableFloatingBottomBar
 import com.remotedesktop.client.ui.theme.LocalEnableLiquidGlass
 import com.remotedesktop.client.ui.theme.appleAccentColor
 import com.remotedesktop.client.ui.theme.isInDarkTheme
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.shader.isRenderEffectSupported
@@ -101,6 +102,9 @@ fun MainShell(
     relayGeoPolicy: RelayGeoPolicyUiState = RelayGeoPolicyUiState(),
     onRefreshRelayGeoPolicy: () -> Unit = {},
     onUpdateRelayGeoPolicy: (FfiGeoPolicyMode) -> Unit = {},
+    hostPreviews: Map<String, HostPreviewUiState> = emptyMap(),
+    onStartDirectoryWatch: () -> Unit = {},
+    onStopDirectoryWatch: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val pagerState = rememberPagerState(initialPage = 0) { RootTab.entries.size }
@@ -111,6 +115,8 @@ fun MainShell(
     val density = LocalDensity.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val latestOnRefreshOnlineHosts by rememberUpdatedState(onRefreshOnlineHosts)
+    val latestOnStartDirectoryWatch by rememberUpdatedState(onStartDirectoryWatch)
+    val latestOnStopDirectoryWatch by rememberUpdatedState(onStopDirectoryWatch)
     val tabs = remember { RootTab.entries.map { PillNavTab(it.label, it.icon) } }
 
     var showVpsDialog by remember { mutableStateOf(false) }
@@ -119,9 +125,11 @@ fun MainShell(
         if (importedRelayConfig != null && pagerState.currentPage == 0) {
             lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 latestOnRefreshOnlineHosts()
-                while (true) {
-                    delay(12_000L)
-                    latestOnRefreshOnlineHosts()
+                latestOnStartDirectoryWatch()
+                try {
+                    awaitCancellation()
+                } finally {
+                    latestOnStopDirectoryWatch()
                 }
             }
         }
@@ -136,7 +144,7 @@ fun MainShell(
     val imeVisible = imeBottomDp > 0.dp
     val floatingBottomPadding = if (bottomInset > 0.dp) bottomInset + 10.dp else 18.dp
     val bottomBarClearance =
-        if (enableFloatingBar) 60.dp + floatingBottomPadding + 14.dp else 80.dp + bottomInset
+        if (enableFloatingBar) 66.dp + floatingBottomPadding + 14.dp else 80.dp + bottomInset
     val effectiveBottomBarClearance = if (imeVisible) 0.dp else bottomBarClearance
     val surfaceBg = MaterialTheme.colorScheme.surface
     val enableBlur = LocalEnableBlur.current
@@ -186,6 +194,7 @@ fun MainShell(
                             bottomBarClearance = effectiveBottomBarClearance,
                             importedRelayConfig = importedRelayConfig,
                             onlineHosts = onlineHosts,
+                            hostPreviews = hostPreviews,
                             isDiscoveringHosts = isDiscoveringHosts,
                             pairedHosts = pairedHosts,
                             sessionState = sessionState,

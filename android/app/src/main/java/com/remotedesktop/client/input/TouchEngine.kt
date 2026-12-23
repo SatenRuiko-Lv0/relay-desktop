@@ -1290,30 +1290,36 @@ class TouchEngine(
             TouchActionType.DOWN -> {
                 cancelActiveDirectTouches()
                 val p = cappedPtrs[0]
-                val norm = viewportTransform.screenToNormalized(p.x, p.y)
-                lastDirectTouchNorm = norm.normX to norm.normY
-                activeTouchPointers[p.id] = norm
-                batch.add(FfiTouchPoint(p.id.toUInt(), FfiTouchPhase.DOWN, norm.u16X, norm.u16Y))
+                if (viewportTransform.isScreenPointInsideVideo(p.x, p.y)) {
+                    val norm = viewportTransform.screenToNormalized(p.x, p.y)
+                    lastDirectTouchNorm = norm.normX to norm.normY
+                    activeTouchPointers[p.id] = norm
+                    batch.add(FfiTouchPoint(p.id.toUInt(), FfiTouchPhase.DOWN, norm.u16X, norm.u16Y))
+                }
             }
 
             TouchActionType.POINTER_DOWN -> {
                 for (p in cappedPtrs) {
-                    val norm = viewportTransform.screenToNormalized(p.x, p.y)
-                    val isNew = actionPtr != null && p.id == actionPtr.id
-                    val phase = if (isNew || !activeTouchPointers.containsKey(p.id)) {
-                        FfiTouchPhase.DOWN
-                    } else {
-                        FfiTouchPhase.MOVE
+                    val actionPtr = cappedPtrs.getOrNull(frame.actionIndex)
+                    val isActive = activeTouchPointers.containsKey(p.id)
+                    if (isActive) {
+                        val norm = viewportTransform.screenToNormalized(p.x, p.y)
+                        activeTouchPointers[p.id] = norm
+                        batch.add(FfiTouchPoint(p.id.toUInt(), FfiTouchPhase.MOVE, norm.u16X, norm.u16Y))
+                    } else if ((actionPtr == null || p.id == actionPtr.id) &&
+                        viewportTransform.isScreenPointInsideVideo(p.x, p.y)
+                    ) {
+                        val norm = viewportTransform.screenToNormalized(p.x, p.y)
+                        activeTouchPointers[p.id] = norm
+                        batch.add(FfiTouchPoint(p.id.toUInt(), FfiTouchPhase.DOWN, norm.u16X, norm.u16Y))
                     }
-                    activeTouchPointers[p.id] = norm
-                    batch.add(FfiTouchPoint(p.id.toUInt(), phase, norm.u16X, norm.u16Y))
                 }
             }
 
             TouchActionType.MOVE -> {
                 for (p in cappedPtrs) {
                     // Ignore orphan MOVE frames for pointer IDs never initiated via DOWN/POINTER_DOWN
-                    // on TouchEngine (e.g., secondary pointers leaked after an overlay lifts).
+                    // inside the rendered video area (e.g., black-bar taps or overlay leaks).
                     if (!activeTouchPointers.containsKey(p.id)) {
                         continue
                     }
@@ -1325,11 +1331,13 @@ class TouchEngine(
 
             TouchActionType.POINTER_UP -> {
                 for (p in cappedPtrs) {
-                    val norm = viewportTransform.screenToNormalized(p.x, p.y)
                     if (actionPtr != null && p.id == actionPtr.id) {
-                        activeTouchPointers.remove(p.id)
-                        batch.add(FfiTouchPoint(p.id.toUInt(), FfiTouchPhase.UP, norm.u16X, norm.u16Y))
+                        if (activeTouchPointers.remove(p.id) != null) {
+                            val norm = viewportTransform.screenToNormalized(p.x, p.y)
+                            batch.add(FfiTouchPoint(p.id.toUInt(), FfiTouchPhase.UP, norm.u16X, norm.u16Y))
+                        }
                     } else if (activeTouchPointers.containsKey(p.id)) {
+                        val norm = viewportTransform.screenToNormalized(p.x, p.y)
                         activeTouchPointers[p.id] = norm
                         batch.add(FfiTouchPoint(p.id.toUInt(), FfiTouchPhase.MOVE, norm.u16X, norm.u16Y))
                     }
@@ -1339,19 +1347,22 @@ class TouchEngine(
             TouchActionType.POINTER_CANCEL -> {
                 if (actionPtr == null) {
                     for (p in cappedPtrs) {
-                        val norm = viewportTransform.screenToNormalized(p.x, p.y)
-                        activeTouchPointers.remove(p.id)
-                        batch.add(FfiTouchPoint(p.id.toUInt(), FfiTouchPhase.CANCEL, norm.u16X, norm.u16Y))
+                        if (activeTouchPointers.remove(p.id) != null) {
+                            val norm = viewportTransform.screenToNormalized(p.x, p.y)
+                            batch.add(FfiTouchPoint(p.id.toUInt(), FfiTouchPhase.CANCEL, norm.u16X, norm.u16Y))
+                        }
                     }
                     buildActiveTouchCancels(batch)
                     activeTouchPointers.clear()
                 } else {
                     for (p in cappedPtrs) {
-                        val norm = viewportTransform.screenToNormalized(p.x, p.y)
                         if (p.id == actionPtr.id) {
-                            activeTouchPointers.remove(p.id)
-                            batch.add(FfiTouchPoint(p.id.toUInt(), FfiTouchPhase.CANCEL, norm.u16X, norm.u16Y))
+                            if (activeTouchPointers.remove(p.id) != null) {
+                                val norm = viewportTransform.screenToNormalized(p.x, p.y)
+                                batch.add(FfiTouchPoint(p.id.toUInt(), FfiTouchPhase.CANCEL, norm.u16X, norm.u16Y))
+                            }
                         } else if (activeTouchPointers.containsKey(p.id)) {
+                            val norm = viewportTransform.screenToNormalized(p.x, p.y)
                             activeTouchPointers[p.id] = norm
                             batch.add(FfiTouchPoint(p.id.toUInt(), FfiTouchPhase.MOVE, norm.u16X, norm.u16Y))
                         }
@@ -1361,10 +1372,11 @@ class TouchEngine(
 
             TouchActionType.UP -> {
                 for (p in cappedPtrs) {
-                    val norm = viewportTransform.screenToNormalized(p.x, p.y)
-                    lastDirectTouchNorm = norm.normX to norm.normY
-                    activeTouchPointers.remove(p.id)
-                    batch.add(FfiTouchPoint(p.id.toUInt(), FfiTouchPhase.UP, norm.u16X, norm.u16Y))
+                    if (activeTouchPointers.remove(p.id) != null) {
+                        val norm = viewportTransform.screenToNormalized(p.x, p.y)
+                        lastDirectTouchNorm = norm.normX to norm.normY
+                        batch.add(FfiTouchPoint(p.id.toUInt(), FfiTouchPhase.UP, norm.u16X, norm.u16Y))
+                    }
                 }
                 buildActiveTouchCancels(batch)
                 activeTouchPointers.clear()
@@ -1372,9 +1384,10 @@ class TouchEngine(
 
             TouchActionType.CANCEL -> {
                 for (p in cappedPtrs) {
-                    val norm = viewportTransform.screenToNormalized(p.x, p.y)
-                    activeTouchPointers.remove(p.id)
-                    batch.add(FfiTouchPoint(p.id.toUInt(), FfiTouchPhase.CANCEL, norm.u16X, norm.u16Y))
+                    if (activeTouchPointers.remove(p.id) != null) {
+                        val norm = viewportTransform.screenToNormalized(p.x, p.y)
+                        batch.add(FfiTouchPoint(p.id.toUInt(), FfiTouchPhase.CANCEL, norm.u16X, norm.u16Y))
+                    }
                 }
                 buildActiveTouchCancels(batch)
                 activeTouchPointers.clear()

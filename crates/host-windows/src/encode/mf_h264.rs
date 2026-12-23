@@ -117,6 +117,7 @@ pub fn parse_and_normalize_annex_b(
         is_idr: has_idr,
         data,
         sps_pps_extradata: updated_extradata,
+        fed_input: true,
     }
 }
 
@@ -190,6 +191,7 @@ pub fn parse_and_normalize_hevc_annex_b(
         is_idr: has_idr,
         data,
         sps_pps_extradata: updated_extradata,
+        fed_input: true,
     }
 }
 
@@ -953,6 +955,7 @@ mod win_impl {
                 clean_point,
                 &mut self.cached_extradata,
             );
+            parsed.fed_input = fed_input;
             // If the MFT returned a buffered P-frame despite requesting a forced keyframe
             // (common on async HW MFTs), keep `pending_force_idr` armed so the next frame retries.
             if need_idr && !parsed.is_idr {

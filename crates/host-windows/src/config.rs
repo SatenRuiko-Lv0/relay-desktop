@@ -199,7 +199,7 @@ impl HostSettings {
                 if parsed.host_name.trim().is_empty() {
                     parsed.host_name = default_host_name();
                 }
-                parsed.fps = parsed.fps.clamp(15, 60);
+                parsed.fps = parsed.fps.clamp(15, 120);
                 return parsed;
             }
         }

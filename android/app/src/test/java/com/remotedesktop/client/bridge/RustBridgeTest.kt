@@ -898,6 +898,8 @@ class RustBridgeTest {
             inSession = false,
             activeClientName = null,
             onlineSinceMs = 1000uL,
+            locked = false,
+            screenState = uniffi.core_client_ffi.FfiHostScreenState.ACTIVE,
         )
         val pairedHostA = FfiPairedHost("room-a", ByteArray(32), relayCfg, 1000uL)
 
@@ -1214,6 +1216,76 @@ class RustBridgeTest {
         assertEquals(relayCfg, bridge.importedRelayConfig.value)
         assertEquals("rp-cfg://v1/valid", bridge.savedRelayUri.value)
 
+        bridge.close()
+    }
+
+    @Test
+    fun `directory watch starts stops cleanly and screen_off clears cached preview bitmap`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val controller = mockk<CloseableController>(relaxed = true)
+        val relayCfg = FfiRelayConfig("wss://relay.example:9443/v1/connect", null, "tok", null, false)
+        every { controller.deviceId() } returns "dev-watch"
+        every { controller.listPairedHosts() } returns emptyList()
+        every { controller.transportMode() } returns FfiTransportMode.AUTO
+        every { controller.state() } returns FfiSessionState.Disconnected
+        every { controller.saveRelayConfigUri("rp-cfg://v1/watch") } returns relayCfg
+        every { controller.discoverOnlineHosts(relayCfg) } returns emptyList()
+
+        val parser = object : UriParser {
+            override fun parseRelayConfig(uri: String): FfiRelayConfig = relayCfg
+            override fun parsePairingBundle(uri: String): FfiPairingBundle = error("unused")
+            override fun parseTransportMode(raw: Int): FfiTransportMode = FfiTransportMode.AUTO
+        }
+        val bridge = RustBridge(
+            controllerFactory = SessionControllerFactory { _, _ -> controller },
+            uriParser = parser,
+            ioDispatcher = dispatcher,
+        )
+        bridge.initialize("/tmp/test-watch-dir")
+        bridge.saveRelayConfigUri("rp-cfg://v1/watch")
+        advanceUntilIdle()
+
+        bridge.startDirectoryWatch()
+        advanceUntilIdle()
+        verify(exactly = 1) { controller.startDirectoryWatch(relayCfg, any()) }
+
+        // Sending SCREEN_OFF clears any stale bitmap immediately
+        bridge.applyHostPreviewUpdate(
+            uniffi.core_client_ffi.FfiHostPreview(
+                roomId = "room-w",
+                screenState = uniffi.core_client_ffi.FfiHostScreenState.SCREEN_OFF,
+                locked = true,
+                width = 640u,
+                height = 360u,
+                capturedAtMs = 2000uL,
+                jpegBytes = ByteArray(0),
+            ),
+        )
+        val offState = bridge.hostPreviews.value["room-w"]
+        assertNotNull(offState)
+        assertNull(offState!!.bitmap)
+        assertEquals(uniffi.core_client_ffi.FfiHostScreenState.SCREEN_OFF, offState.screenState)
+        assertTrue(offState.locked)
+
+        // LOCKED metadata-only after an ACTIVE state never leaks stale unlocked pixels
+        bridge.applyHostPreviewUpdate(
+            uniffi.core_client_ffi.FfiHostPreview(
+                roomId = "room-w",
+                screenState = uniffi.core_client_ffi.FfiHostScreenState.LOCKED,
+                locked = true,
+                width = 640u,
+                height = 360u,
+                capturedAtMs = 3000uL,
+                jpegBytes = ByteArray(0),
+            ),
+        )
+        val lockedMetaState = bridge.hostPreviews.value["room-w"]
+        assertNotNull(lockedMetaState)
+        assertNull(lockedMetaState!!.bitmap)
+        assertEquals(uniffi.core_client_ffi.FfiHostScreenState.LOCKED, lockedMetaState.screenState)
+
+        bridge.stopDirectoryWatch()
+        verify(atLeast = 1) { controller.stopDirectoryWatch() }
         bridge.close()
     }
 }

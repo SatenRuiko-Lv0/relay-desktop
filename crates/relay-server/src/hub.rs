@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -9,7 +9,7 @@ use core_proto::{Channel, RelayRegisterPacket, RelayReply, RelayStatus, Role, RE
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 
 use crate::geo::{GeoAccessGuard, GeoPolicyMode, GeoPolicyStatus};
 
@@ -23,6 +23,8 @@ const MAX_EARLY_HOST_MEDIA_FRAMES: usize = 32;
 const MAX_EARLY_HOST_MEDIA_BYTES: usize = 1024 * 1024;
 pub const MAX_ACTIVE_ROOMS: usize = 1024;
 pub const MAX_ONLINE_HOSTS: usize = 256;
+pub const MAX_PREVIEW_B64_LEN: usize = 96 * 1024;
+pub const DIRECTORY_EVENT_BROADCAST_CAP: usize = 64;
 pub const DEFAULT_MAX_CONCURRENT_CONNS: usize = 1024;
 pub const DEFAULT_MAX_CONNS_PER_IP: usize = 64;
 const AUTH_FAIL_WINDOW: Duration = Duration::from_secs(10);
@@ -336,6 +338,16 @@ pub struct HubStats {
     pub bytes_relayed: u64,
 }
 
+pub fn sanitize_screen_state(raw: &str) -> String {
+    match raw.trim() {
+        "active" => "active".to_string(),
+        "locked" => "locked".to_string(),
+        "screen_off" => "screen_off".to_string(),
+        "privacy_blackout" => "privacy_blackout".to_string(),
+        _ => "unknown".to_string(),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OnlineHostInfo {
     pub room_id: String,
@@ -347,6 +359,30 @@ pub struct OnlineHostInfo {
     pub in_session: bool,
     pub active_client_name: Option<String>,
     pub online_since_ms: u64,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub screen_state: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostPreviewSnapshot {
+    pub room_id: String,
+    pub host_id_pub_hex: String,
+    pub screen_state: String,
+    #[serde(default)]
+    pub locked: bool,
+    pub width: u16,
+    pub height: u16,
+    pub captured_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_b64: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum DirectoryBroadcastEvent {
+    HostsUpdated,
+    PreviewUpdated(HostPreviewSnapshot),
 }
 
 #[derive(Default)]
@@ -355,11 +391,15 @@ struct HubInner {
     peer_room: HashMap<u64, String>,
     all_peers: HashMap<u64, PeerHandle>,
     online_hosts: HashMap<String, (u64, OnlineHostInfo)>,
+    host_previews: HashMap<String, (u64, HostPreviewSnapshot)>,
 }
 
 pub struct RelayHub {
     active_token: RwLock<String>,
     token_epoch_tx: watch::Sender<u64>,
+    preview_watcher_count: AtomicUsize,
+    preview_watch_tx: watch::Sender<bool>,
+    directory_events_tx: broadcast::Sender<DirectoryBroadcastEvent>,
     inner: Mutex<HubInner>,
     quic_conns: Mutex<HashMap<u64, quinn::Connection>>,
     global_conn_sem: Arc<Semaphore>,
@@ -419,9 +459,14 @@ impl RelayHub {
         geo_guard: Arc<GeoAccessGuard>,
     ) -> Arc<Self> {
         let (token_epoch_tx, _) = watch::channel(0u64);
+        let (preview_watch_tx, _) = watch::channel(false);
+        let (directory_events_tx, _) = broadcast::channel(DIRECTORY_EVENT_BROADCAST_CAP);
         Arc::new(Self {
             active_token: RwLock::new(initial_token),
             token_epoch_tx,
+            preview_watcher_count: AtomicUsize::new(0),
+            preview_watch_tx,
+            directory_events_tx,
             inner: Mutex::new(HubInner::default()),
             quic_conns: Mutex::new(HashMap::new()),
             global_conn_sem: Arc::new(Semaphore::new(max_global_conns.max(1))),
@@ -532,28 +577,143 @@ impl RelayHub {
         self.token_epoch_tx.subscribe()
     }
 
-    pub fn announce_host(&self, dir_id: u64, info: OnlineHostInfo) -> bool {
-        let mut inner = self.inner.lock().unwrap();
-        if !inner.online_hosts.contains_key(&info.room_id)
-            && inner.online_hosts.len() >= MAX_ONLINE_HOSTS
-        {
-            return false;
+    pub fn subscribe_preview_watch(&self) -> watch::Receiver<bool> {
+        self.preview_watch_tx.subscribe()
+    }
+
+    pub fn has_preview_watchers(&self) -> bool {
+        self.preview_watcher_count.load(Ordering::Acquire) > 0
+    }
+
+    pub fn register_preview_watcher(&self) {
+        if self.preview_watcher_count.fetch_add(1, Ordering::AcqRel) == 0 {
+            let _ = self.preview_watch_tx.send(true);
         }
-        inner
-            .online_hosts
-            .insert(info.room_id.clone(), (dir_id, info));
+    }
+
+    pub fn unregister_preview_watcher(&self) {
+        let prev = self.preview_watcher_count.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            let _ = self.preview_watch_tx.send(false);
+        } else if prev == 0 {
+            // Defensive saturation guard against double-drop misuse.
+            self.preview_watcher_count.store(0, Ordering::Release);
+            let _ = self.preview_watch_tx.send(false);
+        }
+    }
+
+    pub fn subscribe_directory_events(&self) -> broadcast::Receiver<DirectoryBroadcastEvent> {
+        self.directory_events_tx.subscribe()
+    }
+
+    pub fn announce_host(&self, dir_id: u64, info: OnlineHostInfo) -> bool {
+        let changed = {
+            let mut inner = self.inner.lock().unwrap();
+            if !inner.online_hosts.contains_key(&info.room_id)
+                && inner.online_hosts.len() >= MAX_ONLINE_HOSTS
+            {
+                return false;
+            }
+            let diff = match inner.online_hosts.get(&info.room_id) {
+                Some((_, prev)) => {
+                    prev.host_name != info.host_name
+                        || prev.host_id_pub_hex != info.host_id_pub_hex
+                        || prev.width != info.width
+                        || prev.height != info.height
+                        || prev.fps != info.fps
+                        || prev.in_session != info.in_session
+                        || prev.active_client_name != info.active_client_name
+                        || prev.locked != info.locked
+                        || prev.screen_state != info.screen_state
+                }
+                None => true,
+            };
+            inner
+                .online_hosts
+                .insert(info.room_id.clone(), (dir_id, info));
+            diff
+        };
+        if changed {
+            let _ = self
+                .directory_events_tx
+                .send(DirectoryBroadcastEvent::HostsUpdated);
+        }
         true
     }
 
     pub fn remove_announced_host(&self, room_id: &str, dir_id: u64) {
-        let mut inner = self.inner.lock().unwrap();
-        if inner
-            .online_hosts
-            .get(room_id)
-            .is_some_and(|(owner, _)| *owner == dir_id)
-        {
-            inner.online_hosts.remove(room_id);
+        let removed = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner
+                .online_hosts
+                .get(room_id)
+                .is_some_and(|(owner, _)| *owner == dir_id)
+            {
+                inner.online_hosts.remove(room_id);
+                if inner
+                    .host_previews
+                    .get(room_id)
+                    .is_some_and(|(owner, _)| *owner == dir_id)
+                {
+                    inner.host_previews.remove(room_id);
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            let _ = self
+                .directory_events_tx
+                .send(DirectoryBroadcastEvent::HostsUpdated);
         }
+    }
+
+    pub fn update_host_preview(&self, dir_id: u64, snap: HostPreviewSnapshot) -> bool {
+        let (updated_host, ok) = {
+            let mut inner = self.inner.lock().unwrap();
+            let mut host_changed = false;
+            match inner.online_hosts.get_mut(&snap.room_id) {
+                Some((owner, info)) if *owner == dir_id => {
+                    if info.locked != snap.locked || info.screen_state != snap.screen_state {
+                        info.locked = snap.locked;
+                        info.screen_state = snap.screen_state.clone();
+                        host_changed = true;
+                    }
+                }
+                _ => return false,
+            }
+            inner
+                .host_previews
+                .insert(snap.room_id.clone(), (dir_id, snap.clone()));
+            (host_changed, true)
+        };
+        if ok {
+            let _ = self
+                .directory_events_tx
+                .send(DirectoryBroadcastEvent::PreviewUpdated(snap));
+            if updated_host {
+                let _ = self
+                    .directory_events_tx
+                    .send(DirectoryBroadcastEvent::HostsUpdated);
+            }
+        }
+        ok
+    }
+
+    pub fn list_host_previews(&self) -> Vec<HostPreviewSnapshot> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .host_previews
+            .iter()
+            .filter(|(room_id, (owner, _))| {
+                inner
+                    .online_hosts
+                    .get(*room_id)
+                    .is_some_and(|(host_owner, _)| host_owner == owner)
+            })
+            .map(|(_, (_, snap))| snap.clone())
+            .collect()
     }
 
     pub fn list_online_hosts(&self) -> Vec<OnlineHostInfo> {
@@ -668,8 +828,12 @@ impl RelayHub {
             inner.rooms.clear();
             inner.peer_room.clear();
             inner.online_hosts.clear();
+            inner.host_previews.clear();
             inner.all_peers.drain().map(|(_, p)| p).collect()
         };
+        let _ = self
+            .directory_events_tx
+            .send(DirectoryBroadcastEvent::HostsUpdated);
         let next_epoch = self.token_epoch_tx.borrow().wrapping_add(1);
         let _ = self.token_epoch_tx.send(next_epoch);
         let count = drained_peers.len();

@@ -20,10 +20,12 @@ pub use config::{
     InMemoryCredentialStore, InMemoryTrustStoreRepo, SessionConfig, TrustStoreRepository,
 };
 pub use directory::{
-    discover_online_hosts, enroll_with_vps_key, fetch_relay_geo_policy,
-    run_host_directory_announcer, run_host_directory_announcer_with_timeouts, set_relay_geo_policy,
-    GeoPolicyMode, HostAnnounceStatus, OnlineHostEntry, RelayGeoPolicyStatus, VpsRegion,
-    VPS_DIRECTORY_PATH,
+    decrypt_host_preview, discover_online_hosts, encrypt_host_preview, enroll_with_vps_key,
+    fetch_relay_geo_policy, run_directory_watcher, run_host_directory_announcer,
+    run_host_directory_announcer_with_preview, run_host_directory_announcer_with_timeouts,
+    set_relay_geo_policy, GeoPolicyMode, HostAnnounceStatus, HostPreviewFrame, HostPreviewUpload,
+    HostScreenState, OnlineHostEntry, RelayGeoPolicyStatus, VpsRegion, MAX_PREVIEW_B64_LEN,
+    MAX_PREVIEW_JPEG_BYTES, VPS_DIRECTORY_PATH,
 };
 pub use error::ClientError;
 pub use heartbeat::{

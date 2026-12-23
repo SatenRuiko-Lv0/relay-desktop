@@ -283,21 +283,50 @@ class TouchEngineAndViewportTest {
         assertEquals(2, disp.touchBatches.last().size)
         assertTrue(disp.touchBatches.last().all { it.phase == FfiTouchPhase.MOVE })
 
-        // Cap at 10 simultaneous pointers (introduce pointers 2..9 via POINTER_DOWN; 11th/12th dropped)
+        // Cap at 10 simultaneous pointers (introduce pointers 2..9 sequentially via POINTER_DOWN; 11th/12th dropped)
         disp.touchBatches.clear()
+        for (newId in 2 until 10) {
+            val activeList = (0..newId).map { i -> PointerSample(id = i, x = 100f + i * 40f, y = 960f) }
+            engine.onTouchFrame(TouchFrame(TouchActionType.POINTER_DOWN, newId, 90L + newId, activeList))
+        }
         val twelvePointers = (0 until 12).map { i ->
             PointerSample(id = i, x = 100f + i * 40f, y = 960f)
         }
-        engine.onTouchFrame(TouchFrame(TouchActionType.POINTER_DOWN, 9, 100L, twelvePointers))
-        assertEquals(1, disp.touchBatches.size)
-        assertEquals(10, disp.touchBatches[0].size)
+        engine.onTouchFrame(TouchFrame(TouchActionType.POINTER_DOWN, 10, 110L, twelvePointers))
+        assertEquals(8, disp.touchBatches.size)
+        assertEquals(10, disp.touchBatches.last().size)
 
         // Switching back to traditional mouse cancels all active Windows touch contacts cleanly
         engine.setInputMode(InputMode.TRACKPAD)
-        assertEquals(2, disp.touchBatches.size)
-        val cancelBatch = disp.touchBatches[1]
+        assertEquals(9, disp.touchBatches.size)
+        val cancelBatch = disp.touchBatches.last()
         assertEquals(10, cancelBatch.size)
         assertTrue(cancelBatch.all { it.phase == FfiTouchPhase.CANCEL })
+    }
+
+    @Test
+    fun `pointer down ignores inactive black-bar finger that drifted inside video`() {
+        val disp = RecordingDispatcher()
+        // Landscape 2400x1080 displaying 16:9 1920x1080 -> video occupies x in [240, 2160].
+        val engine = TouchEngine(
+            disp,
+            ViewportTransform(viewWidth = 2400f, viewHeight = 1080f, videoWidth = 1920f, videoHeight = 1080f)
+        )
+        engine.setInputMode(InputMode.DIRECT_TOUCH)
+        // Finger 0 taps in the left black bar -> ignored.
+        engine.onTouchFrame(TouchFrame(TouchActionType.DOWN, 0, 10L, listOf(PointerSample(0, 100f, 540f))))
+        assertTrue(disp.touchBatches.isEmpty())
+
+        // Finger 0 drifts inside video, then Finger 1 taps in right black bar -> neither should emit DOWN!
+        engine.onTouchFrame(
+            TouchFrame(
+                TouchActionType.POINTER_DOWN,
+                1,
+                20L,
+                listOf(PointerSample(0, 500f, 540f), PointerSample(1, 2280f, 540f)),
+            )
+        )
+        assertTrue("drifted inactive finger must not phantom-emit DOWN", disp.touchBatches.isEmpty())
     }
 
     @Test
@@ -728,5 +757,95 @@ class TouchEngineAndViewportTest {
         assertEquals(1, disp.touchBatches[0].size)
         assertEquals(7u, disp.touchBatches[0][0].id)
         assertEquals(FfiTouchPhase.MOVE, disp.touchBatches[0][0].phase)
+    }
+
+    @Test
+    fun `direct touch ignores taps starting in letterbox black bars while allowing drags from inside desktop to cross edge`() {
+        val disp = RecordingDispatcher()
+        // 2400x1080 landscape showing 1920x1080 -> fitRect = [240..2160] x [0..1080]
+        val landscapeVp = ViewportTransform(
+            viewWidth = 2400f,
+            viewHeight = 1080f,
+            videoWidth = 1920f,
+            videoHeight = 1080f,
+        )
+        assertFalse(landscapeVp.isScreenPointInsideVideo(80f, 540f))
+        assertFalse(landscapeVp.isScreenPointInsideVideo(239f, 540f))
+        assertTrue(landscapeVp.isScreenPointInsideVideo(240f, 540f))
+        assertTrue(landscapeVp.isScreenPointInsideVideo(2160f, 540f))
+        assertFalse(landscapeVp.isScreenPointInsideVideo(2161f, 540f))
+        assertFalse(landscapeVp.isScreenPointInsideVideo(2320f, 540f))
+        assertFalse(landscapeVp.isScreenPointInsideVideo(Float.NaN, 540f))
+
+        // Zooming 1.5x expands desktop across full width -> x=80f is now inside video!
+        val zoomedVp = landscapeVp.copy(scale = 1.5f).clamped()
+        assertTrue(zoomedVp.isScreenPointInsideVideo(80f, 540f))
+        assertTrue(zoomedVp.isScreenPointInsideVideo(2320f, 540f))
+
+        // Edge shift moves the valid video region in lockstep
+        val shiftedVp = landscapeVp.withEdgeOffsets(-200f, 0f)
+        assertTrue(shiftedVp.isScreenPointInsideVideo(100f, 540f)) // shifted fitLeft = 40f
+        assertFalse(shiftedVp.isScreenPointInsideVideo(2000f, 540f)) // shifted fitRight = 1960f
+
+        // Portrait letterbox top/bottom bars
+        val portraitVp = ViewportTransform(
+            viewWidth = 1080f,
+            viewHeight = 2400f,
+            videoWidth = 1920f,
+            videoHeight = 1080f,
+        )
+        assertFalse(portraitVp.isScreenPointInsideVideo(540f, 100f))
+        assertTrue(portraitVp.isScreenPointInsideVideo(540f, 1200f))
+        assertFalse(portraitVp.isScreenPointInsideVideo(540f, 2300f))
+
+        val engine = TouchEngine(disp, landscapeVp, touchSlopPx = 30f)
+        engine.setInputMode(InputMode.DIRECT_TOUCH)
+
+        // 1) Tapping & dragging in left black bar -> ZERO touch events dispatched!
+        engine.onTouchFrame(TouchFrame(TouchActionType.DOWN, 0, 100L, listOf(PointerSample(0, 80f, 540f))))
+        engine.onTouchFrame(TouchFrame(TouchActionType.MOVE, 0, 116L, listOf(PointerSample(0, 120f, 560f))))
+        engine.onTouchFrame(TouchFrame(TouchActionType.UP, 0, 132L, listOf(PointerSample(0, 120f, 560f))))
+        // 2) Tapping in right black bar -> ZERO touch events dispatched!
+        engine.onTouchFrame(TouchFrame(TouchActionType.DOWN, 0, 200L, listOf(PointerSample(0, 2280f, 540f))))
+        engine.onTouchFrame(TouchFrame(TouchActionType.UP, 0, 220L, listOf(PointerSample(0, 2280f, 540f))))
+        assertTrue("Letterbox black-bar taps must emit zero Windows touch events", disp.touchBatches.isEmpty())
+
+        // 3) Secondary finger touching right black bar while finger 0 is active inside desktop -> ignored
+        engine.onTouchFrame(TouchFrame(TouchActionType.DOWN, 0, 300L, listOf(PointerSample(0, 800f, 540f))))
+        engine.onTouchFrame(
+            TouchFrame(
+                TouchActionType.POINTER_DOWN,
+                1,
+                310L,
+                listOf(PointerSample(0, 800f, 540f), PointerSample(1, 2300f, 540f)),
+            )
+        )
+        assertEquals(2, disp.touchBatches.size)
+        assertEquals(1, disp.touchBatches.last().size)
+        assertEquals(0u, disp.touchBatches.last()[0].id)
+        assertEquals(FfiTouchPhase.MOVE, disp.touchBatches.last()[0].phase)
+
+        engine.onTouchFrame(
+            TouchFrame(
+                TouchActionType.POINTER_UP,
+                1,
+                325L,
+                listOf(PointerSample(0, 820f, 540f), PointerSample(1, 2300f, 540f)),
+            )
+        )
+        assertEquals(1, disp.touchBatches.last().size)
+        assertEquals(0u, disp.touchBatches.last()[0].id)
+        assertEquals(FfiTouchPhase.MOVE, disp.touchBatches.last()[0].phase)
+
+        // 4) Dragging active finger 0 from inside desktop outward into left black bar still tracks & clamps cleanly!
+        engine.onTouchFrame(TouchFrame(TouchActionType.MOVE, 0, 340L, listOf(PointerSample(0, 50f, 540f))))
+        assertEquals(1, disp.touchBatches.last().size)
+        assertEquals(FfiTouchPhase.MOVE, disp.touchBatches.last()[0].phase)
+        assertEquals(0.toUShort(), disp.touchBatches.last()[0].x)
+
+        engine.onTouchFrame(TouchFrame(TouchActionType.UP, 0, 360L, listOf(PointerSample(0, 50f, 540f))))
+        assertEquals(1, disp.touchBatches.last().size)
+        assertEquals(FfiTouchPhase.UP, disp.touchBatches.last()[0].phase)
+        assertEquals(0.toUShort(), disp.touchBatches.last()[0].x)
     }
 }

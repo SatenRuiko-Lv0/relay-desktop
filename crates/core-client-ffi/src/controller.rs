@@ -7,9 +7,9 @@ use tokio::task::JoinHandle;
 
 use core_client::{
     clear_relay_config_uri, discover_online_hosts, enroll_with_vps_key, fetch_relay_geo_policy,
-    load_relay_config_uri, save_relay_config_uri, set_relay_geo_policy, ClientCredential,
-    ClientError, ClientSession, CredentialStore, FileCredentialStore, InMemoryCredentialStore,
-    SessionConfig, SessionHandle, SessionState,
+    load_relay_config_uri, run_directory_watcher, save_relay_config_uri, set_relay_geo_policy,
+    ClientCredential, ClientError, ClientSession, CredentialStore, FileCredentialStore,
+    InMemoryCredentialStore, SessionConfig, SessionHandle, SessionState,
 };
 use core_proto::frame::MAX_UNICODE_TEXT_LEN;
 use core_proto::{
@@ -19,7 +19,8 @@ use core_proto::{
 use core_transport::{DefaultTransportConnector, NetworkRouteCache, SendMetrics, TransportConnector};
 
 use crate::bridge::{
-    self, forward_session_events, CallbackDispatcher, CallbackItem, RateTracker, SessionListener,
+    self, forward_session_events, CallbackDispatcher, CallbackItem, DirectoryWatcherListener,
+    RateTracker, SessionListener,
 };
 use crate::error::FfiError;
 use crate::pairing::{
@@ -91,6 +92,7 @@ pub struct SessionController {
     dispatcher: Arc<CallbackDispatcher>,
     config: RwLock<SessionConfig>,
     active: Mutex<Option<ActiveSession>>,
+    directory_watch_stop: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     lifecycle_gen: Arc<AtomicU64>,
     last_state: Arc<RwLock<FfiSessionState>>,
     last_monitors: Arc<RwLock<FfiMonitorList>>,
@@ -128,6 +130,7 @@ impl SessionController {
             dispatcher,
             config: RwLock::new(config),
             active: Mutex::new(None),
+            directory_watch_stop: Mutex::new(None),
             lifecycle_gen: Arc::new(AtomicU64::new(0)),
             last_state: Arc::new(RwLock::new(FfiSessionState::Disconnected)),
             last_monitors: Arc::new(RwLock::new(FfiMonitorList::default())),
@@ -161,6 +164,7 @@ impl SessionController {
         cred: ClientCredential,
         identity: core_proto::IdentityKeypair,
     ) -> Result<(), FfiError> {
+        self.stop_directory_watch();
         let my_gen = self.lifecycle_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let mut purged_state = self.dispatcher.purge_before_gen(my_gen);
         if let Some(prev_active) = self.active.lock().unwrap().take() {
@@ -313,6 +317,7 @@ impl SessionController {
 
 impl Drop for SessionController {
     fn drop(&mut self) {
+        self.stop_directory_watch();
         self.dispatcher.close_and_clear();
         if let Some(active) = self.active.lock().unwrap().take() {
             active.session_task.abort();
@@ -447,6 +452,52 @@ impl SessionController {
         Ok(hosts.into_iter().map(FfiOnlineHost::from).collect())
     }
 
+    /// Starts a live `/v1/directory` watcher streaming online host updates and decrypted preview
+    /// thumbnails to `listener`. Stops any previously active watcher first.
+    pub fn start_directory_watch(
+        &self,
+        relay_config: FfiRelayConfig,
+        listener: Box<dyn DirectoryWatcherListener>,
+    ) -> Result<(), FfiError> {
+        self.stop_directory_watch();
+        let allow_empty = self.config.read().unwrap().allow_empty_token_for_test;
+        let endpoint = validate_ffi_relay_config(relay_config, allow_empty)?;
+        let rt = bridge::runtime()?;
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        *self.directory_watch_stop.lock().unwrap() = Some(stop_tx);
+        let listener: Arc<dyn DirectoryWatcherListener> = Arc::from(listener);
+        let listener_hosts = Arc::clone(&listener);
+        let listener_prev = Arc::clone(&listener);
+        rt.spawn(async move {
+            run_directory_watcher(
+                endpoint,
+                stop_rx,
+                move |hosts| {
+                    let mapped: Vec<FfiOnlineHost> =
+                        hosts.into_iter().map(FfiOnlineHost::from).collect();
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        listener_hosts.on_online_hosts(mapped);
+                    }));
+                },
+                move |preview| {
+                    let mapped = preview.into();
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        listener_prev.on_host_preview(mapped);
+                    }));
+                },
+            )
+            .await;
+        });
+        Ok(())
+    }
+
+    /// Stops any active `/v1/directory` live watcher immediately.
+    pub fn stop_directory_watch(&self) {
+        if let Some(tx) = self.directory_watch_stop.lock().unwrap().take() {
+            let _ = tx.send(true);
+        }
+    }
+
     /// Queries the VPS `/v1/directory` for the active GeoIP access-guard policy & statistics.
     pub fn fetch_relay_geo_policy(
         &self,
@@ -501,6 +552,7 @@ impl SessionController {
         })?;
 
         let cfg = self.config.read().unwrap().clone();
+        self.stop_directory_watch();
         let endpoint = validate_ffi_relay_config(relay_config, cfg.allow_empty_token_for_test)?;
         let identity = self.store.load_or_create_identity()?;
 

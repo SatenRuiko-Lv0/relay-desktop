@@ -5626,6 +5626,8 @@ async fn host_does_not_send_unprompted_monitor_list_and_directory_announcer_reco
         fps: 60,
         in_session: false,
         active_client_name: None,
+        locked: false,
+        screen_state: core_client::HostScreenState::Unknown,
     });
     let (shut_tx, shut_rx) = watch::channel(false);
     let ann_task = tokio::spawn(run_host_directory_announcer_with_timeouts(

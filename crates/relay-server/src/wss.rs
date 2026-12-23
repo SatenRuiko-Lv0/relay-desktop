@@ -19,11 +19,15 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, warn};
 
 use crate::geo::GeoPolicyMode;
-use crate::hub::{OnlineHostInfo, PeerRegistrationGuard, RelayHub, RelayOutbound};
+use crate::hub::{
+    sanitize_screen_state, DirectoryBroadcastEvent, HostPreviewSnapshot, OnlineHostInfo,
+    PeerRegistrationGuard, RelayHub, RelayOutbound, MAX_PREVIEW_B64_LEN,
+};
 use crate::tcp_relay::{configure_raw_tcp_socket, AbortOnDrop, WRITER_DRAIN_TIMEOUT};
 
 const DIRECTORY_PATH: &str = "/v1/directory";
 const DIRECTORY_IDLE_TIMEOUT: Duration = Duration::from_secs(70);
+const PREVIEW_WATCH_INTERVAL_MS: u64 = 1_500;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -31,6 +35,9 @@ const MAX_WS_FEED_BATCH: usize = 32;
 /// Hard pre-authentication WebSocket message/frame cap (8 KiB) preventing unauthenticated 16 MiB
 /// OOM amplification on both `/v1/connect` and `/v1/directory`.
 pub const PRE_AUTH_MAX_WS_MSG_LEN: usize = 8 * 1024;
+/// Post-authentication `/v1/directory` cap (128 KiB) accommodating base64-encoded encrypted
+/// `<= 64 KiB` desktop preview thumbnails without reopening pre-auth OOM risk.
+pub const POST_AUTH_DIRECTORY_MAX_WS_MSG_LEN: usize = 128 * 1024;
 const MAX_DIRECTORY_NAME_CHARS: usize = 64;
 
 struct DirectoryAnnounceGuard {
@@ -42,6 +49,28 @@ impl Drop for DirectoryAnnounceGuard {
     fn drop(&mut self) {
         self.hub.remove_announced_host(&self.room_id, self.dir_id);
     }
+}
+
+struct DirectoryWatcherGuard {
+    hub: Arc<RelayHub>,
+}
+impl Drop for DirectoryWatcherGuard {
+    fn drop(&mut self) {
+        self.hub.unregister_preview_watcher();
+    }
+}
+
+async fn upgrade_directory_ws(
+    ws: tokio_tungstenite::WebSocketStream<tokio_rustls::server::TlsStream<TcpStream>>,
+    max_rx_len: usize,
+) -> tokio_tungstenite::WebSocketStream<tokio_rustls::server::TlsStream<TcpStream>> {
+    let mut cfg = WebSocketConfig::default();
+    cfg.max_message_size = Some(max_rx_len);
+    cfg.max_frame_size = Some(max_rx_len);
+    cfg.write_buffer_size = 0;
+    cfg.max_write_buffer_size = POST_AUTH_DIRECTORY_MAX_WS_MSG_LEN + 4096;
+    let tls_stream = ws.into_inner();
+    tokio_tungstenite::WebSocketStream::from_raw_socket(tls_stream, WsRole::Server, Some(cfg)).await
 }
 
 pub async fn run_wss_listener(
@@ -409,6 +438,14 @@ struct DirectoryRequest {
     #[serde(default)]
     active_client_name: Option<String>,
     #[serde(default)]
+    locked: bool,
+    #[serde(default)]
+    screen_state: Option<String>,
+    #[serde(default)]
+    captured_at_ms: u64,
+    #[serde(default)]
+    preview_b64: Option<String>,
+    #[serde(default)]
     policy: Option<String>,
 }
 
@@ -558,6 +595,108 @@ async fn handle_directory_ws(
             let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.close(None)).await;
             Ok(())
         }
+        "watch_directory" => {
+            let mut ws = upgrade_directory_ws(ws, PRE_AUTH_MAX_WS_MSG_LEN).await;
+            let mut dir_events_rx = hub.subscribe_directory_events();
+            let mut epoch_rx = hub.subscribe_token_epoch();
+            let initial_epoch = *epoch_rx.borrow();
+            hub.register_preview_watcher();
+            let _watch_guard = DirectoryWatcherGuard {
+                hub: Arc::clone(&hub),
+            };
+
+            let initial_hosts = hub.list_online_hosts();
+            if !send_dir_json(
+                &mut ws,
+                json!({ "ok": true, "event": "hosts", "hosts": initial_hosts }),
+            )
+            .await
+            {
+                let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.close(None)).await;
+                return Ok(());
+            }
+            for snap in hub.list_host_previews() {
+                if !send_dir_json(&mut ws, json!({ "event": "preview", "preview": snap })).await {
+                    let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.close(None)).await;
+                    return Ok(());
+                }
+            }
+
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = epoch_rx.changed() => {
+                        if changed.is_err() || *epoch_rx.borrow() != initial_epoch {
+                            break;
+                        }
+                    }
+                    evt = dir_events_rx.recv() => {
+                        match evt {
+                            Ok(DirectoryBroadcastEvent::HostsUpdated) => {
+                                let hosts = hub.list_online_hosts();
+                                if !send_dir_json(&mut ws, json!({ "event": "hosts", "hosts": hosts })).await {
+                                    break;
+                                }
+                            }
+                            Ok(DirectoryBroadcastEvent::PreviewUpdated(snap)) => {
+                                if !send_dir_json(&mut ws, json!({ "event": "preview", "preview": snap })).await {
+                                    break;
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                let hosts = hub.list_online_hosts();
+                                if !send_dir_json(&mut ws, json!({ "event": "hosts", "hosts": hosts })).await {
+                                    break;
+                                }
+                                let mut send_ok = true;
+                                for snap in hub.list_host_previews() {
+                                    if !send_dir_json(&mut ws, json!({ "event": "preview", "preview": snap })).await {
+                                        send_ok = false;
+                                        break;
+                                    }
+                                }
+                                if !send_ok {
+                                    break;
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                    next = tokio::time::timeout(DIRECTORY_IDLE_TIMEOUT, ws.next()) => {
+                        match next {
+                            Ok(Some(Ok(Message::Text(txt)))) => {
+                                if txt.len() > PRE_AUTH_MAX_WS_MSG_LEN {
+                                    break;
+                                }
+                                if let Ok(upd) = serde_json::from_str::<DirectoryRequest>(txt.as_ref()) {
+                                    if !hub.token_matches(&upd.relay_token) {
+                                        break;
+                                    }
+                                    if upd.action == "ping"
+                                        && !send_dir_json(&mut ws, json!({ "ok": true, "event": "pong" })).await
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok(Some(Ok(Message::Ping(p)))) => {
+                                if !matches!(
+                                    tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.send(Message::Pong(p))).await,
+                                    Ok(Ok(()))
+                                ) {
+                                    break;
+                                }
+                            }
+                            Ok(Some(Ok(Message::Pong(_)))) => {}
+                            _ => break,
+                        }
+                    }
+                }
+            }
+
+            let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.close(None)).await;
+            Ok(())
+        }
         "announce_host" => {
             let room_id = req.room_id.trim().to_string();
             let valid_pub_hex = req.host_id_pub_hex.len() == 64
@@ -571,6 +710,7 @@ async fn handle_directory_ws(
                 let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.close(None)).await;
                 return Ok(());
             }
+            let mut ws = upgrade_directory_ws(ws, POST_AUTH_DIRECTORY_MAX_WS_MSG_LEN).await;
             let dir_id = hub.next_directory_id();
             let online_since = unix_now_ms();
             let mut current = OnlineHostInfo {
@@ -591,6 +731,10 @@ async fn handle_directory_ws(
                 in_session: req.in_session,
                 active_client_name: sanitize_opt_client_name(req.active_client_name),
                 online_since_ms: online_since,
+                locked: req.locked,
+                screen_state: sanitize_screen_state(
+                    req.screen_state.as_deref().unwrap_or("unknown"),
+                ),
             };
             if !hub.announce_host(dir_id, current.clone()) {
                 let _ = send_dir_json(
@@ -606,7 +750,18 @@ async fn handle_directory_ws(
                 room_id: room_id.clone(),
                 dir_id,
             };
-            if !send_dir_json(&mut ws, json!({ "ok": true })).await {
+            let mut preview_watch_rx = hub.subscribe_preview_watch();
+            let initial_watch = *preview_watch_rx.borrow_and_update();
+            if !send_dir_json(
+                &mut ws,
+                json!({
+                    "ok": true,
+                    "preview_watch": initial_watch,
+                    "interval_ms": PREVIEW_WATCH_INTERVAL_MS,
+                }),
+            )
+            .await
+            {
                 let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.close(None)).await;
                 return Ok(());
             }
@@ -621,15 +776,72 @@ async fn handle_directory_ws(
                             break;
                         }
                     }
+                    watch_chg = preview_watch_rx.changed() => {
+                        if watch_chg.is_err() {
+                            break;
+                        }
+                        let active = *preview_watch_rx.borrow_and_update();
+                        if !send_dir_json(
+                            &mut ws,
+                            json!({
+                                "event": "preview_watch",
+                                "active": active,
+                                "interval_ms": PREVIEW_WATCH_INTERVAL_MS,
+                            }),
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
                     next = tokio::time::timeout(DIRECTORY_IDLE_TIMEOUT, ws.next()) => {
                         match next {
                             Ok(Some(Ok(Message::Text(txt)))) => {
-                                if txt.len() > PRE_AUTH_MAX_WS_MSG_LEN {
+                                if txt.len() > POST_AUTH_DIRECTORY_MAX_WS_MSG_LEN {
                                     break;
                                 }
                                 if let Ok(upd) = serde_json::from_str::<DirectoryRequest>(txt.as_ref()) {
                                     if !hub.token_matches(&upd.relay_token) {
                                         break;
+                                    }
+                                    if upd.action == "preview_frame" {
+                                        if upd
+                                            .preview_b64
+                                            .as_ref()
+                                            .is_some_and(|b| b.len() > MAX_PREVIEW_B64_LEN)
+                                        {
+                                            let _ = send_dir_json(
+                                                &mut ws,
+                                                json!({ "ok": false, "error": "preview payload too large" }),
+                                            )
+                                            .await;
+                                            continue;
+                                        }
+                                        let screen_state = sanitize_screen_state(
+                                            upd.screen_state.as_deref().unwrap_or("unknown"),
+                                        );
+                                        let captured_at_ms = if upd.captured_at_ms > 0 {
+                                            upd.captured_at_ms
+                                        } else {
+                                            unix_now_ms()
+                                        };
+                                        let snap = HostPreviewSnapshot {
+                                            room_id: current.room_id.clone(),
+                                            host_id_pub_hex: current.host_id_pub_hex.clone(),
+                                            screen_state: screen_state.clone(),
+                                            locked: upd.locked,
+                                            width: upd.width,
+                                            height: upd.height,
+                                            captured_at_ms,
+                                            preview_b64: upd.preview_b64.filter(|s| !s.is_empty()),
+                                        };
+                                        current.locked = upd.locked;
+                                        current.screen_state = screen_state;
+                                        let _ = hub.update_host_preview(dir_id, snap);
+                                        if !send_dir_json(&mut ws, json!({ "ok": true })).await {
+                                            break;
+                                        }
+                                        continue;
                                     }
                                     if !upd.host_name.trim().is_empty() {
                                         current.host_name = upd
@@ -645,6 +857,10 @@ async fn handle_directory_ws(
                                     current.in_session = upd.in_session;
                                     current.active_client_name =
                                         sanitize_opt_client_name(upd.active_client_name);
+                                    current.locked = upd.locked;
+                                    if let Some(ref ss) = upd.screen_state {
+                                        current.screen_state = sanitize_screen_state(ss);
+                                    }
                                     let _ = hub.announce_host(dir_id, current.clone());
                                     if !send_dir_json(&mut ws, json!({ "ok": true })).await {
                                         break;

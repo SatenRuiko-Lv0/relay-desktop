@@ -86,8 +86,11 @@ pub(crate) fn build_quic_endpoint(
 
     let mut transport_cfg = quinn::TransportConfig::default();
     let mut cubic = quinn::congestion::CubicConfig::default();
-    cubic.initial_window(256 * 1024);
+    cubic.initial_window(512 * 1024);
     transport_cfg.congestion_controller_factory(Arc::new(cubic));
+    transport_cfg.stream_receive_window((4 * 1024 * 1024u32).into());
+    transport_cfg.receive_window((8 * 1024 * 1024u32).into());
+    transport_cfg.send_window(8 * 1024 * 1024);
     transport_cfg.keep_alive_interval(Some(Duration::from_secs(5)));
     transport_cfg.max_idle_timeout(Some(
         Duration::from_secs(20)
@@ -103,7 +106,12 @@ pub(crate) fn build_quic_endpoint(
     } else {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
     };
-    let mut endpoint = quinn::Endpoint::client(bind_addr)?;
+    let std_sock = std::net::UdpSocket::bind(bind_addr)?;
+    let _ = std_sock.set_nonblocking(true);
+    crate::lan::configure_high_throughput_udp_socket(&std_sock);
+    let runtime = quinn::default_runtime()
+        .ok_or_else(|| TransportError::Quic("no active tokio runtime for QuicTransport".into()))?;
+    let mut endpoint = quinn::Endpoint::new(quinn::EndpointConfig::default(), None, std_sock, runtime)?;
     endpoint.set_default_client_config(client_cfg);
     Ok(endpoint)
 }

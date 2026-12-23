@@ -81,12 +81,14 @@ import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import uniffi.core_client_ffi.FfiDirectPathKind
 import uniffi.core_client_ffi.FfiDisplayConfig
 import uniffi.core_client_ffi.FfiHostLockState
 import uniffi.core_client_ffi.FfiOnlineHost
 import uniffi.core_client_ffi.FfiQualityConfig
 import uniffi.core_client_ffi.FfiSessionState
 import uniffi.core_client_ffi.FfiTransportMode
+import uniffi.core_client_ffi.FfiVideoConfig
 
 @Composable
 fun RemoteDesktopApp(
@@ -98,6 +100,8 @@ fun RemoteDesktopApp(
     touchFeedbackEvents: SharedFlow<TouchFeedbackEvent>,
     decodedVideoSizeFlow: StateFlow<Pair<Int, Int>?>,
     isLandscape: Boolean,
+    maxDisplayRefreshHz: Int = 60,
+    onTargetFpsChanged: (Int) -> Unit = {},
     onToggleOrientation: () -> Unit,
     onSessionActiveChanged: (active: Boolean, autoLandscape: Boolean) -> Unit,
     onPushClipboard: () -> Boolean,
@@ -109,6 +113,7 @@ fun RemoteDesktopApp(
     val deviceId by rustBridge.deviceId.collectAsState()
     val pairedHosts by rustBridge.pairedHosts.collectAsState()
     val onlineHosts by rustBridge.onlineHosts.collectAsState()
+    val hostPreviews by rustBridge.hostPreviews.collectAsState()
     val isDiscoveringHosts by rustBridge.isDiscoveringHosts.collectAsState()
     val savedRelayUri by rustBridge.savedRelayUri.collectAsState()
     val transportMode by rustBridge.transportMode.collectAsState()
@@ -175,7 +180,10 @@ fun RemoteDesktopApp(
                 sessionState = sessionState,
                 transportMode = transportMode,
                 isLandscape = isLandscape,
+                maxDisplayRefreshHz = maxDisplayRefreshHz,
+                onTargetFpsChanged = onTargetFpsChanged,
                 onToggleOrientation = onToggleOrientation,
+                videoConfig = videoConfig,
                 videoWidth = (decodedVideoSize?.first ?: videoConfig?.width?.toInt() ?: 1920).coerceAtLeast(1),
                 videoHeight = (decodedVideoSize?.second ?: videoConfig?.height?.toInt() ?: 1080).coerceAtLeast(1),
                 currentHostName = activeHostName ?: activeRoomId ?: "当前主机",
@@ -244,6 +252,7 @@ fun RemoteDesktopApp(
                 savedRelayUri = savedRelayUri,
                 importedRelayConfig = importedRelayConfig,
                 onlineHosts = onlineHosts,
+                hostPreviews = hostPreviews,
                 isDiscoveringHosts = isDiscoveringHosts,
                 pairedHosts = pairedHosts,
                 connectionHistory = connectionHistory,
@@ -254,6 +263,8 @@ fun RemoteDesktopApp(
                 onSaveRelayUri = { uri -> rustBridge.saveRelayConfigUri(uri) },
                 onClearRelayUri = { rustBridge.clearSavedRelayConfig() },
                 onRefreshOnlineHosts = { rustBridge.refreshOnlineHosts() },
+                onStartDirectoryWatch = { rustBridge.startDirectoryWatch() },
+                onStopDirectoryWatch = { rustBridge.stopDirectoryWatch() },
                 onConnectOnlineHost = { host -> rustBridge.connectOnlineHost(host) },
                 onConnectPairedHost = { roomId -> rustBridge.connect(roomId) },
                 onRemovePairedHost = { roomId -> rustBridge.removePairedHost(roomId) },
@@ -385,7 +396,10 @@ private fun RemoteSessionScreen(
     sessionState: FfiSessionState,
     transportMode: FfiTransportMode,
     isLandscape: Boolean,
+    maxDisplayRefreshHz: Int = 60,
+    onTargetFpsChanged: (Int) -> Unit = {},
     onToggleOrientation: () -> Unit,
+    videoConfig: FfiVideoConfig? = null,
     videoWidth: Int,
     videoHeight: Int,
     currentHostName: String,
@@ -425,6 +439,7 @@ private fun RemoteSessionScreen(
     var viewSizeW by remember { mutableFloatStateOf(0f) }
     var viewSizeH by remember { mutableFloatStateOf(0f) }
     var panelUiState by remember { mutableStateOf(ControlPanelUiState()) }
+    var userPickedFps by remember { mutableStateOf(false) }
     var drawerExpanded by remember { mutableStateOf(false) }
     var leftQuickRailExpanded by remember { mutableStateOf(false) }
     var keyboardBarVisible by remember { mutableStateOf(false) }
@@ -583,15 +598,48 @@ private fun RemoteSessionScreen(
 
     LaunchedEffect(activeRoomId) {
         panelUiState = ControlPanelUiState(directCommitEnabled = panelUiState.directCommitEnabled)
+        userPickedFps = false
         zoomEnabled = false
         touchEngine.setZoomEnabled(false)
         syncTransformAndCursorImmediately()
         isUnlocking = false
         lastSeenUipiSeq = 0u
+        onTargetFpsChanged(panelUiState.selectedFps)
+    }
+
+    LaunchedEffect(sessionState, userPickedFps) {
+        if (!userPickedFps && sessionState is FfiSessionState.Connected) {
+            rustBridge.stats.collect { st ->
+                val activeTx = resolveActiveTransport(sessionState, st)
+                val isLan = st.directPath == FfiDirectPathKind.LAN_DIRECT || isLanDirectTransport(activeTx)
+                if (panelUiState.maxFpsMode != isLan) {
+                    panelUiState = panelUiState.copy(
+                        maxFpsMode = isLan,
+                        selectedFps = if (!isLan && panelUiState.maxFpsMode) 60 else panelUiState.selectedFps,
+                    )
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(videoConfig?.fps) {
+        val cfgFps = videoConfig?.fps?.toInt() ?: return@LaunchedEffect
+        if (cfgFps in 15..240) {
+            onTargetFpsChanged(cfgFps)
+            if (panelUiState.maxFpsMode) {
+                if (panelUiState.selectedFps != cfgFps) {
+                    panelUiState = panelUiState.copy(selectedFps = cfgFps)
+                }
+            } else if (!userPickedFps && panelUiState.selectedFps != cfgFps && cfgFps in listOf(60, 90, 120)) {
+                panelUiState = panelUiState.copy(selectedFps = cfgFps)
+            }
+        }
     }
 
     LaunchedEffect(sessionState is FfiSessionState.Connected) {
         if (sessionState !is FfiSessionState.Connected) {
+            panelUiState = ControlPanelUiState(directCommitEnabled = panelUiState.directCommitEnabled)
+            userPickedFps = false
             effectiveStickyTracker.releaseAll()
             drawerExpanded = false
             leftQuickRailExpanded = false
@@ -1029,6 +1077,9 @@ private fun RemoteSessionScreen(
             zoomScale = reportedZoomScale,
             transportMode = transportMode,
             isLandscape = isLandscape,
+            maxDisplayRefreshHz = maxDisplayRefreshHz,
+            activeVideoFps = videoConfig?.fps?.toInt() ?: 0,
+            onTargetFpsChanged = onTargetFpsChanged,
             showConnectionHud = showConnectionHud,
             onToggleShowConnectionHud = onToggleShowConnectionHud,
             showVirtualMouseWheel = showVirtualMouseWheel,
@@ -1048,7 +1099,12 @@ private fun RemoteSessionScreen(
             keyboardBarVisible = keyboardBarVisible,
             bannerText = bannerText,
             panelUiState = panelUiState,
-            onPanelUiStateChange = { panelUiState = it },
+            onPanelUiStateChange = { updated ->
+                if (updated.maxFpsMode != panelUiState.maxFpsMode || updated.selectedFps != panelUiState.selectedFps) {
+                    userPickedFps = true
+                }
+                panelUiState = updated
+            },
             keySender = keySender,
             onToggleInputMode = { newMode ->
                 touchEngine.setInputMode(newMode)
@@ -1340,7 +1396,7 @@ private fun SessionStatusAndTelemetryLayer(
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .zIndex(4f)
-                    .padding(start = 4.dp, top = safeInsets.top + 6.dp),
+                    .padding(start = maxOf(4.dp, safeInsets.start), top = safeInsets.top + 6.dp),
             ) {
                 Column(
                     verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -1395,6 +1451,9 @@ private fun SessionRightControlsLayer(
     zoomScale: Float,
     transportMode: FfiTransportMode,
     isLandscape: Boolean,
+    maxDisplayRefreshHz: Int = 60,
+    activeVideoFps: Int = 0,
+    onTargetFpsChanged: (Int) -> Unit = {},
     showConnectionHud: Boolean,
     onToggleShowConnectionHud: (Boolean) -> Unit,
     showVirtualMouseWheel: Boolean,
@@ -1470,6 +1529,9 @@ private fun SessionRightControlsLayer(
         zoomScale = zoomScale,
         transportMode = transportMode,
         isLandscape = isLandscape,
+        maxDisplayRefreshHz = maxDisplayRefreshHz,
+        activeVideoFps = activeVideoFps,
+        onTargetFpsChanged = onTargetFpsChanged,
         showConnectionHud = showConnectionHud,
         onToggleShowConnectionHud = onToggleShowConnectionHud,
         showVirtualMouseWheel = showVirtualMouseWheel,

@@ -114,6 +114,26 @@ impl DisplayManager for Win32DisplayManager {
         *self.active_device_name.lock().unwrap() = device_name;
     }
 
+    fn active_monitor_refresh_hz(&self) -> Option<u8> {
+        if self.mock_mode {
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            let active_dev = self.active_device_name.lock().unwrap().clone();
+            let dm = query_device_devmode(active_dev.as_deref()).ok()?;
+            if (2..=240).contains(&dm.dmDisplayFrequency) {
+                Some(dm.dmDisplayFrequency as u8)
+            } else {
+                None
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
     fn apply_config(&self, cfg: DisplayConfig) -> Result<DisplayState, HostError> {
         cfg.validate()?;
 

@@ -3,7 +3,7 @@ use crate::error::HostError;
 
 #[cfg(windows)]
 mod win_impl {
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use windows::core::Interface;
     use windows::Win32::Foundation::{E_ACCESSDENIED, HMODULE};
@@ -377,271 +377,299 @@ mod win_impl {
                         self.recreate()?;
                     }
                 }
-                let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
-                let mut resource = None;
-                let timeout_ms = (1000 / self.fps as u32).clamp(4, 33);
-                if let Err(err) =
-                    self.duplication
-                        .AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource)
-                {
-                    let code = err.code();
-                    if code == DXGI_ERROR_WAIT_TIMEOUT {
-                        return Ok(None);
-                    }
-                    if code == DXGI_ERROR_ACCESS_LOST {
-                        self.recreate()?;
-                        return Ok(None);
-                    }
-                    if code == E_ACCESSDENIED {
-                        return Err(HostError::AccessDenied(format!(
-                            "AcquireNextFrame denied: {err}"
-                        )));
-                    }
-                    return Err(HostError::Capture(format!("AcquireNextFrame failed: {err}")));
-                }
+                let total_timeout_ms = (1000 / self.fps.max(1) as u32).clamp(2, 33);
+                let deadline = Instant::now() + Duration::from_millis(total_timeout_ms as u64);
 
-                let res = (|| -> Result<Option<CapturedFrame>, HostError> {
-                    // Skip pure pointer/metadata updates (`LastPresentTime == 0 && AccumulatedFrames == 0`):
-                    // - Before the first desktop present, the DXGI surface can be uninitialized all-black.
-                    // - After the first desktop present, skipping avoids a redundant 16+ MB GPU copy & hash
-                    //   (cached `last_frame` in `run_capture_thread` serves forced IDRs immediately).
-                    if frame_info.LastPresentTime == 0 && frame_info.AccumulatedFrames == 0 {
-                        if self.has_desktop_image {
+                for _retry in 0..16 {
+                    let remaining_ms = deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .min(total_timeout_ms as u128) as u32;
+                    let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+                    let mut resource = None;
+                    if let Err(err) =
+                        self.duplication
+                            .AcquireNextFrame(remaining_ms, &mut frame_info, &mut resource)
+                    {
+                        let code = err.code();
+                        if code == DXGI_ERROR_WAIT_TIMEOUT {
                             return Ok(None);
                         }
-                        if self.empty_present_skips < MAX_INITIAL_EMPTY_PRESENT_SKIPS {
-                            self.empty_present_skips += 1;
+                        if code == DXGI_ERROR_ACCESS_LOST {
+                            self.recreate()?;
                             return Ok(None);
                         }
-                    } else {
-                        self.has_desktop_image = true;
+                        if code == E_ACCESSDENIED {
+                            return Err(HostError::AccessDenied(format!(
+                                "AcquireNextFrame denied: {err}"
+                            )));
+                        }
+                        return Err(HostError::Capture(format!("AcquireNextFrame failed: {err}")));
                     }
-                    // Query DXGI dirty-rect / moved-rect metadata when we already have a cached frame
-                    // so unchanged frames skip GPU->CPU copies and 16MB FNV-1a hashing completely.
-                    let mut dirty_rects_only: Option<Vec<(i32, i32, i32, i32)>> = None;
-                    if self.has_desktop_image && self.last_bgra.is_some() {
-                        let meta_bytes = frame_info.TotalMetadataBufferSize as usize;
-                        if meta_bytes == 0 && frame_info.AccumulatedFrames == 0 {
-                            return Ok(None);
-                        }
-                        if meta_bytes > 0 {
-                            if self.meta_buf.len() < meta_bytes {
-                                self.meta_buf.resize(meta_bytes, 0);
+
+                    // Outcome distinguishes real frames (`Some(frame)`), early non-image skips
+                    // (`Ok(None)` with `early_skip = true`, retry within the same frame slot),
+                    // and terminal skips (`early_skip = false`).
+                    let mut early_skip = false;
+                    let res = (|| -> Result<Option<CapturedFrame>, HostError> {
+                        // Skip pure pointer/metadata updates (`LastPresentTime == 0 && AccumulatedFrames == 0`):
+                        // - Before the first desktop present, the DXGI surface can be uninitialized all-black.
+                        // - After the first desktop present, retry within the same frame slot instead of
+                        //   returning early and sleeping away an entire 16.67ms frame period.
+                        if frame_info.LastPresentTime == 0 && frame_info.AccumulatedFrames == 0 {
+                            if self.has_desktop_image {
+                                early_skip = true;
+                                return Ok(None);
                             }
-                            let mut move_bytes_req = 0u32;
-                            let move_cap =
-                                meta_bytes / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
-                            let move_res = if move_cap > 0 {
-                                self.duplication.GetFrameMoveRects(
-                                    meta_bytes as u32,
-                                    self.meta_buf.as_mut_ptr() as *mut DXGI_OUTDUPL_MOVE_RECT,
-                                    &mut move_bytes_req,
-                                )
-                            } else {
-                                Ok(())
-                            };
-                            let move_count = (move_bytes_req as usize)
-                                / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>().max(1);
-                            if move_res.is_ok() && move_count == 0 {
-                                let dirty_cap = meta_bytes / std::mem::size_of::<RECT>();
-                                let mut dirty_bytes_req = 0u32;
-                                if dirty_cap > 0
-                                    && self
-                                        .duplication
-                                        .GetFrameDirtyRects(
-                                            meta_bytes as u32,
-                                            self.meta_buf.as_mut_ptr() as *mut RECT,
-                                            &mut dirty_bytes_req,
-                                        )
-                                        .is_ok()
-                                {
-                                    let dirty_count = (dirty_bytes_req as usize)
-                                        / std::mem::size_of::<RECT>().max(1);
-                                    if dirty_count == 0 {
-                                        return Ok(None);
+                            if self.empty_present_skips < MAX_INITIAL_EMPTY_PRESENT_SKIPS {
+                                self.empty_present_skips += 1;
+                                return Ok(None);
+                            }
+                        } else {
+                            self.has_desktop_image = true;
+                        }
+                        // Query DXGI dirty-rect / moved-rect metadata when we already have a cached frame
+                        // so unchanged frames skip GPU->CPU copies and 16MB FNV-1a hashing completely.
+                        let mut dirty_rects_only: Option<Vec<(i32, i32, i32, i32)>> = None;
+                        let mut dxgi_confirmed_move = false;
+                        if self.has_desktop_image && self.last_bgra.is_some() {
+                            let meta_bytes = frame_info.TotalMetadataBufferSize as usize;
+                            if meta_bytes == 0 && frame_info.AccumulatedFrames == 0 {
+                                early_skip = true;
+                                return Ok(None);
+                            }
+                            if meta_bytes > 0 {
+                                if self.meta_buf.len() < meta_bytes {
+                                    self.meta_buf.resize(meta_bytes, 0);
+                                }
+                                let mut move_bytes_req = 0u32;
+                                let move_cap =
+                                    meta_bytes / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
+                                let move_res = if move_cap > 0 {
+                                    self.duplication.GetFrameMoveRects(
+                                        meta_bytes as u32,
+                                        self.meta_buf.as_mut_ptr() as *mut DXGI_OUTDUPL_MOVE_RECT,
+                                        &mut move_bytes_req,
+                                    )
+                                } else {
+                                    Ok(())
+                                };
+                                let move_count = (move_bytes_req as usize)
+                                    / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>().max(1);
+                                if move_res.is_ok() && move_count > 0 {
+                                    dxgi_confirmed_move = true;
+                                } else if move_res.is_ok() && move_count == 0 {
+                                    let dirty_cap = meta_bytes / std::mem::size_of::<RECT>();
+                                    let mut dirty_bytes_req = 0u32;
+                                    if dirty_cap > 0
+                                        && self
+                                            .duplication
+                                            .GetFrameDirtyRects(
+                                                meta_bytes as u32,
+                                                self.meta_buf.as_mut_ptr() as *mut RECT,
+                                                &mut dirty_bytes_req,
+                                            )
+                                            .is_ok()
+                                    {
+                                        let dirty_count = (dirty_bytes_req as usize)
+                                            / std::mem::size_of::<RECT>().max(1);
+                                        if dirty_count == 0 {
+                                            early_skip = true;
+                                            return Ok(None);
+                                        }
+                                        let rect_slice = std::slice::from_raw_parts(
+                                            self.meta_buf.as_ptr() as *const RECT,
+                                            dirty_count,
+                                        );
+                                        let rects: Vec<(i32, i32, i32, i32)> = rect_slice
+                                            .iter()
+                                            .map(|r| (r.left, r.top, r.right, r.bottom))
+                                            .collect();
+                                        dirty_rects_only = Some(rects);
                                     }
-                                    let rect_slice = std::slice::from_raw_parts(
-                                        self.meta_buf.as_ptr() as *const RECT,
-                                        dirty_count,
-                                    );
-                                    let rects: Vec<(i32, i32, i32, i32)> = rect_slice
-                                        .iter()
-                                        .map(|r| (r.left, r.top, r.right, r.bottom))
-                                        .collect();
-                                    dirty_rects_only = Some(rects);
                                 }
                             }
                         }
-                    }
 
-                    let Some(res) = resource else {
-                        return Ok(None);
-                    };
-                    let gpu_tex: ID3D11Texture2D = res
-                        .cast()
-                        .map_err(|e| HostError::Capture(format!("resource cast to Texture2D: {e}")))?;
-                    let mut gpu_desc = D3D11_TEXTURE2D_DESC::default();
-                    gpu_tex.GetDesc(&mut gpu_desc);
-                    let max_w = (self.width as u32).min(gpu_desc.Width);
-                    let max_h = (self.height as u32).min(gpu_desc.Height);
-                    let total_pixels = (max_w as u64).saturating_mul(max_h as u64).max(1);
-                    let partial_boxes: Option<Vec<(u32, u32, u32, u32)>> =
-                        dirty_rects_only.as_ref().and_then(|rects| {
-                            let mut boxes = Vec::with_capacity(rects.len());
-                            let mut area: u64 = 0;
-                            for &(l, t, r, b) in rects {
-                                let cl = l.max(0) as u32;
-                                let ct = t.max(0) as u32;
-                                let cr = (r.max(0) as u32).min(max_w);
-                                let cb = (b.max(0) as u32).min(max_h);
-                                if cr > cl && cb > ct {
-                                    area = area.saturating_add((cr - cl) as u64 * (cb - ct) as u64);
-                                    boxes.push((cl, ct, cr, cb));
+                        let Some(res) = resource else {
+                            return Ok(None);
+                        };
+                        let gpu_tex: ID3D11Texture2D = res
+                            .cast()
+                            .map_err(|e| HostError::Capture(format!("resource cast to Texture2D: {e}")))?;
+                        let mut gpu_desc = D3D11_TEXTURE2D_DESC::default();
+                        gpu_tex.GetDesc(&mut gpu_desc);
+                        let max_w = (self.width as u32).min(gpu_desc.Width);
+                        let max_h = (self.height as u32).min(gpu_desc.Height);
+                        let total_pixels = (max_w as u64).saturating_mul(max_h as u64).max(1);
+                        let partial_boxes: Option<Vec<(u32, u32, u32, u32)>> =
+                            dirty_rects_only.as_ref().and_then(|rects| {
+                                let mut boxes = Vec::with_capacity(rects.len());
+                                let mut area: u64 = 0;
+                                for &(l, t, r, b) in rects {
+                                    let cl = l.max(0) as u32;
+                                    let ct = t.max(0) as u32;
+                                    let cr = (r.max(0) as u32).min(max_w);
+                                    let cb = (b.max(0) as u32).min(max_h);
+                                    if cr > cl && cb > ct {
+                                        area = area.saturating_add((cr - cl) as u64 * (cb - ct) as u64);
+                                        boxes.push((cl, ct, cr, cb));
+                                    }
                                 }
-                            }
-                            if !boxes.is_empty() && area.saturating_mul(100) < total_pixels.saturating_mul(PARTIAL_DIRTY_AREA_PCT) {
-                                Some(boxes)
-                            } else {
-                                None
-                            }
-                        });
+                                if !boxes.is_empty() && area.saturating_mul(100) < total_pixels.saturating_mul(PARTIAL_DIRTY_AREA_PCT) {
+                                    Some(boxes)
+                                } else {
+                                    None
+                                }
+                            });
 
-                    if let Some(ref boxes) = partial_boxes {
-                        for &(l, t, r, b) in boxes {
+                        if let Some(ref boxes) = partial_boxes {
+                            for &(l, t, r, b) in boxes {
+                                let src_box = D3D11_BOX {
+                                    left: l,
+                                    top: t,
+                                    front: 0,
+                                    right: r,
+                                    bottom: b,
+                                    back: 1,
+                                };
+                                self.context.CopySubresourceRegion(
+                                    &self.staging,
+                                    0,
+                                    l,
+                                    t,
+                                    0,
+                                    &gpu_tex,
+                                    0,
+                                    Some(&src_box),
+                                );
+                            }
+                        } else {
                             let src_box = D3D11_BOX {
-                                left: l,
-                                top: t,
+                                left: 0,
+                                top: 0,
                                 front: 0,
-                                right: r,
-                                bottom: b,
+                                right: max_w,
+                                bottom: max_h,
                                 back: 1,
                             };
                             self.context.CopySubresourceRegion(
                                 &self.staging,
                                 0,
-                                l,
-                                t,
+                                0,
+                                0,
                                 0,
                                 &gpu_tex,
                                 0,
                                 Some(&src_box),
                             );
                         }
-                    } else {
-                        let src_box = D3D11_BOX {
-                            left: 0,
-                            top: 0,
-                            front: 0,
-                            right: max_w,
-                            bottom: max_h,
-                            back: 1,
+
+                        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                        self.context
+                            .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                            .map_err(|e| HostError::Capture(format!("staging Map failed: {e}")))?;
+
+                        let w = self.width as usize;
+                        let h = self.height as usize;
+                        let dst_stride = w * 4;
+                        let byte_len = dst_stride * h;
+                        let src_stride = mapped.RowPitch as usize;
+                        let src_ptr = mapped.pData as *const u8;
+
+                        let verified_dirty = if let (Some(ref rects), Some(ref prev)) =
+                            (&dirty_rects_only, &self.last_bgra)
+                        {
+                            if dirty_rects_unchanged(prev, dst_stride, w, h, rects, |y| {
+                                std::slice::from_raw_parts(src_ptr.add(y * src_stride), dst_stride)
+                            }) {
+                                self.context.Unmap(&self.staging, 0);
+                                early_skip = true;
+                                return Ok(None);
+                            }
+                            true
+                        } else {
+                            false
                         };
-                        self.context.CopySubresourceRegion(
-                            &self.staging,
-                            0,
-                            0,
-                            0,
-                            0,
-                            &gpu_tex,
-                            0,
-                            Some(&src_box),
-                        );
-                    }
 
-                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                    self.context
-                        .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                        .map_err(|e| HostError::Capture(format!("staging Map failed: {e}")))?;
-
-                    let w = self.width as usize;
-                    let h = self.height as usize;
-                    let dst_stride = w * 4;
-                    let byte_len = dst_stride * h;
-                    let src_stride = mapped.RowPitch as usize;
-                    let src_ptr = mapped.pData as *const u8;
-
-                    let verified_dirty = if let (Some(ref rects), Some(ref prev)) =
-                        (&dirty_rects_only, &self.last_bgra)
-                    {
-                        if dirty_rects_unchanged(prev, dst_stride, w, h, rects, |y| {
-                            std::slice::from_raw_parts(src_ptr.add(y * src_stride), dst_stride)
-                        }) {
-                            self.context.Unmap(&self.staging, 0);
-                            return Ok(None);
-                        }
-                        true
-                    } else {
-                        false
-                    };
-
-                    let prev_arc = self.last_bgra.clone();
-                    let mut bgra = self.acquire_pooled_bgra(byte_len);
-                    if let (Some(ref boxes), Some(ref prev)) = (&partial_boxes, &prev_arc) {
-                        bgra.copy_from_slice(prev);
-                        for &(l, t, r, b) in boxes {
-                            let x_off = (l as usize) * 4;
-                            let span = ((r - l) as usize) * 4;
-                            for y in (t as usize)..(b as usize) {
+                        let prev_arc = self.last_bgra.clone();
+                        let mut bgra = self.acquire_pooled_bgra(byte_len);
+                        if let (Some(ref boxes), Some(ref prev)) = (&partial_boxes, &prev_arc) {
+                            bgra.copy_from_slice(prev);
+                            for &(l, t, r, b) in boxes {
+                                let x_off = (l as usize) * 4;
+                                let span = ((r - l) as usize) * 4;
+                                for y in (t as usize)..(b as usize) {
+                                    let src_row = std::slice::from_raw_parts(
+                                        src_ptr.add(y * src_stride + x_off),
+                                        span,
+                                    );
+                                    let dst_off = y * dst_stride + x_off;
+                                    bgra[dst_off..dst_off + span].copy_from_slice(src_row);
+                                }
+                            }
+                        } else {
+                            for y in 0..h {
                                 let src_row = std::slice::from_raw_parts(
-                                    src_ptr.add(y * src_stride + x_off),
-                                    span,
+                                    src_ptr.add(y * src_stride),
+                                    dst_stride,
                                 );
-                                let dst_off = y * dst_stride + x_off;
-                                bgra[dst_off..dst_off + span].copy_from_slice(src_row);
+                                bgra[y * dst_stride..(y + 1) * dst_stride].copy_from_slice(src_row);
                             }
                         }
-                    } else {
-                        for y in 0..h {
-                            let src_row = std::slice::from_raw_parts(
-                                src_ptr.add(y * src_stride),
-                                dst_stride,
-                            );
-                            bgra[y * dst_stride..(y + 1) * dst_stride].copy_from_slice(src_row);
+                        self.context.Unmap(&self.staging, 0);
+
+                        self.seq += 1;
+                        let ts = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_micros() as u64;
+                        let (frame_hash, dirty) =
+                            if verified_dirty || (dxgi_confirmed_move && frame_info.AccumulatedFrames > 0) {
+                                // `dirty_rects_unchanged` or DXGI move-rect metadata already confirmed
+                                // changed pixels; skip the 16.4 MiB full-frame FNV-1a pass on scroll frames.
+                                self.content_gen = self.content_gen.wrapping_add(1);
+                                let token = self
+                                    .content_gen
+                                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                                    ^ ((self.width as u64) << 16)
+                                    ^ (self.height as u64);
+                                (token, true)
+                            } else {
+                                let hval = hash_frame_bytes(&bgra);
+                                let is_dirty = self.last_hash != Some(hval);
+                                (hval, is_dirty)
+                            };
+                        if !dirty && self.last_bgra.is_some() {
+                            early_skip = true;
+                            return Ok(None);
                         }
+                        self.last_hash = Some(frame_hash);
+                        let bgra_arc = std::sync::Arc::new(bgra);
+                        self.last_bgra = Some(std::sync::Arc::clone(&bgra_arc));
+                        self.store_pooled_bgra(&bgra_arc);
+
+                        let frame = CapturedFrame {
+                            seq: self.seq,
+                            timestamp_us: ts,
+                            width: self.width,
+                            height: self.height,
+                            stride: dst_stride,
+                            bgra: bgra_arc,
+                            dirty,
+                            frame_hash,
+                        };
+                        frame.validate()?;
+                        Ok(Some(frame))
+                    })();
+
+                    let _ = self.duplication.ReleaseFrame();
+                    match res {
+                        Ok(None) if early_skip && Instant::now() < deadline => continue,
+                        other => return other,
                     }
-                    self.context.Unmap(&self.staging, 0);
-
-                    self.seq += 1;
-                    let ts = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_micros() as u64;
-                    let (frame_hash, dirty) = if verified_dirty {
-                        // `dirty_rects_unchanged` already confirmed changed pixels; avoid a full
-                        // 15.6 MiB scalar FNV-1a pass over unchanged rows.
-                        self.content_gen = self.content_gen.wrapping_add(1);
-                        let token = self
-                            .content_gen
-                            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                            ^ ((self.width as u64) << 16)
-                            ^ (self.height as u64);
-                        (token, true)
-                    } else {
-                        let hval = hash_frame_bytes(&bgra);
-                        let is_dirty = self.last_hash != Some(hval);
-                        (hval, is_dirty)
-                    };
-                    self.last_hash = Some(frame_hash);
-                    let bgra_arc = std::sync::Arc::new(bgra);
-                    self.last_bgra = Some(std::sync::Arc::clone(&bgra_arc));
-                    self.store_pooled_bgra(&bgra_arc);
-
-                    let frame = CapturedFrame {
-                        seq: self.seq,
-                        timestamp_us: ts,
-                        width: self.width,
-                        height: self.height,
-                        stride: dst_stride,
-                        bgra: bgra_arc,
-                        dirty,
-                        frame_hash,
-                    };
-                    frame.validate()?;
-                    Ok(Some(frame))
-                })();
-
-                let _ = self.duplication.ReleaseFrame();
-                res
+                }
+                Ok(None)
             }
         }
     }

@@ -1157,7 +1157,7 @@ async fn handle_http_conn(
             }
 
             if let Some(fps) = parsed.fps {
-                let clamped = fps.clamp(15, 60);
+                let clamped = fps.clamp(15, 120);
                 settings.fps = clamped;
                 let cur = state.display_mgr.current();
                 if cur.fps != clamped {

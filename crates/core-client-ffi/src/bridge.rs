@@ -13,7 +13,8 @@ use core_client::{SessionEvent, SessionStats};
 use crate::error::FfiError;
 use crate::types::{
     FfiAudioConfig, FfiAudioFrame, FfiCursorImage, FfiCursorState, FfiHostLockState,
-    FfiMonitorList, FfiSessionState, FfiSessionStats, FfiVideoConfig, FfiVideoFrame,
+    FfiHostPreview, FfiMonitorList, FfiOnlineHost, FfiSessionState, FfiSessionStats,
+    FfiVideoConfig, FfiVideoFrame,
 };
 
 const MAX_NON_IDR_VIDEO_QUEUE: usize = 180;
@@ -56,6 +57,13 @@ where
     } else {
         Ok(rt.block_on(fut))
     }
+}
+
+/// UniFFI callback interface for real-time `/v1/directory` host list and encrypted preview updates.
+#[uniffi::export(callback_interface)]
+pub trait DirectoryWatcherListener: Send + Sync {
+    fn on_online_hosts(&self, hosts: Vec<FfiOnlineHost>);
+    fn on_host_preview(&self, preview: FfiHostPreview);
 }
 
 /// UniFFI callback interface implemented on Kotlin/Android to receive session events.

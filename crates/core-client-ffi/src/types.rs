@@ -1,6 +1,6 @@
 use core_client::{
-    ClientCredential, GeoPolicyMode, OnlineHostEntry, RelayGeoPolicyStatus, SessionState,
-    SessionStats, VpsRegion,
+    ClientCredential, GeoPolicyMode, HostPreviewFrame, HostScreenState, OnlineHostEntry,
+    RelayGeoPolicyStatus, SessionState, SessionStats, VpsRegion,
 };
 use core_proto::{
     AudioCodec, AudioConfig, ClientCapabilities, CursorImage, CursorState, DisplayConfig,
@@ -338,6 +338,53 @@ impl From<ClientCredential> for FfiPairedHost {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, uniffi::Enum)]
+pub enum FfiHostScreenState {
+    #[default]
+    Unknown,
+    Active,
+    Locked,
+    ScreenOff,
+    PrivacyBlackout,
+}
+
+impl From<HostScreenState> for FfiHostScreenState {
+    fn from(value: HostScreenState) -> Self {
+        match value {
+            HostScreenState::Unknown => Self::Unknown,
+            HostScreenState::Active => Self::Active,
+            HostScreenState::Locked => Self::Locked,
+            HostScreenState::ScreenOff => Self::ScreenOff,
+            HostScreenState::PrivacyBlackout => Self::PrivacyBlackout,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiHostPreview {
+    pub room_id: String,
+    pub screen_state: FfiHostScreenState,
+    pub locked: bool,
+    pub width: u16,
+    pub height: u16,
+    pub captured_at_ms: u64,
+    pub jpeg_bytes: Vec<u8>,
+}
+
+impl From<HostPreviewFrame> for FfiHostPreview {
+    fn from(value: HostPreviewFrame) -> Self {
+        Self {
+            room_id: value.room_id,
+            screen_state: value.screen_state.into(),
+            locked: value.locked,
+            width: value.width,
+            height: value.height,
+            captured_at_ms: value.captured_at_ms,
+            jpeg_bytes: value.jpeg_bytes,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiOnlineHost {
     pub room_id: String,
@@ -349,6 +396,8 @@ pub struct FfiOnlineHost {
     pub in_session: bool,
     pub active_client_name: Option<String>,
     pub online_since_ms: u64,
+    pub locked: bool,
+    pub screen_state: FfiHostScreenState,
 }
 
 impl From<OnlineHostEntry> for FfiOnlineHost {
@@ -363,6 +412,8 @@ impl From<OnlineHostEntry> for FfiOnlineHost {
             in_session: value.in_session,
             active_client_name: value.active_client_name,
             online_since_ms: value.online_since_ms,
+            locked: value.locked,
+            screen_state: value.screen_state.into(),
         }
     }
 }

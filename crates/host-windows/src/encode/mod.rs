@@ -19,6 +19,9 @@ pub struct EncodedFrame {
     pub data: Vec<u8>,
     /// Populated when SPS/PPS (H.264) or VPS/SPS/PPS (HEVC) extradata was initialized or updated.
     pub sps_pps_extradata: Option<Vec<u8>>,
+    /// `false` only when an async hardware MFT emitted a previously buffered output frame before
+    /// consuming the new input frame (`StaticFrameFilter` must NOT commit the new frame's hash).
+    pub fed_input: bool,
 }
 
 /// Video encoder trait boundary (`MfH264Encoder` H.264/HEVC HW/SW MFT or test encoder).

@@ -835,4 +835,175 @@ class UiHelpersTest {
             1e-3f,
         )
     }
+
+    @Test
+    fun `display refresh rate helper picks exact multiple high refresh mode and falls back cleanly`() {
+        assertEquals(
+            120,
+            com.remotedesktop.client.DisplayRefreshRateHelper.detectMaxRefreshHz(
+                listOf(60f, 90f, 120f),
+                fallbackHz = 60f,
+            ),
+        )
+        assertEquals(
+            60,
+            com.remotedesktop.client.DisplayRefreshRateHelper.detectMaxRefreshHz(
+                emptyList(),
+                fallbackHz = Float.NaN,
+            ),
+        )
+        val modes = listOf(
+            com.remotedesktop.client.DisplayModeCandidate(1, 1080, 2400, 60f),
+            com.remotedesktop.client.DisplayModeCandidate(2, 1080, 2400, 90f),
+            com.remotedesktop.client.DisplayModeCandidate(3, 1080, 2400, 120f),
+            com.remotedesktop.client.DisplayModeCandidate(4, 1440, 3200, 120f),
+        )
+        assertEquals(
+            3,
+            com.remotedesktop.client.DisplayRefreshRateHelper.selectBestModeId(modes, 1080, 2400, 120),
+        )
+        assertEquals(
+            2,
+            com.remotedesktop.client.DisplayRefreshRateHelper.selectBestModeId(modes, 1080, 2400, 90),
+        )
+        assertEquals(
+            1,
+            com.remotedesktop.client.DisplayRefreshRateHelper.selectBestModeId(modes, 1080, 2400, 60),
+        )
+        assertEquals(
+            3,
+            com.remotedesktop.client.DisplayRefreshRateHelper.selectBestModeId(modes, 1080, 2400, 144),
+        )
+    }
+
+    @Test
+    fun `buildDisplayConfig encodes Max FPS mode as 0 and drawer summary reflects negotiated fps`() {
+        val maxState = ControlPanelUiState(selectedFps = 120, maxFpsMode = true)
+        val maxCfg = buildDisplayConfig(maxState)
+        assertEquals(0.toUByte(), maxCfg.fps)
+        assertEquals("Max (120帧)", formatDrawerFpsSummary(maxState, 120))
+        assertEquals("Max (90帧)", formatDrawerFpsSummary(maxState, 90))
+        assertEquals("Max", formatDrawerFpsSummary(ControlPanelUiState(selectedFps = 0, maxFpsMode = true), 0))
+
+        val fixedState = ControlPanelUiState(selectedFps = 90, maxFpsMode = false)
+        val fixedCfg = buildDisplayConfig(fixedState)
+        assertEquals(90.toUByte(), fixedCfg.fps)
+        assertEquals("90帧", formatDrawerFpsSummary(fixedState, 120))
+        assertEquals("60帧", formatDrawerFpsSummary(ControlPanelUiState(), 60))
+    }
+
+    @Test
+    fun `resolveHostCardVisualState covers active locked screen_off privacy and cached fallback`() {
+        val baseHost = uniffi.core_client_ffi.FfiOnlineHost(
+            roomId = "room-1",
+            hostName = "Desk-PC",
+            hostIdPubHex = "bb".repeat(32),
+            width = 2560u,
+            height = 1600u,
+            fps = 120u,
+            inSession = false,
+            activeClientName = null,
+            onlineSinceMs = 100uL,
+            locked = false,
+            screenState = uniffi.core_client_ffi.FfiHostScreenState.ACTIVE,
+        )
+        val bmp = io.mockk.mockk<androidx.compose.ui.graphics.ImageBitmap>(relaxed = true)
+
+        // Active with live bitmap
+        val activeLive = resolveHostCardVisualState(
+            baseHost,
+            com.remotedesktop.client.bridge.HostPreviewUiState(
+                roomId = "room-1",
+                screenState = uniffi.core_client_ffi.FfiHostScreenState.ACTIVE,
+                bitmap = bmp,
+            ),
+        )
+        assertTrue(activeLive.showLiveBitmap)
+        assertEquals("实时预览", activeLive.badgeLabel)
+
+        // Active with cached fallback
+        val activeCached = resolveHostCardVisualState(
+            baseHost,
+            com.remotedesktop.client.bridge.HostPreviewUiState(
+                roomId = "room-1",
+                screenState = uniffi.core_client_ffi.FfiHostScreenState.ACTIVE,
+                bitmap = bmp,
+                isCachedFallback = true,
+            ),
+        )
+        assertTrue(activeCached.showLiveBitmap)
+        assertTrue(activeCached.isCachedFallback)
+        assertEquals("在线 · 缓存", activeCached.badgeLabel)
+
+        // Locked with live Winlogon bitmap (user explicitly requested live lock screen!)
+        val lockedLive = resolveHostCardVisualState(
+            baseHost.copy(locked = true, screenState = uniffi.core_client_ffi.FfiHostScreenState.LOCKED),
+            com.remotedesktop.client.bridge.HostPreviewUiState(
+                roomId = "room-1",
+                screenState = uniffi.core_client_ffi.FfiHostScreenState.LOCKED,
+                locked = true,
+                bitmap = bmp,
+            ),
+        )
+        assertTrue(lockedLive.showLiveBitmap)
+        assertTrue(lockedLive.isLocked)
+        assertEquals("已锁屏 · 实时", lockedLive.badgeLabel)
+
+        // Locked without bitmap
+        val lockedNoBmp = resolveHostCardVisualState(
+            baseHost.copy(locked = true, screenState = uniffi.core_client_ffi.FfiHostScreenState.LOCKED),
+            null,
+        )
+        assertFalse(lockedNoBmp.showLiveBitmap)
+        assertEquals("已锁屏", lockedNoBmp.badgeLabel)
+
+        // Screen off unlocked & locked
+        val screenOff = resolveHostCardVisualState(
+            baseHost,
+            com.remotedesktop.client.bridge.HostPreviewUiState(
+                roomId = "room-1",
+                screenState = uniffi.core_client_ffi.FfiHostScreenState.SCREEN_OFF,
+                locked = false,
+                bitmap = bmp,
+            ),
+        )
+        assertFalse(screenOff.showLiveBitmap)
+        assertTrue(screenOff.isScreenOff)
+        assertEquals("已息屏", screenOff.badgeLabel)
+
+        val screenOffLocked = resolveHostCardVisualState(
+            baseHost,
+            com.remotedesktop.client.bridge.HostPreviewUiState(
+                roomId = "room-1",
+                screenState = uniffi.core_client_ffi.FfiHostScreenState.SCREEN_OFF,
+                locked = true,
+            ),
+        )
+        assertFalse(screenOffLocked.showLiveBitmap)
+        assertEquals("息屏锁屏", screenOffLocked.badgeLabel)
+
+        // Privacy blackout
+        val privacy = resolveHostCardVisualState(
+            baseHost,
+            com.remotedesktop.client.bridge.HostPreviewUiState(
+                roomId = "room-1",
+                screenState = uniffi.core_client_ffi.FfiHostScreenState.PRIVACY_BLACKOUT,
+                bitmap = bmp,
+            ),
+        )
+        assertFalse(privacy.showLiveBitmap)
+        assertTrue(privacy.isPrivacy)
+        assertEquals("防窥黑屏", privacy.badgeLabel)
+
+        // Active session overrides active badge label
+        val inSession = resolveHostCardVisualState(
+            baseHost.copy(inSession = true, activeClientName = "Pixel-9"),
+            com.remotedesktop.client.bridge.HostPreviewUiState(
+                roomId = "room-1",
+                screenState = uniffi.core_client_ffi.FfiHostScreenState.ACTIVE,
+                bitmap = bmp,
+            ),
+        )
+        assertEquals("控制中 · Pixel-9", inSession.badgeLabel)
+    }
 }

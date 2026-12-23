@@ -72,6 +72,9 @@ fun FloatingOrbAndControls(
     zoomScale: Float,
     transportMode: FfiTransportMode,
     isLandscape: Boolean,
+    maxDisplayRefreshHz: Int = 60,
+    activeVideoFps: Int = 0,
+    onTargetFpsChanged: (Int) -> Unit = {},
     showConnectionHud: Boolean,
     onToggleShowConnectionHud: (Boolean) -> Unit,
     showVirtualMouseWheel: Boolean,
@@ -286,6 +289,9 @@ fun FloatingOrbAndControls(
                     setDrawerExpanded(false)
                     onToggleOrientation()
                 },
+                maxDisplayRefreshHz = maxDisplayRefreshHz,
+                activeVideoFps = activeVideoFps,
+                onTargetFpsChanged = onTargetFpsChanged,
                 onSendQualityConfig = onSendQualityConfig,
                 onSendDisplayConfig = onSendDisplayConfig,
                 onSetTransportMode = onSetTransportMode,

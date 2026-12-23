@@ -142,18 +142,21 @@ pub fn configure_raw_tcp_socket(stream: &TcpStream) {
     let _ = sock.set_tcp_keepalive(&keepalive);
 }
 
-async fn copy_half_with_write_timeout<R, W>(reader: &mut R, writer: &mut W) -> std::io::Result<u64>
+async fn copy_half_with_write_timeout<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    counter: &std::sync::atomic::AtomicU64,
+) -> std::io::Result<()>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
     let mut buf = vec![0u8; MEDIA_COPY_BUF_BYTES];
-    let mut total = 0u64;
     loop {
         let n = reader.read(&mut buf).await?;
         if n == 0 {
             let _ = writer.shutdown().await;
-            return Ok(total);
+            return Ok(());
         }
         tokio::time::timeout(MEDIA_WRITE_TIMEOUT, writer.write_all(&buf[..n]))
             .await
@@ -163,19 +166,21 @@ where
                     "raw tcp media relay write timed out",
                 )
             })??;
-        total = total.saturating_add(n as u64);
+        counter.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
 async fn relay_bidirectional_media(a: &mut TcpStream, b: &mut TcpStream) -> u64 {
+    let total = std::sync::atomic::AtomicU64::new(0);
     let (mut ar, mut aw) = a.split();
     let (mut br, mut bw) = b.split();
-    let mut a_to_b = std::pin::pin!(copy_half_with_write_timeout(&mut ar, &mut bw));
-    let mut b_to_a = std::pin::pin!(copy_half_with_write_timeout(&mut br, &mut aw));
+    let mut a_to_b = std::pin::pin!(copy_half_with_write_timeout(&mut ar, &mut bw, &total));
+    let mut b_to_a = std::pin::pin!(copy_half_with_write_timeout(&mut br, &mut aw, &total));
     tokio::select! {
-        res = &mut a_to_b => res.unwrap_or(0),
-        res = &mut b_to_a => res.unwrap_or(0),
+        _ = &mut a_to_b => {}
+        _ = &mut b_to_a => {}
     }
+    total.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 async fn read_raw_register_packet(stream: &mut TcpStream) -> Result<RawTcpRegisterPacket> {

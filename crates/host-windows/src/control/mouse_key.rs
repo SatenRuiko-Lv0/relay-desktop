@@ -140,8 +140,19 @@ impl MouseKeyHandler {
         }
         #[cfg(windows)]
         {
+            let route_via_service =
+                should_route_via_service_locked() || system_ops::is_pointer_target_elevated(None);
             for btn in ALL_MOUSE_BUTTONS {
                 if (mask & mouse_button_bit(btn)) != 0 {
+                    if route_via_service {
+                        let req = ServiceRequest::MouseButton {
+                            button: btn as u8,
+                            pressed: false,
+                        };
+                        if system_ops::forward_service_input(&req).is_ok() {
+                            continue;
+                        }
+                    }
                     let _ = win_impl::send_mouse_button(btn, false, &self.blocked_inputs);
                 }
             }
@@ -173,7 +184,19 @@ impl MouseKeyHandler {
         if !self.dry_run {
             #[cfg(windows)]
             {
+                let route_via_service = should_route_via_service_locked()
+                    || system_ops::is_foreground_window_elevated();
                 for &ev in &events {
+                    if route_via_service {
+                        let req = ServiceRequest::KeyEvent {
+                            scancode: ev.scancode,
+                            vk: ev.vk,
+                            pressed: false,
+                        };
+                        if system_ops::forward_service_input(&req).is_ok() {
+                            continue;
+                        }
+                    }
                     let _ = win_impl::send_key(ev, &self.blocked_inputs);
                 }
             }
