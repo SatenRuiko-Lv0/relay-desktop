@@ -55,6 +55,8 @@ import uniffi.core_client_ffi.FfiPairingBundle
 import uniffi.core_client_ffi.FfiQualityConfig
 import uniffi.core_client_ffi.FfiRelayConfig
 import uniffi.core_client_ffi.FfiRelayGeoPolicyStatus
+import uniffi.core_client_ffi.FfiSessionMode
+import uniffi.core_client_ffi.FfiSessionModeConfig
 import uniffi.core_client_ffi.FfiSessionState
 import uniffi.core_client_ffi.FfiSessionStats
 import uniffi.core_client_ffi.FfiSystemAction
@@ -73,6 +75,7 @@ import uniffi.core_client_ffi.parseTransportMode as ffiParseTransportMode
 import java.io.File
 import java.net.URI
 import java.util.EnumMap
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -113,6 +116,11 @@ interface VideoEventSink {
 interface CursorEventSink {
     fun onCursorState(state: FfiCursorState)
     fun onCursorImage(image: FfiCursorImage)
+}
+
+interface AudioEventSink {
+    fun onAudioConfig(config: FfiAudioConfig)
+    fun onAudioFrame(frame: FfiAudioFrame)
 }
 
 data class ClipboardEvent(
@@ -268,6 +276,17 @@ class RustBridge internal constructor(
         private const val DROPPABLE_INPUT_QUEUE_CAPACITY = 64
         private const val DEEP_LINK_MAX_ATTEMPTS = 3
         private const val DEEP_LINK_RETRY_DELAY_MS = 400L
+        private const val PREVIEW_FAILURE_BACKOFF_MS = 30_000L
+
+        private fun isActiveSessionState(state: FfiSessionState): Boolean = when (state) {
+            is FfiSessionState.Connecting,
+            is FfiSessionState.WaitingForPeer,
+            is FfiSessionState.Authenticating,
+            is FfiSessionState.Pairing,
+            is FfiSessionState.Connected,
+            is FfiSessionState.Reconnecting -> true
+            else -> false
+        }
 
         internal fun isSupersededConnectError(t: Throwable): Boolean =
             t.message?.contains("connect superseded", ignoreCase = true) == true
@@ -352,6 +371,13 @@ class RustBridge internal constructor(
     @Volatile
     private var cursorSink: CursorEventSink? = null
 
+    @Volatile
+    private var audioSink: AudioEventSink? = null
+
+    private val directVideoPullEnabled = AtomicBoolean(false)
+    private val _directVideoQueueHandle = MutableStateFlow(0L)
+    val directVideoQueueHandle: StateFlow<Long> = _directVideoQueueHandle.asStateFlow()
+
     private data class SequencedTask(
         val seq: Long,
         val action: () -> Unit,
@@ -385,6 +411,8 @@ class RustBridge internal constructor(
     private val ackChannel = Channel<() -> Unit>(capacity = Channel.CONFLATED)
 
     private val videoSinkLock = Any()
+    private val audioSinkLock = Any()
+    private val directPullLock = Any()
     private val rttWindow = ArrayDeque<Long>(20)
     private var baselineRttMs: Long = 0L
 
@@ -415,6 +443,31 @@ class RustBridge internal constructor(
     private val _silentActionInProgress = MutableStateFlow(false)
     val silentActionInProgress: StateFlow<Boolean> = _silentActionInProgress.asStateFlow()
 
+    private val _isPreviewSession = MutableStateFlow(false)
+    val isPreviewSession: StateFlow<Boolean> = _isPreviewSession.asStateFlow()
+
+    private val _previewRoomId = MutableStateFlow<String?>(null)
+    val previewRoomId: StateFlow<String?> = _previewRoomId.asStateFlow()
+
+    private val _videoDualAtlas = MutableStateFlow(false)
+    val videoDualAtlas: StateFlow<Boolean> = _videoDualAtlas.asStateFlow()
+
+    @Volatile
+    private var activePreviewQuality: String? = null
+
+    @Volatile
+    private var activePreviewDualAtlas: Boolean? = null
+
+    private fun clearPreviewSessionState() {
+        _isPreviewSession.value = false
+        _previewRoomId.value = null
+        _videoDualAtlas.value = false
+        activePreviewQuality = null
+        activePreviewDualAtlas = null
+    }
+
+    private val previewBackoffUntilMs = ConcurrentHashMap<String, Long>()
+
     private val networkChangedLock = Any()
     private var networkChangedJob: Job? = null
     private val geoPolicyGen = AtomicLong(0L)
@@ -422,6 +475,29 @@ class RustBridge internal constructor(
 
     private val _videoConfig = MutableStateFlow<FfiVideoConfig?>(null)
     val videoConfig: StateFlow<FfiVideoConfig?> = _videoConfig.asStateFlow()
+
+    private val _transitionSnapshot = MutableStateFlow<ImageBitmap?>(null)
+    val transitionSnapshot: StateFlow<ImageBitmap?> = _transitionSnapshot.asStateFlow()
+
+    private val previewCacheLock = Any()
+
+    fun clearTransitionSnapshot() {
+        _transitionSnapshot.value = null
+    }
+
+    fun setTransitionSnapshot(snapshot: ImageBitmap?) {
+        _transitionSnapshot.value = snapshot
+    }
+
+    private fun sameVideoConfig(a: FfiVideoConfig?, b: FfiVideoConfig?): Boolean {
+        if (a === b) return true
+        if (a == null || b == null) return false
+        return a.codec == b.codec &&
+            a.width == b.width &&
+            a.height == b.height &&
+            a.fps == b.fps &&
+            a.extradata.contentEquals(b.extradata)
+    }
 
     private val _audioConfig = MutableStateFlow<FfiAudioConfig?>(null)
     val audioConfig: StateFlow<FfiAudioConfig?> = _audioConfig.asStateFlow()
@@ -534,6 +610,9 @@ class RustBridge internal constructor(
                 val sinkToNotify = synchronized(videoSinkLock) {
                     if (shouldClearMediaState) {
                         _videoConfig.value = null
+                        synchronized(audioSinkLock) {
+                            _audioConfig.value = null
+                        }
                         _monitors.value = emptyList()
                         _activeMonitorIndex.value = 0
                         emitHostLockState(
@@ -554,6 +633,23 @@ class RustBridge internal constructor(
                     videoSink
                 }
                 sinkToNotify?.onSessionStateTransition(state)
+                val wasPreview = _isPreviewSession.value
+                if (wasPreview && (
+                        state is FfiSessionState.Disconnected ||
+                            state is FfiSessionState.Failed ||
+                            state is FfiSessionState.Replaced ||
+                            state is FfiSessionState.AuthRejected
+                        )
+                ) {
+                    val prevRoom = _previewRoomId.value
+                    clearPreviewSessionState()
+                    if ((state is FfiSessionState.Failed || state is FfiSessionState.AuthRejected) &&
+                        !prevRoom.isNullOrBlank()
+                    ) {
+                        previewBackoffUntilMs[prevRoom] = System.currentTimeMillis() + PREVIEW_FAILURE_BACKOFF_MS
+                    }
+                    return@safeCallback
+                }
                 if (state is FfiSessionState.Failed) {
                     if (!state.reason.contains("connect superseded", ignoreCase = true)) {
                         _lastError.value = state.reason
@@ -577,8 +673,10 @@ class RustBridge internal constructor(
                         }
                     }
                 } else if (state is FfiSessionState.Connected) {
-                    autoReEnrollAttemptedForRoom = null
-                    _lastError.value = null
+                    if (!wasPreview) {
+                        autoReEnrollAttemptedForRoom = null
+                        _lastError.value = null
+                    }
                 }
             }
         }
@@ -586,7 +684,10 @@ class RustBridge internal constructor(
         override fun onVideoConfig(config: FfiVideoConfig) {
             safeCallback("onVideoConfig") {
                 synchronized(videoSinkLock) {
-                    _videoConfig.value = config
+                    _videoDualAtlas.value = runCatching { controller?.isVideoDualAtlas() == true }.getOrDefault(false)
+                    if (!sameVideoConfig(_videoConfig.value, config)) {
+                        _videoConfig.value = config
+                    }
                     videoSink?.onVideoConfig(config)
                 }
             }
@@ -600,13 +701,19 @@ class RustBridge internal constructor(
 
         override fun onAudioConfig(config: FfiAudioConfig) {
             safeCallback("onAudioConfig") {
-                _audioConfig.value = config
+                val sink = synchronized(audioSinkLock) {
+                    _audioConfig.value = config
+                    if (!_isPreviewSession.value) audioSink else null
+                }
+                sink?.onAudioConfig(config)
             }
         }
 
         override fun onAudioFrame(frame: FfiAudioFrame) {
             safeCallback("onAudioFrame") {
-                // Audio pipeline extension point (R4/Architecture §1)
+                if (!_isPreviewSession.value) {
+                    audioSink?.onAudioFrame(frame)
+                }
             }
         }
 
@@ -706,6 +813,13 @@ class RustBridge internal constructor(
 
         override fun onError(error: FfiException) {
             safeCallback("onError") {
+                if (_isPreviewSession.value) {
+                    _previewRoomId.value?.let { room ->
+                        previewBackoffUntilMs[room] = System.currentTimeMillis() + PREVIEW_FAILURE_BACKOFF_MS
+                    }
+                    Log.d(TAG, "Suppressed preview session error: ${error.message}")
+                    return@safeCallback
+                }
                 _lastError.value = error.message ?: error::class.simpleName
             }
         }
@@ -812,6 +926,36 @@ class RustBridge internal constructor(
         cursorSink = sink
     }
 
+    fun attachAudioSink(sink: AudioEventSink?) {
+        val cfgToPush = synchronized(audioSinkLock) {
+            audioSink = sink
+            if (sink != null && !_isPreviewSession.value) _audioConfig.value else null
+        }
+        if (sink != null && cfgToPush != null) {
+            safeCallback("attachAudioSink") {
+                sink.onAudioConfig(cfgToPush)
+            }
+        }
+    }
+
+    fun enableDirectVideoPull(enabled: Boolean): Long {
+        synchronized(directPullLock) {
+            directVideoPullEnabled.set(enabled)
+            if (closed.get()) {
+                _directVideoQueueHandle.value = 0L
+                return 0L
+            }
+            val ctrl = controller ?: run {
+                if (!enabled) _directVideoQueueHandle.value = 0L
+                return 0L
+            }
+            val handle = runCatching { ctrl.enableDirectVideoPull(enabled).toLong() }.getOrDefault(0L)
+            val effective = if (enabled && !closed.get()) handle else 0L
+            _directVideoQueueHandle.value = effective
+            return effective
+        }
+    }
+
     fun initialize(
         storageDir: String,
         capabilities: FfiClientCapabilities = defaultCapabilities(),
@@ -842,6 +986,14 @@ class RustBridge internal constructor(
                         created.setCapabilities(capabilities)
                         runCatching { created.setP2pEnabled(_p2pEnabled.value) }
                         runCatching { created.setPreviewQuality(desiredPreviewQuality.get()) }
+                        synchronized(directPullLock) {
+                            if (!closed.get() && directVideoPullEnabled.get()) {
+                                val handle = runCatching { created.enableDirectVideoPull(true).toLong() }.getOrDefault(0L)
+                                if (!closed.get() && directVideoPullEnabled.get()) {
+                                    _directVideoQueueHandle.value = handle
+                                }
+                            }
+                        }
                         _deviceId.value = created.deviceId()
                         _pairedHosts.value = created.listPairedHosts()
                         _transportMode.value = created.transportMode()
@@ -1017,6 +1169,7 @@ class RustBridge internal constructor(
                                 }
                                 lastAutoEnrollHost = null
                                 autoReEnrollAttemptedForRoom = null
+                                clearPreviewSessionState()
                                 _importedRelayConfig.value = host.relayConfig
                                 _activeRoomId.value = host.roomId
                                 _statusMessage.value = "Paired ${host.roomId}, connecting..."
@@ -1089,6 +1242,7 @@ class RustBridge internal constructor(
                                 if (closed.get() || sessionOpGen.get() != startSessionGen) return@withLock
                                 lastAutoEnrollHost = null
                                 autoReEnrollAttemptedForRoom = null
+                                clearPreviewSessionState()
                                 _activeRoomId.value = host.roomId
                                 ctrl.connect(host.roomId)
                             }
@@ -1291,14 +1445,16 @@ class RustBridge internal constructor(
                         preview.screenState == FfiHostScreenState.LOCKED)
                 ) {
                     runCatching {
-                        val target = safePreviewFile(preview.roomId)
-                        if (target != null) {
-                            target.parentFile?.mkdirs()
-                            val tmp = File(target.parentFile, "${target.name}.tmp")
-                            tmp.writeBytes(preview.jpegBytes)
-                            if (!tmp.renameTo(target)) {
-                                target.writeBytes(preview.jpegBytes)
-                                tmp.delete()
+                        synchronized(previewCacheLock) {
+                            val target = safePreviewFile(preview.roomId)
+                            if (target != null) {
+                                target.parentFile?.mkdirs()
+                                val tmp = File(target.parentFile, "${target.name}.tmp")
+                                tmp.writeBytes(preview.jpegBytes)
+                                if (!tmp.renameTo(target)) {
+                                    target.writeBytes(preview.jpegBytes)
+                                    tmp.delete()
+                                }
                             }
                         }
                     }
@@ -1526,6 +1682,9 @@ class RustBridge internal constructor(
                         msg = "请先配置个人 VPS 接入码"
                         return@withLock
                     }
+                    _isPreviewSession.value = false
+                    _previewRoomId.value = null
+                    _videoDualAtlas.value = false
                     executeConnectOnlineHostLocked(ctrl, cfg, host, defaultDeviceName, forceEnroll = false)
                     val outcome = withTimeoutOrNull(8_000L) {
                         _sessionState.first {
@@ -1547,6 +1706,7 @@ class RustBridge internal constructor(
                     }
                     runCatching { ctrl.disconnect() }
                     _videoConfig.value = null
+                    _transitionSnapshot.value = null
                     _monitors.value = emptyList()
                     _activeMonitorIndex.value = 0
                 }
@@ -1568,12 +1728,113 @@ class RustBridge internal constructor(
         }
     }
 
+    fun startLivePreviewStream(
+        host: FfiOnlineHost,
+        previewQuality: String,
+        preferDualAtlas: Boolean,
+    ) {
+        if (closed.get() || _silentActionInProgress.value) return
+        val now = System.currentTimeMillis()
+        if (now < (previewBackoffUntilMs[host.roomId] ?: 0L)) return
+        val (maxBitrateKbps, targetFps) = when (previewQuality.trim().lowercase()) {
+            "standard" -> 600u to 10u.toUByte()
+            "ultra" -> 1400u to 15u.toUByte()
+            else -> 900u to 12u.toUByte()
+        }
+        scope.launch {
+            sessionOpMutex.withLock {
+                if (closed.get() || _silentActionInProgress.value) return@withLock
+                if (System.currentTimeMillis() < (previewBackoffUntilMs[host.roomId] ?: 0L)) return@withLock
+                val active = isActiveSessionState(_sessionState.value)
+                if (!_isPreviewSession.value && active) return@withLock
+                if (_isPreviewSession.value && _previewRoomId.value == host.roomId && active) {
+                    val ctrl = controller ?: return@withLock
+                    if (activePreviewQuality != previewQuality || activePreviewDualAtlas != preferDualAtlas) {
+                        val updated = runCatching {
+                            ctrl.setSessionMode(
+                                FfiSessionModeConfig(
+                                    mode = FfiSessionMode.PREVIEW,
+                                    maxBitrateKbps = maxBitrateKbps,
+                                    targetFps = targetFps,
+                                    compositeDualMonitor = preferDualAtlas,
+                                    targetMonitorIndex = UInt.MAX_VALUE,
+                                )
+                            )
+                        }.isSuccess
+                        if (updated) {
+                            activePreviewQuality = previewQuality
+                            activePreviewDualAtlas = preferDualAtlas
+                        }
+                    }
+                    return@withLock
+                }
+                val ctrl = controller ?: return@withLock
+                val cfg = _importedRelayConfig.value ?: return@withLock
+                try {
+                    _isPreviewSession.value = true
+                    _previewRoomId.value = host.roomId
+                    _activeRoomId.value = host.roomId
+                    _activeHostName.value = host.hostName
+                    _videoDualAtlas.value = false
+                    activePreviewQuality = previewQuality
+                    activePreviewDualAtlas = preferDualAtlas
+                    ctrl.connectOnlineHostPreview(
+                        relayConfig = cfg,
+                        roomId = host.roomId,
+                        hostIdPubHex = host.hostIdPubHex,
+                        deviceName = defaultDeviceName,
+                        modeConfig = FfiSessionModeConfig(
+                            mode = FfiSessionMode.PREVIEW,
+                            maxBitrateKbps = maxBitrateKbps,
+                            targetFps = targetFps,
+                            compositeDualMonitor = preferDualAtlas,
+                            targetMonitorIndex = UInt.MAX_VALUE,
+                        ),
+                    )
+                } catch (t: CancellationException) {
+                    throw t
+                } catch (t: Throwable) {
+                    clearPreviewSessionState()
+                    previewBackoffUntilMs[host.roomId] = System.currentTimeMillis() + PREVIEW_FAILURE_BACKOFF_MS
+                    Log.d(TAG, "Live preview stream start skipped for ${host.roomId}: ${t.message}")
+                }
+            }
+        }
+    }
+
+    fun stopLivePreviewStream() {
+        if (!_isPreviewSession.value) return
+        scope.launch {
+            sessionOpMutex.withLock {
+                if (closed.get() || !_isPreviewSession.value) return@withLock
+                clearPreviewSessionState()
+                _videoConfig.value = null
+                synchronized(audioSinkLock) {
+                    _audioConfig.value = null
+                }
+                runCatching { controller?.disconnect() }
+            }
+        }
+    }
+
     fun connectOnlineHost(
         host: FfiOnlineHost,
         deviceName: String = defaultDeviceName,
         forceEnroll: Boolean = false,
         targetMonitorIndex: Int? = null,
     ) {
+        if (_transitionSnapshot.value == null) {
+            val previewEntry = _hostPreviews.value[host.roomId]
+            val fallbackSnap = if (targetMonitorIndex != null) {
+                previewEntry?.monitorPreviews?.firstOrNull { it.monitorIndex == targetMonitorIndex }?.bitmap
+                    ?: previewEntry?.bitmap
+            } else {
+                previewEntry?.bitmap
+            }
+            if (fallbackSnap != null) {
+                _transitionSnapshot.value = fallbackSnap
+            }
+        }
         pendingConnectMonitorIndex.set(targetMonitorIndex?.takeIf { it >= 0 })
         sessionOpGen.incrementAndGet()
         scope.launch {
@@ -1585,6 +1846,45 @@ class RustBridge internal constructor(
                     pendingConnectMonitorIndex.set(null)
                     _lastError.value = "请先配置个人 VPS 接入码"
                     return@withLock
+                }
+                val canUpgradeInPlace = _isPreviewSession.value &&
+                    _previewRoomId.value == host.roomId &&
+                    _sessionState.value is FfiSessionState.Connected &&
+                    !forceEnroll
+                if (canUpgradeInPlace) {
+                    clearPreviewSessionState()
+                    _lastError.value = null
+                    _activeRoomId.value = host.roomId
+                    _activeHostName.value = host.hostName
+                    lastAutoEnrollHost = host
+                    autoReEnrollAttemptedForRoom = null
+                    stopDirectoryWatch()
+                    val targetIdx = targetMonitorIndex?.takeIf { it >= 0 }?.toUInt() ?: UInt.MAX_VALUE
+                    val upgraded = runCatching {
+                        ctrl.setSessionMode(
+                            FfiSessionModeConfig(
+                                mode = FfiSessionMode.INTERACTIVE,
+                                maxBitrateKbps = 0u,
+                                targetFps = 0u.toUByte(),
+                                compositeDualMonitor = false,
+                                targetMonitorIndex = targetIdx,
+                            )
+                        )
+                    }.isSuccess
+                    if (upgraded) {
+                        pendingConnectMonitorIndex.set(null)
+                        val (sinkToPush, cachedAudioCfg) = synchronized(audioSinkLock) {
+                            audioSink to _audioConfig.value
+                        }
+                        if (sinkToPush != null && cachedAudioCfg != null) {
+                            safeCallback("upgradePreviewAudioConfig") {
+                                sinkToPush.onAudioConfig(cachedAudioCfg)
+                            }
+                        }
+                        return@withLock
+                    }
+                } else {
+                    clearPreviewSessionState()
                 }
                 executeConnectOnlineHostLocked(ctrl, cfg, host, deviceName, forceEnroll)
             }
@@ -1622,6 +1922,7 @@ class RustBridge internal constructor(
                     stopDirectoryWatch()
                     lastAutoEnrollHost = null
                     autoReEnrollAttemptedForRoom = null
+                    clearPreviewSessionState()
                     _activeRoomId.value = host.roomId
                     _statusMessage.value = "Paired ${host.roomId}, connecting..."
                     ctrl.connect(host.roomId)
@@ -1638,6 +1939,7 @@ class RustBridge internal constructor(
 
     fun connect(roomId: String, overrideRelayConfig: FfiRelayConfig? = null) {
         pendingConnectMonitorIndex.set(null)
+        _transitionSnapshot.value = _hostPreviews.value[roomId]?.bitmap
         sessionOpGen.incrementAndGet()
         scope.launch {
             sessionOpMutex.withLock {
@@ -1651,6 +1953,7 @@ class RustBridge internal constructor(
                     stopDirectoryWatch()
                     lastAutoEnrollHost = null
                     autoReEnrollAttemptedForRoom = null
+                    clearPreviewSessionState()
                     _lastError.value = null
                     _activeRoomId.value = roomId
                     _statusMessage.value = "Connecting to $roomId..."
@@ -1701,7 +2004,12 @@ class RustBridge internal constructor(
                 try {
                     lastAutoEnrollHost = null
                     autoReEnrollAttemptedForRoom = null
+                    clearPreviewSessionState()
                     _videoConfig.value = null
+                    synchronized(audioSinkLock) {
+                        _audioConfig.value = null
+                    }
+                    _transitionSnapshot.value = null
                     _monitors.value = emptyList()
                     _activeMonitorIndex.value = 0
                     emitHostLockState(
@@ -2079,7 +2387,7 @@ class RustBridge internal constructor(
      * new `DOWN` so rapid double-clicks or presses never scramble `DOWN -> UP` ordering. Passing
      * [holdMs] <= 0 enqueues `DOWN -> UP` synchronously without spawning a delayed coroutine.
      */
-    fun sendMouseClick(button: FfiMouseButton, holdMs: Long = 45L) {
+    fun sendMouseClick(button: FfiMouseButton, holdMs: Long = 20L) {
         if (closed.get()) return
         var jobToStart: Job? = null
         synchronized(inputQueueLock) {
@@ -2198,6 +2506,10 @@ class RustBridge internal constructor(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
+        synchronized(directPullLock) {
+            directVideoPullEnabled.set(false)
+            _directVideoQueueHandle.value = 0L
+        }
         stopDirectoryWatch()
         synchronized(networkChangedLock) {
             networkChangedJob?.cancel()
@@ -2250,17 +2562,26 @@ class RustBridge internal constructor(
         val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
         list.codecInfos.any { info ->
             if (info.isEncoder) return@any false
+            if (Build.VERSION.SDK_INT >= 29 &&
+                (info.isAlias || !info.isHardwareAccelerated || info.isSoftwareOnly)
+            ) {
+                return@any false
+            }
             val supportsHevc = info.supportedTypes.any {
                 it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true)
             }
             if (!supportsHevc) return@any false
-            val isSoftware = if (Build.VERSION.SDK_INT >= 29) {
-                info.isSoftwareOnly
-            } else {
+            if (Build.VERSION.SDK_INT < 29) {
                 val lower = info.name.lowercase()
-                lower.startsWith("omx.google.") || lower.startsWith("c2.android.")
+                if (lower.startsWith("omx.google.") || lower.startsWith("c2.android.")) {
+                    return@any false
+                }
             }
-            !isSoftware
+            val caps = runCatching {
+                info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_HEVC)
+            }.getOrNull() ?: return@any false
+            val vc = caps.videoCapabilities ?: return@any false
+            vc.areSizeAndRateSupported(1920, 1080, 60.0)
         }
     }.getOrDefault(false)
 

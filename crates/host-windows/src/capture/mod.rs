@@ -144,8 +144,38 @@ impl CaptureBounds {
     }
 }
 
+/// GPU-resident D3D11 BGRA8 texture produced by `DxgiCapturer` when zero-copy capture is active.
+#[cfg(windows)]
+#[derive(Clone)]
+pub struct GpuCapturedSurface {
+    pub device: windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    pub texture: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    pub adapter_luid: i64,
+    pub width: u16,
+    pub height: u16,
+}
+
+#[cfg(windows)]
+impl std::fmt::Debug for GpuCapturedSurface {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuCapturedSurface")
+            .field("adapter_luid", &self.adapter_luid)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish_non_exhaustive()
+    }
+}
+
+// SAFETY: `device` is created with `ID3D11Multithread::SetMultithreadProtected(true)` and
+// ring slots are only recycled when `Arc::strong_count == 1`.
+#[cfg(windows)]
+unsafe impl Send for GpuCapturedSurface {}
+#[cfg(windows)]
+unsafe impl Sync for GpuCapturedSurface {}
+
 /// Captured raw BGRA8 desktop frame backed by reference-counted `Arc<Vec<u8>>` so static-frame
-/// cache cloning is O(1) zero-copy instead of copying 16+ MB per frame.
+/// cache cloning is O(1) zero-copy instead of copying 16+ MB per frame, or by a GPU-resident
+/// [`GpuCapturedSurface`] when pure D3D11 zero-copy capture is active.
 #[derive(Debug, Clone)]
 pub struct CapturedFrame {
     pub seq: u64,
@@ -154,12 +184,14 @@ pub struct CapturedFrame {
     pub height: u16,
     pub stride: usize,
     pub bgra: Arc<Vec<u8>>,
+    #[cfg(windows)]
+    pub gpu_surface: Option<Arc<GpuCapturedSurface>>,
     pub dirty: bool,
     pub frame_hash: u64,
 }
 
 impl CapturedFrame {
-    /// Validates frame dimensions (even, non-zero) and buffer bounds (`bgra.len() >= stride * height`).
+    /// Validates frame dimensions (even, non-zero) and buffer bounds (skipped for GPU-only frames).
     pub fn validate(&self) -> Result<(), HostError> {
         if self.width == 0 || self.height == 0 {
             return Err(HostError::Capture(format!(
@@ -172,6 +204,10 @@ impl CapturedFrame {
                 "frame dimensions {}x{} must be even for NV12 encoding",
                 self.width, self.height
             )));
+        }
+        #[cfg(windows)]
+        if self.gpu_surface.is_some() && self.bgra.is_empty() {
+            return Ok(());
         }
         let min_stride = (self.width as usize) * 4;
         if self.stride < min_stride {
@@ -193,6 +229,80 @@ impl CapturedFrame {
         Ok(())
     }
 
+    /// Returns CPU-accessible BGRA bytes, performing an on-demand staging readback only when
+    /// a frame is GPU-resident and a consumer requires system memory (e.g. SW MFT fallback).
+    pub fn ensure_cpu_bgra(&self) -> Result<Arc<Vec<u8>>, HostError> {
+        if !self.bgra.is_empty() {
+            return Ok(Arc::clone(&self.bgra));
+        }
+        #[cfg(windows)]
+        if let Some(ref gpu) = self.gpu_surface {
+            use windows::Win32::Graphics::Direct3D11::{
+                D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+                D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+            };
+            use windows::Win32::Graphics::Dxgi::Common::{
+                DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+            };
+            unsafe {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: gpu.width as u32,
+                    Height: gpu.height as u32,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    MiscFlags: 0,
+                };
+                let mut staging = None;
+                gpu.device
+                    .CreateTexture2D(&desc, None, Some(&mut staging))
+                    .map_err(|e| {
+                        HostError::Capture(format!("ensure_cpu_bgra staging failed: {e}"))
+                    })?;
+                let staging = staging.ok_or_else(|| {
+                    HostError::Capture("ensure_cpu_bgra staging returned None".into())
+                })?;
+                let ctx = gpu.device.GetImmediateContext().map_err(|e| {
+                    HostError::Capture(format!("ensure_cpu_bgra GetImmediateContext: {e}"))
+                })?;
+                let src_box = D3D11_BOX {
+                    left: 0,
+                    top: 0,
+                    front: 0,
+                    right: gpu.width as u32,
+                    bottom: gpu.height as u32,
+                    back: 1,
+                };
+                ctx.CopySubresourceRegion(&staging, 0, 0, 0, 0, &gpu.texture, 0, Some(&src_box));
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .map_err(|e| HostError::Capture(format!("ensure_cpu_bgra Map failed: {e}")))?;
+                let w = gpu.width as usize;
+                let h = gpu.height as usize;
+                let dst_stride = w * 4;
+                let src_stride = mapped.RowPitch as usize;
+                let src_ptr = mapped.pData as *const u8;
+                let mut out = vec![0u8; dst_stride * h];
+                for y in 0..h {
+                    let row = std::slice::from_raw_parts(src_ptr.add(y * src_stride), dst_stride);
+                    out[y * dst_stride..(y + 1) * dst_stride].copy_from_slice(row);
+                }
+                ctx.Unmap(&staging, 0);
+                return Ok(Arc::new(out));
+            }
+        }
+        Err(HostError::Capture(
+            "CapturedFrame has neither CPU BGRA buffer nor GPU surface".into(),
+        ))
+    }
+
     pub fn compute_hash(bgra: &[u8]) -> u64 {
         hash_frame_bytes(bgra)
     }
@@ -212,6 +322,7 @@ pub trait ScreenCapturer: Send {
         Ok(())
     }
     fn set_static_mode(&mut self, _static_mode: bool) {}
+    fn set_zero_copy_gpu(&mut self, _enabled: bool) {}
 }
 
 /// Normalizes and sorts raw monitor descriptors deterministically:
@@ -656,6 +767,10 @@ impl ScreenCapturer for AutoCapturer {
 
     fn set_static_mode(&mut self, static_mode: bool) {
         self.inner.set_static_mode(static_mode);
+    }
+
+    fn set_zero_copy_gpu(&mut self, enabled: bool) {
+        self.inner.set_zero_copy_gpu(enabled);
     }
 }
 

@@ -12,10 +12,12 @@ pub mod trust;
 
 pub use aead::{
     decode_cleartext, decode_cleartext_for, decode_quic_record_prefix, decrypt_record,
-    encode_cleartext, encode_quic_record, encrypt_record, encrypt_record_with_nonce, make_aad,
-    make_nonce96, Direction, EnvelopeKind, NonceCounter, ReplayGuard, SessionKeys,
-    AEAD_MIN_RECORD_LEN, AEAD_TAG_LEN, CLEARTEXT_MIN_RECORD_LEN, MAX_CONTROL_WIRE_RECORD_LEN,
-    MAX_WIRE_RECORD_LEN,
+    decrypt_record_with_cipher, encode_cleartext, encode_quic_record, encrypt_record,
+    encrypt_record_with_cipher, encrypt_record_with_nonce, encrypt_record_with_nonce_and_suite,
+    make_aad, make_nonce96,
+    preferred_cipher_suite, CipherSuite, Direction, DirectionalCipher, EnvelopeKind, NonceCounter,
+    ReplayGuard, SessionKeys, AEAD_MIN_RECORD_LEN, AEAD_TAG_LEN, CLEARTEXT_MIN_RECORD_LEN,
+    MAX_CONTROL_WIRE_RECORD_LEN, MAX_WIRE_RECORD_LEN,
 };
 pub use crypto::{derive_device_id, verify_ed25519, ClientAuthHandshake, HostAuthHandshake, IdentityKeypair};
 pub use error::{AuthRejectCode, ProtoError};
@@ -29,9 +31,11 @@ pub use frame::{
     FramePayload, FrameType, HostLockState, IdrReason, KeyEvent, LanCandidates, LanProbe,
     LanProbeAck, MediaAck, MonitorInfo, MonitorList, MouseButton, MouseButtonEvent, MouseMoveAbs,
     MouseMoveRel, MouseWheel, PairRequest, PairResponse, PingPong, QualityConfig, RequestIdr,
-    RequestMonitors, SwitchMonitor, SystemAction, TouchEvent, TouchPhase, TouchPoint, UnicodeText,
-    VideoCodec, VideoConfig, VideoFrame, FLAG_PING_PONG_IS_PONG, FLAG_VIDEO_IDR, FRAME_HEADER_LEN,
-    MAX_FRAME_PAYLOAD_LEN, MAX_HOST_STATUS_MSG_LEN, MAX_UNLOCK_CREDENTIAL_LEN,
+    RequestMonitors, SessionMode, SessionModeConfig, SwitchMonitor, SystemAction, TouchEvent,
+    TouchPhase, TouchPoint, UnicodeText, VideoCodec, VideoConfig, VideoFrame,
+    FLAG_AUTH_CHALLENGE_AES256GCM, FLAG_AUTH_HELLO_AES256GCM, FLAG_AUTH_HELLO_PREVIEW,
+    FLAG_PING_PONG_IS_PONG, FLAG_VIDEO_CONFIG_DUAL_ATLAS, FLAG_VIDEO_IDR,
+    FRAME_HEADER_LEN, MAX_FRAME_PAYLOAD_LEN, MAX_HOST_STATUS_MSG_LEN, MAX_UNLOCK_CREDENTIAL_LEN,
 };
 pub use pairing::{
     derive_vps_enroll_secret, generate_pairing_code, handle_vps_key_enroll, validate_pairing_code,

@@ -5,7 +5,8 @@ use core_client::{
 use core_proto::{
     AudioCodec, AudioConfig, ClientCapabilities, CursorImage, CursorState, DisplayConfig,
     HostLockState, IdrReason, MonitorInfo, MonitorList, MouseButton, PairingBundle, QualityConfig,
-    RelayEndpointConfig, SystemAction, TouchPhase, TouchPoint, VideoCodec, VideoConfig,
+    RelayEndpointConfig, SessionMode, SessionModeConfig, SystemAction, TouchPhase, TouchPoint,
+    VideoCodec, VideoConfig,
 };
 use core_transport::{DirectPathKind, TransportKind, TransportMode};
 
@@ -802,6 +803,64 @@ pub struct FfiSessionStats {
     pub rx_bytes: u64,
     pub tx_bytes: u64,
     pub reconnect_count: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, uniffi::Enum)]
+pub enum FfiSessionMode {
+    #[default]
+    Interactive,
+    Preview,
+}
+
+impl From<SessionMode> for FfiSessionMode {
+    fn from(value: SessionMode) -> Self {
+        match value {
+            SessionMode::Interactive => Self::Interactive,
+            SessionMode::Preview => Self::Preview,
+        }
+    }
+}
+
+impl From<FfiSessionMode> for SessionMode {
+    fn from(value: FfiSessionMode) -> Self {
+        match value {
+            FfiSessionMode::Interactive => Self::Interactive,
+            FfiSessionMode::Preview => Self::Preview,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiSessionModeConfig {
+    pub mode: FfiSessionMode,
+    pub max_bitrate_kbps: u32,
+    pub target_fps: u8,
+    pub composite_dual_monitor: bool,
+    pub target_monitor_index: u32,
+}
+
+impl From<SessionModeConfig> for FfiSessionModeConfig {
+    fn from(value: SessionModeConfig) -> Self {
+        Self {
+            mode: value.mode.into(),
+            max_bitrate_kbps: value.max_bitrate_kbps,
+            target_fps: value.target_fps,
+            composite_dual_monitor: value.composite_dual_monitor,
+            target_monitor_index: value.target_monitor_index,
+        }
+    }
+}
+
+impl From<FfiSessionModeConfig> for SessionModeConfig {
+    fn from(value: FfiSessionModeConfig) -> Self {
+        Self {
+            mode: value.mode.into(),
+            max_bitrate_kbps: value.max_bitrate_kbps,
+            target_fps: value.target_fps,
+            composite_dual_monitor: value.composite_dual_monitor,
+            target_monitor_index: value.target_monitor_index,
+        }
+    }
 }
 
 impl FfiSessionStats {

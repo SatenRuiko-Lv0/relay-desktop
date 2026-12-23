@@ -36,6 +36,7 @@ mod win_impl {
     /// `DXGI_FORMAT_NV12` VRAM textures in BT.709 limited-range color space for zero-readback
     /// hardware MFT encoding (`MFCreateDXGISurfaceBuffer`).
     pub struct GpuBgraToNv12 {
+        device: ID3D11Device,
         context: ID3D11DeviceContext,
         video_context: ID3D11VideoContext,
         _video_device: ID3D11VideoDevice,
@@ -43,6 +44,11 @@ mod win_impl {
         processor: ID3D11VideoProcessor,
         bgra_upload: ID3D11Texture2D,
         bgra_input_view: ID3D11VideoProcessorInputView,
+        external_input_views: Vec<(
+            std::sync::Weak<crate::capture::GpuCapturedSurface>,
+            usize,
+            ID3D11VideoProcessorInputView,
+        )>,
         nv12_ring: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView, IMFSample)>,
         ring_idx: usize,
         src_width: u32,
@@ -288,6 +294,7 @@ mod win_impl {
             }
 
             Ok(Self {
+                device: device.clone(),
                 context,
                 video_context,
                 _video_device: video_device,
@@ -295,6 +302,7 @@ mod win_impl {
                 processor,
                 bgra_upload,
                 bgra_input_view,
+                external_input_views: Vec::with_capacity(8),
                 nv12_ring,
                 ring_idx: 0,
                 src_width: sw,
@@ -302,6 +310,10 @@ mod win_impl {
                 dst_width: dw,
                 dst_height: dh,
             })
+        }
+
+        pub(crate) fn device(&self) -> &ID3D11Device {
+            &self.device
         }
 
         pub(crate) fn dims(&self) -> (u16, u16, u16, u16) {
@@ -369,6 +381,104 @@ mod win_impl {
             std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurface);
             std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurfaceRight);
             blt_res.map_err(|e| HostError::Encode(format!("VideoProcessorBlt failed: {e}")))?;
+
+            sample
+                .SetSampleTime(pts_100ns)
+                .map_err(|e| HostError::Encode(format!("SetSampleTime(DXGI) failed: {e}")))?;
+            sample
+                .SetSampleDuration(duration_100ns)
+                .map_err(|e| HostError::Encode(format!("SetSampleDuration(DXGI) failed: {e}")))?;
+            Ok(sample.clone())
+        }
+
+        /// Runs GPU `VideoProcessorBlt` directly from a caller-owned D3D11 BGRA8 texture on the
+        /// same shared device into the next NV12 VRAM ring slot (`0` CPU copies, `0` uploads).
+        ///
+        /// # Safety
+        /// `src_tex` must belong to the same `ID3D11Device` passed to [`Self::new`] and have
+        /// dimensions `(self.src_width, self.src_height)`.
+        pub(crate) unsafe fn convert_texture_to_nv12_sample(
+            &mut self,
+            src_surf: &std::sync::Arc<crate::capture::GpuCapturedSurface>,
+            pts_100ns: i64,
+            duration_100ns: i64,
+        ) -> Result<IMFSample, HostError> {
+            let src_tex = &src_surf.texture;
+            let tex_key = src_tex.as_raw() as usize;
+            let weak_key = std::sync::Arc::downgrade(src_surf);
+            self.external_input_views
+                .retain(|(w, _, _)| w.strong_count() > 0);
+            let input_view = if let Some((_, _, view)) = self
+                .external_input_views
+                .iter()
+                .find(|(w, k, _)| *k == tex_key && std::sync::Weak::ptr_eq(w, &weak_key))
+            {
+                view.clone()
+            } else {
+                let vpiv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                    FourCC: 0,
+                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_VPIV {
+                            MipSlice: 0,
+                            ArraySlice: 0,
+                        },
+                    },
+                };
+                let mut view_opt = None;
+                self._video_device
+                    .CreateVideoProcessorInputView(
+                        src_tex,
+                        &self._enumerator,
+                        &vpiv_desc,
+                        Some(&mut view_opt),
+                    )
+                    .map_err(|e| {
+                        HostError::Encode(format!(
+                            "CreateVideoProcessorInputView(shared zero-copy) failed: {e}"
+                        ))
+                    })?;
+                let view = view_opt.ok_or_else(|| {
+                    HostError::Encode(
+                        "CreateVideoProcessorInputView(shared zero-copy) returned None".into(),
+                    )
+                })?;
+                if self.external_input_views.len() >= 16 {
+                    self.external_input_views.remove(0);
+                }
+                self.external_input_views
+                    .push((weak_key, tex_key, view.clone()));
+                view
+            };
+
+            let slot = self.ring_idx % self.nv12_ring.len();
+            self.ring_idx = self.ring_idx.wrapping_add(1);
+            let (ref _nv12_tex, ref nv12_out_view, ref sample) = self.nv12_ring[slot];
+
+            let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
+                Enable: true.into(),
+                OutputIndex: 0,
+                InputFrameOrField: 0,
+                PastFrames: 0,
+                FutureFrames: 0,
+                ppPastSurfaces: std::ptr::null_mut(),
+                pInputSurface: std::mem::ManuallyDrop::new(Some(input_view)),
+                ppFutureSurfaces: std::ptr::null_mut(),
+                ppPastSurfacesRight: std::ptr::null_mut(),
+                pInputSurfaceRight: std::mem::ManuallyDrop::new(None),
+                ppFutureSurfacesRight: std::ptr::null_mut(),
+            }];
+            let blt_res = self.video_context.VideoProcessorBlt(
+                &self.processor,
+                nv12_out_view,
+                0,
+                &streams,
+            );
+            std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurface);
+            std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurfaceRight);
+            blt_res.map_err(|e| {
+                HostError::Encode(format!("VideoProcessorBlt(shared zero-copy) failed: {e}"))
+            })?;
 
             sample
                 .SetSampleTime(pts_100ns)

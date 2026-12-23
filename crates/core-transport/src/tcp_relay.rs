@@ -1,3 +1,4 @@
+use std::io::IoSlice;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -8,7 +9,7 @@ use bytes::Bytes;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use socket2::{SockRef, TcpKeepalive};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::{watch, Mutex};
@@ -16,10 +17,10 @@ use tokio::time::Instant;
 use url::Url;
 
 use core_proto::{
-    encode_quic_record, Channel, ProtoError, RawTcpChallenge, RawTcpRegisterPacket,
-    RawTcpServerProof, RelayReply, RelayStatus, MAX_CONTROL_WIRE_RECORD_LEN,
-    MAX_RELAY_REPLY_MSG_LEN, MAX_WIRE_RECORD_LEN, RAW_TCP_CHALLENGE_MAGIC, RAW_TCP_MAGIC,
-    RAW_TCP_SERVER_PROOF_LEN, RELAY_REPLY_HEADER_LEN, RELAY_REPLY_MAGIC, RELAY_VERSION,
+    Channel, ProtoError, RawTcpChallenge, RawTcpRegisterPacket, RawTcpServerProof, RelayReply,
+    RelayStatus, MAX_CONTROL_WIRE_RECORD_LEN, MAX_RELAY_REPLY_MSG_LEN, MAX_WIRE_RECORD_LEN,
+    RAW_TCP_CHALLENGE_MAGIC, RAW_TCP_MAGIC, RAW_TCP_SERVER_PROOF_LEN, RELAY_REPLY_HEADER_LEN,
+    RELAY_REPLY_MAGIC, RELAY_VERSION,
 };
 
 use crate::error::TransportError;
@@ -35,8 +36,49 @@ const RAW_TCP_CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(8);
 /// Per-write stall timeout for `Channel::Media` (`12s`, matching RustDesk `SEND_TIMEOUT_VIDEO`).
 const RAW_TCP_MEDIA_WRITE_TIMEOUT: Duration = Duration::from_secs(12);
 /// Initial record buffer allocation cap (grows progressively as bytes actually arrive).
-const INITIAL_RECORD_BUF_CAP: usize = 8 * 1024;
+const INITIAL_RECORD_BUF_CAP: usize = 64 * 1024;
 const RECORD_READ_CHUNK_BYTES: usize = 16 * 1024;
+
+/// Writes `[u32 BE len][payload]` via vectored `IoSlice` without allocating a contiguous copy.
+pub(crate) async fn write_length_prefixed_vectored<W>(
+    writer: &mut W,
+    payload: &[u8],
+) -> Result<(), TransportError>
+where
+    W: AsyncWrite + Unpin,
+{
+    if payload.len() > MAX_WIRE_RECORD_LEN {
+        return Err(ProtoError::OversizedPayload {
+            len: payload.len(),
+            max: MAX_WIRE_RECORD_LEN,
+        }
+        .into());
+    }
+    let len_u32 = u32::try_from(payload.len()).map_err(|_| ProtoError::OversizedPayload {
+        len: payload.len(),
+        max: MAX_WIRE_RECORD_LEN,
+    })?;
+    let hdr = len_u32.to_be_bytes();
+    let total = 4 + payload.len();
+    let mut written = 0usize;
+    while written < total {
+        if written < 4 {
+            let bufs = [IoSlice::new(&hdr[written..]), IoSlice::new(payload)];
+            let n = writer.write_vectored(&bufs).await?;
+            if n == 0 {
+                return Err(TransportError::Io(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write length-prefixed record",
+                )));
+            }
+            written += n;
+        } else {
+            writer.write_all(&payload[written - 4..]).await?;
+            break;
+        }
+    }
+    Ok(())
+}
 
 pub(crate) fn configure_raw_tcp_client_socket(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
@@ -55,6 +97,29 @@ pub(crate) fn configure_raw_tcp_client_socket(stream: &TcpStream) {
         keepalive = keepalive.with_retries(3);
     }
     let _ = sock.set_tcp_keepalive(&keepalive);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = stream.as_raw_fd();
+        let lowat: libc::c_int = 32 * 1024;
+        let user_timeout_ms: libc::c_uint = 10_000;
+        unsafe {
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_NOTSENT_LOWAT,
+                (&lowat as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_USER_TIMEOUT,
+                (&user_timeout_ms as *const libc::c_uint).cast(),
+                std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+            );
+        }
+    }
 }
 
 /// Cancellation-safe progressive `[u32 BE len][body]` reader over a raw TCP half-stream.
@@ -400,7 +465,6 @@ impl Transport for RawTcpTransport {
             }
             .into());
         }
-        let framed = encode_quic_record(record)?;
         let (tx_mutex, stall, closed_tx) = match channel {
             Channel::Control => (&self.ctrl_tx, &self.ctrl_stall, &self.ctrl_closed_tx),
             Channel::Media => (&self.media_tx, &self.media_stall, &self.media_closed_tx),
@@ -438,10 +502,10 @@ impl Transport for RawTcpTransport {
         let write_outcome: Result<(), TransportError> = tokio::select! {
             biased;
             _ = wait_watch_true(&mut closed_rx) => Err(closed_err()),
-            timed = tokio::time::timeout(write_timeout, write_half.write_all(&framed)) => {
+            timed = tokio::time::timeout(write_timeout, write_length_prefixed_vectored(write_half, record)) => {
                 match timed {
                     Ok(Ok(())) => Ok(()),
-                    Ok(Err(e)) => Err(TransportError::Io(e)),
+                    Ok(Err(e)) => Err(e),
                     Err(_) => Err(TransportError::Timeout {
                         stage,
                         timeout_ms: write_timeout.as_millis() as u64,

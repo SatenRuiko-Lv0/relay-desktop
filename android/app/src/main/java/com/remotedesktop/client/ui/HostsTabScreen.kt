@@ -1,6 +1,12 @@
 package com.remotedesktop.client.ui
 
+import android.graphics.Bitmap
+import android.graphics.Matrix
+import android.view.TextureView
 import android.widget.Toast
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -45,6 +51,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -54,7 +62,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import com.remotedesktop.client.bridge.HostPreviewUiState
+import com.remotedesktop.client.media.MediaPipeline
 import com.remotedesktop.client.ui.icons.GlassIcons
 import com.remotedesktop.client.ui.liquid.LiquidGlassActionButton
 import com.remotedesktop.client.ui.liquid.LiquidGlassDialog
@@ -99,6 +109,12 @@ internal fun HostsTabScreen(
     onClearHostUnlockPassword: (String) -> Unit = {},
     onExecuteHostPowerAction: (FfiOnlineHost, FfiSystemAction, (Boolean, String) -> Unit) -> Unit = { _, _, cb -> cb(false, "未就绪") },
     onDismissError: () -> Unit,
+    mediaPipeline: MediaPipeline? = null,
+    livePreviewRoomId: String? = null,
+    livePreviewDualAtlas: Boolean = false,
+    livePreviewFirstFrame: Boolean = false,
+    livePreviewVideoSize: Pair<Int, Int>? = null,
+    onPreparePreviewHandoff: (ImageBitmap?) -> Unit = {},
 ) {
     val context = LocalContext.current
     val accent = appleAccentColor()
@@ -434,6 +450,12 @@ internal fun HostsTabScreen(
                         onConnect = { onConnectOnlineHost(host) },
                         onConnectMonitor = { monIdx -> onConnectOnlineHostMonitor(host, monIdx) },
                         onOpenSettings = { settingsTargetHost = host },
+                        mediaPipeline = mediaPipeline,
+                        livePreviewRoomId = livePreviewRoomId,
+                        livePreviewDualAtlas = livePreviewDualAtlas,
+                        livePreviewFirstFrame = livePreviewFirstFrame,
+                        livePreviewVideoSize = livePreviewVideoSize,
+                        onPreparePreviewHandoff = onPreparePreviewHandoff,
                     )
                 }
             }
@@ -497,7 +519,9 @@ internal fun HostsTabScreen(
             }
         }
 
-        if (sessionState is FfiSessionState.AuthRejected || sessionState is FfiSessionState.Failed) {
+        if (!lastError.isNullOrBlank() &&
+            (sessionState is FfiSessionState.AuthRejected || sessionState is FfiSessionState.Failed)
+        ) {
             item {
                 Text(
                     text = "状态: ${sessionState::class.simpleName}",
@@ -723,6 +747,47 @@ private fun WindowsLogoGlyph(
     }
 }
 
+private fun applyTextureCenterCrop(
+    tv: TextureView,
+    viewW: Int,
+    viewH: Int,
+    videoW: Int,
+    videoH: Int,
+) {
+    if (viewW <= 0 || viewH <= 0 || videoW <= 0 || videoH <= 0) return
+    val viewRatio = viewW.toFloat() / viewH.toFloat()
+    val videoRatio = videoW.toFloat() / videoH.toFloat()
+    val scaleX: Float
+    val scaleY: Float
+    if (videoRatio > viewRatio) {
+        scaleX = videoRatio / viewRatio
+        scaleY = 1f
+    } else {
+        scaleX = 1f
+        scaleY = viewRatio / videoRatio
+    }
+    val matrix = Matrix().apply {
+        setScale(scaleX, scaleY, viewW / 2f, viewH / 2f)
+    }
+    tv.setTransform(matrix)
+}
+
+private fun captureTextureSnapshot(
+    tv: TextureView?,
+    dualAtlas: Boolean,
+    monitorIndex: Int?,
+): ImageBitmap? {
+    val bmp = runCatching { tv?.bitmap }.getOrNull() ?: return null
+    if (!dualAtlas || monitorIndex == null || bmp.height < 4) {
+        return bmp.asImageBitmap()
+    }
+    val halfH = bmp.height / 2
+    val topY = if (monitorIndex == 1) halfH else 0
+    return runCatching {
+        Bitmap.createBitmap(bmp, 0, topY, bmp.width, halfH).asImageBitmap()
+    }.getOrElse { bmp.asImageBitmap() }
+}
+
 @Composable
 internal fun OnlineHostCard(
     host: FfiOnlineHost,
@@ -735,6 +800,12 @@ internal fun OnlineHostCard(
     onConnect: () -> Unit,
     onOpenSettings: () -> Unit = {},
     onConnectMonitor: (Int) -> Unit = { onConnect() },
+    mediaPipeline: MediaPipeline? = null,
+    livePreviewRoomId: String? = null,
+    livePreviewDualAtlas: Boolean = false,
+    livePreviewFirstFrame: Boolean = false,
+    livePreviewVideoSize: Pair<Int, Int>? = null,
+    onPreparePreviewHandoff: (ImageBitmap?) -> Unit = {},
 ) {
     val visual = resolveHostCardVisualState(
         host = host,
@@ -745,7 +816,21 @@ internal fun OnlineHostCard(
     val displayName = hostPref.alias.ifBlank { host.hostName }
     val liveBitmap = preview?.bitmap
     val showLive = visual.showLiveBitmap && hostPref.showLivePreview && liveBitmap != null
-    val multiTiles = if (showLive && !visual.isLocked && hostPref.showLivePreview && preview != null && preview.monitorPreviews.size >= 2) {
+    val activeLivePipeline = if (
+        mediaPipeline != null &&
+        livePreviewRoomId == host.roomId &&
+        hostPref.showLivePreview &&
+        !visual.isScreenOff &&
+        !visual.isPrivacy
+    ) {
+        mediaPipeline
+    } else {
+        null
+    }
+    val liveStreamForCard = activeLivePipeline != null
+    val liveDualStream = liveStreamForCard && livePreviewDualAtlas && !visual.isLocked
+    var textureViewRef by remember(host.roomId) { mutableStateOf<TextureView?>(null) }
+    val multiTiles = if (showLive && !visual.isLocked && hostPref.showLivePreview && preview.monitorPreviews.size >= 2) {
         preview.monitorPreviews
     } else {
         emptyList()
@@ -758,8 +843,17 @@ internal fun OnlineHostCard(
         "已息屏 · 点击唤醒 · E2EE"
     } else if (visual.isLocked) {
         "已锁屏 · 点击解锁 · E2EE"
+    } else if (liveDualStream) {
+        "双屏实时视频流 · 点击任意屏秒进 · E2EE"
     } else if (multiTiles.isNotEmpty()) {
         "${multiTiles.size} 屏实时 · 点击任意屏直连 · ${host.fps}Hz · E2EE"
+    } else if (liveStreamForCard && livePreviewFirstFrame) {
+        buildString {
+            if (host.width.toInt() > 0 && host.height.toInt() > 0) {
+                append("${host.width}×${host.height} · ")
+            }
+            append("实时视频流 · E2EE")
+        }
     } else {
         buildString {
             if (host.width.toInt() > 0 && host.height.toInt() > 0) {
@@ -773,7 +867,7 @@ internal fun OnlineHostCard(
 
     ShellCard(
         cornerRadius = 20.dp,
-        modifier = if (multiTiles.isNotEmpty()) {
+        modifier = if (multiTiles.isNotEmpty() || liveStreamForCard) {
             Modifier
         } else {
             Modifier
@@ -782,7 +876,215 @@ internal fun OnlineHostCard(
         },
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            if (multiTiles.isNotEmpty()) {
+            if (activeLivePipeline != null) {
+                val aspect = if (liveDualStream) 832f / 1024f else 16f / 10f
+                val vSize = livePreviewVideoSize ?: (if (liveDualStream) 832 to 1024 else 960 to 600)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 5.dp, end = 5.dp, top = 5.dp)
+                        .aspectRatio(aspect)
+                        .clip(previewShape)
+                        .border(0.75.dp, previewRimColor, previewShape),
+                ) {
+                    AndroidView(
+                        factory = { ctx ->
+                            TextureView(ctx).apply {
+                                isOpaque = false
+                                surfaceTextureListener = activeLivePipeline
+                                tag = vSize
+                                addOnLayoutChangeListener { v, left, top, right, bottom, _, _, _, _ ->
+                                    val tv = v as TextureView
+                                    val dims = tv.tag as? Pair<*, *>
+                                    val vw = (dims?.first as? Int) ?: 0
+                                    val vh = (dims?.second as? Int) ?: 0
+                                    applyTextureCenterCrop(tv, right - left, bottom - top, vw, vh)
+                                }
+                                textureViewRef = this
+                            }
+                        },
+                        update = { tv ->
+                            textureViewRef = tv
+                            tv.tag = vSize
+                            if (tv.surfaceTextureListener !== activeLivePipeline) {
+                                tv.surfaceTextureListener = activeLivePipeline
+                            }
+                            applyTextureCenterCrop(tv, tv.width, tv.height, vSize.first, vSize.second)
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = !livePreviewFirstFrame,
+                        exit = fadeOut(tween(140)),
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                        if (liveDualStream && multiTiles.isNotEmpty()) {
+                            Column(modifier = Modifier.fillMaxSize()) {
+                                multiTiles.take(2).forEach { tile ->
+                                    Image(
+                                        bitmap = tile.bitmap,
+                                        contentDescription = null,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxWidth(),
+                                    )
+                                }
+                            }
+                        } else if (liveBitmap != null) {
+                            Image(
+                                bitmap = liveBitmap,
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else {
+                            HostPreviewFallbackWallpaper(
+                                isScreenOff = false,
+                                isPrivacy = false,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+                    }
+
+                    if (liveDualStream) {
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            listOf(
+                                0 to "屏1 · 主屏 · 实时流",
+                                1 to "屏2 · 副屏 · 实时流",
+                            ).forEachIndexed { idx, (monIdx, label) ->
+                                if (idx > 0) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(1.dp)
+                                            .background(Color.White.copy(alpha = 0.22f)),
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxWidth()
+                                        .testTag("HostPreviewMonitor_$monIdx")
+                                        .clickable {
+                                            onPreparePreviewHandoff(
+                                                if (livePreviewFirstFrame) {
+                                                    captureTextureSnapshot(textureViewRef, true, monIdx)
+                                                } else {
+                                                    null
+                                                },
+                                            )
+                                            onConnectMonitor(monIdx)
+                                        },
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .align(Alignment.TopStart)
+                                            .padding(7.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(0x78101624))
+                                            .border(0.5.dp, Color.White.copy(alpha = 0.22f), CircleShape)
+                                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(5.5.dp)
+                                                .clip(CircleShape)
+                                                .background(if (monIdx == 0) okGreen else Color(0xFF38BDF8)),
+                                        )
+                                        Text(
+                                            text = label,
+                                            color = Color.White,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clickable {
+                                    onPreparePreviewHandoff(
+                                        if (livePreviewFirstFrame) {
+                                            captureTextureSnapshot(textureViewRef, false, null)
+                                        } else {
+                                            null
+                                        },
+                                    )
+                                    onConnect()
+                                },
+                        ) {
+                            CompositionLocalProvider(
+                                LocalDensity provides Density(
+                                    density = baseDensity.density,
+                                    fontScale = baseDensity.fontScale.coerceIn(0.90f, 1.04f),
+                                ),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .align(Alignment.TopCenter)
+                                        .padding(7.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(Color(0x78101624))
+                                            .border(0.5.dp, Color.White.copy(alpha = 0.22f), CircleShape)
+                                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(5.5.dp)
+                                                .clip(CircleShape)
+                                                .background(if (visual.isLocked) warnAmber else okGreen),
+                                        )
+                                        Text(
+                                            text = if (visual.isLocked) "已锁屏 · 实时流" else "实时视频流",
+                                            color = Color.White,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                    Row(
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(Color(0x78101624))
+                                            .border(0.5.dp, Color.White.copy(alpha = 0.22f), CircleShape)
+                                            .padding(horizontal = 7.dp, vertical = 3.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        WindowsLogoGlyph(
+                                            color = Color(0xFF38BDF8),
+                                            modifier = Modifier.size(9.5.dp),
+                                        )
+                                        Text(
+                                            text = "Windows",
+                                            color = Color.White,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (multiTiles.isNotEmpty()) {
                 // Unlocked dual/multi-monitor vertically stacked full-width 16:10 viewports
                 Column(
                     modifier = Modifier
@@ -900,7 +1202,7 @@ internal fun OnlineHostCard(
                         .clip(previewShape)
                         .border(0.75.dp, previewRimColor, previewShape),
                 ) {
-                if (showLive && liveBitmap != null) {
+                if (showLive) {
                     Image(
                         bitmap = liveBitmap,
                         contentDescription = "$displayName 实时预览",
@@ -1042,7 +1344,29 @@ internal fun OnlineHostCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .then(
-                        if (multiTiles.isNotEmpty()) {
+                        if (liveDualStream) {
+                            Modifier.clickable {
+                                onPreparePreviewHandoff(
+                                    if (livePreviewFirstFrame) {
+                                        captureTextureSnapshot(textureViewRef, true, 0)
+                                    } else {
+                                        null
+                                    },
+                                )
+                                onConnectMonitor(0)
+                            }
+                        } else if (liveStreamForCard) {
+                            Modifier.clickable {
+                                onPreparePreviewHandoff(
+                                    if (livePreviewFirstFrame) {
+                                        captureTextureSnapshot(textureViewRef, false, null)
+                                    } else {
+                                        null
+                                    },
+                                )
+                                onConnect()
+                            }
+                        } else if (multiTiles.isNotEmpty()) {
                             Modifier.clickable { onConnectMonitor(0) }
                         } else {
                             Modifier

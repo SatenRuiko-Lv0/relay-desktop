@@ -12,8 +12,8 @@ use tokio::time::Instant;
 use url::Url;
 
 use core_proto::{
-    encode_quic_record, Channel, RelayRegisterPacket, RelayRegisterPayload, RelayReply,
-    RelayStatus, MAX_CONTROL_WIRE_RECORD_LEN, MAX_RELAY_REPLY_MSG_LEN, MAX_WIRE_RECORD_LEN,
+    Channel, RelayRegisterPacket, RelayRegisterPayload, RelayReply, RelayStatus,
+    MAX_CONTROL_WIRE_RECORD_LEN, MAX_RELAY_REPLY_MSG_LEN, MAX_WIRE_RECORD_LEN,
     RELAY_REPLY_HEADER_LEN, RELAY_REPLY_MAGIC, RELAY_VERSION,
 };
 
@@ -85,9 +85,9 @@ pub(crate) fn build_quic_endpoint(
         .map_err(|e| TransportError::TlsVerification(format!("QUIC TLS config error: {e}")))?;
 
     let mut transport_cfg = quinn::TransportConfig::default();
-    let mut cubic = quinn::congestion::CubicConfig::default();
-    cubic.initial_window(512 * 1024);
-    transport_cfg.congestion_controller_factory(Arc::new(cubic));
+    let mut bbr = quinn::congestion::BbrConfig::default();
+    bbr.initial_window(512 * 1024);
+    transport_cfg.congestion_controller_factory(Arc::new(bbr));
     transport_cfg.stream_receive_window((4 * 1024 * 1024u32).into());
     transport_cfg.receive_window((8 * 1024 * 1024u32).into());
     transport_cfg.send_window(8 * 1024 * 1024);
@@ -607,7 +607,6 @@ impl Transport for QuicTransport {
             }
             .into());
         }
-        let framed = encode_quic_record(record)?;
 
         let closed_err = || match channel {
             Channel::Control => TransportError::Closed,
@@ -663,7 +662,10 @@ impl Transport for QuicTransport {
         let write_outcome: Result<(), TransportError> = tokio::select! {
             biased;
             _ = wait_watch_true(&mut closed_rx) => Err(closed_err()),
-            timed = tokio::time::timeout(write_timeout, send.write_all(&framed)) => {
+            timed = tokio::time::timeout(
+                write_timeout,
+                crate::tcp_relay::write_length_prefixed_vectored(send, record),
+            ) => {
                 match timed {
                     Ok(Ok(())) => Ok(()),
                     Ok(Err(e)) => Err(TransportError::Quic(e.to_string())),

@@ -282,6 +282,7 @@ async fn run_scenario(spec: ScenarioSpec) -> Result<()> {
         height: 1000,
         fps: 30,
         extradata: vec![0, 0, 0, 1, 0x67, 0x4D, 0x00, 0x28, 0, 0, 0, 1, 0x68, 0xEE],
+        is_dual_atlas: false,
     };
     let host_sess = host_handle.session().clone();
     host_sess.send_video_config(vcfg.clone()).await?;

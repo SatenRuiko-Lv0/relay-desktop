@@ -589,6 +589,7 @@ dependencies = [
  "core-proto",
  "core-transport",
  "hex",
+ "jni",
  "rand 0.8.8",
  "rcgen",
  "sha2",
@@ -651,6 +652,7 @@ dependencies = [
  "hmac",
  "postcard",
  "rand 0.8.8",
+ "ring",
  "serde",
  "sha2",
  "subtle",
@@ -1523,6 +1525,7 @@ dependencies = [
  "core-transport",
  "hex",
  "httparse",
+ "opus-pure",
  "qrcode",
  "quinn",
  "rand 0.8.8",
@@ -2160,6 +2163,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 
 [[package]]
+name = "opus-pure"
+version = "0.2.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2da4787754eb8715b77c17af519b5de1e1c37d8fdb009c5aac8ae4c14da8fa79"
+
+[[package]]
 name = "pango"
 version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2725,6 +2734,7 @@ dependencies = [
  "hex",
  "http",
  "httparse",
+ "libc",
  "qrcode",
  "quinn",
  "rand 0.8.8",

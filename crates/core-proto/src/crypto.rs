@@ -8,7 +8,7 @@ use subtle::ConstantTimeEq;
 use x25519_dalek::{EphemeralSecret, PublicKey as X25519PublicKey};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::aead::SessionKeys;
+use crate::aead::{preferred_cipher_suite, CipherSuite, SessionKeys};
 use crate::error::{AuthRejectCode, ProtoError};
 use crate::frame::{AuthChallenge, AuthConfirm, AuthHello, AuthReject, ClientCapabilities};
 use crate::trust::TrustStore;
@@ -198,6 +198,7 @@ fn derive_e2ee_keys(
             k_c2h_ctrl,
             k_h2c_media,
             k_c2h_media,
+            cipher_suite: CipherSuite::ChaCha20Poly1305,
         },
     })
 }
@@ -227,6 +228,7 @@ pub struct ClientAuthHandshake {
     e_c_pub: [u8; 32],
     nonce_c: [u8; 32],
     pinned_host_pub: Option<[u8; 32]>,
+    offered_aes256gcm: bool,
 }
 
 impl ClientAuthHandshake {
@@ -236,6 +238,18 @@ impl ClientAuthHandshake {
         room_id: String,
         capabilities: ClientCapabilities,
         pinned_host_pub: Option<[u8; 32]>,
+    ) -> Result<(Self, AuthHello), ProtoError> {
+        Self::start_with_preview(identity, room_id, capabilities, pinned_host_pub, false)
+    }
+
+    /// Generates a fresh ephemeral X25519 keypair + 32B nonce and signs `AuthHello`,
+    /// tagging `FLAG_AUTH_HELLO_PREVIEW` out-of-band when `is_preview` is `true`.
+    pub fn start_with_preview(
+        identity: &IdentityKeypair,
+        room_id: String,
+        capabilities: ClientCapabilities,
+        pinned_host_pub: Option<[u8; 32]>,
+        is_preview: bool,
     ) -> Result<(Self, AuthHello), ProtoError> {
         capabilities.validate()?;
         let e_c_priv = EphemeralSecret::random_from_rng(OsRng);
@@ -248,6 +262,7 @@ impl ClientAuthHandshake {
         let sign_msg = build_auth_hello_sign_msg(&e_c_pub, &nonce_c, &room_id);
         let sig_c = identity.sign(&sign_msg);
 
+        let offer_aes = preferred_cipher_suite() == CipherSuite::Aes256Gcm;
         let hello = AuthHello {
             client_device_id: client_device_id.clone(),
             client_id_pub,
@@ -255,6 +270,8 @@ impl ClientAuthHandshake {
             nonce_c,
             capabilities,
             sig_c,
+            is_preview,
+            supports_aes256gcm: offer_aes,
         };
 
         let state = Self {
@@ -265,6 +282,7 @@ impl ClientAuthHandshake {
             e_c_pub,
             nonce_c,
             pinned_host_pub,
+            offered_aes256gcm: offer_aes,
         };
         Ok((state, hello))
     }
@@ -298,12 +316,17 @@ impl ClientAuthHandshake {
 
         let host_e_pub = X25519PublicKey::from(challenge.e_h_pub);
         let shared = self.e_c_priv.diffie_hellman(&host_e_pub);
-        let derived = derive_e2ee_keys(
+        let mut derived = derive_e2ee_keys(
             shared.as_bytes(),
             trust_secret,
             &self.nonce_c,
             &challenge.nonce_h,
         )?;
+        derived.session.cipher_suite = if self.offered_aes256gcm && challenge.use_aes256gcm {
+            CipherSuite::Aes256Gcm
+        } else {
+            CipherSuite::ChaCha20Poly1305
+        };
 
         let transcript = compute_auth_transcript(
             &self.room_id,
@@ -397,7 +420,7 @@ impl HostAuthHandshake {
         OsRng.fill_bytes(&mut nonce_h);
 
         let shared = e_h_priv.diffie_hellman(&X25519PublicKey::from(hello.e_c_pub));
-        let derived = match derive_e2ee_keys(
+        let mut derived = match derive_e2ee_keys(
             shared.as_bytes(),
             &trusted.trust_secret,
             &hello.nonce_c,
@@ -410,6 +433,12 @@ impl HostAuthHandshake {
                     reason: "invalid ephemeral X25519 public key".into(),
                 });
             }
+        };
+        let use_aes = hello.supports_aes256gcm && preferred_cipher_suite() == CipherSuite::Aes256Gcm;
+        derived.session.cipher_suite = if use_aes {
+            CipherSuite::Aes256Gcm
+        } else {
+            CipherSuite::ChaCha20Poly1305
         };
 
         let host_id_pub = host_identity.public_bytes();
@@ -441,6 +470,7 @@ impl HostAuthHandshake {
             host_id_pub,
             mac_h,
             sig_h,
+            use_aes256gcm: use_aes,
         };
 
         let state = Self {

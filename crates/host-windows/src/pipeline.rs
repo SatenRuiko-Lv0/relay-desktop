@@ -20,6 +20,7 @@ pub const PIPELINE_CHANNEL_CAP: usize = 2;
 pub struct BoundedDropOldestChannel<T> {
     cap: usize,
     queue: Mutex<VecDeque<T>>,
+    queued_len: AtomicUsize,
     notify: Notify,
     condvar: Condvar,
     closed: AtomicBool,
@@ -34,6 +35,7 @@ impl<T> BoundedDropOldestChannel<T> {
         Arc::new(Self {
             cap,
             queue: Mutex::new(VecDeque::with_capacity(cap)),
+            queued_len: AtomicUsize::new(0),
             notify: Notify::new(),
             condvar: Condvar::new(),
             closed: AtomicBool::new(false),
@@ -69,6 +71,7 @@ impl<T> BoundedDropOldestChannel<T> {
             q.push_back(item);
             self.pushed_count.fetch_add(1, Ordering::Relaxed);
             let depth = q.len();
+            self.queued_len.store(depth, Ordering::Release);
             self.max_observed_depth.fetch_max(depth, Ordering::Relaxed);
         }
         self.notify.notify_one();
@@ -124,6 +127,7 @@ impl<T> BoundedDropOldestChannel<T> {
             }
             self.pushed_count.fetch_add(1, Ordering::Relaxed);
             let depth = q.len();
+            self.queued_len.store(depth, Ordering::Release);
             self.max_observed_depth.fetch_max(depth, Ordering::Relaxed);
         }
         self.notify.notify_one();
@@ -139,6 +143,7 @@ impl<T> BoundedDropOldestChannel<T> {
             let dropped = q.len() as u64;
             if dropped > 0 {
                 q.clear();
+                self.queued_len.store(0, Ordering::Release);
                 self.dropped_count.fetch_add(dropped, Ordering::Relaxed);
             }
         }
@@ -147,7 +152,12 @@ impl<T> BoundedDropOldestChannel<T> {
 
     /// Non-blocking pop from the front of the queue.
     pub fn try_pop(&self) -> Option<T> {
-        self.queue.lock().unwrap().pop_front()
+        let mut q = self.queue.lock().unwrap();
+        let item = q.pop_front();
+        if item.is_some() {
+            self.queued_len.store(q.len(), Ordering::Release);
+        }
+        item
     }
 
     /// Blocking pop for dedicated OS capture/encode threads.
@@ -155,6 +165,7 @@ impl<T> BoundedDropOldestChannel<T> {
         let mut q = self.queue.lock().unwrap();
         loop {
             if let Some(item) = q.pop_front() {
+                self.queued_len.store(q.len(), Ordering::Release);
                 return Some(item);
             }
             if self.closed.load(Ordering::Acquire) {
@@ -174,6 +185,7 @@ impl<T> BoundedDropOldestChannel<T> {
         let mut q = self.queue.lock().unwrap();
         loop {
             if let Some(item) = q.pop_front() {
+                self.queued_len.store(q.len(), Ordering::Release);
                 return BlockingPop::Item(item);
             }
             if self.closed.load(Ordering::Acquire) {
@@ -195,6 +207,7 @@ impl<T> BoundedDropOldestChannel<T> {
             {
                 let mut q = self.queue.lock().unwrap();
                 if let Some(item) = q.pop_front() {
+                    self.queued_len.store(q.len(), Ordering::Release);
                     return Some(item);
                 }
                 if self.closed.load(Ordering::Acquire) {
@@ -217,8 +230,9 @@ impl<T> BoundedDropOldestChannel<T> {
         self.closed.load(Ordering::Acquire)
     }
 
+    /// Lock-free current queue depth updated inside every push/pop/clear path.
     pub fn len(&self) -> usize {
-        self.queue.lock().unwrap().len()
+        self.queued_len.load(Ordering::Acquire)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -677,5 +691,24 @@ mod tests {
             &[(50, 20, 80, 40)],
             |y| &curr[y * stride..(y + 1) * stride]
         ));
+    }
+
+    #[test]
+    fn lock_free_len_matches_all_queue_operations() {
+        let ch = BoundedDropOldestChannel::new(2);
+        assert_eq!(ch.len(), 0);
+        ch.push(1u32).unwrap();
+        assert_eq!(ch.len(), 1);
+        ch.push(2u32).unwrap();
+        assert_eq!(ch.len(), 2);
+        ch.push(3u32).unwrap();
+        assert_eq!(ch.len(), 2);
+        assert_eq!(ch.try_pop(), Some(2));
+        assert_eq!(ch.len(), 1);
+        ch.push_preserving_priority(4u32, |v| *v >= 10).unwrap();
+        assert_eq!(ch.len(), 2);
+        ch.clear();
+        assert_eq!(ch.len(), 0);
+        assert!(ch.is_empty());
     }
 }

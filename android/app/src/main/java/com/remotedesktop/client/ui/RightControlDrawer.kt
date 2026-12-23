@@ -106,6 +106,8 @@ internal fun UuRightControlDrawer(
     transportMode: FfiTransportMode,
     showConnectionHud: Boolean,
     onToggleShowConnectionHud: (Boolean) -> Unit,
+    remoteAudioEnabled: Boolean = true,
+    onToggleRemoteAudio: (Boolean) -> Unit = {},
     showVirtualMouseWheel: Boolean,
     onToggleVirtualMouseWheel: (Boolean) -> Unit,
     showLeftMouseButtons: Boolean,
@@ -131,6 +133,7 @@ internal fun UuRightControlDrawer(
     videoWidth: Int = 0,
     videoHeight: Int = 0,
     isHostLocked: Boolean = false,
+    hevcSupported: Boolean = false,
 ) {
     val haptic = LocalHapticFeedback.current
     var currentPage by remember { mutableStateOf(DrawerPage.HOME) }
@@ -293,6 +296,14 @@ internal fun UuRightControlDrawer(
                                     active = panelUiState.privacyScreen,
                                     onClick = {
                                         applyDisplayUpdate(panelUiState.copy(privacyScreen = !panelUiState.privacyScreen))
+                                    },
+                                )
+                                UuQuickTile(
+                                    icon = if (remoteAudioEnabled) GlassIcons.Volume else GlassIcons.VolumeMute,
+                                    label = "远程声音",
+                                    active = remoteAudioEnabled,
+                                    onClick = {
+                                        onToggleRemoteAudio(!remoteAudioEnabled)
                                     },
                                 )
                                 if (zoomScale > 1.05f) {
@@ -628,7 +639,15 @@ internal fun UuRightControlDrawer(
                                     .horizontalScroll(rememberScrollState()),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                listOf("H.264 极速兼容" to FfiVideoCodec.H264).forEach { (label, codec) ->
+                                val codecOptions = if (hevcSupported) {
+                                    listOf(
+                                        "H.265 高效画质" to FfiVideoCodec.HEVC,
+                                        "H.264 极速兼容" to FfiVideoCodec.H264,
+                                    )
+                                } else {
+                                    listOf("H.264 极速兼容" to FfiVideoCodec.H264)
+                                }
+                                codecOptions.forEach { (label, codec) ->
                                     DrawerGlassOptionChip(
                                         label = label,
                                         selected = panelUiState.selectedCodec == codec,
@@ -710,6 +729,26 @@ internal fun UuRightControlDrawer(
                                         LiquidGlassSwitch(
                                             checked = panelUiState.privacyScreen,
                                             onCheckedChange = { applyDisplayUpdate(panelUiState.copy(privacyScreen = it)) },
+                                            darkGlass = true,
+                                        )
+                                    }
+                                    HorizontalDivider(color = Color.White.copy(alpha = 0.12f))
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { onToggleRemoteAudio(!remoteAudioEnabled) }
+                                            .padding(vertical = 2.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text("远程声音", color = Color(0xFFE2E8F0), fontSize = 12.5.sp)
+                                            Text("同步播放被控电脑系统声音（Opus 低延迟）", color = Color(0xFF94A3B8), fontSize = 10.sp)
+                                        }
+                                        Spacer(Modifier.width(8.dp))
+                                        LiquidGlassSwitch(
+                                            checked = remoteAudioEnabled,
+                                            onCheckedChange = onToggleRemoteAudio,
                                             darkGlass = true,
                                         )
                                     }

@@ -208,13 +208,30 @@ pub fn parse_and_normalize_for_codec(
     }
 }
 
-/// Computes a low-burst frame-budget VBV size (`2.5x` single-frame budget at `pacing_fps`,
-/// clamped to `32..=256 KiB`), eliminating the old `64 KiB` floor (`655 ms` burst at `800 kbps`)
-/// and capping LAN bursts below `256 KiB` while avoiding severe scroll QP pumping on HW MFTs.
+/// Computes a low-burst VBV buffer size scaled by bitrate (`0.35s` independent of FPS) with
+/// resolution-aware floors/caps (`160..512 KiB` up to 1000p, `320..1024 KiB` above 1000p when
+/// bitrate >= `2000 kbps`; allowing down to `32 KiB` below `2000 kbps`).
+pub fn compute_vbv_bytes_for_dims(
+    bitrate_kbps: u32,
+    _pacing_fps: u8,
+    width: u16,
+    height: u16,
+) -> u32 {
+    let vbv_035s = (bitrate_kbps as u64).saturating_mul(350) / 8;
+    let hi_res = height > 1000 || width > 1700;
+    let (floor, cap) = if bitrate_kbps < 2_000 {
+        (32 * 1024u64, 512 * 1024u64)
+    } else if hi_res {
+        (320 * 1024u64, 1024 * 1024u64)
+    } else {
+        (160 * 1024u64, 512 * 1024u64)
+    };
+    vbv_035s.clamp(floor, cap) as u32
+}
+
+/// Computes a low-burst VBV buffer size (`0.35s` of bitrate, assuming <=1000p bounds).
 pub fn compute_vbv_bytes(bitrate_kbps: u32, pacing_fps: u8) -> u32 {
-    let fps = pacing_fps.max(10) as u64;
-    let frame_bytes = (bitrate_kbps as u64).saturating_mul(1_000) / 8 / fps;
-    ((frame_bytes.saturating_mul(5)) / 2).clamp(32 * 1024, 256 * 1024) as u32
+    compute_vbv_bytes_for_dims(bitrate_kbps, pacing_fps, 1280, 720)
 }
 
 struct ExpGolombReader<'a> {
@@ -429,6 +446,109 @@ pub fn inspect_h264_sps_reorder_frames(annex_b: &[u8]) -> Option<(u8, Option<u32
     Some((profile_idc, Some(max_reorder), Some(max_dec_buf)))
 }
 
+fn skip_hevc_profile_tier_level(r: &mut ExpGolombReader<'_>, max_sub_layers_minus1: usize) -> Option<()> {
+    // general_profile_space(2), tier(1), profile_idc(5), compatibility(32), constraint(48), level_idc(8)
+    r.skip_bits(2 + 1 + 5 + 32 + 48 + 8)?;
+    if max_sub_layers_minus1 == 0 {
+        return Some(());
+    }
+    let mut sub_profile = [false; 8];
+    let mut sub_level = [false; 8];
+    for i in 0..max_sub_layers_minus1 {
+        sub_profile[i] = r.read_bit()? == 1;
+        sub_level[i] = r.read_bit()? == 1;
+    }
+    for _ in max_sub_layers_minus1..8 {
+        r.skip_bits(2)?;
+    }
+    for i in 0..max_sub_layers_minus1 {
+        if sub_profile[i] {
+            r.skip_bits(88)?;
+        }
+        if sub_level[i] {
+            r.skip_bits(8)?;
+        }
+    }
+    Some(())
+}
+
+/// Extracts `sps_max_num_reorder_pics` for the highest temporal sub-layer from the first HEVC SPS
+/// NAL unit (type `33`) in an Annex-B bitstream so drivers forcing DPB reorder delay can be
+/// detected and fallen back to H.264 cleanly.
+pub fn inspect_hevc_sps_reorder_pics(annex_b: &[u8]) -> Option<u32> {
+    let mut i = 0usize;
+    let mut sps_start = None;
+    let mut sps_end = annex_b.len();
+    while i + 3 < annex_b.len() {
+        let sc_len = if annex_b[i] == 0 && annex_b[i + 1] == 0 && annex_b[i + 2] == 1 {
+            3
+        } else if annex_b[i] == 0
+            && annex_b[i + 1] == 0
+            && annex_b[i + 2] == 0
+            && annex_b[i + 3] == 1
+        {
+            4
+        } else {
+            i += 1;
+            continue;
+        };
+        if sps_start.is_some() {
+            sps_end = i;
+            break;
+        }
+        let body = i + sc_len;
+        if body + 2 < annex_b.len() && ((annex_b[body] >> 1) & 0x3F) == 33 {
+            sps_start = Some(body + 2);
+        }
+        i = body;
+    }
+    let start = sps_start?;
+    let raw = &annex_b[start..sps_end];
+    let mut rbsp = Vec::with_capacity(raw.len());
+    let mut zeros = 0u8;
+    for &b in raw {
+        if zeros == 2 && b == 0x03 {
+            zeros = 0;
+            continue;
+        }
+        rbsp.push(b);
+        zeros = if b == 0 { zeros.saturating_add(1) } else { 0 };
+    }
+    let mut r = ExpGolombReader::new(&rbsp);
+    r.skip_bits(4)?; // sps_video_parameter_set_id
+    let max_sub_layers_minus1 = r.read_bits(3)? as usize;
+    r.skip_bits(1)?; // sps_temporal_id_nesting_flag
+    skip_hevc_profile_tier_level(&mut r, max_sub_layers_minus1)?;
+    r.read_ue()?; // sps_seq_parameter_set_id
+    let chroma_format_idc = r.read_ue()?;
+    if chroma_format_idc == 3 {
+        r.skip_bits(1)?; // separate_colour_plane_flag
+    }
+    r.read_ue()?; // pic_width_in_luma_samples
+    r.read_ue()?; // pic_height_in_luma_samples
+    if r.read_bit()? == 1 {
+        for _ in 0..4 {
+            r.read_ue()?;
+        }
+    }
+    r.read_ue()?; // bit_depth_luma_minus8
+    r.read_ue()?; // bit_depth_chroma_minus8
+    r.read_ue()?; // log2_max_pic_order_cnt_lsb_minus4
+    let sub_layer_ordering_present = r.read_bit()? == 1;
+    let start_layer = if sub_layer_ordering_present {
+        0
+    } else {
+        max_sub_layers_minus1
+    };
+    let mut last_reorder = None;
+    for _ in start_layer..=max_sub_layers_minus1 {
+        r.read_ue()?; // sps_max_dec_pic_buffering_minus1
+        last_reorder = Some(r.read_ue()?); // sps_max_num_reorder_pics
+        r.read_ue()?; // sps_max_latency_increase_plus1
+    }
+    last_reorder
+}
+
 #[cfg(windows)]
 mod win_impl {
     use std::collections::VecDeque;
@@ -444,22 +564,27 @@ mod win_impl {
         D3D11CreateDevice, ID3D11Device, ID3D11Multithread, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
         D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
     };
-    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1};
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIFactory1,
+    };
     use windows::Win32::Media::MediaFoundation::{
-        eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Base, eAVEncH264VProfile_High,
-        eAVEncH264VProfile_Main, eAVEncH265VProfile_Main_420_8, eAVScenarioInfo_DisplayRemoting,
-        CLSID_MSH264EncoderMFT, ICodecAPI, IMFActivate, IMFAsyncCallback, IMFAsyncCallback_Impl,
-        IMFAsyncResult, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType,
-        IMFSample, IMFShutdown, IMFTransform, MFCreateDXGIDeviceManager, MFCreateMediaType,
-        MFCreateMemoryBuffer, MFCreateSample, MFNominalRange_16_235, MFStartup, MFTEnumEx,
-        MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
-        MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
-        MFVideoTransferMatrix_BT709, CODECAPI_AVEncCommonBufferSize,
-        CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
-        CODECAPI_AVEncH264CABACEnable,
-        CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
-        CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVEncVideoMaxKeyframeDistance,
-        CODECAPI_AVEncVideoMaxNumRefFrame, CODECAPI_AVLowLatencyMode, CODECAPI_AVScenarioInfo,
+        eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_LowDelayVBR,
+        eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncH264VProfile_Base,
+        eAVEncH264VProfile_High, eAVEncH264VProfile_Main, eAVEncH265VProfile_Main_420_8,
+        eAVScenarioInfo_DisplayRemoting, CLSID_MSH264EncoderMFT, ICodecAPI, IMFActivate,
+        IMFAsyncCallback, IMFAsyncCallback_Impl, IMFAsyncResult, IMFDXGIDeviceManager,
+        IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFShutdown, IMFTransform,
+        MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+        MFNominalRange_16_235, MFStartup, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC,
+        MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
+        MFVideoTransFunc_709, MFVideoTransferMatrix_BT709, CODECAPI_AVEncCommonBufferSize,
+        CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
+        CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
+        CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVDefaultBPictureCount,
+        CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame,
+        CODECAPI_AVEncVideoMaxKeyframeDistance, CODECAPI_AVEncVideoMaxNumRefFrame,
+        CODECAPI_AVEncVideoMaxQP, CODECAPI_AVEncVideoMinQP, CODECAPI_AVLowLatencyMode,
+        CODECAPI_AVScenarioInfo,
         METransformHaveOutput, METransformNeedInput, MFASYNC_CALLBACK_QUEUE_MULTITHREADED,
         MFSampleExtension_CleanPoint, MFSTARTUP_FULL, MFT_CATEGORY_VIDEO_ENCODER,
         MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
@@ -484,6 +609,7 @@ mod win_impl {
     use super::*;
     use crate::config::EncoderPreference;
     use crate::encode::gpu_nv12::GpuBgraToNv12;
+    use crate::encode::hw_probe::{probe_native_hw_runtimes, score_hw_mft_candidate};
 
     static MF_PROCESS_INIT: OnceLock<Result<(), String>> = OnceLock::new();
     static HW_MFT_INIT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -652,6 +778,7 @@ mod win_impl {
         async_waiter: Option<AsyncMftWaiter>,
         gpu_nv12: Option<GpuBgraToNv12>,
         _d3d_device: Option<ID3D11Device>,
+        adapter_luid: Option<i64>,
         _dxgi_mgr: Option<IMFDXGIDeviceManager>,
         codec: VideoCodec,
         is_async: bool,
@@ -661,6 +788,7 @@ mod win_impl {
         effective_fps: u8,
         last_vbv_bytes: u32,
         vbv_live_supported: bool,
+        supports_live_bitrate: bool,
         backend_name: &'static str,
     }
 
@@ -746,6 +874,31 @@ mod win_impl {
             preference: EncoderPreference,
             codec: VideoCodec,
         ) -> Result<Self, HostError> {
+            Self::new_with_src_size_codec_and_device(
+                src_width,
+                src_height,
+                width,
+                height,
+                fps,
+                bitrate_kbps,
+                preference,
+                codec,
+                None,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn new_with_src_size_codec_and_device(
+            src_width: u16,
+            src_height: u16,
+            width: u16,
+            height: u16,
+            fps: u8,
+            bitrate_kbps: u32,
+            preference: EncoderPreference,
+            codec: VideoCodec,
+            shared_d3d11: Option<(ID3D11Device, i64)>,
+        ) -> Result<Self, HostError> {
             validate_encoder_params(width, height, fps, bitrate_kbps)?;
             let sw = src_width.max(2);
             let sh = src_height.max(2);
@@ -754,8 +907,17 @@ mod win_impl {
             }
             ensure_mf_started()?;
 
-            let (mft, cached_extradata) =
-                init_mft_with_fallback(sw, sh, width, height, fps, bitrate_kbps, preference, codec)?;
+            let (mft, cached_extradata) = init_mft_with_fallback(
+                sw,
+                sh,
+                width,
+                height,
+                fps,
+                bitrate_kbps,
+                preference,
+                codec,
+                shared_d3d11.as_ref(),
+            )?;
             let effective_fps = mft.effective_fps;
             let mut logged_sps_vui = false;
             if mft.codec == VideoCodec::H264 && !cached_extradata.is_empty() {
@@ -853,10 +1015,26 @@ mod win_impl {
                 }
             }
             let active_codec = self.mft.codec;
+            let zero_copy_gpu_surf = frame.gpu_surface.as_ref().filter(|g| {
+                self.mft
+                    ._d3d_device
+                    .as_ref()
+                    .is_some_and(|d| d.as_raw() == g.device.as_raw())
+                    && self.mft.gpu_nv12.is_some()
+            });
+            let cpu_bgra_fallback = if zero_copy_gpu_surf.is_none() && frame.bgra.is_empty() {
+                Some(frame.ensure_cpu_bgra()?)
+            } else {
+                None
+            };
+            let bgra_slice: &[u8] = match cpu_bgra_fallback.as_deref() {
+                Some(v) => v.as_slice(),
+                None => frame.bgra.as_slice(),
+            };
             let ((raw_bytes, clean_point, stream_extradata), fed_input) = if self.mft.is_async {
                 if self.mft.gpu_nv12.is_none() {
                     bgra_to_nv12_scaled(
-                        &frame.bgra,
+                        bgra_slice,
                         frame.width as usize,
                         frame.height as usize,
                         frame.stride,
@@ -868,19 +1046,35 @@ mod win_impl {
                 const MAX_ASYNC_PREFILL_ATTEMPTS: usize = 4;
                 let mut cur_pts = pts;
                 let mut result = None;
-                for _attempt in 0..MAX_ASYNC_PREFILL_ATTEMPTS {
-                    let in_sample = if let Some(ref mut gpu) = self.mft.gpu_nv12 {
+                let in_sample = if let Some(ref mut gpu) = self.mft.gpu_nv12 {
+                    if let Some(gpu_surf) = zero_copy_gpu_surf {
                         unsafe {
-                            gpu.convert_to_dxgi_sample(
-                                &frame.bgra,
-                                frame.stride,
+                            gpu.convert_texture_to_nv12_sample(
+                                gpu_surf,
                                 cur_pts,
                                 duration_100ns,
                             )?
                         }
                     } else {
-                        unsafe { create_nv12_sample(&self.nv12_buf, cur_pts, duration_100ns)? }
-                    };
+                        unsafe {
+                            gpu.convert_to_dxgi_sample(
+                                bgra_slice,
+                                frame.stride,
+                                cur_pts,
+                                duration_100ns,
+                            )?
+                        }
+                    }
+                } else {
+                    unsafe { create_nv12_sample(&self.nv12_buf, cur_pts, duration_100ns)? }
+                };
+                for attempt in 0..MAX_ASYNC_PREFILL_ATTEMPTS {
+                    if attempt > 0 {
+                        unsafe {
+                            let _ = in_sample.SetSampleTime(cur_pts);
+                            let _ = in_sample.SetSampleDuration(duration_100ns);
+                        }
+                    }
                     match unsafe {
                         encode_async_sample(&mut self.mft, &in_sample, self.width, self.height)?
                     } {
@@ -919,12 +1113,22 @@ mod win_impl {
                 })?
             } else {
                 let in_sample = if let Some(ref mut gpu) = self.mft.gpu_nv12 {
-                    unsafe {
-                        gpu.convert_to_dxgi_sample(&frame.bgra, frame.stride, pts, duration_100ns)?
+                    if let Some(gpu_surf) = zero_copy_gpu_surf {
+                        unsafe {
+                            gpu.convert_texture_to_nv12_sample(
+                                gpu_surf,
+                                pts,
+                                duration_100ns,
+                            )?
+                        }
+                    } else {
+                        unsafe {
+                            gpu.convert_to_dxgi_sample(bgra_slice, frame.stride, pts, duration_100ns)?
+                        }
                     }
                 } else {
                     bgra_to_nv12_scaled(
-                        &frame.bgra,
+                        bgra_slice,
                         frame.width as usize,
                         frame.height as usize,
                         frame.stride,
@@ -968,9 +1172,24 @@ mod win_impl {
                 parsed.sps_pps_extradata = Some(self.cached_extradata.clone());
             }
             if parsed.sps_pps_extradata.is_some() {
-                if active_codec == VideoCodec::H264 && !self.logged_sps_vui {
-                    if let Some(ref ext) = parsed.sps_pps_extradata {
+                if let Some(ref ext) = parsed.sps_pps_extradata {
+                    if active_codec == VideoCodec::H264 && !self.logged_sps_vui {
                         log_sps_vui_once(self.mft.backend_name, ext, &mut self.logged_sps_vui);
+                    } else if active_codec == VideoCodec::Hevc && !self.logged_sps_vui {
+                        let reorder = inspect_hevc_sps_reorder_pics(ext);
+                        self.logged_sps_vui = true;
+                        tracing::info!(
+                            backend = self.mft.backend_name,
+                            ?reorder,
+                            "HEVC emitted SPS reorder capabilities"
+                        );
+                        if reorder.is_some_and(|r| r > 0)
+                            && self.preference == EncoderPreference::Auto
+                        {
+                            return Err(HostError::Encode(format!(
+                                "HEVC encoder lazily reported sps_max_num_reorder_pics={reorder:?} > 0 (unsafe DPB latency)"
+                            )));
+                        }
                     }
                 }
                 self.pending_extradata = false;
@@ -1013,11 +1232,25 @@ mod win_impl {
             self.mft.gpu_nv12.as_ref().map(|g| g.dims())
         }
 
+        /// Returns the DXGI adapter LUID backing the active hardware encoder's D3D11 device.
+        pub fn shared_d3d11_luid(&self) -> Option<i64> {
+            self.mft.adapter_luid
+        }
+
+        /// Returns `true` when GPU `ID3D11VideoProcessor` zero-copy conversion is bound to the
+        /// exact same `ID3D11Device` pointer as `dev`.
+        pub fn uses_shared_d3d11_device(&self, dev: &ID3D11Device) -> bool {
+            self.mft
+                .gpu_nv12
+                .as_ref()
+                .is_some_and(|g| g.device().as_raw() == dev.as_raw())
+        }
+
         /// Returns `true` when the active MFT reliably honors live `ICodecAPI::MeanBitRate`
-        /// updates without requiring an MFT rebuild. Hardware MFTs such as Intel QSV return `S_OK`
-        /// from `SetValue(MeanBitRate)` yet ignore the new target until reconfigured.
+        /// updates without requiring an MFT rebuild (`MS_SW_H264_MFT`, NVIDIA NVENC `VEN_10DE`,
+        /// and AMD AMF `VEN_1002`). Intel QSV (`VEN_8086`) and unknown vendors return `false`.
         pub fn supports_reliable_live_bitrate(&self) -> bool {
-            self.mft.backend_name == "MS_SW_H264_MFT"
+            self.mft.supports_live_bitrate
         }
 
         /// Reconfigures the active MFT with explicit capture source dimensions so `GpuBgraToNv12`
@@ -1033,6 +1266,30 @@ mod win_impl {
             bitrate_kbps: u32,
             codec: VideoCodec,
         ) -> Result<(), HostError> {
+            self.reconfigure_with_src_codec_and_device(
+                src_width,
+                src_height,
+                width,
+                height,
+                fps,
+                bitrate_kbps,
+                codec,
+                None,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn reconfigure_with_src_codec_and_device(
+            &mut self,
+            src_width: u16,
+            src_height: u16,
+            width: u16,
+            height: u16,
+            fps: u8,
+            bitrate_kbps: u32,
+            codec: VideoCodec,
+            shared_d3d11: Option<(ID3D11Device, i64)>,
+        ) -> Result<(), HostError> {
             validate_encoder_params(width, height, fps, bitrate_kbps)?;
             let sw = (src_width.max(2) & !1).max(2);
             let sh = (src_height.max(2) & !1).max(2);
@@ -1045,6 +1302,7 @@ mod win_impl {
                 bitrate_kbps,
                 self.preference,
                 codec,
+                shared_d3d11.as_ref(),
             )?;
             self.requested_codec = codec;
             self.src_width = sw;
@@ -1100,6 +1358,7 @@ mod win_impl {
                             self.bitrate_kbps,
                             failed_codec,
                             false,
+                            None,
                         ) {
                             self.fps = sys_mft.effective_fps;
                             self.mft = sys_mft;
@@ -1123,6 +1382,10 @@ mod win_impl {
                             error = %hw_err,
                             "HW HEVC MFT encode failed, falling back to HW H.264 MFT"
                         );
+                        let shared_d3d11 = frame
+                            .gpu_surface
+                            .as_ref()
+                            .map(|g| (g.device.clone(), g.adapter_luid));
                         if let Ok((h264_hw, ext)) = init_hardware_mft(
                             self.src_width,
                             self.src_height,
@@ -1132,6 +1395,7 @@ mod win_impl {
                             self.bitrate_kbps,
                             VideoCodec::H264,
                             true,
+                            shared_d3d11.as_ref(),
                         ) {
                             self.fps = h264_hw.effective_fps;
                             self.mft = h264_hw;
@@ -1208,22 +1472,44 @@ mod win_impl {
 
         fn set_bitrate(&mut self, kbps: u32) -> Result<(), HostError> {
             let clamped = kbps.max(core_proto::frame::MIN_BITRATE_KBPS);
+            let prev_kbps = self.bitrate_kbps;
             self.bitrate_kbps = clamped;
             if let Some(ref api) = self.mft.codec_api {
                 unsafe {
                     let mean_bps = clamped.saturating_mul(1000);
-                    if let Err(err) =
-                        api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(mean_bps))
-                    {
-                        tracing::warn!(
-                            backend = self.mft.backend_name,
-                            kbps = clamped,
-                            %err,
-                            "ICodecAPI MeanBitRate live update rejected"
-                        );
+                    let max_bps = mean_bps.saturating_mul(5) / 4;
+                    if clamped >= prev_kbps {
+                        let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(max_bps));
+                        if let Err(err) =
+                            api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(mean_bps))
+                        {
+                            tracing::warn!(
+                                backend = self.mft.backend_name,
+                                kbps = clamped,
+                                %err,
+                                "ICodecAPI MeanBitRate live update rejected"
+                            );
+                        }
+                    } else {
+                        if let Err(err) =
+                            api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(mean_bps))
+                        {
+                            tracing::warn!(
+                                backend = self.mft.backend_name,
+                                kbps = clamped,
+                                %err,
+                                "ICodecAPI MeanBitRate live update rejected"
+                            );
+                        }
+                        let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(max_bps));
                     }
                     if self.mft.vbv_live_supported {
-                        let vbv_bytes = compute_vbv_bytes(clamped, self.pacing_fps);
+                        let vbv_bytes = compute_vbv_bytes_for_dims(
+                            clamped,
+                            self.pacing_fps,
+                            self.width,
+                            self.height,
+                        );
                         let prev = self.mft.last_vbv_bytes.max(1);
                         let diff = vbv_bytes.abs_diff(prev);
                         if diff.saturating_mul(4) >= prev {
@@ -1340,6 +1626,7 @@ mod win_impl {
         bitrate_kbps: u32,
         preference: EncoderPreference,
         codec: VideoCodec,
+        shared_d3d11: Option<&(ID3D11Device, i64)>,
     ) -> Result<(ActiveMft, Vec<u8>), HostError> {
         let target_codec = match codec {
             VideoCodec::Hevc => VideoCodec::Hevc,
@@ -1356,6 +1643,7 @@ mod win_impl {
                 bitrate_kbps,
                 target_codec,
                 true,
+                shared_d3d11,
             ),
             EncoderPreference::Auto => {
                 if target_codec == VideoCodec::Hevc {
@@ -1368,6 +1656,7 @@ mod win_impl {
                         bitrate_kbps,
                         VideoCodec::Hevc,
                         true,
+                        shared_d3d11,
                     ) {
                         Ok(v) => return Ok(v),
                         Err(hevc_err) => {
@@ -1387,6 +1676,7 @@ mod win_impl {
                     bitrate_kbps,
                     VideoCodec::H264,
                     true,
+                    shared_d3d11,
                 ) {
                     Ok(v) => Ok(v),
                     Err(hw_err) => {
@@ -1422,6 +1712,7 @@ mod win_impl {
                 None,
                 None,
                 "MS_SW_H264_MFT",
+                true,
             )
         }
     }
@@ -1436,6 +1727,7 @@ mod win_impl {
         bitrate_kbps: u32,
         codec: VideoCodec,
         prefer_dxgi_gpu_nv12: bool,
+        shared_d3d11: Option<&(ID3D11Device, i64)>,
     ) -> Result<(ActiveMft, Vec<u8>), HostError> {
         let _guard = hw_mft_init_lock().lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
@@ -1469,31 +1761,24 @@ mod win_impl {
             let activates = std::slice::from_raw_parts_mut(activates_ptr, count as usize);
             // Rank discrete GPU hardware encoders (NVIDIA NVENC `VEN_10DE`, AMD AMF `VEN_1002`)
             // ahead of integrated GPUs (`VEN_8086`) for lowest encode latency at 1600p/4K@60fps.
-            let mut ranked: Vec<(u8, IMFActivate)> = Vec::with_capacity(activates.len());
+            let probe = probe_native_hw_runtimes();
+            let mut ranked: Vec<(u32, IMFActivate)> = Vec::with_capacity(activates.len());
             for slot in activates.iter_mut() {
                 if let Some(activate) = slot.take() {
-                    let vendor = read_activate_string(&activate, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute)
-                        .unwrap_or_default()
-                        .to_ascii_uppercase();
-                    let priority = if vendor.contains("10DE") {
-                        0
-                    } else if vendor.contains("1002") {
-                        1
-                    } else if vendor.contains("8086") {
-                        2
-                    } else {
-                        3
-                    };
-                    ranked.push((priority, activate));
+                    let vendor = read_activate_string(&activate, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute);
+                    let friendly = read_activate_string(&activate, &MFT_FRIENDLY_NAME_Attribute)
+                        .unwrap_or_default();
+                    let score = score_hw_mft_candidate(vendor.as_deref(), &friendly, probe);
+                    ranked.push((score, activate));
                 }
             }
             CoTaskMemFree(Some(activates_ptr as *const c_void));
-            ranked.sort_by_key(|(prio, _)| *prio);
+            ranked.sort_by_key(|b| std::cmp::Reverse(b.0));
 
             let mut last_err =
                 HostError::Encode(format!("no hardware {codec:?} MFT could be initialized"));
 
-            for (_prio, activate) in ranked {
+            for (_score, activate) in ranked {
                 match try_activate_hw_mft(
                     &activate,
                     src_width,
@@ -1504,6 +1789,7 @@ mod win_impl {
                     bitrate_kbps,
                     codec,
                     prefer_dxgi_gpu_nv12,
+                    shared_d3d11,
                 ) {
                     Ok(res) => return Ok(res),
                     Err(e) => {
@@ -1606,6 +1892,14 @@ mod win_impl {
         Ok(d3d_dev)
     }
 
+    unsafe fn query_device_vendor_and_luid(dev: &ID3D11Device) -> Option<(u32, i64)> {
+        let dxgi_dev = dev.cast::<IDXGIDevice>().ok()?;
+        let adapter = dxgi_dev.GetAdapter().ok()?;
+        let desc = adapter.GetDesc().ok()?;
+        let luid = ((desc.AdapterLuid.HighPart as i64) << 32) | (desc.AdapterLuid.LowPart as i64);
+        Some((desc.VendorId, luid))
+    }
+
     #[allow(clippy::too_many_arguments)]
     unsafe fn try_activate_hw_mft(
         activate: &IMFActivate,
@@ -1617,6 +1911,7 @@ mod win_impl {
         bitrate_kbps: u32,
         codec: VideoCodec,
         prefer_dxgi_gpu_nv12: bool,
+        shared_d3d11: Option<&(ID3D11Device, i64)>,
     ) -> Result<(ActiveMft, Vec<u8>), HostError> {
         let friendly = read_activate_string(activate, &MFT_FRIENDLY_NAME_Attribute)
             .unwrap_or_else(|| "unknown HW MFT".into());
@@ -1652,7 +1947,30 @@ mod win_impl {
                 })?;
         }
 
-        let d3d_dev = create_hw_d3d11_device(&friendly, vendor_id.as_deref())?;
+        let target_vendor_opt = vendor_id
+            .as_deref()
+            .and_then(|s| s.to_ascii_uppercase().strip_prefix("VEN_").map(str::to_owned))
+            .and_then(|h| u32::from_str_radix(&h, 16).ok());
+        let d3d_dev = if let Some((sdev, sluid)) = shared_d3d11 {
+            let shared_info = query_device_vendor_and_luid(sdev);
+            let vendor_match = match (target_vendor_opt, shared_info) {
+                (Some(tv), Some((sv, _))) => tv == sv,
+                _ => false,
+            };
+            let luid_match = find_matching_dxgi_adapter(vendor_id.as_deref())
+                .and_then(|a| a.GetDesc().ok())
+                .is_some_and(|d| {
+                    (((d.AdapterLuid.HighPart as i64) << 32) | (d.AdapterLuid.LowPart as i64))
+                        == *sluid
+                });
+            if vendor_match || luid_match {
+                sdev.clone()
+            } else {
+                create_hw_d3d11_device(&friendly, vendor_id.as_deref())?
+            }
+        } else {
+            create_hw_d3d11_device(&friendly, vendor_id.as_deref())?
+        };
         let mut reset_token = 0u32;
         let mut dxgi_mgr = None;
         MFCreateDXGIDeviceManager(&mut reset_token, &mut dxgi_mgr)
@@ -1715,6 +2033,14 @@ mod win_impl {
             "configuring hardware MFT"
         );
 
+        let vendor_upper = vendor_id.as_deref().unwrap_or("").to_ascii_uppercase();
+        let friendly_upper = friendly.to_ascii_uppercase();
+        let supports_live_bitrate = vendor_upper.contains("10DE")
+            || vendor_upper.contains("1002")
+            || friendly_upper.contains("NVIDIA")
+            || friendly_upper.contains("AMD")
+            || friendly_upper.contains("AMF");
+
         configure_mft_types_and_codec(
             transform,
             Some(activate.clone()),
@@ -1728,6 +2054,7 @@ mod win_impl {
             Some(d3d_dev),
             Some(dxgi_mgr),
             backend_name,
+            supports_live_bitrate,
         )
         .map_err(|e| HostError::Encode(format!("{friendly}: {e}")))
     }
@@ -1759,14 +2086,39 @@ mod win_impl {
     ) {
         let mean_bps = bitrate_kbps.saturating_mul(1000);
         let stage = if post_output_type { "post" } else { "pre" };
-        let set_u32 = |name: &str, key: &windows::core::GUID, val: u32| {
-            if let Err(err) = api.SetValue(key, &VARIANT::from(val)) {
-                tracing::debug!(backend = backend_name, stage, prop = name, val, %err, "ICodecAPI SetValue ignored");
+        let set_u32 = |name: &str, key: &windows::core::GUID, val: u32| -> bool {
+            match api.SetValue(key, &VARIANT::from(val)) {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::debug!(backend = backend_name, stage, prop = name, val, %err, "ICodecAPI SetValue ignored");
+                    false
+                }
             }
         };
-        set_u32("RateControlMode", &CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR.0 as u32);
+        let used_vbr = set_u32(
+            "RateControlMode(PeakConstrainedVBR)",
+            &CODECAPI_AVEncCommonRateControlMode,
+            eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32,
+        ) || set_u32(
+            "RateControlMode(LowDelayVBR)",
+            &CODECAPI_AVEncCommonRateControlMode,
+            eAVEncCommonRateControlMode_LowDelayVBR.0 as u32,
+        );
+        if !used_vbr {
+            set_u32(
+                "RateControlMode(CBR)",
+                &CODECAPI_AVEncCommonRateControlMode,
+                eAVEncCommonRateControlMode_CBR.0 as u32,
+            );
+        } else {
+            let max_bps = mean_bps.saturating_mul(5) / 4;
+            set_u32("MaxBitRate", &CODECAPI_AVEncCommonMaxBitRate, max_bps);
+        }
         set_u32("MeanBitRate", &CODECAPI_AVEncCommonMeanBitRate, mean_bps);
         set_u32("BufferSize", &CODECAPI_AVEncCommonBufferSize, vbv_bytes);
+        set_u32("QualityVsSpeed", &CODECAPI_AVEncCommonQualityVsSpeed, 50);
+        set_u32("MinQP", &CODECAPI_AVEncVideoMinQP, 14);
+        set_u32("MaxQP", &CODECAPI_AVEncVideoMaxQP, 36);
         set_u32("DefaultBPictureCount", &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
         if let Err(err) = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true)) {
             tracing::debug!(backend = backend_name, stage, prop = "AVLowLatencyMode", %err, "ICodecAPI SetValue ignored");
@@ -1801,24 +2153,25 @@ mod win_impl {
         d3d_device: Option<ID3D11Device>,
         dxgi_mgr: Option<IMFDXGIDeviceManager>,
         backend_name: &'static str,
+        supports_live_bitrate: bool,
     ) -> Result<(ActiveMft, Vec<u8>), HostError> {
         let frame_size = ((width as u64) << 32) | (height as u64);
         let par = (1u64 << 32) | 1u64;
         let is_software = backend_name == "MS_SW_H264_MFT";
         let fps_candidates = candidate_fps_list(fps, is_software);
-        // Keep Main prioritized over High until emitted SPS VUI `max_num_reorder_frames == 0`
-        // is confirmed across target GPUs (avoiding extra DPB reorder buffering on older Android).
+        // Prefer H.264 High before Main (better compression efficiency & sharper text);
+        //SPS VUI reorder check logs/verifies zero-reorder low-latency DPB below.
         let profiles: Vec<Option<u32>> = match codec {
             VideoCodec::Hevc => vec![Some(eAVEncH265VProfile_Main_420_8.0 as u32), None],
             _ => vec![
-                Some(eAVEncH264VProfile_Main.0 as u32),
                 Some(eAVEncH264VProfile_High.0 as u32),
+                Some(eAVEncH264VProfile_Main.0 as u32),
                 Some(eAVEncH264VProfile_Base.0 as u32),
                 None,
             ],
         };
 
-        let init_vbv_bytes = compute_vbv_bytes(bitrate_kbps, fps);
+        let init_vbv_bytes = compute_vbv_bytes_for_dims(bitrate_kbps, fps, width, height);
         let codec_api: Option<ICodecAPI> = transform.cast().ok();
         if let Some(ref api) = codec_api {
             apply_low_latency_codec_api(api, codec, bitrate_kbps, fps, init_vbv_bytes, false, backend_name);
@@ -1860,7 +2213,8 @@ mod win_impl {
             }
         };
         let frame_rate = ((effective_fps as u64) << 32) | 1u64;
-        let effective_vbv_bytes = compute_vbv_bytes(bitrate_kbps, effective_fps);
+        let effective_vbv_bytes =
+            compute_vbv_bytes_for_dims(bitrate_kbps, effective_fps, width, height);
         if let Some(ref api) = codec_api {
             // Re-assert RC/VBV/low-latency after SetOutputType because QSV and MS SW MFT can reset
             // pre-negotiated properties from MF_MT_AVG_BITRATE during SetOutputType.
@@ -1919,6 +2273,15 @@ mod win_impl {
         if let Ok(actual_out) = transform.GetOutputCurrentType(0) {
             extract_sequence_header(&actual_out, codec, &mut extradata);
         }
+        if codec == VideoCodec::Hevc && !extradata.is_empty() {
+            if let Some(reorder) = inspect_hevc_sps_reorder_pics(&extradata) {
+                if reorder > 0 {
+                    return Err(HostError::Encode(format!(
+                        "HEVC encoder reported sps_max_num_reorder_pics={reorder} > 0 (unsafe DPB latency)"
+                    )));
+                }
+            }
+        }
 
         let async_waiter = if is_async {
             let eg = transform
@@ -1936,6 +2299,9 @@ mod win_impl {
                 codec_api,
                 async_waiter,
                 gpu_nv12,
+                adapter_luid: d3d_device
+                    .as_ref()
+                    .and_then(|d| query_device_vendor_and_luid(d).map(|(_, l)| l)),
                 _d3d_device: d3d_device,
                 _dxgi_mgr: dxgi_mgr,
                 codec,
@@ -1946,6 +2312,7 @@ mod win_impl {
                 effective_fps,
                 last_vbv_bytes: effective_vbv_bytes,
                 vbv_live_supported: true,
+                supports_live_bitrate,
                 backend_name,
             },
             extradata,

@@ -77,6 +77,8 @@ fun FloatingOrbAndControls(
     onTargetFpsChanged: (Int) -> Unit = {},
     showConnectionHud: Boolean,
     onToggleShowConnectionHud: (Boolean) -> Unit,
+    remoteAudioEnabled: Boolean = true,
+    onToggleRemoteAudio: (Boolean) -> Unit = {},
     showVirtualMouseWheel: Boolean,
     onToggleVirtualMouseWheel: (Boolean) -> Unit,
     showLeftMouseButtons: Boolean,
@@ -130,6 +132,7 @@ fun FloatingOrbAndControls(
     p2pEnabled: Boolean = true,
     onSelectNetworkMode: (Boolean) -> Unit = {},
     rightBlackBarDp: Dp = 0.dp,
+    hevcSupported: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val haptic = LocalHapticFeedback.current
@@ -277,6 +280,8 @@ fun FloatingOrbAndControls(
                 transportMode = transportMode,
                 showConnectionHud = showConnectionHud,
                 onToggleShowConnectionHud = onToggleShowConnectionHud,
+                remoteAudioEnabled = remoteAudioEnabled,
+                onToggleRemoteAudio = onToggleRemoteAudio,
                 showVirtualMouseWheel = showVirtualMouseWheel,
                 onToggleVirtualMouseWheel = onToggleVirtualMouseWheel,
                 showLeftMouseButtons = showLeftMouseButtons,
@@ -312,6 +317,7 @@ fun FloatingOrbAndControls(
                 videoWidth = videoWidth,
                 videoHeight = videoHeight,
                 isHostLocked = isHostLocked,
+                hevcSupported = hevcSupported,
             )
         }
 

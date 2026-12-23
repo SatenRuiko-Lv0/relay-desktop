@@ -356,6 +356,7 @@ struct ActiveHostClient {
     session_uid: u64,
     device_id: String,
     device_name: String,
+    is_preview: Arc<AtomicBool>,
     cmd_tx: mpsc::Sender<SessionCommand>,
     signal_tx: mpsc::Sender<ActiveControlSignal>,
 }
@@ -371,6 +372,7 @@ struct HostShared {
     trust_store: RwLock<TrustStore>,
     pairing_mgr: Mutex<HostPairingManager>,
     active_client: Mutex<Option<ActiveHostClient>>,
+    pending_interactive_auths: Mutex<usize>,
     next_session_uid: AtomicU64,
     latest_auth_uid: AtomicU64,
     fence_tx: mpsc::Sender<oneshot::Sender<()>>,
@@ -623,6 +625,7 @@ impl HostSessionManager {
             trust_repo,
             trust_store: RwLock::new(initial_store),
             active_client: Mutex::new(None),
+            pending_interactive_auths: Mutex::new(0),
             next_session_uid: AtomicU64::new(1),
             latest_auth_uid: AtomicU64::new(0),
             fence_tx,
@@ -1070,6 +1073,7 @@ async fn handle_pending_host_connection(
                     // Continue pre-auth loop: client may immediately follow with AuthHello or disconnect.
                 }
                 FramePayload::AuthHello(hello) => {
+                    let is_preview = hello.is_preview;
                     let capabilities = hello.capabilities.clone();
                     let client_id_pub = hello.client_id_pub;
                     let res = {
@@ -1190,6 +1194,7 @@ async fn handle_pending_host_connection(
                         client_id_pub,
                         device_name,
                         capabilities,
+                        is_preview,
                         session_keys,
                     );
                 }
@@ -1213,30 +1218,83 @@ async fn handle_pending_host_connection(
             }
         };
 
-        let (device_id, client_id_pub, device_name, capabilities, session_keys) = auth_result;
+        let (device_id, client_id_pub, device_name, capabilities, is_preview, session_keys) =
+            auth_result;
         let mut aead = AeadSession::new(session_keys, Direction::HostToClient);
+        let active_is_preview = Arc::new(AtomicBool::new(is_preview));
 
         // Atomic revocation check + clear any previous active client under strict lock order
         // `trust_store -> active_client`. We intentionally keep `active_client` as `None` until
         // `SessionReplaced` is emitted, `open_media()` succeeds, and `router_task` is fenced so
         // stale pre-replacement `SendMedia` commands cannot be routed into the new client.
+        // Non-preempting rule: a Preview session NEVER disconnects an active Interactive session.
         let session_uid = shared
             .next_session_uid
             .fetch_add(1, Ordering::Relaxed);
         let (session_cmd_tx, mut session_cmd_rx) = mpsc::channel(128);
         let (signal_tx, mut signal_rx) = mpsc::channel(4);
 
-        let (revoke_err, prev_client) = {
+        let (revoke_err, busy_interactive, prev_client) = {
             let store = shared.trust_store.read().unwrap();
             match store.lookup_active(&device_id, &client_id_pub) {
-                Err(code) => (Some(code), None),
+                Err(code) => (Some(code), false, None),
                 Ok(_) => {
                     let mut active = shared.active_client.lock().unwrap();
-                    shared.latest_auth_uid.store(session_uid, Ordering::Release);
-                    (None, active.take())
+                    let mut pending_interactive = shared.pending_interactive_auths.lock().unwrap();
+                    if is_preview
+                        && (*pending_interactive > 0
+                            || active
+                                .as_ref()
+                                .is_some_and(|c| !c.is_preview.load(Ordering::Acquire)))
+                    {
+                        (None, true, None)
+                    } else {
+                        if !is_preview {
+                            *pending_interactive += 1;
+                        }
+                        shared.latest_auth_uid.store(session_uid, Ordering::Release);
+                        (None, false, active.take())
+                    }
                 }
             }
         };
+
+        struct PendingInteractiveGuard {
+            shared: Arc<HostShared>,
+            active: bool,
+        }
+        impl Drop for PendingInteractiveGuard {
+            fn drop(&mut self) {
+                if self.active {
+                    let _ac = self.shared.active_client.lock().unwrap();
+                    let mut p = self.shared.pending_interactive_auths.lock().unwrap();
+                    *p = p.saturating_sub(1);
+                }
+            }
+        }
+        let mut _pending_interactive_guard = PendingInteractiveGuard {
+            shared: Arc::clone(&shared),
+            active: !is_preview && revoke_err.is_none() && !busy_interactive,
+        };
+
+        if busy_interactive {
+            let reject = AuthReject {
+                code: AuthRejectCode::RateLimited,
+                reason: "host_busy_interactive".into(),
+            };
+            if let Ok(enc) =
+                aead.build_and_encrypt(Channel::Control, FramePayload::AuthReject(reject))
+            {
+                let _ = tokio::time::timeout(
+                    HOST_REVOKE_FLUSH_TIMEOUT,
+                    transport.send(Channel::Control, &enc),
+                )
+                .await;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = transport.close().await;
+            return;
+        }
 
         if let Some(code) = revoke_err {
             let reject = AuthReject {
@@ -1304,9 +1362,15 @@ async fn handle_pending_host_connection(
                             session_uid,
                             device_id: device_id.clone(),
                             device_name: device_name.clone(),
+                            is_preview: Arc::clone(&active_is_preview),
                             cmd_tx: session_cmd_tx,
                             signal_tx,
                         });
+                        if _pending_interactive_guard.active {
+                            let mut p = shared.pending_interactive_auths.lock().unwrap();
+                            *p = p.saturating_sub(1);
+                            _pending_interactive_guard.active = false;
+                        }
                         Ok(())
                     }
                 }
@@ -1355,6 +1419,7 @@ async fn handle_pending_host_connection(
                 device_id: device_id.clone(),
                 device_name,
                 capabilities,
+                is_preview,
             },
         )
         .await;
@@ -1374,6 +1439,7 @@ async fn handle_pending_host_connection(
         let exit = run_active_host_loop(
             &shared,
             session_uid,
+            Arc::clone(&active_is_preview),
             Arc::clone(&transport),
             &mut aead,
             &mut session_cmd_rx,
@@ -1435,6 +1501,7 @@ const HOST_REVOKE_FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
 async fn run_active_host_loop(
     shared: &Arc<HostShared>,
     _session_uid: u64,
+    active_is_preview: Arc<AtomicBool>,
     transport: Arc<dyn Transport>,
     aead: &mut AeadSession,
     cmd_rx: &mut mpsc::Receiver<SessionCommand>,
@@ -1986,6 +2053,7 @@ async fn run_active_host_loop(
                     &mut tracker,
                     now,
                     shared,
+                    &active_is_preview,
                     &mut lan_upgrader,
                     &lan_notify,
                     &mut p2p_state,
@@ -2134,6 +2202,7 @@ async fn dispatch_host_control_frame<F>(
     tracker: &mut HeartbeatTracker,
     now: Instant,
     shared: &Arc<HostShared>,
+    active_is_preview: &Arc<AtomicBool>,
     lan_upgrader: &mut LanUpgradeCoordinator,
     lan_notify: &Arc<Notify>,
     p2p_state: &mut P2pRefreshState,
@@ -2219,6 +2288,10 @@ where
         }
         FramePayload::QualityConfig(qc) => {
             send_critical_event(&shared.event_tx, SessionEvent::QualityConfig(qc)).await;
+        }
+        FramePayload::SessionModeConfig(cfg) => {
+            active_is_preview.store(cfg.mode == core_proto::SessionMode::Preview, Ordering::Release);
+            send_critical_event(&shared.event_tx, SessionEvent::SessionModeChanged(cfg)).await;
         }
         FramePayload::SwitchMonitor(sm) => {
             send_critical_event(&shared.event_tx, SessionEvent::SwitchMonitor(sm)).await;

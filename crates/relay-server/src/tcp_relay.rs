@@ -136,10 +136,41 @@ pub fn configure_raw_tcp_socket(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
     // Leave OS TCP SO_SNDBUF / SO_RCVBUF autotuning enabled to avoid kernel-side bufferbloat.
     let sock = SockRef::from(stream);
-    let keepalive = TcpKeepalive::new()
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "android", target_os = "macos")),
+        allow(unused_mut)
+    )]
+    let mut keepalive = TcpKeepalive::new()
         .with_time(Duration::from_secs(20))
         .with_interval(Duration::from_secs(5));
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    {
+        keepalive = keepalive.with_retries(3);
+    }
     let _ = sock.set_tcp_keepalive(&keepalive);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = stream.as_raw_fd();
+        let lowat: libc::c_int = 64 * 1024;
+        let user_timeout_ms: libc::c_uint = 15_000;
+        unsafe {
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_NOTSENT_LOWAT,
+                (&lowat as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_USER_TIMEOUT,
+                (&user_timeout_ms as *const libc::c_uint).cast(),
+                std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+            );
+        }
+    }
 }
 
 async fn copy_half_with_write_timeout<R, W>(
@@ -170,8 +201,148 @@ where
     }
 }
 
+#[cfg(target_os = "linux")]
+struct PipeGuard {
+    r: libc::c_int,
+    w: libc::c_int,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PipeGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::close(self.r);
+            let _ = libc::close(self.w);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn create_splice_pipe() -> std::io::Result<PipeGuard> {
+    let mut fds = [0 as libc::c_int; 2];
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    const SPLICE_PIPE_BYTES: libc::c_int = 256 * 1024;
+    unsafe {
+        let _ = libc::fcntl(fds[1], libc::F_SETPIPE_SZ, SPLICE_PIPE_BYTES);
+    }
+    Ok(PipeGuard {
+        r: fds[0],
+        w: fds[1],
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn splice_once(from_fd: libc::c_int, to_fd: libc::c_int, len: usize) -> std::io::Result<usize> {
+    loop {
+        let n = unsafe {
+            libc::splice(
+                from_fd,
+                std::ptr::null_mut(),
+                to_fd,
+                std::ptr::null_mut(),
+                len,
+                libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK,
+            )
+        };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        return Ok(n as usize);
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn copy_half_splice(
+    src: &TcpStream,
+    dst: &TcpStream,
+    pipe: PipeGuard,
+    counter: &std::sync::atomic::AtomicU64,
+) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    const SPLICE_CHUNK_BYTES: usize = 256 * 1024;
+    let src_fd = src.as_raw_fd();
+    let dst_fd = dst.as_raw_fd();
+    let mut in_pipe = 0usize;
+    loop {
+        if in_pipe == 0 {
+            src.readable().await?;
+            match src.try_io(tokio::io::Interest::READABLE, || {
+                splice_once(src_fd, pipe.w, SPLICE_CHUNK_BYTES)
+            }) {
+                Ok(0) => {
+                    unsafe {
+                        let _ = libc::shutdown(dst_fd, libc::SHUT_WR);
+                    }
+                    return Ok(());
+                }
+                Ok(n) => {
+                    in_pipe = n;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        let write_deadline = tokio::time::Instant::now() + MEDIA_WRITE_TIMEOUT;
+        while in_pipe > 0 {
+            tokio::time::timeout_at(write_deadline, dst.writable())
+                .await
+                .map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "raw tcp media splice write timed out",
+                    )
+                })??;
+            match dst.try_io(tokio::io::Interest::WRITABLE, || {
+                splice_once(pipe.r, dst_fd, in_pipe)
+            }) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "splice returned 0 bytes writing to peer socket",
+                    ));
+                }
+                Ok(n) => {
+                    in_pipe -= n;
+                    counter.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
 async fn relay_bidirectional_media(a: &mut TcpStream, b: &mut TcpStream) -> u64 {
     let total = std::sync::atomic::AtomicU64::new(0);
+    #[cfg(target_os = "linux")]
+    {
+        if let (Ok(pipe_ab), Ok(pipe_ba)) = (create_splice_pipe(), create_splice_pipe()) {
+            let mut a_to_b = std::pin::pin!(copy_half_splice(&*a, &*b, pipe_ab, &total));
+            let mut b_to_a = std::pin::pin!(copy_half_splice(&*b, &*a, pipe_ba, &total));
+            let res = tokio::select! {
+                r = &mut a_to_b => r,
+                r = &mut b_to_a => r,
+            };
+            let is_unsupported = res.as_ref().is_err_and(|err| {
+                matches!(
+                    err.raw_os_error(),
+                    Some(libc::EPERM | libc::ENOSYS | libc::EINVAL)
+                )
+            });
+            if is_unsupported && total.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                warn!("splice(2) unavailable in runtime environment; falling back to userspace copy");
+            } else {
+                return total.load(std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
     let (mut ar, mut aw) = a.split();
     let (mut br, mut bw) = b.split();
     let mut a_to_b = std::pin::pin!(copy_half_with_write_timeout(&mut ar, &mut bw, &total));

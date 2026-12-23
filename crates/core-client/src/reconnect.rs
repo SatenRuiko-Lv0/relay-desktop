@@ -76,6 +76,10 @@ impl ReconnectBackoff {
         self.attempt
     }
 
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.cfg.enabled = enabled;
+    }
+
     pub fn reset(&mut self) {
         self.attempt = 0;
         self.current_base = self.cfg.initial_delay;

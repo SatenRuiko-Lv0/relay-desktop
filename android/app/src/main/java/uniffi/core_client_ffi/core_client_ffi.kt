@@ -865,6 +865,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_connect_online_host(
     ): Int
+    external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_connect_online_host_preview(
+    ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_connect_with_relay_config(
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_device_id(
@@ -873,9 +875,13 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_discover_online_hosts(
     ): Int
+    external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_enable_direct_video_pull(
+    ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_fetch_relay_geo_policy(
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_host_lock_state(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_is_video_dual_atlas(
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_list_paired_hosts(
     ): Int
@@ -934,6 +940,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_set_preview_quality(
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_set_relay_geo_policy(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_set_session_mode(
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_set_transport_mode(
     ): Int
@@ -1022,6 +1030,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_connect_online_host(`ptr`: Long,`relayConfig`: RustBuffer.ByValue,`roomId`: RustBuffer.ByValue,`hostIdPubHex`: RustBuffer.ByValue,`deviceName`: RustBuffer.ByValue,`forceEnroll`: Byte,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_core_client_ffi_fn_method_sessioncontroller_connect_online_host_preview(`ptr`: Long,`relayConfig`: RustBuffer.ByValue,`roomId`: RustBuffer.ByValue,`hostIdPubHex`: RustBuffer.ByValue,`deviceName`: RustBuffer.ByValue,`modeConfig`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_connect_with_relay_config(`ptr`: Long,`roomId`: RustBuffer.ByValue,`relayConfig`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_device_id(`ptr`: Long,uniffi_out_err: Pointer, 
@@ -1030,10 +1040,14 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_discover_online_hosts(`ptr`: Long,`relayConfig`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_core_client_ffi_fn_method_sessioncontroller_enable_direct_video_pull(`ptr`: Long,`enabled`: Byte,uniffi_out_err: Pointer, 
+    ): Long
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_fetch_relay_geo_policy(`ptr`: Long,`relayConfig`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_host_lock_state(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_core_client_ffi_fn_method_sessioncontroller_is_video_dual_atlas(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): Byte
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_list_paired_hosts(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_load_saved_relay_config(`ptr`: Long,uniffi_out_err: Pointer, 
@@ -1092,6 +1106,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_set_relay_geo_policy(`ptr`: Long,`relayConfig`: RustBuffer.ByValue,`mode`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_core_client_ffi_fn_method_sessioncontroller_set_session_mode(`ptr`: Long,`config`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_set_transport_mode(`ptr`: Long,`mode`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_set_transport_mode_raw(`ptr`: Long,`raw`: Int,uniffi_out_err: Pointer, 
@@ -1258,6 +1274,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_connect_online_host() and 0xFFFF) != 3074) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_connect_online_host_preview() and 0xFFFF) != 9066) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_connect_with_relay_config() and 0xFFFF) != 26443) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1270,10 +1289,16 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_discover_online_hosts() and 0xFFFF) != 62606) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_enable_direct_video_pull() and 0xFFFF) != 17844) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_fetch_relay_geo_policy() and 0xFFFF) != 36891) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_host_lock_state() and 0xFFFF) != 5340) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_is_video_dual_atlas() and 0xFFFF) != 21675) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_list_paired_hosts() and 0xFFFF) != 25955) {
@@ -1361,6 +1386,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_set_relay_geo_policy() and 0xFFFF) != 11434) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_set_session_mode() and 0xFFFF) != 19162) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_set_transport_mode() and 0xFFFF) != 6264) {
@@ -2019,6 +2047,12 @@ public interface SessionControllerInterface {
     fun `connectOnlineHost`(`relayConfig`: FfiRelayConfig, `roomId`: kotlin.String, `hostIdPubHex`: kotlin.String, `deviceName`: kotlin.String, `forceEnroll`: kotlin.Boolean): FfiPairedHost
     
     /**
+     * Connects to an online host in read-only, non-preempting live preview mode while keeping
+     * the `/v1/directory` watcher alive and without mutating `self.config`.
+     */
+    fun `connectOnlineHostPreview`(`relayConfig`: FfiRelayConfig, `roomId`: kotlin.String, `hostIdPubHex`: kotlin.String, `deviceName`: kotlin.String, `modeConfig`: FfiSessionModeConfig): FfiPairedHost
+    
+    /**
      * Updates the stored relay endpoint for a paired `room_id` and connects.
      */
     fun `connectWithRelayConfig`(`roomId`: kotlin.String, `relayConfig`: FfiRelayConfig)
@@ -2039,6 +2073,12 @@ public interface SessionControllerInterface {
     fun `discoverOnlineHosts`(`relayConfig`: FfiRelayConfig): List<FfiOnlineHost>
     
     /**
+     * Toggles zero-copy Rust -> Android `DirectByteBuffer` video frame pulling and returns the
+     * queue handle to pass to `NativeVideoPull.nativePollFrame`.
+     */
+    fun `enableDirectVideoPull`(`enabled`: kotlin.Boolean): kotlin.ULong
+    
+    /**
      * Queries the VPS `/v1/directory` for the active GeoIP access-guard policy & statistics.
      */
     fun `fetchRelayGeoPolicy`(`relayConfig`: FfiRelayConfig): FfiRelayGeoPolicyStatus
@@ -2047,6 +2087,11 @@ public interface SessionControllerInterface {
      * Returns the most recently received host lock/service status snapshot.
      */
     fun `hostLockState`(): FfiHostLockState
+    
+    /**
+     * Returns whether the latest received `VideoConfig` describes a stacked dual-monitor atlas.
+     */
+    fun `isVideoDualAtlas`(): kotlin.Boolean
     
     /**
      * Lists all paired hosts stored in the credential store.
@@ -2163,6 +2208,11 @@ public interface SessionControllerInterface {
      * over `/v1/directory` and returns the updated status snapshot.
      */
     fun `setRelayGeoPolicy`(`relayConfig`: FfiRelayConfig, `mode`: FfiGeoPolicyMode): FfiRelayGeoPolicyStatus
+    
+    /**
+     * Requests an in-place session mode transition (e.g. `Preview` -> `Interactive` upgrade).
+     */
+    fun `setSessionMode`(`config`: FfiSessionModeConfig)
     
     /**
      * Updates the preferred transport mode (`Auto`, `ForceWss`, `ForceQuic`) and switches any
@@ -2410,6 +2460,29 @@ open class SessionController: Disposable, AutoCloseable, SessionControllerInterf
 
     
     /**
+     * Connects to an online host in read-only, non-preempting live preview mode while keeping
+     * the `/v1/directory` watcher alive and without mutating `self.config`.
+     */
+    @Throws(FfiException::class)override fun `connectOnlineHostPreview`(`relayConfig`: FfiRelayConfig, `roomId`: kotlin.String, `hostIdPubHex`: kotlin.String, `deviceName`: kotlin.String, `modeConfig`: FfiSessionModeConfig): FfiPairedHost {
+            return FfiConverterTypeFfiPairedHost.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_core_client_ffi_fn_method_sessioncontroller_connect_online_host_preview(
+        it,
+        
+        FfiConverterTypeFfiRelayConfig.lower(`relayConfig`),
+        FfiConverterString.lower(`roomId`),
+        FfiConverterString.lower(`hostIdPubHex`),
+        FfiConverterString.lower(`deviceName`),
+        FfiConverterTypeFfiSessionModeConfig.lower(`modeConfig`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Updates the stored relay endpoint for a paired `room_id` and connects.
      */
     @Throws(FfiException::class)override fun `connectWithRelayConfig`(`roomId`: kotlin.String, `relayConfig`: FfiRelayConfig)
@@ -2478,6 +2551,24 @@ open class SessionController: Disposable, AutoCloseable, SessionControllerInterf
 
     
     /**
+     * Toggles zero-copy Rust -> Android `DirectByteBuffer` video frame pulling and returns the
+     * queue handle to pass to `NativeVideoPull.nativePollFrame`.
+     */override fun `enableDirectVideoPull`(`enabled`: kotlin.Boolean): kotlin.ULong {
+            return FfiConverterULong.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_core_client_ffi_fn_method_sessioncontroller_enable_direct_video_pull(
+        it,
+        
+        FfiConverterBoolean.lower(`enabled`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Queries the VPS `/v1/directory` for the active GeoIP access-guard policy & statistics.
      */
     @Throws(FfiException::class)override fun `fetchRelayGeoPolicy`(`relayConfig`: FfiRelayConfig): FfiRelayGeoPolicyStatus {
@@ -2502,6 +2593,22 @@ open class SessionController: Disposable, AutoCloseable, SessionControllerInterf
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_core_client_ffi_fn_method_sessioncontroller_host_lock_state(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Returns whether the latest received `VideoConfig` describes a stacked dual-monitor atlas.
+     */override fun `isVideoDualAtlas`(): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_core_client_ffi_fn_method_sessioncontroller_is_video_dual_atlas(
         it,
         _status)
 }
@@ -2984,6 +3091,23 @@ open class SessionController: Disposable, AutoCloseable, SessionControllerInterf
     }
     )
     }
+    
+
+    
+    /**
+     * Requests an in-place session mode transition (e.g. `Preview` -> `Interactive` upgrade).
+     */
+    @Throws(FfiException::class)override fun `setSessionMode`(`config`: FfiSessionModeConfig)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_core_client_ffi_fn_method_sessioncontroller_set_session_mode(
+        it,
+        
+        FfiConverterTypeFfiSessionModeConfig.lower(`config`),_status)
+}
+    }
+    
     
 
     
@@ -4054,6 +4178,59 @@ public object FfiConverterTypeFfiSavedRelayConfig: FfiConverterRustBuffer<FfiSav
 
 
 
+data class FfiSessionModeConfig (
+    var `mode`: FfiSessionMode
+    , 
+    var `maxBitrateKbps`: kotlin.UInt
+    , 
+    var `targetFps`: kotlin.UByte
+    , 
+    var `compositeDualMonitor`: kotlin.Boolean
+    , 
+    var `targetMonitorIndex`: kotlin.UInt
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiSessionModeConfig: FfiConverterRustBuffer<FfiSessionModeConfig> {
+    override fun read(buf: ByteBuffer): FfiSessionModeConfig {
+        return FfiSessionModeConfig(
+            FfiConverterTypeFfiSessionMode.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUByte.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiSessionModeConfig) = (
+            FfiConverterTypeFfiSessionMode.allocationSize(value.`mode`) +
+            FfiConverterUInt.allocationSize(value.`maxBitrateKbps`) +
+            FfiConverterUByte.allocationSize(value.`targetFps`) +
+            FfiConverterBoolean.allocationSize(value.`compositeDualMonitor`) +
+            FfiConverterUInt.allocationSize(value.`targetMonitorIndex`)
+    )
+
+    override fun write(value: FfiSessionModeConfig, buf: ByteBuffer) {
+            FfiConverterTypeFfiSessionMode.write(value.`mode`, buf)
+            FfiConverterUInt.write(value.`maxBitrateKbps`, buf)
+            FfiConverterUByte.write(value.`targetFps`, buf)
+            FfiConverterBoolean.write(value.`compositeDualMonitor`, buf)
+            FfiConverterUInt.write(value.`targetMonitorIndex`, buf)
+    }
+}
+
+
+
 data class FfiSessionStats (
     var `ewmaRttMs`: kotlin.Double
     , 
@@ -4851,6 +5028,40 @@ public object FfiConverterTypeFfiMouseButton: FfiConverterRustBuffer<FfiMouseBut
     override fun allocationSize(value: FfiMouseButton) = 4UL
 
     override fun write(value: FfiMouseButton, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class FfiSessionMode {
+    
+    INTERACTIVE,
+    PREVIEW;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiSessionMode: FfiConverterRustBuffer<FfiSessionMode> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiSessionMode.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiSessionMode) = 4UL
+
+    override fun write(value: FfiSessionMode, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
     }
 }

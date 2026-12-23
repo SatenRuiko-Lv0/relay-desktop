@@ -659,6 +659,18 @@ EOF
 chmod 0644 "$UNIT_FILE"
 
 if [[ "$RUN_HOST_HOOKS" -eq 1 ]]; then
+  if [[ -d /etc/sysctl.d ]]; then
+    cat >/etc/sysctl.d/99-relay-desktop.conf <<'SYSCTL'
+# relay-desktop low-latency transport tuning (best-effort)
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.core.rmem_max = 8388608
+net.core.wmem_max = 8388608
+net.core.rmem_default = 262144
+net.core.wmem_default = 262144
+SYSCTL
+    sysctl -p /etc/sysctl.d/99-relay-desktop.conf >/dev/null 2>&1 || true
+  fi
   systemctl daemon-reload
   systemctl enable relay-server.service
   systemctl restart relay-server.service

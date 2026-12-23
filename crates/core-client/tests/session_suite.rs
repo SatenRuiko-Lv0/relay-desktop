@@ -845,6 +845,11 @@ async fn channel_mismatch_rejection_guard() {
     let mut client_aead = AeadSession::new(keys.clone(), Direction::ClientToHost);
 
     // VideoFrame encrypted with Control key/AAD on Channel::Control -> rejected by ChannelMismatch!
+    let ctrl_tx_cipher = core_proto::DirectionalCipher::new_with_suite(
+        keys.key_for(Channel::Control, Direction::HostToClient),
+        keys.cipher_suite,
+    )
+    .unwrap();
     let mut nc = NonceCounter::new();
     let bad_vf_frame = Frame::new(
         1,
@@ -855,8 +860,8 @@ async fn channel_mismatch_rejection_guard() {
         }),
     )
     .unwrap();
-    let forged_ctrl = encrypt_record(
-        keys.key_for(Channel::Control, Direction::HostToClient),
+    let forged_ctrl = core_proto::encrypt_record_with_cipher(
+        &ctrl_tx_cipher,
         Channel::Control,
         Direction::HostToClient,
         &mut nc,
@@ -872,6 +877,11 @@ async fn channel_mismatch_rejection_guard() {
     ));
 
     // MouseMoveRel encrypted with Media key/AAD on Channel::Media -> rejected by ChannelMismatch!
+    let media_tx_cipher = core_proto::DirectionalCipher::new_with_suite(
+        keys.key_for(Channel::Media, Direction::ClientToHost),
+        keys.cipher_suite,
+    )
+    .unwrap();
     let mut nm = NonceCounter::new();
     let bad_mouse_frame = Frame::new(
         1,
@@ -879,8 +889,8 @@ async fn channel_mismatch_rejection_guard() {
         FramePayload::MouseMoveRel(MouseMoveRel { dx: 1, dy: 2 }),
     )
     .unwrap();
-    let forged_media = encrypt_record(
-        keys.key_for(Channel::Media, Direction::ClientToHost),
+    let forged_media = core_proto::encrypt_record_with_cipher(
+        &media_tx_cipher,
         Channel::Media,
         Direction::ClientToHost,
         &mut nm,
@@ -908,9 +918,14 @@ async fn channel_mismatch_rejection_guard() {
     let mode_a_probe = encode_cleartext(&lan_probe_frame).unwrap();
     assert!(decode_cleartext_for(&mode_a_probe, Channel::Control, false, false).is_err());
 
-    let mut nl = NonceCounter::new();
-    let mode_b_probe = encrypt_record(
+    let c2h_ctrl_cipher = core_proto::DirectionalCipher::new_with_suite(
         keys.key_for(Channel::Control, Direction::ClientToHost),
+        keys.cipher_suite,
+    )
+    .unwrap();
+    let mut nl = NonceCounter::new();
+    let mode_b_probe = core_proto::encrypt_record_with_cipher(
+        &c2h_ctrl_cipher,
         Channel::Control,
         Direction::ClientToHost,
         &mut nl,
@@ -1005,6 +1020,7 @@ async fn mode_a_smuggling_rejection_post_auth() {
             k_c2h_ctrl: [2; 32],
             k_h2c_media: [3; 32],
             k_c2h_media: [4; 32],
+            cipher_suite: core_proto::CipherSuite::ChaCha20Poly1305,
         },
         Direction::ClientToHost,
     );
@@ -1387,6 +1403,7 @@ async fn downstream_ergonomics_and_media_send_stall_propagation() {
             height: 1080,
             fps: 60,
             extradata: vec![0, 0, 0, 1, 0x67],
+            is_dual_atlas: false,
         })
         .await
         .unwrap();
@@ -2405,6 +2422,7 @@ async fn post_media_mode_b_rejects_smuggled_mode_a_auth_reject() {
             height: 720,
             fps: 60,
             extradata: vec![0, 0, 0, 1, 0x67],
+            is_dual_atlas: false,
         })
         .await
         .unwrap();
@@ -2783,6 +2801,7 @@ async fn session_replaced_fences_inflight_pframes_before_peer_authenticated() {
         height: 180,
         fps: 120,
         extradata: vec![0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e, 0, 0, 0, 1, 0x68, 0xce],
+        is_dual_atlas: false,
     };
 
     let mut cfg = fast_session_config();
@@ -2911,7 +2930,7 @@ async fn session_replaced_fences_inflight_pframes_before_peer_authenticated() {
 
 #[tokio::test]
 async fn unknown_mode_b_control_frame_type_ignored_without_closing_session() {
-    use core_proto::{encrypt_record_with_nonce, FRAME_HEADER_LEN};
+    use core_proto::FRAME_HEADER_LEN;
 
     let (endpoint, _) = make_endpoint_with_cert("tok-unk");
     let host_id = IdentityKeypair::generate();
@@ -2978,8 +2997,9 @@ async fn unknown_mode_b_control_frame_type_ignored_without_closing_session() {
     plaintext[4..8].copy_from_slice(&1u32.to_be_bytes());
     plaintext[16..20].copy_from_slice(&4u32.to_be_bytes());
     plaintext[FRAME_HEADER_LEN..].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
-    let enc_unknown = encrypt_record_with_nonce(
+    let enc_unknown = core_proto::encrypt_record_with_nonce_and_suite(
         keys.key_for(Channel::Control, Direction::ClientToHost),
+        keys.cipher_suite,
         Channel::Control,
         Direction::ClientToHost,
         0,
@@ -3036,7 +3056,7 @@ async fn unknown_mode_b_control_frame_type_ignored_without_closing_session() {
 
 #[tokio::test]
 async fn replaying_authenticated_unknown_mode_b_frame_rejected_immediately() {
-    use core_proto::{encrypt_record_with_nonce, FRAME_HEADER_LEN};
+    use core_proto::FRAME_HEADER_LEN;
 
     let (endpoint, _) = make_endpoint_with_cert("tok-unk-replay");
     let host_id = IdentityKeypair::generate();
@@ -3102,8 +3122,9 @@ async fn replaying_authenticated_unknown_mode_b_frame_rejected_immediately() {
     plaintext[4..8].copy_from_slice(&1u32.to_be_bytes());
     plaintext[16..20].copy_from_slice(&4u32.to_be_bytes());
     plaintext[FRAME_HEADER_LEN..].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
-    let enc_unknown = encrypt_record_with_nonce(
+    let enc_unknown = core_proto::encrypt_record_with_nonce_and_suite(
         keys.key_for(Channel::Control, Direction::ClientToHost),
+        keys.cipher_suite,
         Channel::Control,
         Direction::ClientToHost,
         0,
@@ -4784,7 +4805,7 @@ async fn rogue_peer_forged_rr_over_wss_and_quic_cannot_spoof_session_replaced() 
 
 #[tokio::test]
 async fn client_ignores_unknown_mode_b_control_frame_and_rejects_replay() {
-    use core_proto::{encrypt_record_with_nonce, FRAME_HEADER_LEN};
+    use core_proto::FRAME_HEADER_LEN;
     use core_transport::{
         SendMetrics, StallMetrics, StallTracker, Transport, TransportConnectConfig,
         TransportConnector, TransportError, TransportMessage,
@@ -4940,8 +4961,9 @@ async fn client_ignores_unknown_mode_b_control_frame_and_rejects_replay() {
     pt[4..8].copy_from_slice(&1u32.to_be_bytes());
     pt[16..20].copy_from_slice(&2u32.to_be_bytes());
     pt[FRAME_HEADER_LEN..].copy_from_slice(&[0xCA, 0xFE]);
-    let enc_unk = encrypt_record_with_nonce(
+    let enc_unk = core_proto::encrypt_record_with_nonce_and_suite(
         keys.key_for(Channel::Control, Direction::HostToClient),
+        keys.cipher_suite,
         Channel::Control,
         Direction::HostToClient,
         0,
@@ -6364,6 +6386,7 @@ fn net06_aead_session_delivers_late_pre_upgrade_key_up_and_rejects_duplicate() {
         k_c2h_ctrl: [22; 32],
         k_h2c_media: [33; 32],
         k_c2h_media: [44; 32],
+        cipher_suite: core_proto::CipherSuite::ChaCha20Poly1305,
     };
     let mut client = AeadSession::new(keys.clone(), Direction::ClientToHost);
     let mut host = AeadSession::new(keys, Direction::HostToClient);
@@ -6589,5 +6612,221 @@ async fn live_set_p2p_enabled_and_refresh_candidates_toggles_direct_without_disc
     assert_eq!(client_handle.stats().reconnect_count, 0);
 
     client_handle.disconnect().await.unwrap();
+    host_handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn milestone2_preview_non_preempting_interactive_takeover_and_inplace_upgrade() {
+    use core_proto::{SessionMode, SessionModeConfig};
+
+    let (endpoint, _) = make_endpoint_with_cert("tok-m2-preview");
+    let room_id = "room-m2-preview".to_owned();
+    let host_id = IdentityKeypair::generate();
+    let client_a_id = IdentityKeypair::generate();
+    let client_b_id = IdentityKeypair::generate();
+    let sb = MockSwitchboard::new();
+
+    let (mut initial_trust, cred_a) =
+        seed_paired_trust(&host_id, &client_a_id, &room_id, endpoint.clone());
+    let secret_b = [0x32u8; 32];
+    initial_trust.upsert(TrustedDevice {
+        device_id: client_b_id.device_id(),
+        client_id_pub: client_b_id.public_bytes(),
+        device_name: "Client B".into(),
+        trust_secret: secret_b,
+        paired_at: 1,
+        revoked: false,
+    });
+    let cred_b = ClientCredential {
+        room_id: room_id.clone(),
+        host_id_pub: host_id.public_bytes(),
+        trust_secret: secret_b,
+        relay_config: endpoint,
+        paired_at_sec: 1,
+    };
+
+    let mut host_cfg = fast_session_config();
+    host_cfg.enable_lan_probe = false;
+    let (host_handle, mut host_events, _host_task) = HostSessionManager::start(
+        room_id.clone(),
+        host_id,
+        Arc::new(InMemoryTrustStoreRepo::with_store(initial_trust)),
+        sb.host_acceptor(),
+        host_cfg,
+    )
+    .unwrap();
+
+    let mut interactive_cfg = fast_session_config();
+    interactive_cfg.enable_lan_probe = false;
+    interactive_cfg.reconnect.enabled = false;
+
+    let mut preview_cfg = fast_session_config();
+    preview_cfg.enable_lan_probe = false;
+    preview_cfg.reconnect.enabled = false;
+    preview_cfg.initial_session_mode = Some(SessionModeConfig {
+        mode: SessionMode::Preview,
+        max_bitrate_kbps: 900,
+        target_fps: 12,
+        composite_dual_monitor: true,
+        target_monitor_index: u32::MAX,
+    });
+
+    // (a) Active Interactive A rejects newcomer Preview B with host_busy_interactive without drop.
+    let (a_handle, mut a_events, _a_task) = ClientSession::connect(
+        cred_a.clone(),
+        client_a_id.clone(),
+        sb.client_connector("tok-m2-preview"),
+        interactive_cfg.clone(),
+    )
+    .unwrap();
+    match wait_for_event(&mut host_events, Duration::from_secs(3), |e| {
+        matches!(e, SessionEvent::PeerAuthenticated { .. })
+    })
+    .await
+    {
+        SessionEvent::PeerAuthenticated {
+            device_id,
+            is_preview,
+            ..
+        } => {
+            assert_eq!(device_id, client_a_id.device_id());
+            assert!(!is_preview);
+        }
+        _ => unreachable!(),
+    }
+    let _ = wait_for_event(&mut a_events, Duration::from_secs(3), |e| {
+        matches!(e, SessionEvent::StateChanged(SessionState::Connected { .. }))
+    })
+    .await;
+
+    let (b_handle, mut b_events, _b_task) = ClientSession::connect(
+        cred_b.clone(),
+        client_b_id.clone(),
+        sb.client_connector("tok-m2-preview"),
+        preview_cfg.clone(),
+    )
+    .unwrap();
+    match wait_for_event(&mut b_events, Duration::from_secs(3), |e| {
+        matches!(e, SessionEvent::AuthRejected { .. })
+    })
+    .await
+    {
+        SessionEvent::AuthRejected { reason, .. } => {
+            assert!(reason.contains("host_busy_interactive"), "unexpected reason: {reason}");
+        }
+        _ => unreachable!(),
+    }
+    assert!(
+        matches!(a_handle.state(), SessionState::Connected { .. }),
+        "Interactive client A must stay undisturbed when Preview B connects"
+    );
+    let _ = b_handle.disconnect().await;
+    a_handle.disconnect().await.unwrap();
+    let _ = wait_for_event(&mut host_events, Duration::from_secs(3), |e| {
+        matches!(e, SessionEvent::StateChanged(SessionState::Disconnected))
+    })
+    .await;
+
+    // (b) Connect Preview B, verify Preview auth + SessionModeConfig, then Interactive A supersedes it.
+    let (b_prev_handle, mut b_prev_events, _bp_task) = ClientSession::connect(
+        cred_b.clone(),
+        client_b_id.clone(),
+        sb.client_connector("tok-m2-preview"),
+        preview_cfg.clone(),
+    )
+    .unwrap();
+    match wait_for_event(&mut host_events, Duration::from_secs(3), |e| {
+        matches!(e, SessionEvent::PeerAuthenticated { .. })
+    })
+    .await
+    {
+        SessionEvent::PeerAuthenticated {
+            device_id,
+            is_preview,
+            ..
+        } => {
+            assert_eq!(device_id, client_b_id.device_id());
+            assert!(is_preview);
+        }
+        _ => unreachable!(),
+    }
+    let _ = wait_for_event(&mut b_prev_events, Duration::from_secs(3), |e| {
+        matches!(e, SessionEvent::StateChanged(SessionState::Connected { .. }))
+    })
+    .await;
+    let _ = wait_for_event(&mut host_events, Duration::from_secs(3), |e| {
+        matches!(e, SessionEvent::SessionModeChanged(cfg) if cfg.mode == SessionMode::Preview)
+    })
+    .await;
+
+    let (a2_handle, _a2_events, _a2_task) = ClientSession::connect(
+        cred_a,
+        client_a_id.clone(),
+        sb.client_connector("tok-m2-preview"),
+        interactive_cfg,
+    )
+    .unwrap();
+    match wait_for_event(&mut host_events, Duration::from_secs(3), |e| {
+        matches!(e, SessionEvent::SessionReplaced { .. })
+    })
+    .await
+    {
+        SessionEvent::SessionReplaced {
+            old_device_id,
+            new_device_id,
+        } => {
+            assert_eq!(old_device_id, client_b_id.device_id());
+            assert_eq!(new_device_id, client_a_id.device_id());
+        }
+        _ => unreachable!(),
+    }
+    let _ = b_prev_handle.disconnect().await;
+    a2_handle.disconnect().await.unwrap();
+    let _ = wait_for_event(&mut host_events, Duration::from_secs(3), |e| {
+        matches!(e, SessionEvent::StateChanged(SessionState::Disconnected))
+    })
+    .await;
+
+    // (c) Preview B upgrades in-place to Interactive over the exact same E2EE connection (0 reconnect).
+    let (b_up_handle, mut b_up_events, _bu_task) = ClientSession::connect(
+        cred_b,
+        client_b_id,
+        sb.client_connector("tok-m2-preview"),
+        preview_cfg,
+    )
+    .unwrap();
+    let _ = wait_for_event(&mut b_up_events, Duration::from_secs(3), |e| {
+        matches!(e, SessionEvent::StateChanged(SessionState::Connected { .. }))
+    })
+    .await;
+    let _ = wait_for_event(&mut host_events, Duration::from_secs(3), |e| {
+        matches!(e, SessionEvent::SessionModeChanged(cfg) if cfg.mode == SessionMode::Preview)
+    })
+    .await;
+
+    b_up_handle
+        .send_session_mode(SessionModeConfig {
+            mode: SessionMode::Interactive,
+            max_bitrate_kbps: 0,
+            target_fps: 0,
+            composite_dual_monitor: false,
+            target_monitor_index: 1,
+        })
+        .await
+        .unwrap();
+    match wait_for_event(&mut host_events, Duration::from_secs(3), |e| {
+        matches!(e, SessionEvent::SessionModeChanged(cfg) if cfg.mode == SessionMode::Interactive)
+    })
+    .await
+    {
+        SessionEvent::SessionModeChanged(cfg) => {
+            assert_eq!(cfg.target_monitor_index, 1);
+            assert!(!cfg.composite_dual_monitor);
+        }
+        _ => unreachable!(),
+    }
+    assert_eq!(b_up_handle.stats().reconnect_count, 0);
+
+    b_up_handle.disconnect().await.unwrap();
     host_handle.shutdown().await;
 }

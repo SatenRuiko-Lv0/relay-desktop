@@ -368,8 +368,8 @@ impl HostFlowBridge {
 
     /// Configures the active `ExcessDelayQosConfig` profile by [`DirectPathKind`]:
     /// - `DirectPathKind::LanDirect`: `lan_default(60)` (`8-35 Mbps`, 60 fps default)
-    /// - `DirectPathKind::P2pIpv6 | DirectPathKind::P2pIpv4`: `p2p_wan_default(60)` (`1.5-20 Mbps`, 60 fps default)
-    /// - `DirectPathKind::None` (relay): `wan_default(60)` (`800 kbps-12 Mbps`, 60 fps default)
+    /// - `DirectPathKind::P2pIpv6 | DirectPathKind::P2pIpv4`: `p2p_wan_default(60)` (`1.5-24 Mbps`, 6 Mbps initial, 60 fps default)
+    /// - `DirectPathKind::None` (relay): `wan_default(60)` (`800 kbps-16 Mbps`, 4 Mbps initial, 60 fps default)
     ///
     /// Preserves any explicit `user_ceiling_fps` (e.g. 30/90/120 fps) across path transitions.
     pub fn apply_direct_path_profile(&mut self, path: DirectPathKind) {
@@ -502,6 +502,67 @@ impl HostFlowBridge {
         self.last_send_stall_ms
     }
 
+    /// Applies a capped read-only live home preview QoS profile (`250..=max_kbps`, `5..=24 fps`).
+    pub fn apply_preview_profile(&mut self, max_bitrate_kbps: u32, target_fps: u8) {
+        let max_br = max_bitrate_kbps.clamp(400, 2_500);
+        let min_br = 250.min(max_br);
+        let init_br = ((max_br as u64 * 2) / 3) as u32;
+        let fps = target_fps.clamp(5, 24);
+        let _ = self.qos.set_bitrate_bounds(min_br, max_br);
+        self.qos.set_target_bitrate_kbps(init_br.clamp(min_br, max_br));
+        self.qos.set_ceiling_fps(fps, true);
+        self.sent_video_frames.clear();
+        self.qos.on_media_reconfigure();
+        self.state_label = FlowStateLabel::Green;
+        self.quality_config.min_bitrate_kbps = min_br;
+        self.quality_config.max_bitrate_kbps = max_br;
+        self.user_quality_override = false;
+        self.user_ceiling_fps = None;
+    }
+
+    /// Clears manual quality/FPS overrides so the next `apply_direct_path_profile` restores full defaults.
+    pub fn clear_user_override(&mut self) {
+        self.user_quality_override = false;
+        self.user_ceiling_fps = None;
+    }
+
+    /// Transitions smoothly out of a capped live preview session into full Interactive streaming,
+    /// lifting target bitrate and FPS ceiling immediately without stalling on stale preview bounds.
+    pub fn exit_preview_to_interactive(&mut self, path: DirectPathKind, target_fps: u8) {
+        self.user_quality_override = false;
+        self.user_ceiling_fps = None;
+        self.direct_path = path;
+        let is_lan = matches!(path, DirectPathKind::LanDirect);
+        self.is_lan_direct = is_lan;
+        let fps = target_fps.max(1);
+        let cfg = match path {
+            DirectPathKind::LanDirect => ExcessDelayQosConfig::lan_default(fps),
+            DirectPathKind::P2pIpv6 | DirectPathKind::P2pIpv4 => {
+                ExcessDelayQosConfig::p2p_wan_default(fps)
+            }
+            DirectPathKind::None => ExcessDelayQosConfig::wan_default(fps),
+        };
+        let _ = self
+            .qos
+            .set_bitrate_bounds(cfg.min_bitrate_kbps, cfg.max_bitrate_kbps);
+        self.qos.set_target_bitrate_kbps(
+            cfg.initial_bitrate_kbps
+                .clamp(cfg.min_bitrate_kbps, cfg.max_bitrate_kbps),
+        );
+        let eff_ceiling = match path {
+            DirectPathKind::None => cfg.ceiling_fps.min(fps.max(1)),
+            _ => fps.max(cfg.ceiling_fps),
+        };
+        self.qos.set_ceiling_fps(eff_ceiling, true);
+        self.quality_config.min_bitrate_kbps = cfg.min_bitrate_kbps;
+        self.quality_config.max_bitrate_kbps = cfg.max_bitrate_kbps;
+        self.sent_video_frames.clear();
+        self.last_media_ack_at_ms = None;
+        self.qos.on_transport_changed(is_lan);
+        self.qos.on_media_reconfigure();
+        self.state_label = FlowStateLabel::Green;
+    }
+
     /// Resets per-session queues, baseline RTT, and QoS state cleanly for a new connection.
     pub fn reset_for_new_session(&mut self) {
         let wan = ExcessDelayQosConfig::wan_default(60);
@@ -564,7 +625,7 @@ mod tests {
         let mut bridge = HostFlowBridge::new(FlowConfig::default()).unwrap();
         bridge.reset_for_new_session();
         bridge.apply_transport_profile(false);
-        assert_eq!(bridge.target_bitrate_kbps(), 1_500);
+        assert_eq!(bridge.target_bitrate_kbps(), 4_000);
         assert_eq!(bridge.target_fps(), 30);
 
         let rtts = [148u64, 152, 144, 486];
@@ -589,13 +650,13 @@ mod tests {
             assert!(!d.should_skip_pframe);
             assert!(!d.force_idr);
             assert!(
-                d.target_bitrate_kbps >= 1_500,
+                d.target_bitrate_kbps >= 4_000,
                 "step {step} collapsed bitrate to {}",
                 d.target_bitrate_kbps
             );
         }
         assert_eq!(bridge.target_fps(), 60);
-        assert!(bridge.target_bitrate_kbps() > 1_500);
+        assert!(bridge.target_bitrate_kbps() > 4_000);
     }
 
     #[test]
@@ -668,8 +729,8 @@ mod tests {
         bridge.reset_for_new_session();
         bridge.apply_transport_profile(false);
         assert_eq!(bridge.quality_config().min_bitrate_kbps, 800);
-        assert_eq!(bridge.quality_config().max_bitrate_kbps, 12_000);
-        assert_eq!(bridge.target_bitrate_kbps(), 1_500);
+        assert_eq!(bridge.quality_config().max_bitrate_kbps, 16_000);
+        assert_eq!(bridge.target_bitrate_kbps(), 4_000);
         assert_eq!(bridge.target_fps(), 30);
     }
 
@@ -682,26 +743,26 @@ mod tests {
         assert_eq!(bridge.direct_path(), DirectPathKind::None);
         assert!(!bridge.is_direct_link());
         assert_eq!(bridge.quality_config().min_bitrate_kbps, 800);
-        assert_eq!(bridge.quality_config().max_bitrate_kbps, 12_000);
-        assert_eq!(bridge.target_bitrate_kbps(), 1_500);
+        assert_eq!(bridge.quality_config().max_bitrate_kbps, 16_000);
+        assert_eq!(bridge.target_bitrate_kbps(), 4_000);
         assert_eq!(bridge.target_fps(), 30);
         bridge.on_control_rtt_sample(160, 1_000);
         assert_eq!(bridge.baseline_rtt_ms(), 160);
 
-        // 2. Relay -> P2P IPv6 WAN direct (1.5-20 Mbps, 60fps ceiling, RTT baseline reset)
+        // 2. Relay -> P2P IPv6 WAN direct (1.5-24 Mbps, 60fps ceiling, RTT baseline reset)
         bridge.apply_direct_path_profile(DirectPathKind::P2pIpv6);
         assert_eq!(bridge.direct_path(), DirectPathKind::P2pIpv6);
         assert!(bridge.is_direct_link());
         assert_eq!(bridge.quality_config().min_bitrate_kbps, 1_500);
-        assert_eq!(bridge.quality_config().max_bitrate_kbps, 20_000);
-        assert_eq!(bridge.target_bitrate_kbps(), 4_000);
+        assert_eq!(bridge.quality_config().max_bitrate_kbps, 24_000);
+        assert_eq!(bridge.target_bitrate_kbps(), 6_000);
         bridge.on_control_rtt_sample(45, 2_000);
         assert_eq!(bridge.baseline_rtt_ms(), 45);
 
-        // 3. P2P IPv6 -> P2P IPv4 retains 1.5-20 Mbps bounds and resets RTT baseline
+        // 3. P2P IPv6 -> P2P IPv4 retains 1.5-24 Mbps bounds and resets RTT baseline
         bridge.apply_direct_path_profile(DirectPathKind::P2pIpv4);
         assert_eq!(bridge.direct_path(), DirectPathKind::P2pIpv4);
-        assert_eq!(bridge.quality_config().max_bitrate_kbps, 20_000);
+        assert_eq!(bridge.quality_config().max_bitrate_kbps, 24_000);
         assert_eq!(bridge.baseline_rtt_ms(), 0);
 
         // 4. P2P WAN -> LAN direct (8-35 Mbps, 60fps)
@@ -712,11 +773,11 @@ mod tests {
         assert_eq!(bridge.target_bitrate_kbps(), 16_000);
         assert_eq!(bridge.target_fps(), 60);
 
-        // 5. Fallback LAN -> Relay restores 800-12000 kbps WAN profile cleanly
+        // 5. Fallback LAN -> Relay restores 800-16000 kbps WAN profile cleanly
         bridge.apply_direct_path_profile(DirectPathKind::None);
         assert_eq!(bridge.quality_config().min_bitrate_kbps, 800);
-        assert_eq!(bridge.quality_config().max_bitrate_kbps, 12_000);
-        assert_eq!(bridge.target_bitrate_kbps(), 1_500);
+        assert_eq!(bridge.quality_config().max_bitrate_kbps, 16_000);
+        assert_eq!(bridge.target_bitrate_kbps(), 4_000);
     }
 
     #[test]
@@ -805,5 +866,31 @@ mod tests {
         assert_eq!(bridge.target_fps(), 120);
         bridge.apply_direct_path_profile(DirectPathKind::None);
         assert_eq!(bridge.target_fps(), 120);
+    }
+
+    #[test]
+    fn exit_preview_to_interactive_lifts_wan_bitrate_and_fps_immediately() {
+        let mut bridge = HostFlowBridge::new(FlowConfig::default()).unwrap();
+        bridge.apply_preview_profile(900, 12);
+        assert!(bridge.target_bitrate_kbps() <= 900);
+        let _ = bridge.on_media_ack_at(
+            MediaAck {
+                last_decoded_seq: 1,
+                decode_ms: 4,
+                recv_queue_depth: 0,
+            },
+            100,
+        );
+        bridge.exit_preview_to_interactive(DirectPathKind::None, 60);
+        assert!(
+            bridge.target_bitrate_kbps() >= 4_000,
+            "expected WAN startup bitrate >= 4000 kbps, got {}",
+            bridge.target_bitrate_kbps()
+        );
+        assert!(
+            bridge.target_fps() >= 30,
+            "expected WAN interactive startup FPS >= 30, got {}",
+            bridge.target_fps()
+        );
     }
 }

@@ -121,24 +121,33 @@ pub(crate) fn copy_or_downscale_bgra(
         return;
     }
 
-    // Fast 2x2/area box sampling so lock-screen text stays sharp when scaling down from 1440p/4K.
+    // Fast 2x2/area box sampling with precomputed axis spans and reciprocal scaling
+    // (eliminates millions of inner-loop u64 integer divisions on >1080p lock screens).
     let sw = src_w as u64;
     let sh = src_h as u64;
     let dw = dst_w as u64;
     let dh = dst_h as u64;
+    let mut sy_spans = Vec::with_capacity(dst_h as usize);
     for dy in 0..dst_h as usize {
         let sy0 = ((dy as u64 * sh) / dh) as usize;
         let mut sy1 = (((dy as u64 + 1) * sh) / dh) as usize;
         if sy1 <= sy0 {
             sy1 = (sy0 + 1).min(src_h as usize);
         }
+        sy_spans.push((sy0, sy1));
+    }
+    let mut sx_spans = Vec::with_capacity(dst_w as usize);
+    for dx in 0..dst_w as usize {
+        let sx0 = ((dx as u64 * sw) / dw) as usize;
+        let mut sx1 = (((dx as u64 + 1) * sw) / dw) as usize;
+        if sx1 <= sx0 {
+            sx1 = (sx0 + 1).min(src_w as usize);
+        }
+        sx_spans.push((sx0, sx1));
+    }
+    for (dy, &(sy0, sy1)) in sy_spans.iter().enumerate() {
         let d_row = dy * dst_stride;
-        for dx in 0..dst_w as usize {
-            let sx0 = ((dx as u64 * sw) / dw) as usize;
-            let mut sx1 = (((dx as u64 + 1) * sw) / dw) as usize;
-            if sx1 <= sx0 {
-                sx1 = (sx0 + 1).min(src_w as usize);
-            }
+        for (dx, &(sx0, sx1)) in sx_spans.iter().enumerate() {
             let mut b_acc = 0u32;
             let mut g_acc = 0u32;
             let mut r_acc = 0u32;
@@ -157,13 +166,19 @@ pub(crate) fn copy_or_downscale_bgra(
                     }
                 }
             }
-            if let (Some(b), Some(g), Some(r), Some(a)) = (
-                b_acc.checked_div(count),
-                g_acc.checked_div(count),
-                r_acc.checked_div(count),
-                a_acc.checked_div(count),
-            ) {
+            if count > 0 {
                 let d_off = d_row + dx * 4;
+                let (b, g, r, a) = if count == 4 {
+                    (b_acc >> 2, g_acc >> 2, r_acc >> 2, a_acc >> 2)
+                } else {
+                    let inv = (1u32 << 16).div_ceil(count);
+                    (
+                        (b_acc * inv) >> 16,
+                        (g_acc * inv) >> 16,
+                        (r_acc * inv) >> 16,
+                        (a_acc * inv) >> 16,
+                    )
+                };
                 dst[d_off] = b as u8;
                 dst[d_off + 1] = g as u8;
                 dst[d_off + 2] = r as u8;
@@ -245,16 +260,17 @@ pub(crate) unsafe fn write_shm_frame(
         return false;
     }
 
-    // Ensure `seq` starts odd while modifying slot/metadata so concurrent readers retry cleanly.
+    // Write frame pixels into the inactive slot BEFORE advancing `seq` to odd so the seqlock
+    // critical section covers only metadata + slot flip (single writer owns the inactive slot).
+    let dst = std::slice::from_raw_parts_mut(base.add(slot_off), needed);
+    copy_or_downscale_bgra(src_bgra, src_w, src_h, src_stride, dst, dst_w, dst_h);
+
     let prev_seq = hdr.seq.load(Ordering::Relaxed);
     let even_base = prev_seq & !1;
     let odd_seq = even_base.wrapping_add(1);
     let next_even = even_base.wrapping_add(2);
     hdr.seq.store(odd_seq, Ordering::Release);
     fence(Ordering::Release);
-
-    let dst = std::slice::from_raw_parts_mut(base.add(slot_off), needed);
-    copy_or_downscale_bgra(src_bgra, src_w, src_h, src_stride, dst, dst_w, dst_h);
 
     hdr.width = dst_w;
     hdr.height = dst_h;
@@ -359,6 +375,8 @@ pub(crate) unsafe fn read_shm_frame(
         height: h as u16,
         stride,
         bgra: Arc::new(buf),
+        #[cfg(windows)]
+        gpu_surface: None,
         dirty: true,
         frame_hash: hash,
     };
@@ -372,6 +390,8 @@ pub struct WinlogonShmReader {
     #[cfg_attr(not(windows), allow(dead_code))]
     last_seq: u64,
     #[cfg_attr(not(windows), allow(dead_code))]
+    pool: [Option<Arc<Vec<u8>>>; 2],
+    #[cfg_attr(not(windows), allow(dead_code))]
     scratch: Option<Vec<u8>>,
 }
 
@@ -383,6 +403,7 @@ impl WinlogonShmReader {
             Some(Self {
                 inner,
                 last_seq: 0,
+                pool: [None, None],
                 scratch: None,
             })
         }
@@ -395,14 +416,35 @@ impl WinlogonShmReader {
     pub fn poll_latest_frame(&mut self) -> Option<(CapturedFrame, CaptureBounds)> {
         #[cfg(windows)]
         {
-            unsafe {
+            if self.scratch.is_none() {
+                for slot in &mut self.pool {
+                    if slot.as_ref().is_some_and(|a| Arc::strong_count(a) == 1) {
+                        if let Some(arc) = slot.take() {
+                            if let Ok(buf) = Arc::try_unwrap(arc) {
+                                self.scratch = Some(buf);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let res = unsafe {
                 read_shm_frame(
                     self.inner.ptr.cast_const(),
                     WINLOGON_SHM_TOTAL_BYTES,
                     &mut self.last_seq,
                     &mut self.scratch,
                 )
+            };
+            if let Some((ref frame, _)) = res {
+                for slot in &mut self.pool {
+                    if slot.is_none() {
+                        *slot = Some(Arc::clone(&frame.bgra));
+                        break;
+                    }
+                }
             }
+            res
         }
         #[cfg(not(windows))]
         {

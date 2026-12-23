@@ -194,6 +194,7 @@ fn all_frame_types_roundtrip_and_header_layout() {
             height: 1080,
             fps: 60,
             extradata: vec![0, 0, 0, 1, 0x67, 0x42],
+            is_dual_atlas: false,
         }),
         FramePayload::VideoFrame(VideoFrame {
             is_idr: true,
@@ -218,6 +219,8 @@ fn all_frame_types_roundtrip_and_header_layout() {
             nonce_c: [3u8; 32],
             capabilities: sample_caps(),
             sig_c: [4u8; 64],
+            is_preview: false,
+            supports_aes256gcm: false,
         }),
         FramePayload::AuthChallenge(AuthChallenge {
             e_h_pub: [5u8; 32],
@@ -225,6 +228,7 @@ fn all_frame_types_roundtrip_and_header_layout() {
             host_id_pub: [7u8; 32],
             mac_h: [8u8; 32],
             sig_h: [18u8; 64],
+            use_aes256gcm: false,
         }),
         FramePayload::AuthConfirm(AuthConfirm { mac_c: [9u8; 32] }),
         FramePayload::AuthReject(AuthReject {
@@ -374,6 +378,7 @@ fn frame_payload_bounds_and_overflow_checks() {
         height: 1080,
         fps: 60,
         extradata: vec![],
+        is_dual_atlas: false,
     }
     .validate()
     .is_err());
@@ -383,6 +388,7 @@ fn frame_payload_bounds_and_overflow_checks() {
         height: 1080,
         fps: 60,
         extradata: vec![],
+        is_dual_atlas: false,
     }
     .validate()
     .is_err());
@@ -392,6 +398,7 @@ fn frame_payload_bounds_and_overflow_checks() {
         height: 1080,
         fps: 241,
         extradata: vec![],
+        is_dual_atlas: false,
     }
     .validate()
     .is_err());
@@ -1332,6 +1339,7 @@ fn additional_wire_and_flow_edge_cases() {
         height: 720,
         fps: 30,
         extradata: vec![0; 65_537],
+        is_dual_atlas: false,
     }
     .validate()
     .is_err());
@@ -1963,6 +1971,8 @@ fn net02_per_frame_type_size_limits_and_bounded_postcard_deserializers() {
         nonce_c: [3; 32],
         capabilities: sample_caps(),
         sig_c: [0; 64],
+        is_preview: false,
+        supports_aes256gcm: false,
     };
     let raw = postcard::to_allocvec(&bad_hello).unwrap();
     let hello_hdr = FrameHeader {
@@ -2087,4 +2097,192 @@ fn net07_excess_delay_qos_transport_switch_reset_and_standing_queue_anti_drift()
         }
     }
     assert!(recovered, "QoS must recover to Green once standing queue drains");
+}
+
+#[test]
+fn milestone2_preview_flags_and_session_mode_config_roundtrip() {
+    let mode_cfg = SessionModeConfig {
+        mode: SessionMode::Preview,
+        max_bitrate_kbps: 900,
+        target_fps: 12,
+        composite_dual_monitor: true,
+        target_monitor_index: u32::MAX,
+    };
+    let f_mode = Frame::new(7, 123, FramePayload::SessionModeConfig(mode_cfg)).unwrap();
+    assert_eq!(f_mode.header.frame_type, FrameType::SessionModeConfig);
+    assert!(!FrameType::SessionModeConfig.is_cleartext_allowed());
+    assert_eq!(FrameType::SessionModeConfig.expected_channel(), Some(Channel::Control));
+    let raw_mode = f_mode.encode_plaintext().unwrap();
+    let dec_mode = Frame::decode_plaintext(&raw_mode).unwrap();
+    assert_eq!(dec_mode.payload, FramePayload::SessionModeConfig(mode_cfg));
+
+    // Invalid bounds rejected
+    assert!(SessionModeConfig {
+        max_bitrate_kbps: core_proto::frame::MAX_BITRATE_KBPS + 1,
+        ..mode_cfg
+    }
+    .validate()
+    .is_err());
+    assert!(SessionModeConfig {
+        target_fps: 241,
+        ..mode_cfg
+    }
+    .validate()
+    .is_err());
+
+    // VideoConfig.is_dual_atlas uses header flag bit0 without changing Postcard bytes.
+    let vc_plain = VideoConfig {
+        codec: VideoCodec::Hevc,
+        width: 832,
+        height: 1024,
+        fps: 12,
+        extradata: vec![0, 0, 0, 1, 0x40, 0x01],
+        is_dual_atlas: false,
+    };
+    let vc_atlas = VideoConfig {
+        is_dual_atlas: true,
+        ..vc_plain.clone()
+    };
+    let enc_plain = Frame::new(1, 0, FramePayload::VideoConfig(vc_plain))
+        .unwrap()
+        .encode_plaintext()
+        .unwrap();
+    let enc_atlas = Frame::new(1, 0, FramePayload::VideoConfig(vc_atlas.clone()))
+        .unwrap()
+        .encode_plaintext()
+        .unwrap();
+    assert_eq!(&enc_plain[FRAME_HEADER_LEN..], &enc_atlas[FRAME_HEADER_LEN..]);
+    assert_eq!(enc_plain[1], 0);
+    assert_eq!(enc_atlas[1], FLAG_VIDEO_CONFIG_DUAL_ATLAS);
+    let dec_atlas = Frame::decode_plaintext(&enc_atlas).unwrap();
+    assert_eq!(dec_atlas.payload, FramePayload::VideoConfig(vc_atlas));
+
+    // AuthHello.is_preview uses header flag bit0 without changing Postcard bytes or signature.
+    let id = IdentityKeypair::generate();
+    let (_, h_plain) =
+        ClientAuthHandshake::start(&id, "room-1".into(), sample_caps(), None).unwrap();
+    let mut h_prev = h_plain.clone();
+    h_prev.is_preview = true;
+    let enc_hp = Frame::new(1, 0, FramePayload::AuthHello(h_plain))
+        .unwrap()
+        .encode_plaintext()
+        .unwrap();
+    let enc_hv = Frame::new(1, 0, FramePayload::AuthHello(h_prev.clone()))
+        .unwrap()
+        .encode_plaintext()
+        .unwrap();
+    assert_eq!(&enc_hp[FRAME_HEADER_LEN..], &enc_hv[FRAME_HEADER_LEN..]);
+    assert_ne!(enc_hv[1] & FLAG_AUTH_HELLO_PREVIEW, 0);
+    let dec_hv = Frame::decode_plaintext(&enc_hv).unwrap();
+    assert_eq!(dec_hv.payload, FramePayload::AuthHello(h_prev));
+}
+
+#[test]
+fn milestone3_aes256gcm_negotiation_roundtrip_and_legacy_fallback() {
+    use core_proto::{
+        preferred_cipher_suite, CipherSuite, DirectionalCipher, FLAG_AUTH_CHALLENGE_AES256GCM,
+        FLAG_AUTH_HELLO_AES256GCM,
+    };
+
+    // (a) Direct AES-256-GCM cipher seal/open roundtrip + tamper rejection.
+    let key = [0x42u8; 32];
+    let tx_cipher = DirectionalCipher::new_with_suite(&key, CipherSuite::Aes256Gcm).unwrap();
+    let rx_cipher = DirectionalCipher::new_with_suite(&key, CipherSuite::Aes256Gcm).unwrap();
+    assert_eq!(tx_cipher.suite(), CipherSuite::Aes256Gcm);
+    let mut tx_nonce = NonceCounter::new();
+    let mut rx_guard = ReplayGuard::new();
+    let frame = Frame::new(
+        7,
+        1234,
+        FramePayload::PingPong(PingPong {
+            is_pong: false,
+            timestamp_us: 99,
+        }),
+    )
+    .unwrap();
+    let mut sealed = encrypt_record_with_cipher(
+        &tx_cipher,
+        Channel::Control,
+        Direction::ClientToHost,
+        &mut tx_nonce,
+        &frame,
+    )
+    .unwrap();
+    let opened = decrypt_record_with_cipher(
+        &rx_cipher,
+        Channel::Control,
+        Direction::ClientToHost,
+        &mut rx_guard,
+        &sealed,
+    )
+    .unwrap();
+    assert_eq!(opened.payload, frame.payload);
+    let last = sealed.len() - 1;
+    sealed[last] ^= 0x55;
+    assert!(decrypt_record_with_cipher(
+        &rx_cipher,
+        Channel::Control,
+        Direction::ClientToHost,
+        &mut ReplayGuard::new(),
+        &sealed,
+    )
+    .is_err());
+
+    // (b) Header-flag negotiation preserves Postcard bytes and falls back cleanly for legacy peers.
+    let host_id = IdentityKeypair::generate();
+    let client_id = IdentityKeypair::generate();
+    let mut store = TrustStore::new();
+    store.upsert(TrustedDevice {
+        device_id: client_id.device_id(),
+        client_id_pub: client_id.public_bytes(),
+        device_name: "TestPhone".into(),
+        trust_secret: [0x11; 32],
+        paired_at: 1,
+        revoked: false,
+    });
+
+    let (client_hs, hello) = ClientAuthHandshake::start_with_preview(
+        &client_id,
+        "room-aes".into(),
+        sample_caps(),
+        Some(host_id.public_bytes()),
+        false,
+    )
+    .unwrap();
+    let expected_suite = preferred_cipher_suite();
+    let (host_hs, challenge) =
+        HostAuthHandshake::process_hello(&host_id, "room-aes", &store, &hello).unwrap();
+    assert_eq!(
+        challenge.use_aes256gcm,
+        expected_suite == CipherSuite::Aes256Gcm
+    );
+    let hello_wire = Frame::new(1, 0, FramePayload::AuthHello(hello.clone()))
+        .unwrap()
+        .encode_plaintext()
+        .unwrap();
+    assert_eq!(
+        (hello_wire[1] & FLAG_AUTH_HELLO_AES256GCM) != 0,
+        expected_suite == CipherSuite::Aes256Gcm
+    );
+    let challenge_wire = Frame::new(2, 0, FramePayload::AuthChallenge(challenge.clone()))
+        .unwrap()
+        .encode_plaintext()
+        .unwrap();
+    assert_eq!(
+        (challenge_wire[1] & FLAG_AUTH_CHALLENGE_AES256GCM) != 0,
+        expected_suite == CipherSuite::Aes256Gcm
+    );
+    let (confirm, client_keys) = client_hs.process_challenge(&challenge, &[0x11; 32]).unwrap();
+    let host_keys = host_hs.process_confirm(&confirm).unwrap();
+    assert_eq!(client_keys.cipher_suite, expected_suite);
+    assert_eq!(host_keys.cipher_suite, expected_suite);
+
+    // (c) Legacy client (supports_aes256gcm = false) forces ChaCha20Poly1305.
+    let mut legacy_hello = hello;
+    legacy_hello.supports_aes256gcm = false;
+    let (host_hs_leg, ch_leg) =
+        HostAuthHandshake::process_hello(&host_id, "room-aes", &store, &legacy_hello).unwrap();
+    assert!(!ch_leg.use_aes256gcm);
+    assert_eq!(ch_leg.e_h_pub.len(), 32);
+    drop(host_hs_leg);
 }

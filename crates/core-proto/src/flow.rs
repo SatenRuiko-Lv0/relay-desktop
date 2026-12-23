@@ -357,8 +357,8 @@ impl ExcessDelayQosConfig {
         let cap = ceiling_fps.max(ExcessDelayQos::MIN_AUTO_FPS);
         Self {
             min_bitrate_kbps: 800,
-            max_bitrate_kbps: 12_000,
-            initial_bitrate_kbps: 1_500,
+            max_bitrate_kbps: 16_000,
+            initial_bitrate_kbps: 4_000,
             ceiling_fps: cap,
             startup_fps: ExcessDelayQos::WAN_STARTUP_FPS.min(cap),
             is_lan_direct: false,
@@ -369,8 +369,8 @@ impl ExcessDelayQosConfig {
         let cap = ceiling_fps.clamp(15, 120);
         Self {
             min_bitrate_kbps: 1_500,
-            max_bitrate_kbps: 20_000,
-            initial_bitrate_kbps: 4_000,
+            max_bitrate_kbps: 24_000,
+            initial_bitrate_kbps: 6_000,
             ceiling_fps: cap,
             startup_fps: ExcessDelayQos::WAN_STARTUP_FPS.min(cap),
             is_lan_direct: false,
@@ -437,6 +437,7 @@ pub struct ExcessDelayQos {
     last_bitrate_adjust_ms: Option<u64>,
     last_stall_check_ms: Option<u64>,
     startup_ramping: bool,
+    bitrate_startup_ramping: bool,
     startup_clean_streak: u8,
     consecutive_bad: u8,
     fps_bad_streak: u8,
@@ -462,9 +463,11 @@ impl ExcessDelayQos {
     pub const EXCESS_CONGESTION_MS: u64 = 150;
     pub const EXCESS_SEVERE_MS: u64 = 1_000;
     pub const MIN_EVAL_INTERVAL_MS: u64 = 1_000;
+    pub const STARTUP_ADJUST_INTERVAL_MS: u64 = 1_500;
     pub const ADJUST_BITRATE_INTERVAL_MS: u64 = 3_000;
     pub const PROBE_STALL_BRAKE_MS: u64 = 2_000;
     pub const RESTORE_GUARD_SAMPLES: u8 = 5;
+    pub const STARTUP_MIN_FRAMES: u32 = 2;
     pub const DYNAMIC_SCREEN_MIN_FRAMES: u32 = 6;
     pub const DECODER_HIGH_DEPTH: u16 = 4;
     pub const DECODER_LOW_DEPTH: u16 = 2;
@@ -493,6 +496,7 @@ impl ExcessDelayQos {
             last_bitrate_adjust_ms: None,
             last_stall_check_ms: None,
             startup_ramping: !cfg.is_lan_direct && startup < ceiling,
+            bitrate_startup_ramping: !cfg.is_lan_direct && init_br < max_br,
             startup_clean_streak: 0,
             consecutive_bad: 0,
             fps_bad_streak: 0,
@@ -719,6 +723,7 @@ impl ExcessDelayQos {
         self.eval_window_min_rtt_ms = None;
         let prev_br = self.target_bitrate_kbps;
         self.startup_ramping = false;
+        self.bitrate_startup_ramping = false;
         self.startup_clean_streak = 0;
         self.good_restore_streak = 0;
         if self.fps_before_congestion.is_none() {
@@ -858,18 +863,29 @@ impl ExcessDelayQos {
                 self.network_fps = self.network_fps.saturating_add(2).min(self.ceiling_fps);
             }
 
+            let adjust_interval_ms = if self.bitrate_startup_ramping && excess_ms < 50 {
+                Self::STARTUP_ADJUST_INTERVAL_MS
+            } else {
+                Self::ADJUST_BITRATE_INTERVAL_MS
+            };
+            let min_frames = if self.bitrate_startup_ramping {
+                Self::STARTUP_MIN_FRAMES
+            } else {
+                Self::DYNAMIC_SCREEN_MIN_FRAMES
+            };
             if self
                 .last_bitrate_adjust_ms
-                .is_some_and(|t| now_ms.saturating_sub(t) >= Self::ADJUST_BITRATE_INTERVAL_MS)
+                .is_some_and(|t| now_ms.saturating_sub(t) >= adjust_interval_ms)
             {
                 let avg_excess = self.excess_sum_window / (self.excess_count_window.max(1) as u64);
                 if avg_excess < Self::EXCESS_CONGESTION_MS
-                    && self.dynamic_frames_since_adjust >= Self::DYNAMIC_SCREEN_MIN_FRAMES
+                    && self.dynamic_frames_since_adjust >= min_frames
                     && self.target_bitrate_kbps < self.max_bitrate_kbps
                 {
                     let fast_lan_ramp = self.is_lan_direct
                         || (baseline_ms > 0 && baseline_ms <= 30 && avg_excess < 50);
-                    let pct: u64 = if fast_lan_ramp {
+                    let startup_boost = self.bitrate_startup_ramping && avg_excess < 50;
+                    let pct: u64 = if fast_lan_ramp || startup_boost {
                         125
                     } else if avg_excess < 50 {
                         115
@@ -878,8 +894,8 @@ impl ExcessDelayQos {
                     } else {
                         105
                     };
-                    let max_step = if fast_lan_ramp {
-                        (self.target_bitrate_kbps as u64 / 4).max(1_500)
+                    let max_step = if fast_lan_ramp || startup_boost {
+                        (self.target_bitrate_kbps as u64 / 4).clamp(1_500, 2_500)
                     } else if avg_excess < 50 {
                         ((self.target_bitrate_kbps as u64) * 15 / 100).clamp(300, 1_500)
                     } else if self.target_bitrate_kbps >= 2_000 {
@@ -891,6 +907,9 @@ impl ExcessDelayQos {
                         .max(self.target_bitrate_kbps as u64 + 50);
                     let capped = desired.min(self.target_bitrate_kbps as u64 + max_step);
                     self.target_bitrate_kbps = capped.min(self.max_bitrate_kbps as u64) as u32;
+                    if self.target_bitrate_kbps >= self.max_bitrate_kbps {
+                        self.bitrate_startup_ramping = false;
+                    }
                 }
                 self.excess_sum_window = 0;
                 self.excess_count_window = 0;
@@ -899,6 +918,7 @@ impl ExcessDelayQos {
             }
         } else {
             self.startup_ramping = false;
+            self.bitrate_startup_ramping = false;
             self.startup_clean_streak = 0;
             self.good_restore_streak = 0;
             self.consecutive_bad = self.consecutive_bad.saturating_add(1);
@@ -979,7 +999,7 @@ mod excess_delay_tests {
     #[test]
     fn periodic_one_in_four_proxy_spikes_never_back_off() {
         let mut qos = ExcessDelayQos::new(ExcessDelayQosConfig::wan_default(60));
-        assert_eq!(qos.target_bitrate_kbps(), 1_500);
+        assert_eq!(qos.target_bitrate_kbps(), 4_000);
         assert_eq!(qos.effective_target_fps(), 30);
 
         let pattern = [148u64, 152, 145, 488];
@@ -990,13 +1010,13 @@ mod excess_delay_tests {
             let rtt = pattern[(i as usize) % pattern.len()];
             let d = qos.on_rtt_sample(rtt, i * 1_050);
             assert!(
-                d.target_bitrate_kbps >= 1_500,
+                d.target_bitrate_kbps >= 4_000,
                 "isolated spike at step {i} cut bitrate to {}",
                 d.target_bitrate_kbps
             );
         }
         assert_eq!(qos.effective_target_fps(), 60);
-        assert!(qos.target_bitrate_kbps() > 1_500);
+        assert!(qos.target_bitrate_kbps() > 4_000);
     }
 
     #[test]
@@ -1023,7 +1043,7 @@ mod excess_delay_tests {
         // Burst of 20 bad samples within 500ms must count as at most 1 evaluation (no cut).
         for step in 0..20u64 {
             let d = qos.on_rtt_sample(460, 3_300 + step * 25);
-            assert_eq!(d.target_bitrate_kbps, 1_500);
+            assert_eq!(d.target_bitrate_kbps, 4_000);
             assert_eq!(d.target_fps, 30);
         }
     }
@@ -1148,8 +1168,8 @@ mod excess_delay_tests {
     fn p2p_wan_default_bounds_and_bitrates() {
         let low = ExcessDelayQosConfig::p2p_wan_default(5);
         assert_eq!(low.min_bitrate_kbps, 1_500);
-        assert_eq!(low.initial_bitrate_kbps, 4_000);
-        assert_eq!(low.max_bitrate_kbps, 20_000);
+        assert_eq!(low.initial_bitrate_kbps, 6_000);
+        assert_eq!(low.max_bitrate_kbps, 24_000);
         assert_eq!(low.ceiling_fps, 15);
         assert!(!low.is_lan_direct);
 

@@ -215,12 +215,27 @@ pub fn bind_companion_ipv6_quic_endpoint_with_stun(
     bind_quic_endpoint_from_std_socket(server_cfg, std_sock, v6_addr, geo_guard).ok()
 }
 
+fn tune_server_udp_buffers(sock: &std::net::UdpSocket) {
+    let sock_ref = socket2::SockRef::from(sock);
+    for size in [4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024] {
+        if sock_ref.set_recv_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    for size in [4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024] {
+        if sock_ref.set_send_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+}
+
 fn bind_quic_endpoint_from_std_socket(
     server_cfg: quinn::ServerConfig,
     std_sock: std::net::UdpSocket,
     label_addr: SocketAddr,
     geo_guard: Arc<GeoAccessGuard>,
 ) -> Result<quinn::Endpoint> {
+    tune_server_udp_buffers(&std_sock);
     let runtime = quinn::default_runtime()
         .ok_or_else(|| anyhow::anyhow!("no active tokio runtime for QUIC endpoint"))?;
     let wrapped = runtime

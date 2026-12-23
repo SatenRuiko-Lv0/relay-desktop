@@ -9,13 +9,13 @@ use zeroize::Zeroize;
 
 use core_proto::frame::MAX_LAN_ADDRS;
 use core_proto::{
-    decode_cleartext_for, decrypt_record, encrypt_record, AudioConfig, AudioFrame, AuthRejectCode,
-    Channel, ClientCapabilities, ClipboardSync, CursorImage, CursorState, Direction,
-    DisplayConfig, EnvelopeKind, Frame, FramePayload, IdrReason, KeyEvent, LanCandidates, MediaAck,
-    MonitorList, MouseButtonEvent, MouseMoveAbs, MouseMoveRel, MouseWheel, NonceCounter,
-    QualityConfig, RelayReply, RelayStatus, ReplayGuard, RequestIdr, RequestMonitors, SessionKeys,
-    SwitchMonitor, SystemAction, TouchEvent, TrustedDevice, UnicodeText, VideoConfig, VideoFrame,
-    HostLockState,
+    decode_cleartext_for, decrypt_record_with_cipher, encrypt_record_with_cipher, AudioConfig,
+    AudioFrame, AuthRejectCode, Channel, ClientCapabilities, ClipboardSync, CursorImage,
+    CursorState, Direction, DirectionalCipher, DisplayConfig, EnvelopeKind, Frame, FramePayload,
+    HostLockState, IdrReason, KeyEvent, LanCandidates, MediaAck, MonitorList, MouseButtonEvent,
+    MouseMoveAbs, MouseMoveRel, MouseWheel, NonceCounter, QualityConfig, RelayReply, RelayStatus,
+    ReplayGuard, RequestIdr, RequestMonitors, SessionKeys, SessionModeConfig, SwitchMonitor,
+    SystemAction, TouchEvent, TrustedDevice, UnicodeText, VideoConfig, VideoFrame,
 };
 use core_transport::{
     DirectPathKind, SendMetrics, Transport, TransportKind, TransportMessage, TransportMode,
@@ -28,6 +28,10 @@ use crate::error::ClientError;
 pub struct AeadSession {
     keys: SessionKeys,
     local_dir: Direction,
+    ctrl_tx_cipher: DirectionalCipher,
+    ctrl_rx_cipher: DirectionalCipher,
+    media_tx_cipher: DirectionalCipher,
+    media_rx_cipher: DirectionalCipher,
     ctrl_tx_nonce: NonceCounter,
     ctrl_rx_guard: ReplayGuard,
     media_tx_nonce: NonceCounter,
@@ -40,9 +44,26 @@ pub struct AeadSession {
 impl AeadSession {
     /// Constructs an `AeadSession` for `local_dir` (`ClientToHost` on Client, `HostToClient` on Host).
     pub fn new(keys: SessionKeys, local_dir: Direction) -> Self {
+        let peer_dir = local_dir.opposite();
+        let ctrl_tx_cipher =
+            DirectionalCipher::new_with_suite(keys.key_for(Channel::Control, local_dir), keys.cipher_suite)
+                .expect("32-byte key");
+        let ctrl_rx_cipher =
+            DirectionalCipher::new_with_suite(keys.key_for(Channel::Control, peer_dir), keys.cipher_suite)
+                .expect("32-byte key");
+        let media_tx_cipher =
+            DirectionalCipher::new_with_suite(keys.key_for(Channel::Media, local_dir), keys.cipher_suite)
+                .expect("32-byte key");
+        let media_rx_cipher =
+            DirectionalCipher::new_with_suite(keys.key_for(Channel::Media, peer_dir), keys.cipher_suite)
+                .expect("32-byte key");
         Self {
             keys,
             local_dir,
+            ctrl_tx_cipher,
+            ctrl_rx_cipher,
+            media_tx_cipher,
+            media_rx_cipher,
             ctrl_tx_nonce: NonceCounter::new(),
             ctrl_rx_guard: ReplayGuard::with_sliding_window(),
             media_tx_nonce: NonceCounter::new(),
@@ -110,9 +131,8 @@ impl AeadSession {
 
     /// AEAD-encrypts a `Channel::Control` frame (`Mode B`).
     pub fn encrypt_control(&mut self, frame: &Frame) -> Result<Vec<u8>, ClientError> {
-        let key = self.keys.key_for(Channel::Control, self.local_dir);
-        Ok(encrypt_record(
-            key,
+        Ok(encrypt_record_with_cipher(
+            &self.ctrl_tx_cipher,
             Channel::Control,
             self.local_dir,
             &mut self.ctrl_tx_nonce,
@@ -122,9 +142,8 @@ impl AeadSession {
 
     /// AEAD-encrypts a `Channel::Media` frame (`Mode B`).
     pub fn encrypt_media(&mut self, frame: &Frame) -> Result<Vec<u8>, ClientError> {
-        let key = self.keys.key_for(Channel::Media, self.local_dir);
-        Ok(encrypt_record(
-            key,
+        Ok(encrypt_record_with_cipher(
+            &self.media_tx_cipher,
             Channel::Media,
             self.local_dir,
             &mut self.media_tx_nonce,
@@ -136,8 +155,13 @@ impl AeadSession {
         let mut nonce = NonceCounter::new();
         std::mem::swap(&mut nonce, &mut self.ctrl_tx_nonce);
         let seq = self.next_ctrl_seq.swap(1, Ordering::Relaxed);
+        let cipher = DirectionalCipher::new_with_suite(
+            self.keys.key_for(Channel::Control, self.local_dir),
+            self.keys.cipher_suite,
+        )
+        .expect("32-byte key");
         ControlSendCipher {
-            key: *self.keys.key_for(Channel::Control, self.local_dir),
+            cipher,
             local_dir: self.local_dir,
             nonce,
             session_epoch: self.session_epoch,
@@ -149,8 +173,13 @@ impl AeadSession {
         let mut nonce = NonceCounter::new();
         std::mem::swap(&mut nonce, &mut self.media_tx_nonce);
         let seq = self.next_media_seq.swap(1, Ordering::Relaxed);
+        let cipher = DirectionalCipher::new_with_suite(
+            self.keys.key_for(Channel::Media, self.local_dir),
+            self.keys.cipher_suite,
+        )
+        .expect("32-byte key");
         MediaSendCipher {
-            key: *self.keys.key_for(Channel::Media, self.local_dir),
+            cipher,
             local_dir: self.local_dir,
             nonce,
             session_epoch: self.session_epoch,
@@ -171,12 +200,11 @@ impl AeadSession {
         }
 
         let peer_dir = self.local_dir.opposite();
-        let key = self.keys.key_for(channel, peer_dir);
-        let guard = match channel {
-            Channel::Control => &mut self.ctrl_rx_guard,
-            Channel::Media => &mut self.media_rx_guard,
+        let (cipher, guard) = match channel {
+            Channel::Control => (&self.ctrl_rx_cipher, &mut self.ctrl_rx_guard),
+            Channel::Media => (&self.media_rx_cipher, &mut self.media_rx_guard),
         };
-        let frame = decrypt_record(key, channel, peer_dir, guard, record)?;
+        let frame = decrypt_record_with_cipher(cipher, channel, peer_dir, guard, record)?;
 
         if frame.header.frame_type.expected_channel() != Some(channel) {
             return Err(ClientError::ChannelMismatch {
@@ -191,7 +219,7 @@ impl AeadSession {
 }
 
 pub(crate) struct ControlSendCipher {
-    key: [u8; 32],
+    cipher: DirectionalCipher,
     local_dir: Direction,
     nonce: NonceCounter,
     session_epoch: Instant,
@@ -215,8 +243,8 @@ impl ControlSendCipher {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let ts = self.session_epoch.elapsed().as_micros() as u64;
         let mut frame = Frame::new(seq, ts, payload)?;
-        let res = encrypt_record(
-            &self.key,
+        let res = encrypt_record_with_cipher(
+            &self.cipher,
             Channel::Control,
             self.local_dir,
             &mut self.nonce,
@@ -228,7 +256,7 @@ impl ControlSendCipher {
 }
 
 pub(crate) struct MediaSendCipher {
-    key: [u8; 32],
+    cipher: DirectionalCipher,
     local_dir: Direction,
     nonce: NonceCounter,
     session_epoch: Instant,
@@ -251,8 +279,8 @@ impl MediaSendCipher {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let ts = self.session_epoch.elapsed().as_micros() as u64;
         let frame = Frame::new(seq, ts, payload)?;
-        let record = encrypt_record(
-            &self.key,
+        let record = encrypt_record_with_cipher(
+            &self.cipher,
             Channel::Media,
             self.local_dir,
             &mut self.nonce,
@@ -754,7 +782,9 @@ pub enum SessionEvent {
         device_id: String,
         device_name: String,
         capabilities: ClientCapabilities,
+        is_preview: bool,
     },
+    SessionModeChanged(SessionModeConfig),
     AuthRejected {
         code: AuthRejectCode,
         reason: String,
@@ -848,6 +878,21 @@ impl SessionHandle {
         rx.await.map_err(|_| ClientError::Closed)?
     }
 
+    /// Enqueues a `Channel::Control` frame without blocking on the transport write path.
+    /// Returns immediately once accepted by the session control loop (`TrySendError::Full`
+    /// surfaces backpressure instead of stalling UI/input threads on TCP `write_all`).
+    pub fn try_send_control(&self, payload: FramePayload) -> Result<(), ClientError> {
+        let (tx, _rx) = oneshot::channel();
+        self.cmd_tx
+            .try_send(SessionCommand::SendControl { payload, reply: tx })
+            .map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => {
+                    ClientError::Transport("control send queue full (backpressure)".into())
+                }
+                mpsc::error::TrySendError::Closed(_) => ClientError::Closed,
+            })
+    }
+
     pub fn state(&self) -> SessionState {
         self.state_rx.borrow().clone()
     }
@@ -916,6 +961,14 @@ impl SessionHandle {
         cfg: QualityConfig,
     ) -> Result<SendMetrics, ClientError> {
         self.send_payload(Channel::Control, FramePayload::QualityConfig(cfg))
+            .await
+    }
+
+    pub async fn send_session_mode(
+        &self,
+        cfg: SessionModeConfig,
+    ) -> Result<SendMetrics, ClientError> {
+        self.send_payload(Channel::Control, FramePayload::SessionModeConfig(cfg))
             .await
     }
 

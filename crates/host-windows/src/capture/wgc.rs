@@ -494,6 +494,8 @@ mod win_impl {
                     height: self.height,
                     stride: dst_stride,
                     bgra: bgra_arc,
+                    #[cfg(windows)]
+                    gpu_surface: None,
                     dirty,
                     frame_hash,
                 };

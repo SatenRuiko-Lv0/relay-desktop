@@ -1,3 +1,4 @@
+pub mod audio;
 pub mod autostart;
 pub mod capture;
 pub mod config;
@@ -9,6 +10,7 @@ pub mod flow;
 pub mod ipc;
 pub mod pipeline;
 pub mod preview;
+pub mod preview_atlas;
 pub mod system_ops;
 pub mod winlogon_capture;
 
@@ -25,8 +27,9 @@ use core_client::{
     SessionState, TrustStoreRepository,
 };
 use core_proto::{
-    CursorState, FlowConfig, HostLockState, IdrReason, MonitorInfo, RelayEndpointConfig,
-    SystemAction, VideoCodec, VideoConfig, VideoFrame,
+    AudioCodec, AudioConfig, AudioFrame, CursorState, FlowConfig, HostLockState, IdrReason,
+    MonitorInfo, RelayEndpointConfig, SessionMode, SystemAction, VideoCodec, VideoConfig,
+    VideoFrame,
 };
 use core_transport::{
     DefaultTransportConnector, DirectPathKind, NetworkRouteCache, TransportKind, TransportMode,
@@ -317,6 +320,7 @@ struct MediaPacket {
     media_epoch: u64,
     width: u16,
     height: u16,
+    is_dual_atlas: bool,
     video_config: Option<VideoConfig>,
     video_frame: VideoFrame,
 }
@@ -572,6 +576,7 @@ pub struct HostRuntime {
     _display_power_watcher: preview::DisplayPowerWatcher,
     cap_to_enc: Arc<BoundedDropOldestChannel<CapturedFrame>>,
     enc_to_tx: Arc<BoundedDropOldestChannel<MediaPacket>>,
+    audio_to_tx: Arc<BoundedDropOldestChannel<(u64, AudioFrame)>>,
     session_connected: Arc<AtomicBool>,
     preview_watch_active: Arc<AtomicBool>,
     shutdown_flag: Arc<AtomicBool>,
@@ -756,6 +761,7 @@ impl HostRuntime {
 
         let cap_to_enc = BoundedDropOldestChannel::new(PIPELINE_CHANNEL_CAP);
         let enc_to_tx = BoundedDropOldestChannel::new(ENCODED_TX_CHANNEL_CAP);
+        let audio_to_tx = BoundedDropOldestChannel::new(8);
 
         let session_connected = Arc::new(AtomicBool::new(false));
         let session_generation = Arc::new(AtomicU64::new(0));
@@ -781,6 +787,12 @@ impl HostRuntime {
         let is_lan_direct_atomic = Arc::new(AtomicBool::new(false));
         let user_display_override = Arc::new(AtomicBool::new(false));
         let ewma_rtt_ms = Arc::new(AtomicU64::new(0));
+        let preview_mode = Arc::new(AtomicBool::new(false));
+        let preview_dual_atlas_req = Arc::new(AtomicBool::new(false));
+        let preview_max_bitrate_kbps = Arc::new(AtomicU32::new(900));
+        let preview_target_fps = Arc::new(AtomicU8::new(12));
+        let dual_atlas_active = Arc::new(AtomicBool::new(false));
+        let zero_copy_accepted = Arc::new(AtomicBool::new(true));
         let static_capture = Arc::new(AtomicBool::new(config.static_capture));
         let encoded_frames = Arc::new(AtomicU64::new(0));
         let skipped_frames = Arc::new(AtomicU64::new(0));
@@ -856,9 +868,11 @@ impl HostRuntime {
         let last_lock_hint: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let cap_clear_ref = Arc::clone(&cap_to_enc);
         let enc_clear_ref = Arc::clone(&enc_to_tx);
+        let audio_clear_ref = Arc::clone(&audio_to_tx);
         let clear_media_queues: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             cap_clear_ref.clear();
             enc_clear_ref.clear();
+            audio_clear_ref.clear();
         });
 
         let ipc_state = Arc::new(HostIpcState {
@@ -1129,6 +1143,9 @@ impl HostRuntime {
         // 1. OS Capture Thread -> cap_to_enc (BoundedDropOldestChannel(2))
         {
             let cap_mode = config.effective_capture_mode();
+            let allow_zero_copy_gpu = config.effective_encoder_preference()
+                != crate::config::EncoderPreference::Software
+                && !config.mock_capture;
             let mock_monitors = config.mock_monitors.clone();
             let mock_timeout_after_first = config.mock_timeout_after_first;
             let cap_tx = Arc::clone(&cap_to_enc);
@@ -1145,6 +1162,11 @@ impl HostRuntime {
             let static_cap = Arc::clone(&static_capture);
             let rtt_cap = Arc::clone(&ewma_rtt_ms);
             let cap_pacing_us = Arc::clone(&pacing_interval_us);
+            let preview_mode_cap = Arc::clone(&preview_mode);
+            let preview_dual_atlas_cap = Arc::clone(&preview_dual_atlas_req);
+            let preview_target_fps_cap = Arc::clone(&preview_target_fps);
+            let dual_atlas_active_cap = Arc::clone(&dual_atlas_active);
+            let zero_copy_accepted_cap = Arc::clone(&zero_copy_accepted);
             let mut reconf_rx = capture_reconfigure_rx;
             let shut_rx = shutdown_rx.clone();
             let shut_flag = Arc::clone(&shutdown_flag);
@@ -1160,6 +1182,7 @@ impl HostRuntime {
                     run_capture_thread(
                         init_target,
                         cap_mode,
+                        allow_zero_copy_gpu,
                         mock_monitors,
                         mock_timeout_after_first,
                         cap_tx,
@@ -1176,6 +1199,11 @@ impl HostRuntime {
                         static_cap,
                         rtt_cap,
                         cap_pacing_us,
+                        preview_mode_cap,
+                        preview_dual_atlas_cap,
+                        preview_target_fps_cap,
+                        dual_atlas_active_cap,
+                        zero_copy_accepted_cap,
                         preview_watch_cap,
                         preview_policy_epoch_cap,
                         power_state_cap,
@@ -1215,6 +1243,10 @@ impl HostRuntime {
             let manual_disp_enc = Arc::clone(&user_display_override);
             let bitrate_atomic = Arc::clone(&target_bitrate_kbps);
             let enc_pacing_us = Arc::clone(&pacing_interval_us);
+            let preview_mode_enc = Arc::clone(&preview_mode);
+            let preview_target_fps_enc = Arc::clone(&preview_target_fps);
+            let dual_atlas_active_enc = Arc::clone(&dual_atlas_active);
+            let zero_copy_accepted_enc = Arc::clone(&zero_copy_accepted);
             let codec_atomic = Arc::clone(&desired_codec);
             let enc_count_atomic = Arc::clone(&encoded_frames);
             let skip_count_atomic = Arc::clone(&skipped_frames);
@@ -1244,6 +1276,10 @@ impl HostRuntime {
                         manual_disp_enc,
                         bitrate_atomic,
                         enc_pacing_us,
+                        preview_mode_enc,
+                        preview_target_fps_enc,
+                        dual_atlas_active_enc,
+                        zero_copy_accepted_enc,
                         codec_atomic,
                         enc_count_atomic,
                         skip_count_atomic,
@@ -1321,17 +1357,19 @@ impl HostRuntime {
                         last_known_vcfg = None;
                         last_sent_vcfg = None;
                     }
-                    // Never reuse a cached VideoConfig across resolution / monitor dimension changes.
-                    if last_known_vcfg
-                        .as_ref()
-                        .is_some_and(|vc| vc.width != pkt.width || vc.height != pkt.height)
-                    {
+                    // Never reuse a cached VideoConfig across resolution / monitor / atlas transitions.
+                    if last_known_vcfg.as_ref().is_some_and(|vc| {
+                        vc.width != pkt.width
+                            || vc.height != pkt.height
+                            || vc.is_dual_atlas != pkt.is_dual_atlas
+                    }) {
                         last_known_vcfg = None;
                     }
                     if let Some(ref vc) = pkt.video_config {
                         if !vc.extradata.is_empty()
                             && vc.width == pkt.width
                             && vc.height == pkt.height
+                            && vc.is_dual_atlas == pkt.is_dual_atlas
                         {
                             last_known_vcfg = Some(vc.clone());
                         }
@@ -1361,11 +1399,14 @@ impl HostRuntime {
                                 !v.extradata.is_empty()
                                     && v.width == pkt.width
                                     && v.height == pkt.height
+                                    && v.is_dual_atlas == pkt.is_dual_atlas
                             })
                             .or_else(|| {
-                                last_known_vcfg
-                                    .clone()
-                                    .filter(|v| v.width == pkt.width && v.height == pkt.height)
+                                last_known_vcfg.clone().filter(|v| {
+                                    v.width == pkt.width
+                                        && v.height == pkt.height
+                                        && v.is_dual_atlas == pkt.is_dual_atlas
+                                })
                             });
                         let Some(vcfg) = vc else {
                             bump_vcfg_and_idr(&tx_vcfg_gen, &need_vcfg, &idr_flag);
@@ -1443,6 +1484,146 @@ impl HostRuntime {
             }));
         }
 
+        // 3b. Windows WASAPI Loopback -> Opus Audio Capture Thread & Async Sender Task
+        #[cfg(windows)]
+        if !config.mock_capture && host_handle.is_some() {
+            let audio_tx = Arc::clone(&audio_to_tx);
+            let connected_aud = Arc::clone(&session_connected);
+            let preview_aud = Arc::clone(&preview_mode);
+            let sess_gen_aud = Arc::clone(&session_generation);
+            let shut_flag_aud = Arc::clone(&shutdown_flag);
+            let t = std::thread::Builder::new()
+                .name("host-audio".into())
+                .spawn(move || {
+                    let _com_guard = audio::ComMtaGuard::new();
+                    let mut capturer: Option<audio::WasapiLoopbackCapturer> = None;
+                    let mut encoder: Option<audio::OpusStreamEncoder> = None;
+                    let mut packets: Vec<Vec<u8>> = Vec::with_capacity(8);
+                    let mut last_gen: u64 = 0;
+                    let mut last_retry_at: Option<Instant> = None;
+
+                    while !shut_flag_aud.load(Ordering::Acquire) {
+                        if !connected_aud.load(Ordering::Acquire)
+                            || preview_aud.load(Ordering::Acquire)
+                        {
+                            capturer = None;
+                            encoder = None;
+                            last_retry_at = None;
+                            std::thread::sleep(Duration::from_millis(100));
+                            continue;
+                        }
+                        let cur_gen = sess_gen_aud.load(Ordering::Acquire);
+                        if cur_gen != last_gen {
+                            last_gen = cur_gen;
+                            if let Some(ref mut enc) = encoder {
+                                enc.reset_buffer();
+                            }
+                        }
+                        if capturer.is_none() || encoder.is_none() {
+                            if last_retry_at
+                                .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+                            {
+                                std::thread::sleep(Duration::from_millis(100));
+                                continue;
+                            }
+                            last_retry_at = Some(Instant::now());
+                            match (
+                                audio::WasapiLoopbackCapturer::new(),
+                                audio::OpusStreamEncoder::new(),
+                            ) {
+                                (Ok(cap), Ok(enc)) => {
+                                    capturer = Some(cap);
+                                    encoder = Some(enc);
+                                }
+                                (Err(e), _) | (_, Err(e)) => {
+                                    debug!(%e, "audio loopback init unavailable; retrying");
+                                    capturer = None;
+                                    encoder = None;
+                                    std::thread::sleep(Duration::from_millis(250));
+                                    continue;
+                                }
+                            }
+                        }
+                        packets.clear();
+                        if let (Some(ref mut cap), Some(ref mut enc)) =
+                            (&mut capturer, &mut encoder)
+                        {
+                            match cap.drain_and_encode(enc, &mut packets) {
+                                Ok(true) => {
+                                    info!("WASAPI default endpoint changed; reinitializing");
+                                    capturer = None;
+                                    last_retry_at = None;
+                                    continue;
+                                }
+                                Ok(false) => {
+                                    for data in packets.drain(..) {
+                                        if audio_tx
+                                            .push((cur_gen, AudioFrame { data }))
+                                            .is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    debug!(%e, "WASAPI drain error; resetting capturer");
+                                    capturer = None;
+                                    last_retry_at = None;
+                                }
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(8));
+                    }
+                })
+                .map_err(|e| HostError::Capture(format!("failed to spawn audio thread: {e}")))?;
+            os_threads.push(t);
+        }
+        if let Some(ref handle) = host_handle {
+            let audio_rx = Arc::clone(&audio_to_tx);
+            let session = handle.session().clone();
+            let connected = Arc::clone(&session_connected);
+            let preview_aud = Arc::clone(&preview_mode);
+            let sess_gen = Arc::clone(&session_generation);
+            let mut shut_rx = shutdown_rx.clone();
+            async_tasks.push(tokio::spawn(async move {
+                let mut sent_cfg_gen: Option<u64> = None;
+                loop {
+                    let (pkt_gen, frame) = tokio::select! {
+                        biased;
+                        res = shut_rx.changed() => {
+                            if res.is_err() || *shut_rx.borrow() { break; }
+                            continue;
+                        }
+                        item = audio_rx.pop() => {
+                            match item {
+                                Some(pair) => pair,
+                                None => break,
+                            }
+                        }
+                    };
+                    if !connected.load(Ordering::Acquire)
+                        || preview_aud.load(Ordering::Acquire)
+                        || pkt_gen != sess_gen.load(Ordering::Acquire)
+                    {
+                        continue;
+                    }
+                    if sent_cfg_gen != Some(pkt_gen) {
+                        let cfg = AudioConfig {
+                            codec: AudioCodec::Opus,
+                            sample_rate: audio::AUDIO_SAMPLE_RATE,
+                            channels: audio::AUDIO_CHANNELS,
+                        };
+                        if session.send_audio_config(cfg).await.is_ok() {
+                            sent_cfg_gen = Some(pkt_gen);
+                        } else {
+                            continue;
+                        }
+                    }
+                    let _ = session.send_audio_frame(frame).await;
+                }
+            }));
+        }
+
         // 4. Async Session Event Dispatcher Task
         if let (Some(handle), Some(mut rx)) = (host_handle.clone(), event_rx) {
             let sess_poll = handle.session().clone();
@@ -1473,6 +1654,10 @@ impl HostRuntime {
             let manual_disp_ev = Arc::clone(&user_display_override);
             let bitrate_atomic = Arc::clone(&target_bitrate_kbps);
             let ev_pacing_us = Arc::clone(&pacing_interval_us);
+            let preview_mode_ev = Arc::clone(&preview_mode);
+            let preview_dual_atlas_ev = Arc::clone(&preview_dual_atlas_req);
+            let preview_max_br_ev = Arc::clone(&preview_max_bitrate_kbps);
+            let preview_fps_ev = Arc::clone(&preview_target_fps);
             let codec_ev = Arc::clone(&desired_codec);
             let supports_hevc_ev = Arc::clone(&client_supports_hevc);
             let allow_hevc_pref = config.effective_encoder_preference() != crate::config::EncoderPreference::Software;
@@ -1487,6 +1672,10 @@ impl HostRuntime {
                 let mut last_connected_transport: Option<TransportKind> = None;
                 let mut last_direct_path: DirectPathKind = DirectPathKind::None;
                 let mut last_recovery_idr_at: Option<Instant> = None;
+                let mut last_auth_idr_at: Option<Instant> = None;
+                let mut last_auth_device_id = String::new();
+                let mut last_auth_device_name = String::new();
+                let mut audit_session_started = false;
                 let mut client_refresh_hz: u8 = 60;
                 let mut fps_selection = HostFpsSelection::Auto;
                 loop {
@@ -1511,7 +1700,12 @@ impl HostRuntime {
                         }
                         SessionEvent::SessionReplaced { old_device_id, new_device_id } => {
                             info!(%old_device_id, %new_device_id, "session replaced by incoming client");
-                            ipc.device_audit.record_session_end("replaced");
+                            if audit_session_started {
+                                ipc.device_audit.record_session_end("replaced");
+                                audit_session_started = false;
+                            }
+                            preview_mode_ev.store(false, Ordering::Release);
+                            preview_dual_atlas_ev.store(false, Ordering::Release);
                             ctrl.reset_session_caches();
                             *pending_cursor_tx.lock().unwrap() = None;
                             supports_monitors_ev.store(false, Ordering::Release);
@@ -1546,7 +1740,8 @@ impl HostRuntime {
                                 client_refresh_hz,
                                 fallback_host_fps,
                             );
-                            {
+                            let is_prev_now = preview_mode_ev.load(Ordering::Acquire);
+                            if !is_prev_now {
                                 let mut f = flow_ref.lock().unwrap();
                                 f.apply_direct_path_profile(direct_path);
                                 if fps_selection == HostFpsSelection::Auto {
@@ -1559,7 +1754,7 @@ impl HostRuntime {
                                 ev_pacing_us.store(pacing.min_interval_us, Ordering::Release);
                             }
                             let mut fps_target_changed = false;
-                            if connected.load(Ordering::Acquire) {
+                            if connected.load(Ordering::Acquire) && !is_prev_now {
                                 ipc.device_audit.update_active_session_transport(
                                     format_audit_transport(Some(transport), direct_path),
                                 );
@@ -1602,6 +1797,7 @@ impl HostRuntime {
                             device_id,
                             device_name,
                             capabilities,
+                            is_preview,
                         } => {
                             let hevc_ok = capabilities.supported_codecs.contains(&VideoCodec::Hevc);
                             supports_hevc_ev.store(hevc_ok, Ordering::Release);
@@ -1611,10 +1807,17 @@ impl HostRuntime {
                                 60
                             };
                             fps_selection = HostFpsSelection::Auto;
-                            // Default to H.264 for lowest guaranteed encode+decode latency across all
-                            // Intel QSV / NVENC / Android MediaCodec chips; client can live-switch to
-                            // H.265 anytime via `QualityConfig.prefer_codec = Hevc`.
-                            let negotiated_codec = VideoCodec::H264;
+                            last_auth_device_id = device_id.clone();
+                            last_auth_device_name = device_name.clone();
+                            preview_mode_ev.store(is_preview, Ordering::Release);
+                            preview_dual_atlas_ev.store(false, Ordering::Release);
+                            // Prefer HEVC/H.265 when both sides support hardware acceleration (40-50% sharper
+                            // per bit on WAN/P2P); `mf_h264` falls back cleanly to H.264 if HW HEVC reports reorder > 0.
+                            let negotiated_codec = if hevc_ok && allow_hevc_pref {
+                                VideoCodec::Hevc
+                            } else {
+                                VideoCodec::H264
+                            };
                             codec_ev.store(codec_to_u8(negotiated_codec), Ordering::Release);
                             info!(
                                 %device_id,
@@ -1622,6 +1825,7 @@ impl HostRuntime {
                                 ?negotiated_codec,
                                 client_hevc = hevc_ok,
                                 client_refresh_hz,
+                                is_preview,
                                 "client authenticated"
                             );
                             ipc.device_audit.record_connect(&device_id, &device_name);
@@ -1636,20 +1840,30 @@ impl HostRuntime {
                                 .active_transport
                                 .map_or(st.direct_path, |t| effective_direct_path(t, st.direct_path));
                             last_recovery_idr_at = None;
-                            ipc.device_audit.record_session_start(
-                                &device_id,
-                                &device_name,
-                                format_audit_transport(last_connected_transport, last_direct_path),
-                            );
+                            last_auth_idr_at = Some(Instant::now());
+                            if !is_preview {
+                                ipc.device_audit.record_session_start(
+                                    &device_id,
+                                    &device_name,
+                                    format_audit_transport(last_connected_transport, last_direct_path),
+                                );
+                                audit_session_started = true;
+                            } else {
+                                audit_session_started = false;
+                            }
                             let initial_lan = last_direct_path == DirectPathKind::LanDirect;
                             lan_direct_ev.store(initial_lan, Ordering::Release);
-                            let init_fps = resolve_effective_session_fps(
-                                fps_selection,
-                                initial_lan,
-                                disp_mgr.active_monitor_refresh_hz(),
-                                client_refresh_hz,
-                                fallback_host_fps,
-                            );
+                            let init_fps = if is_preview {
+                                12u8
+                            } else {
+                                resolve_effective_session_fps(
+                                    fps_selection,
+                                    initial_lan,
+                                    disp_mgr.active_monitor_refresh_hz(),
+                                    client_refresh_hz,
+                                    fallback_host_fps,
+                                )
+                            };
                             sess_gen.fetch_add(1, Ordering::AcqRel);
                             media_epoch_ref.fetch_add(1, Ordering::AcqRel);
                             clear_queues_ev();
@@ -1657,31 +1871,47 @@ impl HostRuntime {
                             {
                                 let mut f = flow_ref.lock().unwrap();
                                 f.reset_for_new_session();
-                                f.apply_direct_path_profile(last_direct_path);
-                                f.set_auto_ceiling_fps(init_fps, initial_lan);
+                                if is_preview {
+                                    preview_max_br_ev.store(900, Ordering::Release);
+                                    preview_fps_ev.store(12, Ordering::Release);
+                                    f.apply_preview_profile(900, 12);
+                                } else {
+                                    f.apply_direct_path_profile(last_direct_path);
+                                    f.set_auto_ceiling_fps(init_fps, initial_lan);
+                                }
                                 bitrate_atomic.store(f.target_bitrate_kbps(), Ordering::Release);
                                 let pacing = f.pre_encode_pacing(init_fps, initial_lan);
                                 ev_pacing_us.store(pacing.min_interval_us, Ordering::Release);
                                 skip_p.store(false, Ordering::Release);
                             }
-                            let prev_target = *reconf_tx.borrow();
-                            if prev_target.fps != init_fps {
-                                let _ = reconf_tx.send(CaptureTarget {
-                                    fps: init_fps,
-                                    ..prev_target
-                                });
+                            if !is_preview {
+                                let prev_target = *reconf_tx.borrow();
+                                if prev_target.fps != init_fps {
+                                    let _ = reconf_tx.send(CaptureTarget {
+                                        fps: init_fps,
+                                        ..prev_target
+                                    });
+                                }
                             }
                             rtt_atomic.store(0, Ordering::Release);
                             drop_p_gate.store(false, Ordering::Release);
                             bump_vcfg_and_idr(&ev_vcfg_gen, &need_vcfg, &idr_flag);
                             connected.store(true, Ordering::Release);
                             wake_ev.notify();
-                            ipc.active_sessions.store(1, Ordering::Release);
-                            ipc.announce_status_tx.send_modify(|st| {
-                                st.fps = init_fps;
-                                st.in_session = true;
-                                st.active_client_name = Some(device_name.clone());
-                            });
+                            if is_preview {
+                                ipc.active_sessions.store(0, Ordering::Release);
+                                ipc.announce_status_tx.send_modify(|st| {
+                                    st.in_session = false;
+                                    st.active_client_name = None;
+                                });
+                            } else {
+                                ipc.active_sessions.store(1, Ordering::Release);
+                                ipc.announce_status_tx.send_modify(|st| {
+                                    st.fps = init_fps;
+                                    st.in_session = true;
+                                    st.active_client_name = Some(device_name.clone());
+                                });
+                            }
                             // Push initial HostLockState immediately on PeerAuthenticated so the
                             // client knows right away whether the host is locked and starts live
                             // Winlogon streaming without waiting for a periodic poll tick.
@@ -1729,6 +1959,147 @@ impl HostRuntime {
                                 });
                             }
                         }
+                        SessionEvent::SessionModeChanged(cfg) => {
+                            let was_preview = preview_mode_ev.load(Ordering::Acquire);
+                            match cfg.mode {
+                                SessionMode::Preview => {
+                                    let max_br = if cfg.max_bitrate_kbps == 0 {
+                                        900
+                                    } else {
+                                        cfg.max_bitrate_kbps.clamp(400, 2_500)
+                                    };
+                                    let fps = if cfg.target_fps == 0 {
+                                        12
+                                    } else {
+                                        cfg.target_fps.clamp(5, 24)
+                                    };
+                                    let prev_dual = preview_dual_atlas_ev
+                                        .swap(cfg.composite_dual_monitor, Ordering::AcqRel);
+                                    preview_max_br_ev.store(max_br, Ordering::Release);
+                                    preview_fps_ev.store(fps, Ordering::Release);
+                                    preview_mode_ev.store(true, Ordering::Release);
+                                    {
+                                        let mut f = flow_ref.lock().unwrap();
+                                        f.apply_preview_profile(max_br, fps);
+                                        bitrate_atomic
+                                            .store(f.target_bitrate_kbps(), Ordering::Release);
+                                        let is_lan = lan_direct_ev.load(Ordering::Acquire);
+                                        let pacing = f.pre_encode_pacing(fps, is_lan);
+                                        ev_pacing_us
+                                            .store(pacing.min_interval_us, Ordering::Release);
+                                    }
+                                    if !was_preview || prev_dual != cfg.composite_dual_monitor {
+                                        media_epoch_ref.fetch_add(1, Ordering::AcqRel);
+                                        drop_p_gate.store(true, Ordering::Release);
+                                        clear_queues_ev();
+                                        bump_vcfg_and_idr(&ev_vcfg_gen, &need_vcfg, &idr_flag);
+                                    }
+                                    ipc.active_sessions.store(0, Ordering::Release);
+                                    ipc.announce_status_tx.send_modify(|st| {
+                                        st.in_session = false;
+                                        st.active_client_name = None;
+                                    });
+                                    wake_ev.notify();
+                                    info!(
+                                        max_br,
+                                        fps,
+                                        dual = cfg.composite_dual_monitor,
+                                        "session entered read-only live preview mode"
+                                    );
+                                }
+                                SessionMode::Interactive => {
+                                    preview_mode_ev.store(false, Ordering::Release);
+                                    preview_dual_atlas_ev.store(false, Ordering::Release);
+                                    if cfg.target_monitor_index != u32::MAX
+                                        && !host_locked_ev.load(Ordering::Acquire)
+                                    {
+                                        if let Ok(list) =
+                                            ipc.switch_monitor(cfg.target_monitor_index)
+                                        {
+                                            if supports_monitors_ev.load(Ordering::Acquire) {
+                                                let _ =
+                                                    handle.session().send_monitor_list(list).await;
+                                            }
+                                        }
+                                    }
+                                    let is_lan = lan_direct_ev.load(Ordering::Acquire);
+                                    let target_fps = resolve_effective_session_fps(
+                                        fps_selection,
+                                        is_lan,
+                                        disp_mgr.active_monitor_refresh_hz(),
+                                        client_refresh_hz,
+                                        fallback_host_fps,
+                                    );
+                                    {
+                                        let mut f = flow_ref.lock().unwrap();
+                                        if was_preview {
+                                            f.exit_preview_to_interactive(
+                                                last_direct_path,
+                                                target_fps,
+                                            );
+                                        } else {
+                                            f.clear_user_override();
+                                            f.apply_direct_path_profile(last_direct_path);
+                                            f.set_auto_ceiling_fps(target_fps, is_lan);
+                                        }
+                                        bitrate_atomic
+                                            .store(f.target_bitrate_kbps(), Ordering::Release);
+                                        let pacing = f.pre_encode_pacing(target_fps, is_lan);
+                                        ev_pacing_us
+                                            .store(pacing.min_interval_us, Ordering::Release);
+                                        skip_p.store(false, Ordering::Release);
+                                    }
+                                    let prev_target = *reconf_tx.borrow();
+                                    let mon_list = ipc.current_monitor_list();
+                                    let (w, h) = mon_list
+                                        .monitors
+                                        .iter()
+                                        .find(|m| m.index == mon_list.active_index)
+                                        .map(|m| (m.width, m.height))
+                                        .unwrap_or((prev_target.width, prev_target.height));
+                                    let _ = reconf_tx.send(CaptureTarget {
+                                        width: w,
+                                        height: h,
+                                        fps: target_fps,
+                                        monitor_index: mon_list.active_index,
+                                        scale_to_target: false,
+                                    });
+                                    media_epoch_ref.fetch_add(1, Ordering::AcqRel);
+                                    drop_p_gate.store(true, Ordering::Release);
+                                    clear_queues_ev();
+                                    bump_vcfg_and_idr(&ev_vcfg_gen, &need_vcfg, &idr_flag);
+                                    wake_ev.notify();
+                                    ipc.active_sessions.store(1, Ordering::Release);
+                                    ipc.announce_status_tx.send_modify(|st| {
+                                        st.width = w;
+                                        st.height = h;
+                                        st.fps = target_fps;
+                                        st.in_session = true;
+                                        if !last_auth_device_name.is_empty() {
+                                            st.active_client_name =
+                                                Some(last_auth_device_name.clone());
+                                        }
+                                    });
+                                    if was_preview && !audit_session_started {
+                                        ipc.device_audit.record_session_start(
+                                            &last_auth_device_id,
+                                            &last_auth_device_name,
+                                            format_audit_transport(
+                                                last_connected_transport,
+                                                last_direct_path,
+                                            ),
+                                        );
+                                        audit_session_started = true;
+                                    }
+                                    info!(
+                                        monitor_index = mon_list.active_index,
+                                        target_fps,
+                                        was_preview,
+                                        "session upgraded in-place to Interactive mode"
+                                    );
+                                }
+                            }
+                        }
                         ev_end @ (SessionEvent::StateChanged(SessionState::Disconnected)
                         | SessionEvent::StateChanged(SessionState::Failed { .. })
                         | SessionEvent::DeviceRevoked { .. }) => {
@@ -1740,7 +2111,12 @@ impl HostRuntime {
                                 SessionEvent::DeviceRevoked { .. } => "revoked",
                                 _ => "disconnected",
                             };
-                            ipc.device_audit.record_session_end(end_reason);
+                            if audit_session_started {
+                                ipc.device_audit.record_session_end(end_reason);
+                                audit_session_started = false;
+                            }
+                            preview_mode_ev.store(false, Ordering::Release);
+                            preview_dual_atlas_ev.store(false, Ordering::Release);
                             ctrl.reset_session_caches();
                             *pending_cursor_tx.lock().unwrap() = None;
                             supports_monitors_ev.store(false, Ordering::Release);
@@ -1807,7 +2183,18 @@ impl HostRuntime {
                         }
                         SessionEvent::IdrRequested { reason } => {
                             match reason {
-                                IdrReason::Initial | IdrReason::SurfaceRecreated => {
+                                IdrReason::Initial => {
+                                    if last_auth_idr_at
+                                        .is_some_and(|t| t.elapsed() < Duration::from_millis(500))
+                                    {
+                                        debug!("deduplicating redundant Initial IDR within 500ms of PeerAuthenticated");
+                                    } else {
+                                        media_epoch_ref.fetch_add(1, Ordering::AcqRel);
+                                        flow_ref.lock().unwrap().on_idr_requested(reason);
+                                        bump_vcfg_and_idr(&ev_vcfg_gen, &need_vcfg, &idr_flag);
+                                    }
+                                }
+                                IdrReason::SurfaceRecreated => {
                                     media_epoch_ref.fetch_add(1, Ordering::AcqRel);
                                     flow_ref.lock().unwrap().on_idr_requested(reason);
                                     bump_vcfg_and_idr(&ev_vcfg_gen, &need_vcfg, &idr_flag);
@@ -1842,6 +2229,12 @@ impl HostRuntime {
                         }
                         SessionEvent::SystemAction(action) => {
                             supports_lock_ev.store(true, Ordering::Release);
+                            if preview_mode_ev.load(Ordering::Acquire)
+                                && !matches!(action, SystemAction::QueryLockState)
+                            {
+                                debug!(?action, "ignored SystemAction while in preview mode");
+                                continue;
+                            }
                             let dry = ctrl.is_dry_run();
                             let sess = handle.session().clone();
                             let uipi_seq = ctrl.uipi_blocked_seq();
@@ -2002,6 +2395,9 @@ impl HostRuntime {
                             }
                         }
                         SessionEvent::SwitchMonitor(sm) => {
+                            if preview_mode_ev.load(Ordering::Acquire) {
+                                continue;
+                            }
                             supports_monitors_ev.store(true, Ordering::Release);
                             let list_now = ipc.current_monitor_list();
                             let primary_idx = primary_monitor_index(&list_now);
@@ -2072,6 +2468,9 @@ impl HostRuntime {
                             }
                         }
                         SessionEvent::DisplayConfig(dc) => {
+                            if preview_mode_ev.load(Ordering::Acquire) {
+                                continue;
+                            }
                             let prev = disp_mgr.current();
                             let prev_target = *reconf_tx.borrow();
                             let is_lan = lan_direct_ev.load(Ordering::Acquire);
@@ -2128,14 +2527,23 @@ impl HostRuntime {
                                         && !dims_changed
                                         && !fps_changed
                                         && !virtual_changed;
+                                    let is_true_noop = !dims_changed
+                                        && !virtual_changed
+                                        && resolved_fps == prev_target.fps
+                                        && !(dc.fps == 0 && fps_selection != HostFpsSelection::Max);
                                     // WIN-06: Only mark user_display_override when explicit resolution
-                                    // or virtual_display was requested (or on LAN direct) so tapping
-                                    // `Max / 90 / 120` on WAN lifts FPS while preserving 1600x1000
-                                    // smart downscaling. Pure privacy_screen toggles never reset QoS.
-                                    if !pure_privacy_toggle {
+                                    // (including explicit follow-native 0x0) or virtual_display was
+                                    // requested (or on LAN direct). Pure privacy toggles or true no-op
+                                    // DisplayConfigs never reset QoS, bump media_epoch, or overwrite Auto FPS.
+                                    if is_true_noop {
+                                        if follow_native {
+                                            manual_disp_ev.store(true, Ordering::Release);
+                                        }
+                                    } else if !pure_privacy_toggle {
                                         fps_selection = next_mode;
                                         let has_non_fps_change = dims_changed
                                             || virtual_changed
+                                            || follow_native
                                             || (dc.target_width > 0 && dc.target_height > 0);
                                         if has_non_fps_change || is_lan {
                                             manual_disp_ev.store(true, Ordering::Release);
@@ -2173,6 +2581,9 @@ impl HostRuntime {
                             }
                         }
                         SessionEvent::QualityConfig(qc) => {
+                            if preview_mode_ev.load(Ordering::Acquire) {
+                                continue;
+                            }
                             let is_lan = lan_direct_ev.load(Ordering::Acquire);
                             let mut f = flow_ref.lock().unwrap();
                             let prev_br = f.target_bitrate_kbps();
@@ -2209,6 +2620,9 @@ impl HostRuntime {
                             }
                         }
                         SessionEvent::Input(input_ev) => {
+                            if preview_mode_ev.load(Ordering::Acquire) {
+                                continue;
+                            }
                             match ctrl.dispatch_input(&input_ev) {
                                 Ok(Some(cursor_state)) => {
                                     // Coalesce cursor feedback off the event-dispatcher loop so
@@ -2224,6 +2638,9 @@ impl HostRuntime {
                             }
                         }
                         SessionEvent::Clipboard(cb) => {
+                            if preview_mode_ev.load(Ordering::Acquire) {
+                                continue;
+                            }
                             if let Err(err) = ctrl.dispatch_remote_clipboard(&cb) {
                                 debug!(%err, "clipboard sync rejected");
                             }
@@ -2243,37 +2660,40 @@ impl HostRuntime {
                                 lan_direct_ev.load(Ordering::Acquire)
                             };
                             let mut fps_target_changed = false;
+                            let is_prev_now = preview_mode_ev.load(Ordering::Acquire);
                             let mut f = flow_ref.lock().unwrap();
                             if path_changed {
-                                info!(
-                                    prev = ?last_direct_path,
-                                    next = ?current_path,
-                                    "direct_path transitioned; updating QoS profile"
-                                );
                                 last_direct_path = current_path;
-                                let target_fps = resolve_effective_session_fps(
-                                    fps_selection,
-                                    is_lan,
-                                    disp_mgr.active_monitor_refresh_hz(),
-                                    client_refresh_hz,
-                                    fallback_host_fps,
-                                );
-                                f.apply_direct_path_profile(current_path);
-                                if fps_selection == HostFpsSelection::Auto {
-                                    f.set_auto_ceiling_fps(target_fps, is_lan);
-                                } else {
-                                    f.set_ceiling_fps(target_fps, true);
-                                }
-                                let prev_target = *reconf_tx.borrow();
-                                if prev_target.fps != target_fps {
-                                    let _ = reconf_tx.send(CaptureTarget {
-                                        fps: target_fps,
-                                        ..prev_target
-                                    });
-                                    ipc.announce_status_tx.send_modify(|st| {
-                                        st.fps = target_fps;
-                                    });
-                                    fps_target_changed = true;
+                                if !is_prev_now {
+                                    info!(
+                                        prev = ?last_direct_path,
+                                        next = ?current_path,
+                                        "direct_path transitioned; updating QoS profile"
+                                    );
+                                    let target_fps = resolve_effective_session_fps(
+                                        fps_selection,
+                                        is_lan,
+                                        disp_mgr.active_monitor_refresh_hz(),
+                                        client_refresh_hz,
+                                        fallback_host_fps,
+                                    );
+                                    f.apply_direct_path_profile(current_path);
+                                    if fps_selection == HostFpsSelection::Auto {
+                                        f.set_auto_ceiling_fps(target_fps, is_lan);
+                                    } else {
+                                        f.set_ceiling_fps(target_fps, true);
+                                    }
+                                    let prev_target = *reconf_tx.borrow();
+                                    if prev_target.fps != target_fps {
+                                        let _ = reconf_tx.send(CaptureTarget {
+                                            fps: target_fps,
+                                            ..prev_target
+                                        });
+                                        ipc.announce_status_tx.send_modify(|st| {
+                                            st.fps = target_fps;
+                                        });
+                                        fps_target_changed = true;
+                                    }
                                 }
                             }
                             let decision = f.on_control_rtt_sample(stats.last_rtt_ms, now_ms);
@@ -2297,6 +2717,7 @@ impl HostRuntime {
             // 5. Cursor Feedback, Cursor Shape, Monitor-List Push & Local Clipboard Poller Task
             let ctrl_poll = Arc::clone(&dispatcher);
             let connected_poll = Arc::clone(&session_connected);
+            let preview_mode_poll = Arc::clone(&preview_mode);
             let ipc_poll = Arc::clone(&ipc_state);
             let supports_monitors_poll = Arc::clone(&client_supports_monitors);
             let supports_lock_poll = Arc::clone(&client_supports_lock_state);
@@ -2341,21 +2762,23 @@ impl HostRuntime {
                                 last_sent_lock = None;
                                 continue;
                             }
-                            let maybe_cs = pending_cursor_state.lock().unwrap().take();
-                            if let Some(cs) = maybe_cs {
-                                let _ = sess_poll.send_cursor_state(cs).await;
-                            }
-                            ctrl_poll.refresh_active_touches();
-                            if let Some(cur) = ctrl_poll.poll_cursor_shape() {
-                                if let Some(image) = cur.image {
-                                    let _ = sess_poll.send_cursor_image(image).await;
+                            if !preview_mode_poll.load(Ordering::Acquire) {
+                                let maybe_cs = pending_cursor_state.lock().unwrap().take();
+                                if let Some(cs) = maybe_cs {
+                                    let _ = sess_poll.send_cursor_state(cs).await;
                                 }
-                                let _ = sess_poll.send_cursor_state(cur.state).await;
-                            }
-                            clip_div = clip_div.wrapping_add(1);
-                            if clip_div.is_multiple_of(4) {
-                                if let Ok(Some(sync)) = ctrl_poll.poll_local_clipboard() {
-                                    let _ = sess_poll.send_clipboard(sync).await;
+                                ctrl_poll.refresh_active_touches();
+                                if let Some(cur) = ctrl_poll.poll_cursor_shape() {
+                                    if let Some(image) = cur.image {
+                                        let _ = sess_poll.send_cursor_image(image).await;
+                                    }
+                                    let _ = sess_poll.send_cursor_state(cur.state).await;
+                                }
+                                clip_div = clip_div.wrapping_add(1);
+                                if clip_div.is_multiple_of(4) {
+                                    if let Ok(Some(sync)) = ctrl_poll.poll_local_clipboard() {
+                                        let _ = sess_poll.send_clipboard(sync).await;
+                                    }
                                 }
                             }
                             lock_div = lock_div.wrapping_add(1);
@@ -2477,6 +2900,7 @@ impl HostRuntime {
             _display_power_watcher: display_power_watcher,
             cap_to_enc,
             enc_to_tx,
+            audio_to_tx,
             session_connected,
             preview_watch_active,
             shutdown_flag,
@@ -2527,6 +2951,7 @@ impl HostRuntime {
         self.capture_wake.notify();
         self.cap_to_enc.close();
         self.enc_to_tx.close();
+        self.audio_to_tx.close();
         self.ipc_state.dispatcher.reset_session_caches();
         let _ = self.display_mgr.restore();
         if let Some(ref handle) = self.host_handle {
@@ -2547,6 +2972,7 @@ impl HostRuntime {
 fn run_capture_thread(
     init_target: CaptureTarget,
     mode: crate::config::CaptureMode,
+    allow_zero_copy_gpu: bool,
     mock_monitors: Vec<MonitorInfo>,
     mock_timeout_after_first: bool,
     cap_tx: Arc<BoundedDropOldestChannel<CapturedFrame>>,
@@ -2563,6 +2989,11 @@ fn run_capture_thread(
     static_capture: Arc<AtomicBool>,
     ewma_rtt: Arc<AtomicU64>,
     pacing_interval_us: Arc<AtomicU64>,
+    preview_mode: Arc<AtomicBool>,
+    preview_dual_atlas_req: Arc<AtomicBool>,
+    preview_target_fps: Arc<AtomicU8>,
+    dual_atlas_active: Arc<AtomicBool>,
+    zero_copy_accepted: Arc<AtomicBool>,
     preview_watch_active: Arc<AtomicBool>,
     preview_policy_epoch: Arc<AtomicU64>,
     display_power_state: Arc<AtomicU8>,
@@ -2593,8 +3024,14 @@ fn run_capture_thread(
     let mut last_preview_hash: u64 = 0;
     let mut last_preview_state = HostScreenState::Unknown;
     let mut last_preview_locked = false;
+    let mut last_atlas_hash: u64 = 0;
+    let mut atlas_buf_pool: Vec<Arc<Vec<u8>>> = Vec::with_capacity(3);
+    let mut atlas_x_spans: Vec<(usize, usize, u32)> =
+        Vec::with_capacity(preview_atlas::PREVIEW_DUAL_ATLAS_W as usize);
+    let mut atlas_partial_ticks: u32 = 0;
     let mut idle_no_frame_count: u8 = 0;
     let mut idle_partial_multi_ticks: u32 = 0;
+    let mut idle_capturer_grace_until: Option<Instant> = None;
     let mut target = CaptureTarget {
         width: (init_target.width.max(2) & !1).max(2),
         height: (init_target.height.max(2) & !1).max(2),
@@ -2678,15 +3115,28 @@ fn run_capture_thread(
                     was_host_locked = false;
                     last_winlogon_ping = None;
                 }
-                // WIN-03: Release live OS capturers (WGC session/yellow border & DXGI duplication)
-                // when no remote client or preview watcher is active.
+                // WIN-03: Keep primary capturer warm for 5 seconds when idle so card-tap connect
+                // transitions don't pay DXGI teardown + cold re-init (~100-300ms).
                 if mode != crate::config::CaptureMode::Mock && capturer.is_some() {
+                    let deadline =
+                        *idle_capturer_grace_until.get_or_insert_with(|| Instant::now() + Duration::from_secs(5));
+                    if Instant::now() < deadline {
+                        capture_wake.wait_preview_interval(
+                            deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(250)),
+                            &connected,
+                            &preview_watch_active,
+                            &shutdown_flag,
+                        );
+                        continue;
+                    }
                     capturer = None;
                     last_frame = None;
                 }
+                idle_capturer_grace_until = None;
                 capture_wake.wait_while_idle(&connected, &preview_watch_active, &shutdown_flag);
                 continue;
             }
+            idle_capturer_grace_until = None;
 
             // Out-of-session real-time preview loop (only active while a watcher has the Devices tab open).
             let emit_meta = |state: HostScreenState,
@@ -2935,18 +3385,23 @@ fn run_capture_thread(
                     .cloned();
                 let mut target_frame_out: Option<CapturedFrame> = None;
                 if let Some(ref mut c) = capturer {
+                    c.set_zero_copy_gpu(false);
                     match c.capture_next() {
                         Ok(Some(frame)) => {
                             last_frame = Some(frame.clone());
                             target_frame_out = Some(frame);
                         }
                         Ok(None) => {
-                            target_frame_out = last_frame.clone();
+                            target_frame_out = last_frame
+                                .as_ref()
+                                .and_then(materialize_cpu_frame);
                         }
                         Err(err) => {
                             debug!(%err, monitor_index = target.monitor_index, "idle multi-preview capture error");
                             capturer = None;
-                            target_frame_out = last_frame.clone();
+                            target_frame_out = last_frame
+                                .as_ref()
+                                .and_then(materialize_cpu_frame);
                         }
                     }
                 }
@@ -3152,7 +3607,7 @@ fn run_capture_thread(
                         }
                     }
                     Ok(None) => {
-                        if let Some(ref cached) = last_frame {
+                        if let Some(cached) = last_frame.as_ref().and_then(materialize_cpu_frame) {
                             if last_preview_state != HostScreenState::Active || last_preview_locked
                             {
                                 let _ = preview_enc_tx.try_send(PreviewEncodeJob::Frame {
@@ -3210,11 +3665,30 @@ fn run_capture_thread(
             );
             continue;
         }
-        if !idle_extra_capturers.is_empty() {
-            idle_extra_capturers.clear();
-        }
-        if boost_guard.is_none() && mode != crate::config::CaptureMode::Mock {
-            boost_guard = Some(os_timing::SessionBoostGuard::acquire());
+        let in_preview_mode = preview_mode.load(Ordering::Acquire);
+        if in_preview_mode {
+            boost_guard = None;
+            if disp_mgr.current().privacy_screen || display_power_state.load(Ordering::Acquire) == 0 {
+                idle_extra_capturers.clear();
+                last_atlas_hash = 0;
+                sleeper.sleep_until(Instant::now() + Duration::from_millis(250));
+                continue;
+            }
+        } else {
+            if !idle_extra_capturers.is_empty() {
+                idle_extra_capturers.clear();
+            }
+            if dual_atlas_active.swap(false, Ordering::AcqRel) {
+                last_frame = None;
+                last_atlas_hash = 0;
+                last_resend_at = None;
+                cap_tx.clear();
+                media_epoch.fetch_add(1, Ordering::AcqRel);
+                bump_vcfg_and_idr(&vcfg_req_gen, &sender_need_vcfg, &force_idr_flag);
+            }
+            if boost_guard.is_none() && mode != crate::config::CaptureMode::Mock {
+                boost_guard = Some(os_timing::SessionBoostGuard::acquire());
+            }
         }
 
         // On-demand live `winsta0\Winlogon` capture bridge via RelayDesktopService shared memory.
@@ -3222,6 +3696,15 @@ fn run_capture_thread(
             && host_locked.load(Ordering::Acquire)
             && system_ops::cached_service_status().pipe_ready;
         if currently_locked {
+            if dual_atlas_active.swap(false, Ordering::AcqRel) {
+                idle_extra_capturers.clear();
+                last_frame = None;
+                last_atlas_hash = 0;
+                last_resend_at = None;
+                cap_tx.clear();
+                media_epoch.fetch_add(1, Ordering::AcqRel);
+                bump_vcfg_and_idr(&vcfg_req_gen, &sender_need_vcfg, &force_idr_flag);
+            }
             if !was_host_locked {
                 was_host_locked = true;
                 capturer = None;
@@ -3367,6 +3850,7 @@ fn run_capture_thread(
             };
             match init_res {
                 Ok(mut c) => {
+                    zero_copy_accepted.store(true, Ordering::Release);
                     last_static = static_capture.load(Ordering::Acquire);
                     c.set_static_mode(last_static);
                     let bounds = c.capture_bounds();
@@ -3391,10 +3875,267 @@ fn run_capture_thread(
         }
 
         let tick_start = Instant::now();
-        let fps = target.fps.max(1) as u64;
+        let fps = if in_preview_mode {
+            preview_target_fps.load(Ordering::Acquire).clamp(5, 24) as u64
+        } else {
+            target.fps.max(1) as u64
+        };
         let base_period_us = (1_000_000 / fps).max(1_000);
-        let paced_us = pacing_interval_us.load(Ordering::Acquire);
+        let paced_us = if in_preview_mode {
+            base_period_us
+        } else {
+            pacing_interval_us.load(Ordering::Acquire)
+        };
         let frame_period = Duration::from_micros(base_period_us.max(paced_us).min(200_000));
+
+        // Dual-monitor live preview atlas path (single 832x1024 stacked stream, 0 kbps static).
+        if in_preview_mode && preview_dual_atlas_req.load(Ordering::Acquire) {
+            let mut preview_monitors = if mode == crate::config::CaptureMode::Mock {
+                mock_monitors.clone()
+            } else {
+                crate::capture::enumerate_monitors()
+            };
+            preview_monitors.sort_by_key(|m| m.index);
+            preview_monitors.truncate(2);
+            if preview_monitors.len() >= 2 {
+                let target_meta = preview_monitors
+                    .iter()
+                    .find(|m| m.index == target.monitor_index)
+                    .cloned();
+                let mut target_frame_out: Option<CapturedFrame> = None;
+                if let Some(ref mut c) = capturer {
+                    c.set_zero_copy_gpu(false);
+                    match c.capture_next() {
+                        Ok(Some(frame)) => {
+                            last_frame = Some(frame.clone());
+                            target_frame_out = Some(frame);
+                        }
+                        Ok(None) => {
+                            target_frame_out = last_frame
+                                .as_ref()
+                                .and_then(materialize_cpu_frame);
+                        }
+                        Err(err) => {
+                            debug!(%err, monitor_index = target.monitor_index, "live preview atlas primary capture error");
+                            capturer = None;
+                            target_frame_out = last_frame
+                                .as_ref()
+                                .and_then(materialize_cpu_frame);
+                        }
+                    }
+                }
+                idle_extra_capturers.retain(|(idx, _, _)| {
+                    *idx != target.monitor_index && preview_monitors.iter().any(|m| m.index == *idx)
+                });
+                let mut collected: Vec<(u32, CapturedFrame)> = Vec::with_capacity(2);
+                if let (Some(tm), Some(tf)) = (target_meta, target_frame_out) {
+                    collected.push((tm.index, tf));
+                }
+                for mon in preview_monitors
+                    .iter()
+                    .filter(|m| m.index != target.monitor_index)
+                {
+                    let pos = match idle_extra_capturers
+                        .iter()
+                        .position(|(idx, _, _)| *idx == mon.index)
+                    {
+                        Some(p) => p,
+                        None => {
+                            idle_extra_capturers.push((mon.index, None, None));
+                            idle_extra_capturers.len() - 1
+                        }
+                    };
+                    let entry = &mut idle_extra_capturers[pos];
+                    if entry.1.is_none() {
+                        let init_extra = if mode == crate::config::CaptureMode::Mock {
+                            let bounds = CaptureBounds::from_rect(
+                                mon.left,
+                                mon.top,
+                                mon.left.saturating_add(mon.width as i32),
+                                mon.top.saturating_add(mon.height as i32),
+                            );
+                            AutoCapturer::new_mock_with_options(
+                                mon.width,
+                                mon.height,
+                                target.fps,
+                                bounds,
+                                mon.index,
+                                mock_timeout_after_first,
+                            )
+                        } else {
+                            AutoCapturer::new_for_monitor(
+                                mon.width,
+                                mon.height,
+                                target.fps,
+                                mode,
+                                mon.index,
+                            )
+                        };
+                        match init_extra {
+                            Ok(c) => entry.1 = Some(c),
+                            Err(err) => {
+                                debug!(%err, monitor_index = mon.index, "live preview atlas extra capturer unavailable");
+                            }
+                        }
+                    }
+                    let mut extra_frame_out: Option<CapturedFrame> = None;
+                    if let Some(ref mut ec) = entry.1 {
+                        let warmup_attempts = if entry.2.is_none() { 4 } else { 1 };
+                        for attempt in 0..warmup_attempts {
+                            if attempt > 0 {
+                                std::thread::sleep(Duration::from_millis(16));
+                            }
+                            match ec.capture_next() {
+                                Ok(Some(f)) => {
+                                    entry.2 = Some(f.clone());
+                                    extra_frame_out = Some(f);
+                                    break;
+                                }
+                                Ok(None) => {
+                                    extra_frame_out = entry.2.clone();
+                                }
+                                Err(err) => {
+                                    debug!(%err, monitor_index = mon.index, "live preview atlas extra capture error");
+                                    entry.1 = None;
+                                    extra_frame_out = entry.2.clone();
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(ef) = extra_frame_out {
+                        collected.push((mon.index, ef));
+                    }
+                }
+                if collected.len() >= 2 {
+                    if !preview_mode.load(Ordering::Acquire)
+                        || !preview_dual_atlas_req.load(Ordering::Acquire)
+                    {
+                        continue;
+                    }
+                    atlas_partial_ticks = 0;
+                    collected.sort_by_key(|(idx, _)| *idx);
+                    let top = &collected[0].1;
+                    let bottom = &collected[1].1;
+                    let flipped_to_dual = !dual_atlas_active.swap(true, Ordering::AcqRel);
+                    if flipped_to_dual {
+                        last_atlas_hash = 0;
+                        last_resend_at = None;
+                        cap_tx.clear();
+                        media_epoch.fetch_add(1, Ordering::AcqRel);
+                        bump_vcfg_and_idr(&vcfg_req_gen, &sender_need_vcfg, &force_idr_flag);
+                    }
+                    drain_ipc_vcfg(&ipc_need_vcfg, &vcfg_req_gen, &sender_need_vcfg);
+                    let cur_gen = session_gen.load(Ordering::Acquire);
+                    let cur_epoch = media_epoch.load(Ordering::Acquire);
+                    let cur_vcfg_gen = vcfg_req_gen.load(Ordering::Acquire);
+                    let boundary_changed =
+                        cur_gen != seen_gen || cur_epoch != seen_epoch || cur_vcfg_gen != seen_vcfg_gen;
+                    let wants_keyframe =
+                        boundary_changed || force_idr_flag.load(Ordering::Acquire);
+                    let pair_hash = top
+                        .frame_hash
+                        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        ^ bottom.frame_hash.rotate_left(17)
+                        ^ ((top.width as u64) << 16)
+                        ^ ((bottom.height as u64) << 32);
+                    let content_changed = pair_hash != last_atlas_hash;
+                    let cooldown_ok = boundary_changed
+                        || last_resend_at.is_none_or(|t| {
+                            t.elapsed()
+                                >= Duration::from_millis(static_idr_resend_cooldown_ms(
+                                    ewma_rtt.load(Ordering::Acquire),
+                                ))
+                        });
+                    if content_changed || (wants_keyframe && cooldown_ok) {
+                        let slot_idx = atlas_buf_pool
+                            .iter()
+                            .position(|b| Arc::strong_count(b) == 1)
+                            .unwrap_or_else(|| {
+                                atlas_buf_pool.push(Arc::new(Vec::new()));
+                                atlas_buf_pool.len() - 1
+                            });
+                        let buf = Arc::get_mut(&mut atlas_buf_pool[slot_idx])
+                            .expect("pool slot refcount == 1");
+                        let atlas_hash = preview_atlas::compose_dual_vertical_atlas_into(
+                            top,
+                            bottom,
+                            buf,
+                            &mut atlas_x_spans,
+                        );
+                        resend_seq = resend_seq.saturating_add(1);
+                        let atlas_frame = CapturedFrame {
+                            seq: resend_seq,
+                            timestamp_us: std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_micros() as u64,
+                            width: preview_atlas::PREVIEW_DUAL_ATLAS_W,
+                            height: preview_atlas::PREVIEW_DUAL_ATLAS_H,
+                            stride: (preview_atlas::PREVIEW_DUAL_ATLAS_W as usize) * 4,
+                            bgra: Arc::clone(&atlas_buf_pool[slot_idx]),
+                            #[cfg(windows)]
+                            gpu_surface: None,
+                            dirty: true,
+                            frame_hash: atlas_hash,
+                        };
+                        last_atlas_hash = pair_hash;
+                        seen_gen = cur_gen;
+                        seen_epoch = cur_epoch;
+                        seen_vcfg_gen = cur_vcfg_gen;
+                        if !content_changed {
+                            last_resend_at = Some(Instant::now());
+                        } else {
+                            last_resend_at = None;
+                        }
+                        if !preview_mode.load(Ordering::Acquire)
+                            || !preview_dual_atlas_req.load(Ordering::Acquire)
+                            || media_epoch.load(Ordering::Acquire) != cur_epoch
+                        {
+                            continue;
+                        }
+                        if cap_tx.push(atlas_frame).is_err() {
+                            break;
+                        }
+                        next_deadline = Some(tick_start + frame_period);
+                        sleeper.sleep_until(tick_start + frame_period);
+                        continue;
+                    }
+                    sleeper.sleep_until(tick_start + frame_period);
+                    continue;
+                } else if atlas_partial_ticks < 6 {
+                    atlas_partial_ticks += 1;
+                    sleeper.sleep_until(Instant::now() + Duration::from_millis(40));
+                    continue;
+                }
+                // Secondary monitor failed to warm up; fall back to single-monitor preview.
+                if dual_atlas_active.swap(false, Ordering::AcqRel) {
+                    last_atlas_hash = 0;
+                    last_resend_at = None;
+                    cap_tx.clear();
+                    media_epoch.fetch_add(1, Ordering::AcqRel);
+                    bump_vcfg_and_idr(&vcfg_req_gen, &sender_need_vcfg, &force_idr_flag);
+                }
+            } else {
+                idle_extra_capturers.clear();
+                if dual_atlas_active.swap(false, Ordering::AcqRel) {
+                    last_atlas_hash = 0;
+                    last_resend_at = None;
+                    cap_tx.clear();
+                    media_epoch.fetch_add(1, Ordering::AcqRel);
+                    bump_vcfg_and_idr(&vcfg_req_gen, &sender_need_vcfg, &force_idr_flag);
+                }
+            }
+        } else if in_preview_mode {
+            idle_extra_capturers.clear();
+            if dual_atlas_active.swap(false, Ordering::AcqRel) {
+                last_atlas_hash = 0;
+                last_resend_at = None;
+                cap_tx.clear();
+                media_epoch.fetch_add(1, Ordering::AcqRel);
+                bump_vcfg_and_idr(&vcfg_req_gen, &sender_need_vcfg, &force_idr_flag);
+            }
+        }
 
         let mut captured_frame = false;
         if let Some(ref mut c) = capturer {
@@ -3412,6 +4153,13 @@ fn run_capture_thread(
                 last_static = cur_static;
                 c.set_static_mode(cur_static);
             }
+            let preview_jpeg_due =
+                watch_on && last_preview_sent_at.is_none_or(|t| t.elapsed() >= PREVIEW_INTERVAL);
+            c.set_zero_copy_gpu(
+                allow_zero_copy_gpu
+                    && !preview_jpeg_due
+                    && zero_copy_accepted.load(Ordering::Acquire),
+            );
             match c.capture_next() {
                 Ok(Some(frame)) => {
                     captured_frame = true;
@@ -3439,7 +4187,7 @@ fn run_capture_thread(
                                 height: frame.height,
                             });
                             last_preview_state = HostScreenState::PrivacyBlackout;
-                        } else {
+                        } else if !frame.bgra.is_empty() {
                             let _ = preview_enc_tx.try_send(PreviewEncodeJob::Frame {
                                 frame: frame.clone(),
                                 screen_state: HostScreenState::Active,
@@ -3543,6 +4291,25 @@ fn run_capture_thread(
     drop(boost_guard);
 }
 
+fn materialize_cpu_frame(frame: &CapturedFrame) -> Option<CapturedFrame> {
+    if !frame.bgra.is_empty() {
+        return Some(frame.clone());
+    }
+    #[cfg(windows)]
+    {
+        let buf = frame.ensure_cpu_bgra().ok()?;
+        let mut out = frame.clone();
+        out.stride = (out.width as usize) * 4;
+        out.bgra = buf;
+        out.gpu_surface = None;
+        Some(out)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_encode_thread(
     _init_w: u16,
@@ -3567,6 +4334,10 @@ fn run_encode_thread(
     user_display_override: Arc<AtomicBool>,
     target_bitrate_kbps: Arc<AtomicU32>,
     pacing_interval_us: Arc<AtomicU64>,
+    preview_mode: Arc<AtomicBool>,
+    preview_target_fps: Arc<AtomicU8>,
+    dual_atlas_active: Arc<AtomicBool>,
+    zero_copy_accepted: Arc<AtomicBool>,
     desired_codec: Arc<AtomicU8>,
     encoded_frames: Arc<AtomicU64>,
     skipped_frames: Arc<AtomicU64>,
@@ -3581,12 +4352,17 @@ fn run_encode_thread(
     let mut last_pushed_epoch = 0u64;
     let mut last_pushed_was_idr = false;
     let mut last_bitrate = init_bitrate_kbps;
+    let mut hw_configured_bitrate = init_bitrate_kbps;
+    let mut last_encoded_bitrate = init_bitrate_kbps;
+    let mut last_auto_br_reconf_at: Option<Instant> = None;
+    let mut last_static_refine_at: Option<Instant> = None;
     let init_reconf = *reconf_rx.borrow();
     let mut target_w = init_reconf.width;
     let mut target_h = init_reconf.height;
     let mut target_fps = init_fps.max(1);
     let mut scale_to_target = init_reconf.scale_to_target;
-    let mut last_enc_params: Option<(u16, u16, u8, VideoCodec)> = None;
+    let mut last_enc_params: Option<(u16, u16, u8, VideoCodec, bool)> = None;
+    let mut last_capture_device: Option<(i64, usize)> = None;
     let mut next_encode_deadline: Option<Instant> = None;
     let mut last_pushed_extradata: Option<Vec<u8>> = None;
 
@@ -3598,6 +4374,7 @@ fn run_encode_thread(
             BlockingPop::Idle => {
                 encoder = None;
                 last_enc_params = None;
+                last_capture_device = None;
                 last_pushed_extradata = None;
                 next_encode_deadline = None;
                 filter.reset();
@@ -3616,6 +4393,7 @@ fn run_encode_thread(
         if !connected.load(Ordering::Acquire) {
             encoder = None;
             last_enc_params = None;
+            last_capture_device = None;
             last_pushed_extradata = None;
             next_encode_deadline = None;
             filter.reset();
@@ -3654,27 +4432,57 @@ fn run_encode_thread(
 
         let lan_direct = is_lan_direct.load(Ordering::Acquire);
         let manual_disp = user_display_override.load(Ordering::Acquire);
-        // Smart WAN Relay profile + P2P WAN 60fps + explicit DisplayConfig target scaling (`WIN-06`).
-        let (enc_w, enc_h, base_nominal_fps) = resolve_encode_dimensions(
-            frame.width,
-            frame.height,
-            target_w,
-            target_h,
-            target_fps,
-            lan_direct,
-            manual_disp,
-            scale_to_target,
-        );
-        let (nominal_fps, pacing, paced_fps) = {
-            let f = flow.lock().unwrap();
-            let fps = if f.has_user_ceiling_fps() || lan_direct {
-                base_nominal_fps.max(target_fps)
-            } else if f.is_direct_link() && !manual_disp {
-                base_nominal_fps.max(target_fps.min(60))
+        let is_preview = preview_mode.load(Ordering::Acquire);
+        let is_dual_atlas = is_preview
+            && dual_atlas_active.load(Ordering::Acquire)
+            && frame.width == preview_atlas::PREVIEW_DUAL_ATLAS_W
+            && frame.height == preview_atlas::PREVIEW_DUAL_ATLAS_H;
+        let (enc_w, enc_h, nominal_fps, pacing, paced_fps) = if is_preview {
+            let p_fps = preview_target_fps.load(Ordering::Acquire).clamp(5, 24);
+            let (pw, ph) = if is_dual_atlas {
+                (
+                    preview_atlas::PREVIEW_DUAL_ATLAS_W,
+                    preview_atlas::PREVIEW_DUAL_ATLAS_H,
+                )
             } else {
-                base_nominal_fps
+                preview_atlas::compute_preview_stream_dims(
+                    frame.width,
+                    frame.height,
+                    preview_atlas::PREVIEW_SINGLE_MAX_W,
+                    preview_atlas::PREVIEW_SINGLE_MAX_H,
+                )
             };
-            (fps, f.pre_encode_pacing(fps, lan_direct), f.target_fps())
+            let min_interval_us = (1_000_000u64 / p_fps as u64).max(40_000);
+            let p_pacing = flow::PreEncodePacing {
+                min_interval_ms: min_interval_us / 1_000,
+                min_interval_us,
+                should_pause: false,
+            };
+            (pw, ph, p_fps, p_pacing, p_fps)
+        } else {
+            // Smart WAN Relay profile + P2P WAN 60fps + explicit DisplayConfig target scaling (`WIN-06`).
+            let (ew, eh, base_nominal_fps) = resolve_encode_dimensions(
+                frame.width,
+                frame.height,
+                target_w,
+                target_h,
+                target_fps,
+                lan_direct,
+                manual_disp,
+                scale_to_target,
+            );
+            let (nf, pc, pf) = {
+                let f = flow.lock().unwrap();
+                let fps = if f.has_user_ceiling_fps() || lan_direct {
+                    base_nominal_fps.max(target_fps)
+                } else if f.is_direct_link() && !manual_disp {
+                    base_nominal_fps.max(target_fps.min(60))
+                } else {
+                    base_nominal_fps
+                };
+                (fps, f.pre_encode_pacing(fps, lan_direct), f.target_fps())
+            };
+            (ew, eh, nf, pc, pf)
         };
         pacing_interval_us.store(pacing.min_interval_us, Ordering::Release);
 
@@ -3686,7 +4494,26 @@ fn run_encode_thread(
         let mut force_idr = explicit_idr || wants_vcfg_gen;
         if encoder.is_none() {
             let br = target_bitrate_kbps.load(Ordering::Acquire);
-            match MfH264Encoder::new_with_src_size_and_codec(
+            #[cfg(windows)]
+            let init_res = {
+                let shared_d3d11 = frame
+                    .gpu_surface
+                    .as_ref()
+                    .map(|g| (g.device.clone(), g.adapter_luid));
+                MfH264Encoder::new_with_src_size_codec_and_device(
+                    frame.width,
+                    frame.height,
+                    enc_w,
+                    enc_h,
+                    nominal_fps,
+                    br,
+                    preference,
+                    target_codec,
+                    shared_d3d11,
+                )
+            };
+            #[cfg(not(windows))]
+            let init_res = MfH264Encoder::new_with_src_size_and_codec(
                 frame.width,
                 frame.height,
                 enc_w,
@@ -3695,7 +4522,8 @@ fn run_encode_thread(
                 br,
                 preference,
                 target_codec,
-            ) {
+            );
+            match init_res {
                 Ok(enc) => {
                     info!(
                         backend = enc.backend_name(),
@@ -3711,9 +4539,22 @@ fn run_encode_thread(
                         lan_direct,
                         "MfH264Encoder initialized"
                     );
+                    #[cfg(windows)]
+                    if let Some(ref g) = frame.gpu_surface {
+                        last_capture_device = Some((
+                            g.adapter_luid,
+                            windows::core::Interface::as_raw(&g.device) as usize,
+                        ));
+                        zero_copy_accepted.store(
+                            enc.uses_shared_d3d11_device(&g.device),
+                            Ordering::Release,
+                        );
+                    }
                     encoder = Some(enc);
                     last_bitrate = br;
-                    last_enc_params = Some((enc_w, enc_h, nominal_fps, target_codec));
+                    hw_configured_bitrate = br;
+                    last_encoded_bitrate = br;
+                    last_enc_params = Some((enc_w, enc_h, nominal_fps, target_codec, is_dual_atlas));
                     force_idr = true;
                     sender_need_vcfg.store(true, Ordering::Release);
                 }
@@ -3728,7 +4569,8 @@ fn run_encode_thread(
             }
         }
 
-        let params_changed = last_enc_params != Some((enc_w, enc_h, nominal_fps, target_codec));
+        let params_changed =
+            last_enc_params != Some((enc_w, enc_h, nominal_fps, target_codec, is_dual_atlas));
         if params_changed {
             force_idr = true;
         }
@@ -3779,6 +4621,16 @@ fn run_encode_thread(
             pending_next_deadline = Some(next_dl);
         }
 
+        let cur_br_pre = target_bitrate_kbps.load(Ordering::Acquire);
+        let static_refine_idr = !force_idr
+            && cur_br_pre >= last_encoded_bitrate.saturating_mul(130) / 100
+            && last_static_refine_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+            && filter.check_encode(frame.frame_hash, enc_w, enc_h, false).is_none();
+        if static_refine_idr {
+            force_idr = true;
+            last_static_refine_at = Some(Instant::now());
+        }
+
         let Some(filter_decision) =
             filter.check_encode(frame.frame_hash, enc_w, enc_h, force_idr)
         else {
@@ -3797,20 +4649,57 @@ fn run_encode_thread(
         let cur_br = target_bitrate_kbps.load(Ordering::Acquire);
         enc.set_pacing_fps(paced_fps);
         let requested_codec_changed =
-            last_enc_params.is_some_and(|(_, _, _, prev_codec)| prev_codec != target_codec);
-        let hw_bitrate_reconf = quality_gen_changed
+            last_enc_params.is_some_and(|(_, _, _, prev_codec, _)| prev_codec != target_codec);
+        let auto_br_drift = cur_br.abs_diff(hw_configured_bitrate);
+        let auto_br_threshold = (hw_configured_bitrate.saturating_mul(40) / 100).max(2_000);
+        let auto_br_reconf = !enc.supports_reliable_live_bitrate()
+            && auto_br_drift >= auto_br_threshold
+            && last_auto_br_reconf_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+        let hw_bitrate_reconf = (quality_gen_changed || auto_br_reconf)
             && !enc.supports_reliable_live_bitrate()
-            && cur_br != last_bitrate;
+            && cur_br != hw_configured_bitrate;
         if quality_gen_changed {
             seen_quality_gen = cur_quality_gen;
         }
+        #[cfg(windows)]
+        let luid_changed = frame.gpu_surface.as_ref().is_some_and(|g| {
+            let cur = (
+                g.adapter_luid,
+                windows::core::Interface::as_raw(&g.device) as usize,
+            );
+            last_capture_device.is_some_and(|prev| prev != cur)
+        });
+        #[cfg(not(windows))]
+        let luid_changed = false;
         if (params_changed
             && (enc.dimensions() != (enc_w, enc_h)
                 || enc.fps() != nominal_fps
                 || requested_codec_changed))
             || hw_bitrate_reconf
+            || luid_changed
         {
-            if let Err(err) = enc.reconfigure_with_src_and_codec(
+            if hw_bitrate_reconf {
+                last_auto_br_reconf_at = Some(Instant::now());
+            }
+            #[cfg(windows)]
+            let reconf_res = {
+                let shared_d3d11 = frame
+                    .gpu_surface
+                    .as_ref()
+                    .map(|g| (g.device.clone(), g.adapter_luid));
+                enc.reconfigure_with_src_codec_and_device(
+                    frame.width,
+                    frame.height,
+                    enc_w,
+                    enc_h,
+                    nominal_fps,
+                    cur_br,
+                    target_codec,
+                    shared_d3d11,
+                )
+            };
+            #[cfg(not(windows))]
+            let reconf_res = enc.reconfigure_with_src_and_codec(
                 frame.width,
                 frame.height,
                 enc_w,
@@ -3818,7 +4707,8 @@ fn run_encode_thread(
                 nominal_fps,
                 cur_br,
                 target_codec,
-            ) {
+            );
+            if let Err(err) = reconf_res {
                 warn!(%err, "MfH264Encoder reconfigure failed");
                 if explicit_idr {
                     force_idr_flag.store(true, Ordering::Release);
@@ -3839,15 +4729,27 @@ fn run_encode_thread(
                 lan_direct,
                 "MfH264Encoder reconfigured"
             );
+            #[cfg(windows)]
+            if let Some(ref g) = frame.gpu_surface {
+                last_capture_device = Some((
+                    g.adapter_luid,
+                    windows::core::Interface::as_raw(&g.device) as usize,
+                ));
+                zero_copy_accepted.store(
+                    enc.uses_shared_d3d11_device(&g.device),
+                    Ordering::Release,
+                );
+            }
             last_bitrate = cur_br;
-            last_enc_params = Some((enc_w, enc_h, nominal_fps, target_codec));
+            hw_configured_bitrate = cur_br;
+            last_enc_params = Some((enc_w, enc_h, nominal_fps, target_codec, is_dual_atlas));
             flow.lock().unwrap().on_media_reconfigure();
             cur_epoch = media_epoch.fetch_add(1, Ordering::AcqRel) + 1;
             seen_epoch = cur_epoch;
             sender_need_vcfg.store(true, Ordering::Release);
             force_idr = true;
         } else {
-            last_enc_params = Some((enc_w, enc_h, nominal_fps, target_codec));
+            last_enc_params = Some((enc_w, enc_h, nominal_fps, target_codec, is_dual_atlas));
             if cur_br != last_bitrate && enc.set_bitrate(cur_br).is_ok() {
                 last_bitrate = cur_br;
             }
@@ -3858,9 +4760,17 @@ fn run_encode_thread(
             let encode_started = Instant::now();
             match enc.encode_to_size(&frame, enc_w, enc_h, force_idr) {
                 Ok(encoded) => {
+                    #[cfg(windows)]
+                    if let Some(ref g) = frame.gpu_surface {
+                        zero_copy_accepted.store(
+                            enc.uses_shared_d3d11_device(&g.device),
+                            Ordering::Release,
+                        );
+                    }
                     let consumed_input = encoded.fed_input;
                     if consumed_input {
                         filter.commit_encoded(filter_decision);
+                        last_encoded_bitrate = cur_br;
                         encoded_frames.store(filter.encoded_count(), Ordering::Release);
                         next_encode_deadline = if force_idr {
                             Some(encode_started + pace_interval)
@@ -3894,6 +4804,7 @@ fn run_encode_thread(
                             height: enc_h,
                             fps: enc.fps(),
                             extradata: ext,
+                            is_dual_atlas,
                         })
                     } else if (wants_vcfg_gen || encoded.is_idr) && !enc.extradata().is_empty() {
                         Some(VideoConfig {
@@ -3902,6 +4813,7 @@ fn run_encode_thread(
                             height: enc_h,
                             fps: enc.fps(),
                             extradata: enc.extradata().to_vec(),
+                            is_dual_atlas,
                         })
                     } else {
                         None
@@ -3913,6 +4825,7 @@ fn run_encode_thread(
                         media_epoch: cur_epoch,
                         width: enc_w,
                         height: enc_h,
+                        is_dual_atlas,
                         video_config: vcfg,
                         video_frame: VideoFrame {
                             is_idr: pushed_is_idr,

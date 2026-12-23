@@ -50,6 +50,8 @@ data class AppUiSettings(
     val defaultResolutionMode: String = "native", // "native" | "1080p" | "720p"
     val defaultBitrateKbps: Int = 15000, // 8000 | 15000 | 25000 | 35000
     val previewQuality: String = "hd", // "standard" | "hd" | "ultra"
+    val enableHomeLiveVideoStream: Boolean = true,
+    val enableRemoteAudio: Boolean = true,
 ) {
     fun toTouchSettings(): TouchSettings = TouchSettings(
         pointerSensitivity = cursorSensitivity,
@@ -150,6 +152,8 @@ class AppPreferences(context: Context) {
             .putString("default_resolution_mode", next.defaultResolutionMode)
             .putInt("default_bitrate_kbps", next.defaultBitrateKbps)
             .putString("preview_quality", next.previewQuality)
+            .putBoolean("enable_home_live_video_stream", next.enableHomeLiveVideoStream)
+            .putBoolean("enable_remote_audio", next.enableRemoteAudio)
             .apply()
     }
 
@@ -259,6 +263,8 @@ class AppPreferences(context: Context) {
             previewQuality = prefs.getString("preview_quality", "hd").orEmpty().lowercase().let {
                 if (it in setOf("standard", "ultra")) it else "hd"
             },
+            enableHomeLiveVideoStream = prefs.getBoolean("enable_home_live_video_stream", true),
+            enableRemoteAudio = prefs.getBoolean("enable_remote_audio", true),
         )
     }
 

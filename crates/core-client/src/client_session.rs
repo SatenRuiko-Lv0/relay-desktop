@@ -97,6 +97,7 @@ async fn run_client_engine(
 ) {
     let mut current_mode = config.transport_mode;
     let mut p2p_enabled = config.enable_lan_probe;
+    let mut current_session_mode = config.initial_session_mode;
     let mut backoff = ReconnectBackoff::new(config.reconnect.clone());
     let mut ever_connected = false;
     let mut reconnect_count: u32 = 0;
@@ -129,6 +130,7 @@ async fn run_client_engine(
             &config,
             &mut current_mode,
             &mut p2p_enabled,
+            &mut current_session_mode,
             ever_connected,
             &mut cmd_rx,
             &event_tx,
@@ -300,6 +302,7 @@ async fn run_single_client_attempt(
     config: &SessionConfig,
     current_mode: &mut TransportMode,
     p2p_enabled: &mut bool,
+    current_session_mode: &mut Option<core_proto::SessionModeConfig>,
     is_reconnect: bool,
     cmd_rx: &mut mpsc::Receiver<SessionCommand>,
     event_tx: &mpsc::Sender<SessionEvent>,
@@ -363,6 +366,7 @@ async fn run_single_client_attempt(
             credential,
             identity,
             config,
+            *current_session_mode,
             event_tx,
         ) => Ok(res),
     };
@@ -444,6 +448,22 @@ async fn run_single_client_attempt(
     )
     .await;
 
+    // Send initial preview mode directive immediately after open_media before RequestIdr.
+    if let Some(mode_cfg) = *current_session_mode {
+        if mode_cfg.mode == core_proto::SessionMode::Preview {
+            if let Err(outcome) = send_startup_control(
+                transport.as_ref(),
+                &mut aead,
+                FramePayload::SessionModeConfig(mode_cfg),
+                event_tx,
+            )
+            .await
+            {
+                return outcome;
+            }
+        }
+    }
+
     // Request IDR automatically on initial connect and reconnect recovery.
     let idr_reason = if is_reconnect {
         IdrReason::Recovery
@@ -512,6 +532,8 @@ async fn run_single_client_attempt(
         config,
         current_mode,
         p2p_enabled,
+        current_session_mode,
+        backoff,
         cmd_rx,
         event_tx,
         state_tx,
@@ -610,13 +632,17 @@ async fn perform_client_e2ee_auth(
     credential: &ClientCredential,
     identity: &IdentityKeypair,
     config: &SessionConfig,
+    session_mode: Option<core_proto::SessionModeConfig>,
     event_tx: &mpsc::Sender<SessionEvent>,
 ) -> Result<AeadSession, ClientError> {
-    let (hs, hello) = ClientAuthHandshake::start(
+    let is_preview = session_mode
+        .is_some_and(|m| m.mode == core_proto::SessionMode::Preview);
+    let (hs, hello) = ClientAuthHandshake::start_with_preview(
         identity,
         credential.room_id.clone(),
         config.capabilities.clone(),
         Some(credential.host_id_pub),
+        is_preview,
     )?;
     let hello_frame = Frame::new(1, 0, FramePayload::AuthHello(hello))?;
     let hello_wire = encode_cleartext(&hello_frame)?;
@@ -789,6 +815,8 @@ async fn run_active_client_loop(
     config: &SessionConfig,
     current_mode: &mut TransportMode,
     p2p_enabled: &mut bool,
+    current_session_mode: &mut Option<core_proto::SessionModeConfig>,
+    backoff: &mut ReconnectBackoff,
     cmd_rx: &mut mpsc::Receiver<SessionCommand>,
     event_tx: &mpsc::Sender<SessionEvent>,
     state_tx: &watch::Sender<SessionState>,
@@ -1238,6 +1266,12 @@ async fn run_active_client_loop(
                         );
                     }
                     Some(SessionCommand::SendControl { payload, reply }) => {
+                        if let FramePayload::SessionModeConfig(mode_cfg) = &payload {
+                            *current_session_mode = Some(*mode_cfg);
+                            if mode_cfg.mode == core_proto::SessionMode::Interactive {
+                                backoff.set_enabled(true);
+                            }
+                        }
                         queue_ctrl(payload, Some(reply));
                     }
                     Some(SessionCommand::SendMedia { payload, reply }) => {

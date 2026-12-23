@@ -693,6 +693,17 @@ private fun SettingsDisplayQualitySubPage(
                         fontSize = 11.5.sp,
                         lineHeight = 16.sp,
                     )
+                    HorizontalDivider(color = colors.outlineVariant)
+                    SettingSwitchRow(
+                        title = "首页实时视频流预览",
+                        summary = "开启后在 Wi-Fi 与移动网络下自动流式播放实时桌面（静态画面自动 0 流量），点击秒进全屏控制",
+                        checked = uiSettings.enableHomeLiveVideoStream,
+                        accent = accent,
+                        icon = GlassIcons.Display,
+                        onCheckedChange = { enabled ->
+                            onUpdateUiSettings { it.copy(enableHomeLiveVideoStream = enabled) }
+                        },
+                    )
                 }
             }
         }

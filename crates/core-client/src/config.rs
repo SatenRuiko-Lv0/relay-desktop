@@ -439,6 +439,9 @@ pub struct SessionConfig {
     pub vps_enroll_relay_token: Option<String>,
     /// Public RFC 5389 UDP STUN servers queried in parallel with self-hosted RPS STUN.
     pub stun_servers: Vec<String>,
+    /// Optional initial `SessionModeConfig` sent right after authentication/open_media for
+    /// read-only home live video preview sessions (`None` = normal `Interactive` session).
+    pub initial_session_mode: Option<core_proto::SessionModeConfig>,
 }
 
 impl Default for SessionConfig {
@@ -470,6 +473,7 @@ impl Default for SessionConfig {
             allow_vps_key_auto_enroll: false,
             vps_enroll_relay_token: None,
             stun_servers: core_transport::default_stun_servers(),
+            initial_session_mode: None,
         }
     }
 }

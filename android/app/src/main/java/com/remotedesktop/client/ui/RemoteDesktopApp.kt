@@ -12,6 +12,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -47,6 +48,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInteropFilter
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -88,6 +90,7 @@ import uniffi.core_client_ffi.FfiOnlineHost
 import uniffi.core_client_ffi.FfiQualityConfig
 import uniffi.core_client_ffi.FfiSessionState
 import uniffi.core_client_ffi.FfiTransportMode
+import uniffi.core_client_ffi.FfiVideoCodec
 import uniffi.core_client_ffi.FfiVideoConfig
 
 @Composable
@@ -132,6 +135,10 @@ fun RemoteDesktopApp(
     val connectionHistory by appPreferences.history.collectAsState()
     val hostPrefs by appPreferences.hostPrefs.collectAsState()
     val silentActionInProgress by rustBridge.silentActionInProgress.collectAsState()
+    val isPreviewSession by rustBridge.isPreviewSession.collectAsState()
+    val previewRoomId by rustBridge.previewRoomId.collectAsState()
+    val videoDualAtlas by rustBridge.videoDualAtlas.collectAsState()
+    val firstFrameRendered by mediaPipeline.firstFrameRenderedFlow.collectAsState()
     val context = LocalContext.current
     val unlockStore = remember(context) { SecureUnlockCredentialStore(context) }
     var unlockStoreVersion by remember { mutableIntStateOf(0) }
@@ -143,7 +150,7 @@ fun RemoteDesktopApp(
         }
     }
 
-    val showStreamView = !silentActionInProgress && when (sessionState) {
+    val showStreamView = !silentActionInProgress && !isPreviewSession && when (sessionState) {
         is FfiSessionState.Connecting,
         is FfiSessionState.WaitingForPeer,
         is FfiSessionState.Authenticating,
@@ -212,6 +219,10 @@ fun RemoteDesktopApp(
                 showConnectionHud = uiSettings.showConnectionHud,
                 onToggleShowConnectionHud = { enabled ->
                     appPreferences.updateSettings { it.copy(showConnectionHud = enabled) }
+                },
+                remoteAudioEnabled = uiSettings.enableRemoteAudio,
+                onToggleRemoteAudio = { enabled ->
+                    appPreferences.updateSettings { it.copy(enableRemoteAudio = enabled) }
                 },
                 showVirtualMouseWheel = uiSettings.showVirtualMouseWheel,
                 onToggleVirtualMouseWheel = { enabled ->
@@ -328,6 +339,21 @@ fun RemoteDesktopApp(
                 relayGeoPolicy = relayGeoPolicy,
                 onRefreshRelayGeoPolicy = { rustBridge.refreshRelayGeoPolicy() },
                 onUpdateRelayGeoPolicy = { mode -> rustBridge.updateRelayGeoPolicy(mode) },
+                mediaPipeline = mediaPipeline,
+                livePreviewRoomId = if (isPreviewSession) previewRoomId else null,
+                livePreviewDualAtlas = isPreviewSession && videoDualAtlas,
+                livePreviewFirstFrame = isPreviewSession && firstFrameRendered,
+                livePreviewVideoSize = decodedVideoSize ?: videoConfig?.let { it.width.toInt() to it.height.toInt() },
+                onStartLivePreviewStream = { host, quality, preferDual ->
+                    rustBridge.startLivePreviewStream(host, quality, preferDual)
+                },
+                onStopLivePreviewStream = {
+                    rustBridge.stopLivePreviewStream()
+                },
+                onPreparePreviewHandoff = { snapshot ->
+                    rustBridge.setTransitionSnapshot(snapshot)
+                    mediaPipeline.beginSurfaceHandoff(1_500L)
+                },
             )
         }
 
@@ -455,6 +481,8 @@ private fun RemoteSessionScreen(
     onlineHosts: List<FfiOnlineHost>,
     showConnectionHud: Boolean,
     onToggleShowConnectionHud: (Boolean) -> Unit,
+    remoteAudioEnabled: Boolean = true,
+    onToggleRemoteAudio: (Boolean) -> Unit = {},
     showVirtualMouseWheel: Boolean,
     onToggleVirtualMouseWheel: (Boolean) -> Unit,
     showLeftMouseButtons: Boolean,
@@ -484,6 +512,7 @@ private fun RemoteSessionScreen(
     var reportedZoomScale by remember { mutableFloatStateOf(touchEngine.viewportTransform.scale) }
     var viewSizeW by remember { mutableFloatStateOf(0f) }
     var viewSizeH by remember { mutableFloatStateOf(0f) }
+    val hevcSupported = remember { rustBridge.detectHardwareHevcSupport() }
     var panelUiState by remember {
         val (w, h) = resolveResolutionModeDims(defaultResolutionMode)
         mutableStateOf(
@@ -491,6 +520,7 @@ private fun RemoteSessionScreen(
                 selectedWidth = w,
                 selectedHeight = h,
                 selectedMaxBitrate = defaultBitrateKbps.coerceIn(2000, 35000).toUInt(),
+                selectedCodec = if (hevcSupported) FfiVideoCodec.HEVC else FfiVideoCodec.H264,
             )
         )
     }
@@ -508,7 +538,6 @@ private fun RemoteSessionScreen(
     val cursorUnshiftedPosState = remember { mutableStateOf(touchEngine.currentCursorUnliftedScreenPos()) }
     var surfaceViewRef by remember { mutableStateOf<SurfaceView?>(null) }
     var cursorViewRef by remember { mutableStateOf<LocalCursorOverlayView?>(null) }
-    var activeRipples by remember { mutableStateOf<List<TouchFeedbackEvent>>(emptyList()) }
     var bannerText by remember { mutableStateOf<String?>(null) }
     var isUnlocking by remember { mutableStateOf(false) }
     var showUnlockPasswordDialog by remember { mutableStateOf(false) }
@@ -658,6 +687,7 @@ private fun RemoteSessionScreen(
             selectedWidth = w,
             selectedHeight = h,
             selectedMaxBitrate = defaultBitrateKbps.coerceIn(2000, 35000).toUInt(),
+            selectedCodec = if (hevcSupported) FfiVideoCodec.HEVC else FfiVideoCodec.H264,
             directCommitEnabled = panelUiState.directCommitEnabled,
         )
         userPickedFps = false
@@ -749,7 +779,10 @@ private fun RemoteSessionScreen(
 
     LaunchedEffect(sessionState is FfiSessionState.Connected) {
         if (sessionState !is FfiSessionState.Connected) {
-            panelUiState = ControlPanelUiState(directCommitEnabled = panelUiState.directCommitEnabled)
+            panelUiState = ControlPanelUiState(
+                    selectedCodec = if (hevcSupported) FfiVideoCodec.HEVC else FfiVideoCodec.H264,
+                    directCommitEnabled = panelUiState.directCommitEnabled,
+                )
             userPickedFps = false
             effectiveStickyTracker.releaseAll()
             drawerExpanded = false
@@ -780,11 +813,10 @@ private fun RemoteSessionScreen(
         }
     }
 
-    // Collect touch feedback events for instant haptic + visual ripples + 3-finger keyboard toggle
+    // Collect touch feedback events for instant haptic + 3-finger keyboard toggle
+    // (visual ripple list state is isolated inside TrackpadRippleLayer to avoid recomposing SurfaceView)
     LaunchedEffect(touchFeedbackEvents) {
         touchFeedbackEvents.collect { ev ->
-            val uiEvent = ev.copy(timestampMs = System.currentTimeMillis())
-            activeRipples = (activeRipples + uiEvent).takeLast(8)
             when (ev.type) {
                 TouchFeedbackType.LONG_PRESS_ARMED,
                 TouchFeedbackType.RIGHT_CLICK -> {
@@ -1028,6 +1060,15 @@ private fun RemoteSessionScreen(
                 .zIndex(0f),
         )
 
+        SessionTransitionOverlay(
+            rustBridge = rustBridge,
+            mediaPipeline = mediaPipeline,
+            modifier = Modifier
+                .offset { IntOffset(fitRect.left.roundToInt(), fitRect.top.roundToInt()) }
+                .size(svWidthDp, svHeightDp)
+                .zIndex(0.5f),
+        )
+
         // 120Hz local trackpad cursor overlay (hidden while radial virtual mouse renders its built-in 0-lag arrow)
         val showLocalCursor = inputMode == InputMode.TRACKPAD && !(showVirtualMouseWheel && virtualMouseExpanded)
         if (showLocalCursor) {
@@ -1049,13 +1090,10 @@ private fun RemoteSessionScreen(
             )
         }
 
-        // 0ms visual touch ripples in mouse mode
+        // 0ms visual touch ripples in mouse mode (isolated state scope prevents SurfaceView recomposition)
         if (inputMode == InputMode.TRACKPAD) {
-            TouchFeedbackOverlay(
-                feedbackEvents = activeRipples,
-                onPruneExpired = { nowMs ->
-                    activeRipples = activeRipples.filter { (nowMs - it.timestampMs) < 460L }
-                },
+            TrackpadRippleLayer(
+                touchFeedbackEvents = touchFeedbackEvents,
                 modifier = Modifier
                     .fillMaxSize()
                     .zIndex(1f),
@@ -1228,6 +1266,8 @@ private fun RemoteSessionScreen(
             onTargetFpsChanged = onTargetFpsChanged,
             showConnectionHud = showConnectionHud,
             onToggleShowConnectionHud = onToggleShowConnectionHud,
+            remoteAudioEnabled = remoteAudioEnabled,
+            onToggleRemoteAudio = onToggleRemoteAudio,
             showVirtualMouseWheel = showVirtualMouseWheel,
             onToggleVirtualMouseWheel = { enabled ->
                 if (!enabled) {
@@ -1355,7 +1395,10 @@ private fun RemoteSessionScreen(
                 virtualMouseBtnPressed = false
                 virtualMouseInteracting = false
                 leftMouseTriggersVisible = false
-                panelUiState = ControlPanelUiState(directCommitEnabled = panelUiState.directCommitEnabled)
+                panelUiState = ControlPanelUiState(
+                    selectedCodec = if (hevcSupported) FfiVideoCodec.HEVC else FfiVideoCodec.H264,
+                    directCommitEnabled = panelUiState.directCommitEnabled,
+                )
                 cursorModel.setLocalPositionLocked(false)
                 resetVirtualMouseShift()
                 syncTransformAndCursorImmediately()
@@ -1370,6 +1413,7 @@ private fun RemoteSessionScreen(
             zoomEnabled = zoomEnabled,
             p2pEnabled = p2pEnabled,
             rightBlackBarDp = rightBlackBarDp,
+            hevcSupported = hevcSupported,
             onSelectNetworkMode = { p2pDirect ->
                 rustBridge.selectSimplifiedNetworkMode(p2pDirect)
                 showBanner(if (p2pDirect) "已切换为智能直连（优先 LAN/P2P，失败无感回退中继）" else "已切换为仅走极速中继")
@@ -1623,6 +1667,8 @@ private fun SessionRightControlsLayer(
     onTargetFpsChanged: (Int) -> Unit = {},
     showConnectionHud: Boolean,
     onToggleShowConnectionHud: (Boolean) -> Unit,
+    remoteAudioEnabled: Boolean = true,
+    onToggleRemoteAudio: (Boolean) -> Unit = {},
     showVirtualMouseWheel: Boolean,
     onToggleVirtualMouseWheel: (Boolean) -> Unit,
     showLeftMouseButtons: Boolean,
@@ -1669,6 +1715,7 @@ private fun SessionRightControlsLayer(
     p2pEnabled: Boolean,
     onSelectNetworkMode: (Boolean) -> Unit,
     rightBlackBarDp: Dp = 0.dp,
+    hevcSupported: Boolean = false,
     onToggleZoomEnabled: (Boolean) -> Unit,
     hasSavedUnlockPassword: Boolean,
     onOpenUnlockPasswordDialog: (FfiHostLockState) -> Unit,
@@ -1702,6 +1749,8 @@ private fun SessionRightControlsLayer(
         onTargetFpsChanged = onTargetFpsChanged,
         showConnectionHud = showConnectionHud,
         onToggleShowConnectionHud = onToggleShowConnectionHud,
+        remoteAudioEnabled = remoteAudioEnabled,
+        onToggleRemoteAudio = onToggleRemoteAudio,
         showVirtualMouseWheel = showVirtualMouseWheel,
         onToggleVirtualMouseWheel = onToggleVirtualMouseWheel,
         showLeftMouseButtons = showLeftMouseButtons,
@@ -1745,9 +1794,62 @@ private fun SessionRightControlsLayer(
         p2pEnabled = p2pEnabled,
         onSelectNetworkMode = onSelectNetworkMode,
         rightBlackBarDp = rightBlackBarDp,
+        hevcSupported = hevcSupported,
         modifier = Modifier
             .fillMaxSize()
             .zIndex(if (drawerExpandedOverride) 8f else 7f),
+    )
+}
+
+@Composable
+private fun SessionTransitionOverlay(
+    rustBridge: RustBridge,
+    mediaPipeline: MediaPipeline,
+    modifier: Modifier = Modifier,
+) {
+    val snapshot by rustBridge.transitionSnapshot.collectAsState()
+    val firstFrameRendered by mediaPipeline.firstFrameRenderedFlow.collectAsState()
+    LaunchedEffect(firstFrameRendered) {
+        if (firstFrameRendered) {
+            delay(160L)
+            rustBridge.clearTransitionSnapshot()
+        }
+    }
+    AnimatedVisibility(
+        visible = snapshot != null && !firstFrameRendered,
+        enter = fadeIn(tween(0)),
+        exit = fadeOut(tween(140)),
+        modifier = modifier,
+    ) {
+        snapshot?.let { bmp ->
+            Image(
+                bitmap = bmp,
+                contentDescription = null,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+    }
+}
+
+@Composable
+private fun TrackpadRippleLayer(
+    touchFeedbackEvents: SharedFlow<TouchFeedbackEvent>,
+    modifier: Modifier = Modifier,
+) {
+    var activeRipples by remember { mutableStateOf<List<TouchFeedbackEvent>>(emptyList()) }
+    LaunchedEffect(touchFeedbackEvents) {
+        touchFeedbackEvents.collect { ev ->
+            val uiEvent = ev.copy(timestampMs = System.currentTimeMillis())
+            activeRipples = (activeRipples + uiEvent).takeLast(8)
+        }
+    }
+    TouchFeedbackOverlay(
+        feedbackEvents = activeRipples,
+        onPruneExpired = { nowMs ->
+            activeRipples = activeRipples.filter { (nowMs - it.timestampMs) < 460L }
+        },
+        modifier = modifier,
     )
 }
 

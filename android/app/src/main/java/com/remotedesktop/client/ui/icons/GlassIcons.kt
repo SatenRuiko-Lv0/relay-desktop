@@ -1331,6 +1331,60 @@ object GlassIcons {
         }
     }
 
+    /** SF Symbols speaker.wave.2. */
+    val Volume: ImageVector by lazy {
+        icon("Volume") {
+            path(
+                stroke = strokeBrush,
+                strokeLineWidth = W,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(4.0f, 9.6f)
+                horizontalLineTo(7.3f)
+                lineTo(11.6f, 6.0f)
+                verticalLineTo(18.0f)
+                lineTo(7.3f, 14.4f)
+                horizontalLineTo(4.0f)
+                curveTo(3.4f, 14.4f, 3.0f, 14.0f, 3.0f, 13.4f)
+                verticalLineTo(10.6f)
+                curveTo(3.0f, 10.0f, 3.4f, 9.6f, 4.0f, 9.6f)
+                close()
+                moveTo(15.2f, 9.2f)
+                curveTo(16.6f, 10.7f, 16.6f, 13.3f, 15.2f, 14.8f)
+                moveTo(18.0f, 6.8f)
+                curveTo(20.6f, 9.6f, 20.6f, 14.4f, 18.0f, 17.2f)
+            }
+        }
+    }
+
+    /** SF Symbols speaker.slash. */
+    val VolumeMute: ImageVector by lazy {
+        icon("VolumeMute") {
+            path(
+                stroke = strokeBrush,
+                strokeLineWidth = W,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(4.0f, 9.6f)
+                horizontalLineTo(7.3f)
+                lineTo(11.6f, 6.0f)
+                verticalLineTo(18.0f)
+                lineTo(7.3f, 14.4f)
+                horizontalLineTo(4.0f)
+                curveTo(3.4f, 14.4f, 3.0f, 14.0f, 3.0f, 13.4f)
+                verticalLineTo(10.6f)
+                curveTo(3.0f, 10.0f, 3.4f, 9.6f, 4.0f, 9.6f)
+                close()
+                moveTo(15.5f, 9.6f)
+                lineTo(20.3f, 14.4f)
+                moveTo(20.3f, 9.6f)
+                lineTo(15.5f, 14.4f)
+            }
+        }
+    }
+
     /** Complete catalog used by smoke tests to ensure every vector initializes cleanly. */
     val allIcons: List<Pair<String, ImageVector>> by lazy {
         listOf(
@@ -1388,6 +1442,8 @@ object GlassIcons {
             "SendArrow" to SendArrow,
             "KeyboardHide" to KeyboardHide,
             "MoreHoriz" to MoreHoriz,
+            "Volume" to Volume,
+            "VolumeMute" to VolumeMute,
         )
     }
 }

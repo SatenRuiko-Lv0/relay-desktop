@@ -7,3 +7,6 @@
 # UniFFI generated bindings
 -keep class uniffi.** { *; }
 -keepclassmembers class uniffi.** { *; }
+
+# DirectByteBuffer JNI bridge
+-keep class com.remotedesktop.client.bridge.NativeVideoPull { *; }

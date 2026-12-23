@@ -163,6 +163,7 @@ internal fun resolveResolutionModeDims(mode: String): Pair<Int, Int> = when (mod
 internal fun buildInitialControlPanelUiState(
     uiSettings: AppUiSettings,
     directCommitEnabled: Boolean = true,
+    hevcSupported: Boolean = false,
 ): ControlPanelUiState {
     val (w, h) = resolveResolutionModeDims(uiSettings.defaultResolutionMode)
     val bitrate = uiSettings.defaultBitrateKbps.coerceIn(2000, 35000).toUInt()
@@ -170,6 +171,7 @@ internal fun buildInitialControlPanelUiState(
         selectedWidth = w,
         selectedHeight = h,
         selectedMaxBitrate = bitrate,
+        selectedCodec = if (hevcSupported) FfiVideoCodec.HEVC else FfiVideoCodec.H264,
         directCommitEnabled = directCommitEnabled,
     )
 }

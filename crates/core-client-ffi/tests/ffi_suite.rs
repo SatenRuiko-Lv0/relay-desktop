@@ -804,6 +804,7 @@ fn live_loopback_bundle_pairing_persistence_media_input_and_disconnect() {
             height: 720,
             fps: 60,
             extradata: vec![0, 0, 0, 1, 0x67, 0x42],
+            is_dual_atlas: false,
         })
         .await
         .unwrap();

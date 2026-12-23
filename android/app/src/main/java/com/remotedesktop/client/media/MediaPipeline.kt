@@ -11,6 +11,7 @@ import android.util.Log
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.TextureView
+import com.remotedesktop.client.bridge.NativeVideoPull
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -19,6 +20,8 @@ import uniffi.core_client_ffi.FfiVideoCodec
 import uniffi.core_client_ffi.FfiVideoConfig
 import uniffi.core_client_ffi.FfiVideoFrame
 import java.nio.ByteBuffer
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingDeque
 import java.util.concurrent.TimeUnit
@@ -48,6 +51,10 @@ internal interface VideoCodecAdapter {
     fun releaseOutputBuffer(index: Int, renderTimestampNs: Long) {
         releaseOutputBuffer(index, true)
     }
+    fun setOutputSurface(surface: Surface): Boolean = false
+    val supportsAdaptivePlayback: Boolean get() = false
+    val adaptiveMaxWidth: Int get() = 0
+    val adaptiveMaxHeight: Int get() = 0
     fun stopAndRelease()
 }
 
@@ -55,7 +62,20 @@ internal fun interface VideoCodecFactory {
     fun createAndStart(config: FfiVideoConfig, surface: Surface): VideoCodecAdapter
 }
 
+fun interface DirectPollFn {
+    fun poll(handle: Long, dst: ByteBuffer, metaOut: LongArray, timeoutMs: Int): Int
+}
+
 private object AndroidMediaCodecFactory : VideoCodecFactory {
+    private data class CachedDecoderInfo(
+        val name: String?,
+        val supportsAdaptive: Boolean,
+        val maxAdaptiveWidth: Int,
+        val maxAdaptiveHeight: Int,
+    )
+
+    private val decoderCache = ConcurrentHashMap<String, CachedDecoderInfo>()
+
     private fun isSoftwareDecoder(info: MediaCodecInfo): Boolean {
         if (Build.VERSION.SDK_INT >= 29 && info.isSoftwareOnly) return true
         val lower = info.name.lowercase()
@@ -65,40 +85,95 @@ private object AndroidMediaCodecFactory : VideoCodecFactory {
             lower.contains("software")
     }
 
-    private fun selectHardwareDecoderName(mime: String): String? {
-        return try {
+    private fun selectHardwareDecoder(mime: String): CachedDecoderInfo {
+        decoderCache[mime]?.let { return it }
+        val resolved = try {
             val list = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
-            var genericHw: String? = null
+            var bestScore = -1
+            var bestInfo: CachedDecoderInfo? = null
             for (info in list) {
                 if (info.isEncoder) continue
-                if (Build.VERSION.SDK_INT >= 29 && info.isAlias) continue
+                if (Build.VERSION.SDK_INT >= 29 &&
+                    (info.isAlias || !info.isHardwareAccelerated || info.isSoftwareOnly)
+                ) {
+                    continue
+                }
                 if (isSoftwareDecoder(info)) continue
                 val supported = info.supportedTypes.any { it.equals(mime, ignoreCase = true) }
                 if (!supported) continue
                 val caps = runCatching { info.getCapabilitiesForType(mime) }.getOrNull()
-                if (Build.VERSION.SDK_INT >= 30 &&
+                val hasLowLatency = Build.VERSION.SDK_INT >= 30 &&
                     caps?.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency) == true
-                ) {
-                    return info.name
-                }
-                if (genericHw == null) {
-                    genericHw = info.name
+                val isCodec2 = info.name.lowercase().startsWith("c2.")
+                val score = (if (hasLowLatency) 4 else 0) + (if (isCodec2) 2 else 1)
+                if (score > bestScore) {
+                    bestScore = score
+                    val adaptive = caps?.isFeatureSupported(
+                        MediaCodecInfo.CodecCapabilities.FEATURE_AdaptivePlayback,
+                    ) == true
+                    val vc = caps?.videoCapabilities
+                    val maxW = vc?.supportedWidths?.upper?.coerceAtMost(4096) ?: 2560
+                    val maxH = vc?.supportedHeights?.upper?.coerceAtMost(2560) ?: 1600
+                    bestInfo = CachedDecoderInfo(
+                        name = info.name,
+                        supportsAdaptive = adaptive,
+                        maxAdaptiveWidth = (maxW and 1.inv()).coerceAtLeast(16),
+                        maxAdaptiveHeight = (maxH and 1.inv()).coerceAtLeast(16),
+                    )
                 }
             }
-            genericHw
+            bestInfo ?: CachedDecoderInfo(null, false, 0, 0)
         } catch (_: Throwable) {
-            null
+            CachedDecoderInfo(null, false, 0, 0)
         }
+        decoderCache.putIfAbsent(mime, resolved)
+        return resolved
     }
 
     private data class FormatHints(
         val includeColor: Boolean,
         val includeLowLatency: Boolean,
         val includeOperatingRate: Boolean,
+        val includeAdaptive: Boolean,
         val includePriority: Boolean,
     )
 
-    private fun buildFormat(config: FfiVideoConfig, mime: String, hints: FormatHints): MediaFormat {
+    private fun applyVendorLowLatencyKeys(format: MediaFormat, codecName: String) {
+        val lower = codecName.lowercase()
+        when {
+            lower.contains("qti") || lower.contains("qcom") -> {
+                format.setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
+            }
+            lower.contains("mtk") -> {
+                format.setInteger("vdec-lowlatency", 1)
+            }
+            lower.contains("exynos") -> {
+                format.setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
+            }
+            lower.contains("hisi") -> {
+                format.setInteger(
+                    "vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-req",
+                    1,
+                )
+                format.setInteger(
+                    "vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-rdy",
+                    -1,
+                )
+            }
+            lower.contains("amlogic") -> {
+                format.setInteger("vendor.low-latency.enable", 1)
+            }
+        }
+    }
+
+    private fun buildFormat(
+        config: FfiVideoConfig,
+        mime: String,
+        codecName: String?,
+        hints: FormatHints,
+        adaptiveW: Int,
+        adaptiveH: Int,
+    ): MediaFormat {
         val width = max(16, config.width.toInt())
         val height = max(16, config.height.toInt())
         val format = MediaFormat.createVideoFormat(mime, width, height)
@@ -108,8 +183,17 @@ private object AndroidMediaCodecFactory : VideoCodecFactory {
         if (hints.includeOperatingRate && Build.VERSION.SDK_INT >= 23) {
             format.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
         }
-        if (hints.includeLowLatency && Build.VERSION.SDK_INT >= 30) {
-            format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+        if (hints.includeLowLatency) {
+            if (Build.VERSION.SDK_INT >= 30) {
+                format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            }
+            if (codecName != null) {
+                applyVendorLowLatencyKeys(format, codecName)
+            }
+        }
+        if (hints.includeAdaptive && adaptiveW >= width && adaptiveH >= height) {
+            format.setInteger(MediaFormat.KEY_MAX_WIDTH, adaptiveW)
+            format.setInteger(MediaFormat.KEY_MAX_HEIGHT, adaptiveH)
         }
         format.setInteger(MediaFormat.KEY_FRAME_RATE, max(1, config.fps.toInt()))
         if (hints.includeColor) {
@@ -117,7 +201,12 @@ private object AndroidMediaCodecFactory : VideoCodecFactory {
             format.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
             format.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
         }
-        format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, max(width * height, 512 * 1024))
+        val maxInputBytes = if (hints.includeAdaptive && adaptiveW >= width && adaptiveH >= height) {
+            max(max(width * height, adaptiveW * adaptiveH), 512 * 1024)
+        } else {
+            max(width * height, 512 * 1024)
+        }
+        format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxInputBytes)
         if (config.extradata.isNotEmpty()) {
             when (config.codec) {
                 FfiVideoCodec.HEVC -> {
@@ -157,24 +246,41 @@ private object AndroidMediaCodecFactory : VideoCodecFactory {
             FfiVideoCodec.HEVC -> MediaFormat.MIMETYPE_VIDEO_HEVC
             FfiVideoCodec.AV1 -> "video/av01"
         }
-        val preferredName = selectHardwareDecoderName(mime)
+        val preferred = selectHardwareDecoder(mime)
+        val preferredName = preferred.name
+        val reqW = max(16, config.width.toInt())
+        val reqH = max(16, config.height.toInt())
+        val adaptiveW = if (preferred.supportsAdaptive) {
+            min(max(2560, reqW), max(preferred.maxAdaptiveWidth, reqW)) and 1.inv()
+        } else {
+            0
+        }
+        val adaptiveH = if (preferred.supportsAdaptive) {
+            min(max(1600, reqH), max(preferred.maxAdaptiveHeight, reqH)) and 1.inv()
+        } else {
+            0
+        }
         val attempts = buildList {
             if (preferredName != null) {
-                add(preferredName to FormatHints(includeColor = true, includeLowLatency = true, includeOperatingRate = true, includePriority = true))
-                add(preferredName to FormatHints(includeColor = false, includeLowLatency = true, includeOperatingRate = true, includePriority = true))
-                add(preferredName to FormatHints(includeColor = false, includeLowLatency = false, includeOperatingRate = true, includePriority = true))
-                add(preferredName to FormatHints(includeColor = false, includeLowLatency = false, includeOperatingRate = false, includePriority = true))
+                add(preferredName to FormatHints(includeColor = true, includeLowLatency = true, includeOperatingRate = true, includeAdaptive = true, includePriority = true))
+                add(preferredName to FormatHints(includeColor = false, includeLowLatency = true, includeOperatingRate = true, includeAdaptive = true, includePriority = true))
+                add(preferredName to FormatHints(includeColor = false, includeLowLatency = true, includeOperatingRate = false, includeAdaptive = true, includePriority = true))
+                add(preferredName to FormatHints(includeColor = false, includeLowLatency = true, includeOperatingRate = false, includeAdaptive = false, includePriority = true))
+                add(preferredName to FormatHints(includeColor = false, includeLowLatency = false, includeOperatingRate = true, includeAdaptive = false, includePriority = true))
+                add(preferredName to FormatHints(includeColor = false, includeLowLatency = false, includeOperatingRate = false, includeAdaptive = false, includePriority = true))
             }
-            add(null to FormatHints(includeColor = false, includeLowLatency = false, includeOperatingRate = false, includePriority = true))
-            add(null to FormatHints(includeColor = false, includeLowLatency = false, includeOperatingRate = false, includePriority = false))
+            add(null to FormatHints(includeColor = false, includeLowLatency = false, includeOperatingRate = false, includeAdaptive = false, includePriority = true))
+            add(null to FormatHints(includeColor = false, includeLowLatency = false, includeOperatingRate = false, includeAdaptive = false, includePriority = false))
         }
         var created: MediaCodec? = null
+        var adaptiveActive = false
         var lastError: Throwable? = null
         for ((idx, attempt) in attempts.withIndex()) {
             val (codecName, hints) = attempt
             try {
-                val fmt = buildFormat(config, mime, hints)
+                val fmt = buildFormat(config, mime, codecName, hints, adaptiveW, adaptiveH)
                 created = openAndConfigure(codecName, mime, fmt, surface)
+                adaptiveActive = hints.includeAdaptive && adaptiveW >= reqW && adaptiveH >= reqH
                 break
             } catch (t: Throwable) {
                 lastError = t
@@ -187,6 +293,10 @@ private object AndroidMediaCodecFactory : VideoCodecFactory {
 
         val bufferInfo = MediaCodec.BufferInfo()
         return object : VideoCodecAdapter {
+            override val supportsAdaptivePlayback: Boolean = adaptiveActive
+            override val adaptiveMaxWidth: Int = if (adaptiveActive) adaptiveW else 0
+            override val adaptiveMaxHeight: Int = if (adaptiveActive) adaptiveH else 0
+
             override fun dequeueInputBuffer(timeoutUs: Long): Int =
                 activeCodec.dequeueInputBuffer(timeoutUs)
 
@@ -237,6 +347,17 @@ private object AndroidMediaCodecFactory : VideoCodecFactory {
                 activeCodec.releaseOutputBuffer(index, renderTimestampNs)
             }
 
+            override fun setOutputSurface(surface: Surface): Boolean {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return false
+                return runCatching {
+                    activeCodec.setOutputSurface(surface)
+                    true
+                }.getOrElse {
+                    Log.w("MediaPipeline", "MediaCodec.setOutputSurface failed; falling back to reconfigure", it)
+                    false
+                }
+            }
+
             override fun stopAndRelease() {
                 runCatching { activeCodec.stop() }
                 runCatching { activeCodec.release() }
@@ -270,6 +391,7 @@ class MediaPipeline internal constructor(
     private val watchdogDelaysMs: LongArray = DEFAULT_WATCHDOG_DELAYS_MS,
     private val outputDrainWindowMs: Long = DEFAULT_OUTPUT_DRAIN_WINDOW_MS,
     private val surfaceDestroySyncTimeoutMs: Long = DEFAULT_SURFACE_DESTROY_SYNC_TIMEOUT_MS,
+    private val handoffDummySurfaceProvider: (() -> Surface?)? = null,
 ) : SurfaceHolder.Callback, TextureView.SurfaceTextureListener {
 
     constructor(feedback: MediaFeedbackListener) : this(
@@ -282,6 +404,9 @@ class MediaPipeline internal constructor(
     companion object {
         private const val TAG = "MediaPipeline"
         internal const val MAX_QUEUED_FRAMES = 180
+        internal const val DIRECT_POOL_SLOTS = 4
+        internal const val INITIAL_DIRECT_BUFFER_BYTES = 2 * 1024 * 1024
+        internal const val MAX_DIRECT_BUFFER_BYTES = 16 * 1024 * 1024
         private const val QUEUE_CAPACITY = MAX_QUEUED_FRAMES * 2 + 32
         private const val VIDEO_DISCONTINUITY_SENTINEL_TS = ULong.MAX_VALUE
         private const val MEDIA_ACK_MIN_INTERVAL_MS = 40L
@@ -315,7 +440,18 @@ class MediaPipeline internal constructor(
 
     private sealed class DecodeItem {
         data class Config(val config: FfiVideoConfig) : DecodeItem()
-        data class Frame(val frame: FfiVideoFrame) : DecodeItem()
+        data class Frame(
+            val frame: FfiVideoFrame,
+            val claimed: AtomicBoolean = AtomicBoolean(false),
+        ) : DecodeItem()
+        data class DirectFrame(
+            val buffer: ByteBuffer,
+            val length: Int,
+            val seqId: UInt,
+            val timestampUs: ULong,
+            val isIdr: Boolean,
+            val claimed: AtomicBoolean = AtomicBoolean(false),
+        ) : DecodeItem()
         data class SurfaceChanged(
             val surface: Surface?,
             val surfaceToRelease: Surface? = null,
@@ -330,6 +466,16 @@ class MediaPipeline internal constructor(
     private val stateLock = Any()
     private val queue = LinkedBlockingDeque<DecodeItem>(QUEUE_CAPACITY)
     private val queuedFrameCount = AtomicInteger(0)
+    private val directBufferPool = ArrayBlockingQueue<ByteBuffer>(DIRECT_POOL_SLOTS).apply {
+        repeat(DIRECT_POOL_SLOTS) {
+            offer(ByteBuffer.allocateDirect(INITIAL_DIRECT_BUFFER_BYTES))
+        }
+    }
+    private val directPullRunning = AtomicBoolean(false)
+    @Volatile
+    private var directPullThread: Thread? = null
+    @Volatile
+    private var directPullHandle: Long = 0L
     private val running = AtomicBoolean(false)
     private val sessionConnected = AtomicBoolean(false)
     private val hasSurfaceEverBeenDestroyed = AtomicBoolean(false)
@@ -337,6 +483,12 @@ class MediaPipeline internal constructor(
     private val lastIdrRequestMs = AtomicLong(NO_TIMESTAMP_YET)
     private val lastAckSentMs = AtomicLong(NO_TIMESTAMP_YET)
     private val lastDecodeDurationMs = AtomicInteger(0)
+    private val surfaceHandoffDeadlineMs = AtomicLong(0L)
+
+    /** Arms a short window allowing codec survival across TextureView -> SurfaceView swap via setOutputSurface. */
+    fun beginSurfaceHandoff(windowMs: Long = 1_500L) {
+        surfaceHandoffDeadlineMs.set(clockMs() + windowMs.coerceIn(100L, 5_000L))
+    }
 
     private val _firstFrameRendered = MutableStateFlow(false)
     val firstFrameRenderedFlow: StateFlow<Boolean> = _firstFrameRendered.asStateFlow()
@@ -355,6 +507,9 @@ class MediaPipeline internal constructor(
 
     @Volatile
     private var ownedTextureSurface: Surface? = null
+
+    @Volatile
+    private var ownedSurfaceTexture: SurfaceTexture? = null
 
     @Volatile
     private var currentConfig: FfiVideoConfig? = null
@@ -433,13 +588,15 @@ class MediaPipeline internal constructor(
             val it = queue.iterator()
             while (it.hasNext()) {
                 val item = it.next()
-                if (item is DecodeItem.Frame ||
+                if (isVideoFrameItem(item) ||
                     item is DecodeItem.Config ||
                     item is DecodeItem.Reset ||
                     item is DecodeItem.MarkAwaitingIdr
                 ) {
-                    if (item is DecodeItem.Frame) decrementQueuedFrames()
                     it.remove()
+                    if (isVideoFrameItem(item) && tryClaimVideoItem(item)) {
+                        releaseDirectBufferOnly(item)
+                    }
                 }
             }
             if (running.get()) {
@@ -449,6 +606,7 @@ class MediaPipeline internal constructor(
     }
 
     fun stop() {
+        detachDirectPull()
         if (!running.compareAndSet(true, false)) return
         sessionConnected.set(false)
         synchronized(stateLock) {
@@ -459,7 +617,9 @@ class MediaPipeline internal constructor(
                 pruneAllNonIdrFramesLocked()
                 if (!queue.offerFirst(DecodeItem.Shutdown)) {
                     val evicted = queue.pollLast()
-                    if (evicted is DecodeItem.Frame) decrementQueuedFrames()
+                    if (evicted != null && isVideoFrameItem(evicted) && tryClaimVideoItem(evicted)) {
+                        releaseDirectBufferOnly(evicted)
+                    }
                     queue.offerFirst(DecodeItem.Shutdown)
                 }
             }
@@ -472,8 +632,239 @@ class MediaPipeline internal constructor(
         }
         decoderThread = null
         releasePendingLatchesInQueue()
+        for (item in queue) {
+            if (isVideoFrameItem(item) && tryClaimVideoItem(item)) {
+                releaseDirectBufferOnly(item)
+            }
+        }
         queue.clear()
         queuedFrameCount.set(0)
+    }
+
+    /** Starts a zero-copy pull thread draining frames directly from Rust's `DirectVideoQueue`. */
+    fun attachDirectPull(
+        queueHandle: Long,
+        pollFn: DirectPollFn,
+        onFatalError: (() -> Unit)? = null,
+    ) {
+        if (queueHandle <= 0L) {
+            detachDirectPull()
+            return
+        }
+        if (directPullRunning.get() && directPullHandle == queueHandle) return
+        detachDirectPull()
+        if (!running.get()) start()
+        directPullHandle = queueHandle
+        directPullRunning.set(true)
+        val thread = Thread({ directPullLoop(queueHandle, pollFn, onFatalError) }, "DirectVideoPullThread").apply {
+            isDaemon = true
+            priority = Thread.MAX_PRIORITY - 1
+            start()
+        }
+        directPullThread = thread
+    }
+
+    /** Stops the zero-copy pull thread cleanly and frees its queue handle binding. */
+    fun detachDirectPull() {
+        directPullRunning.set(false)
+        directPullHandle = 0L
+        val t = directPullThread
+        directPullThread = null
+        t?.interrupt()
+        if (t != null && Thread.currentThread() !== t) {
+            runCatching { t.join(250L) }
+        }
+    }
+
+    private fun directPullLoop(
+        queueHandle: Long,
+        pollFn: DirectPollFn,
+        onFatalError: (() -> Unit)?,
+    ) {
+        val metaOut = LongArray(4)
+        var heldBuf: ByteBuffer? = null
+        try {
+            while (directPullRunning.get()) {
+                val buf = heldBuf ?: directBufferPool.poll(50L, TimeUnit.MILLISECONDS) ?: continue
+                heldBuf = buf
+                buf.clear()
+                val status = try {
+                    pollFn.poll(queueHandle, buf, metaOut, 100)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Direct video pull error", t)
+                    if (t is UnsatisfiedLinkError) {
+                        onFatalError?.invoke()
+                        break
+                    }
+                    continue
+                }
+                when (status) {
+                    NativeVideoPull.STATUS_TIMEOUT -> {
+                        returnDirectBuffer(buf)
+                        heldBuf = null
+                    }
+                    NativeVideoPull.STATUS_CLOSED -> {
+                        returnDirectBuffer(buf)
+                        heldBuf = null
+                        break
+                    }
+                    NativeVideoPull.STATUS_DISCONTINUITY -> {
+                        returnDirectBuffer(buf)
+                        heldBuf = null
+                        onDirectDiscontinuity()
+                    }
+                    NativeVideoPull.STATUS_BUFFER_TOO_SMALL -> {
+                        val requiredLenLong = metaOut[3]
+                        if (requiredLenLong in 1L..MAX_DIRECT_BUFFER_BYTES.toLong()) {
+                            val requiredLen = requiredLenLong.toInt()
+                            val grownCap = min(
+                                MAX_DIRECT_BUFFER_BYTES,
+                                max(buf.capacity() * 2, (requiredLen + 65535) and 65535.inv()),
+                            )
+                            val allocated = runCatching { ByteBuffer.allocateDirect(grownCap) }.getOrNull()
+                            if (allocated != null) {
+                                heldBuf = allocated
+                            } else {
+                                returnDirectBuffer(buf)
+                                heldBuf = null
+                                requestIdrThrottled(FfiIdrReason.RECOVERY)
+                                Thread.sleep(100L)
+                            }
+                        } else {
+                            returnDirectBuffer(buf)
+                            heldBuf = null
+                            requestIdrThrottled(FfiIdrReason.RECOVERY)
+                            Thread.sleep(100L)
+                        }
+                    }
+                    NativeVideoPull.STATUS_FRAME -> {
+                        val seqId = metaOut[0].toUInt()
+                        val timestampUs = metaOut[1].toULong()
+                        val isIdr = metaOut[2] != 0L
+                        val lenLong = metaOut[3]
+                        if (lenLong < 0L || lenLong > buf.capacity().toLong()) {
+                            returnDirectBuffer(buf)
+                            heldBuf = null
+                            requestIdrThrottled(FfiIdrReason.RECOVERY)
+                        } else {
+                            heldBuf = null
+                            onDirectVideoFrame(buf, lenLong.toInt(), seqId, timestampUs, isIdr)
+                        }
+                    }
+                    else -> {
+                        returnDirectBuffer(buf)
+                        heldBuf = null
+                    }
+                }
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        } finally {
+            heldBuf?.let { returnDirectBuffer(it) }
+            if (directPullThread === Thread.currentThread()) {
+                directPullRunning.set(false)
+                directPullHandle = 0L
+                directPullThread = null
+            }
+        }
+    }
+
+    private fun onDirectDiscontinuity() {
+        if (!running.get()) return
+        synchronized(stateLock) {
+            if (pendingPreSurfaceIdr != null) {
+                droppedPFramesSincePreSurfaceIdr = true
+            }
+            pruneAllNonIdrFramesLocked()
+            awaitingRecoveryIdrOnEnqueue = true
+            enqueuePriorityLocked(DecodeItem.MarkAwaitingIdr)
+        }
+        requestIdrThrottled(FfiIdrReason.RECOVERY)
+    }
+
+    private fun onDirectVideoFrame(
+        buffer: ByteBuffer,
+        len: Int,
+        seqId: UInt,
+        timestampUs: ULong,
+        isIdr: Boolean,
+    ) {
+        if (!running.get()) {
+            returnDirectBuffer(buffer)
+            return
+        }
+        var requestReason: FfiIdrReason? = null
+        var enqueued = false
+        synchronized(stateLock) {
+            val cfg = currentConfig
+            if (cfg == null) {
+                requestReason = FfiIdrReason.INITIAL
+                return@synchronized
+            }
+            if (currentSurface == null) {
+                if (isIdr && len > 0) {
+                    val copy = ByteArray(len)
+                    val prevPos = buffer.position()
+                    val prevLimit = buffer.limit()
+                    buffer.position(0)
+                    buffer.limit(len)
+                    buffer.get(copy)
+                    buffer.limit(prevLimit)
+                    buffer.position(prevPos)
+                    pendingPreSurfaceIdr = FfiVideoFrame(seqId, timestampUs, true, copy)
+                    pendingPreSurfaceIdrConfig = cfg
+                    droppedPFramesSincePreSurfaceIdr = false
+                } else if (!isIdr && pendingPreSurfaceIdr != null) {
+                    droppedPFramesSincePreSurfaceIdr = true
+                }
+                return@synchronized
+            }
+            val item = DecodeItem.DirectFrame(buffer, len, seqId, timestampUs, isIdr)
+            if (isIdr) {
+                if (queuedFrameCount.get() >= MAX_QUEUED_FRAMES) {
+                    pruneAllNonIdrFramesLocked()
+                }
+                awaitingRecoveryIdrOnEnqueue = false
+                enqueued = enqueueIdrItemLocked(item)
+            } else {
+                if (awaitingRecoveryIdrOnEnqueue) {
+                    requestReason = FfiIdrReason.RECOVERY
+                    return@synchronized
+                }
+                if (queuedFrameCount.get() >= MAX_QUEUED_FRAMES) {
+                    dropVideoBeforeNewestIdrLocked()
+                    if (queuedFrameCount.get() >= MAX_QUEUED_FRAMES) {
+                        val dropped = pruneAllNonIdrFramesLocked()
+                        if (dropped > 0) {
+                            awaitingRecoveryIdrOnEnqueue = true
+                            enqueuePriorityLocked(DecodeItem.MarkAwaitingIdr)
+                            requestReason = FfiIdrReason.RECOVERY
+                        }
+                        return@synchronized
+                    }
+                }
+                if (offerVideoItemLocked(item)) {
+                    enqueued = true
+                    return@synchronized
+                }
+                dropVideoBeforeNewestIdrLocked()
+                if (offerVideoItemLocked(item)) {
+                    enqueued = true
+                } else {
+                    val dropped = pruneAllNonIdrFramesLocked()
+                    if (dropped > 0) {
+                        awaitingRecoveryIdrOnEnqueue = true
+                        enqueuePriorityLocked(DecodeItem.MarkAwaitingIdr)
+                        requestReason = FfiIdrReason.RECOVERY
+                    }
+                }
+            }
+        }
+        if (!enqueued) {
+            returnDirectBuffer(buffer)
+        }
+        maybeSendReceiptAck(seqId, forceImmediate = isIdr)
+        requestReason?.let { requestIdrThrottled(it) }
     }
 
     fun onVideoConfig(config: FfiVideoConfig) {
@@ -642,29 +1033,40 @@ class MediaPipeline internal constructor(
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         val shouldWait = running.get() && Thread.currentThread() !== decoderThread
-        val releaseLatch = if (shouldWait) CountDownLatch(1) else null
+        val inHandoff = clockMs() < surfaceHandoffDeadlineMs.get()
+        var releaseLatch: CountDownLatch? = null
         synchronized(stateLock) {
-            hasSurfaceEverBeenDestroyed.set(true)
+            if (currentSurface !== holder.surface) {
+                return
+            }
+            if (!inHandoff) {
+                hasSurfaceEverBeenDestroyed.set(true)
+            }
             pendingPreSurfaceIdr = null
             pendingPreSurfaceIdrConfig = null
             droppedPFramesSincePreSurfaceIdr = false
             currentSurface = null
+            awaitingRecoveryIdrOnEnqueue = true
             val it = queue.iterator()
             while (it.hasNext()) {
-                if (it.next() is DecodeItem.Frame) {
-                    decrementQueuedFrames()
+                val item = it.next()
+                if (isVideoFrameItem(item)) {
                     it.remove()
+                    if (tryClaimVideoItem(item)) {
+                        releaseDirectBufferOnly(item)
+                    }
                 }
             }
             if (running.get()) {
-                enqueuePriorityLocked(DecodeItem.SurfaceChanged(null, releaseLatch = releaseLatch))
-            } else {
-                releaseLatch?.countDown()
+                val latch = if (shouldWait) CountDownLatch(1) else null
+                releaseLatch = latch
+                enqueuePriorityLocked(DecodeItem.SurfaceChanged(null, releaseLatch = latch))
             }
         }
-        if (releaseLatch != null && surfaceDestroySyncTimeoutMs > 0L) {
+        val latchToAwait = releaseLatch
+        if (latchToAwait != null && surfaceDestroySyncTimeoutMs > 0L) {
             try {
-                releaseLatch.await(surfaceDestroySyncTimeoutMs, TimeUnit.MILLISECONDS)
+                latchToAwait.await(surfaceDestroySyncTimeoutMs, TimeUnit.MILLISECONDS)
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
             }
@@ -677,6 +1079,7 @@ class MediaPipeline internal constructor(
         val idrReason: FfiIdrReason?
         synchronized(stateLock) {
             val prevOwned = ownedTextureSurface
+            ownedSurfaceTexture = surfaceTexture
             ownedTextureSurface = surface
             currentSurface = surface
             enqueuePriorityLocked(DecodeItem.SurfaceChanged(surface, surfaceToRelease = prevOwned))
@@ -688,43 +1091,60 @@ class MediaPipeline internal constructor(
     }
 
     override fun onSurfaceTextureSizeChanged(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
-        if (ownedTextureSurface == null) {
+        if (ownedSurfaceTexture !== surfaceTexture) {
             onSurfaceTextureAvailable(surfaceTexture, width, height)
         }
     }
 
     override fun onSurfaceTextureDestroyed(surfaceTexture: SurfaceTexture): Boolean {
         val shouldWait = running.get() && Thread.currentThread() !== decoderThread
-        val releaseLatch = if (shouldWait) CountDownLatch(1) else null
+        val inHandoff = clockMs() < surfaceHandoffDeadlineMs.get()
+        var releaseLatch: CountDownLatch? = null
         var releaseImmediately: Surface? = null
         synchronized(stateLock) {
-            hasSurfaceEverBeenDestroyed.set(true)
-            pendingPreSurfaceIdr = null
-            pendingPreSurfaceIdrConfig = null
-            droppedPFramesSincePreSurfaceIdr = false
+            if (ownedSurfaceTexture !== surfaceTexture) {
+                return true
+            }
+            ownedSurfaceTexture = null
             val prevOwned = ownedTextureSurface
             ownedTextureSurface = null
-            currentSurface = null
-            val it = queue.iterator()
-            while (it.hasNext()) {
-                if (it.next() is DecodeItem.Frame) {
-                    decrementQueuedFrames()
-                    it.remove()
-                }
-            }
-            if (running.get()) {
-                enqueuePriorityLocked(
-                    DecodeItem.SurfaceChanged(null, surfaceToRelease = prevOwned, releaseLatch = releaseLatch)
-                )
-            } else {
+            if (currentSurface !== prevOwned) {
                 releaseImmediately = prevOwned
-                releaseLatch?.countDown()
+            } else {
+                if (!inHandoff) {
+                    hasSurfaceEverBeenDestroyed.set(true)
+                }
+                pendingPreSurfaceIdr = null
+                pendingPreSurfaceIdrConfig = null
+                droppedPFramesSincePreSurfaceIdr = false
+                currentSurface = null
+                awaitingRecoveryIdrOnEnqueue = true
+                val it = queue.iterator()
+                while (it.hasNext()) {
+                    val item = it.next()
+                    if (isVideoFrameItem(item)) {
+                        it.remove()
+                        if (tryClaimVideoItem(item)) {
+                            releaseDirectBufferOnly(item)
+                        }
+                    }
+                }
+                if (running.get()) {
+                    val latch = if (shouldWait) CountDownLatch(1) else null
+                    releaseLatch = latch
+                    enqueuePriorityLocked(
+                        DecodeItem.SurfaceChanged(null, surfaceToRelease = prevOwned, releaseLatch = latch)
+                    )
+                } else {
+                    releaseImmediately = prevOwned
+                }
             }
         }
         releaseImmediately?.let { runCatching { it.release() } }
-        if (releaseLatch != null && surfaceDestroySyncTimeoutMs > 0L) {
+        val latchToAwait = releaseLatch
+        if (latchToAwait != null && surfaceDestroySyncTimeoutMs > 0L) {
             try {
-                releaseLatch.await(surfaceDestroySyncTimeoutMs, TimeUnit.MILLISECONDS)
+                latchToAwait.await(surfaceDestroySyncTimeoutMs, TimeUnit.MILLISECONDS)
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
             }
@@ -734,14 +1154,47 @@ class MediaPipeline internal constructor(
 
     override fun onSurfaceTextureUpdated(surfaceTexture: SurfaceTexture) = Unit
 
-    private fun offerFrameLocked(frame: FfiVideoFrame): Boolean {
-        return if (queue.offerLast(DecodeItem.Frame(frame))) {
+    private fun returnDirectBuffer(buf: ByteBuffer) {
+        buf.clear()
+        directBufferPool.offer(buf)
+    }
+
+    private fun isVideoFrameItem(item: DecodeItem): Boolean =
+        item is DecodeItem.Frame || item is DecodeItem.DirectFrame
+
+    private fun isIdrFrameItem(item: DecodeItem): Boolean =
+        (item is DecodeItem.Frame && item.frame.isIdr) ||
+            (item is DecodeItem.DirectFrame && item.isIdr)
+
+    private fun tryClaimVideoItem(item: DecodeItem): Boolean {
+        val claimed = when (item) {
+            is DecodeItem.Frame -> item.claimed.compareAndSet(false, true)
+            is DecodeItem.DirectFrame -> item.claimed.compareAndSet(false, true)
+            else -> false
+        }
+        if (claimed) {
+            decrementQueuedFrames()
+        }
+        return claimed
+    }
+
+    private fun releaseDirectBufferOnly(item: DecodeItem) {
+        if (item is DecodeItem.DirectFrame) {
+            returnDirectBuffer(item.buffer)
+        }
+    }
+
+    private fun offerVideoItemLocked(item: DecodeItem): Boolean {
+        return if (queue.offerLast(item)) {
             queuedFrameCount.incrementAndGet()
             true
         } else {
             false
         }
     }
+
+    private fun offerFrameLocked(frame: FfiVideoFrame): Boolean =
+        offerVideoItemLocked(DecodeItem.Frame(frame))
 
     private fun decrementQueuedFrames() {
         while (true) {
@@ -752,9 +1205,9 @@ class MediaPipeline internal constructor(
 
     /** Drops all video frames strictly preceding the newest queued IDR. Returns true if an IDR remains. */
     private fun dropVideoBeforeNewestIdrLocked(): Boolean {
-        var newestIdr: DecodeItem.Frame? = null
+        var newestIdr: DecodeItem? = null
         for (item in queue) {
-            if (item is DecodeItem.Frame && item.frame.isIdr) {
+            if (isIdrFrameItem(item)) {
                 newestIdr = item
             }
         }
@@ -763,9 +1216,11 @@ class MediaPipeline internal constructor(
         while (it.hasNext()) {
             val item = it.next()
             if (item === newestIdr) break
-            if (item is DecodeItem.Frame) {
-                decrementQueuedFrames()
+            if (isVideoFrameItem(item)) {
                 it.remove()
+                if (tryClaimVideoItem(item)) {
+                    releaseDirectBufferOnly(item)
+                }
             }
         }
         return true
@@ -776,10 +1231,12 @@ class MediaPipeline internal constructor(
         val it = queue.iterator()
         while (it.hasNext()) {
             val item = it.next()
-            if (item is DecodeItem.Frame && !item.frame.isIdr) {
-                decrementQueuedFrames()
+            if (isVideoFrameItem(item) && !isIdrFrameItem(item)) {
                 it.remove()
-                removed++
+                if (tryClaimVideoItem(item)) {
+                    releaseDirectBufferOnly(item)
+                    removed++
+                }
             }
         }
         return removed
@@ -789,9 +1246,11 @@ class MediaPipeline internal constructor(
         val it = queue.iterator()
         while (it.hasNext()) {
             val item = it.next()
-            if (item is DecodeItem.Frame && item.frame.isIdr) {
-                decrementQueuedFrames()
+            if (isIdrFrameItem(item)) {
                 it.remove()
+                if (tryClaimVideoItem(item)) {
+                    releaseDirectBufferOnly(item)
+                }
                 return true
             }
         }
@@ -817,7 +1276,9 @@ class MediaPipeline internal constructor(
             }
         }
         queue.pollFirst()?.let { evicted ->
-            if (evicted is DecodeItem.Frame) decrementQueuedFrames()
+            if (isVideoFrameItem(evicted) && tryClaimVideoItem(evicted)) {
+                releaseDirectBufferOnly(evicted)
+            }
             if (evicted is DecodeItem.SurfaceChanged) {
                 evicted.releaseLatch?.countDown()
                 evicted.surfaceToRelease?.let { surf ->
@@ -830,12 +1291,16 @@ class MediaPipeline internal constructor(
         queue.offerLast(item)
     }
 
-    private fun enqueueIdrLocked(idr: FfiVideoFrame) {
-        if (offerFrameLocked(idr)) return
+    private fun enqueueIdrItemLocked(item: DecodeItem): Boolean {
+        if (offerVideoItemLocked(item)) return true
         pruneAllNonIdrFramesLocked()
-        if (offerFrameLocked(idr)) return
+        if (offerVideoItemLocked(item)) return true
         evictOldestIdrFrameLocked()
-        offerFrameLocked(idr)
+        return offerVideoItemLocked(item)
+    }
+
+    private fun enqueueIdrLocked(idr: FfiVideoFrame) {
+        enqueueIdrItemLocked(DecodeItem.Frame(idr))
     }
 
     private fun releasePendingLatchesInQueue() {
@@ -885,7 +1350,11 @@ class MediaPipeline internal constructor(
     }
 
     private fun decodeLoop() {
+        runCatching {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
+        }
         var codec: VideoCodecAdapter? = null
+        var codecConfig: FfiVideoConfig? = null
         var activeSurface: Surface? = currentSurface
         var activeConfig: FfiVideoConfig? = currentConfig
         var cachedH264Sets = AnnexBParser.SpsPps(null, null)
@@ -901,6 +1370,43 @@ class MediaPipeline internal constructor(
         var fpsWindowCount = 0
         var watchdogStartMs = NO_TIMESTAMP_YET
         var watchdogStage = 0
+        var parkedOnDummy = false
+        var dummyTexture: SurfaceTexture? = null
+        var dummySurface: Surface? = null
+        var dummyOwnedInternally = false
+
+        fun getOrCreateDummySurface(): Surface? {
+            dummySurface?.let { return it }
+            handoffDummySurfaceProvider?.let { provider ->
+                val supplied = runCatching { provider() }.getOrNull()
+                if (supplied != null) {
+                    dummySurface = supplied
+                    dummyOwnedInternally = false
+                    return supplied
+                }
+            }
+            return runCatching {
+                val tex = SurfaceTexture(0).apply { setDefaultBufferSize(1, 1) }
+                val surf = Surface(tex)
+                dummyTexture = tex
+                dummySurface = surf
+                dummyOwnedInternally = true
+                surf
+            }.getOrNull()
+        }
+
+        fun releaseDummySurface() {
+            val surf = dummySurface
+            val tex = dummyTexture
+            val owned = dummyOwnedInternally
+            dummySurface = null
+            dummyTexture = null
+            dummyOwnedInternally = false
+            if (owned) {
+                runCatching { surf?.release() }
+                runCatching { tex?.release() }
+            }
+        }
 
         fun updateCachedParameterSets(cfg: FfiVideoConfig?) {
             if (cfg == null || cfg.extradata.isEmpty()) {
@@ -923,11 +1429,26 @@ class MediaPipeline internal constructor(
         fun releaseCodec() {
             val c = codec
             codec = null
+            codecConfig = null
+            parkedOnDummy = false
             unrenderedInputs = 0
             inputsSinceLastRender = 0
             lastInputQueuedMs = NO_TIMESTAMP_YET
             lastSubmittedPtsUs = -1L
             runCatching { c?.stopAndRelease() }
+        }
+
+        fun isCodecCompatible(
+            c: VideoCodecAdapter,
+            configured: FfiVideoConfig?,
+            target: FfiVideoConfig?,
+        ): Boolean {
+            if (configured == null || target == null) return false
+            if (configured.codec != target.codec) return false
+            if (sameVideoConfig(configured, target)) return true
+            return c.supportsAdaptivePlayback &&
+                target.width.toInt() <= c.adaptiveMaxWidth &&
+                target.height.toInt() <= c.adaptiveMaxHeight
         }
 
         fun recordRenderedFrame(nowMs: Long) {
@@ -980,7 +1501,7 @@ class MediaPipeline internal constructor(
                 runCatching {
                     surface.setFrameRate(
                         safeFps,
-                        Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                        Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
                         Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
                     )
                 }
@@ -988,7 +1509,7 @@ class MediaPipeline internal constructor(
                 runCatching {
                     surface.setFrameRate(
                         safeFps,
-                        Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                        Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
                     )
                 }
             }
@@ -1006,6 +1527,7 @@ class MediaPipeline internal constructor(
             return try {
                 val created = codecFactory.createAndStart(config, surface)
                 codec = created
+                codecConfig = config
                 applySurfaceFrameRateHint(surface, config.fps.toFloat())
                 Log.i(TAG, "MediaCodec configured: ${config.codec} ${config.width}x${config.height} @${config.fps}fps")
                 created
@@ -1069,6 +1591,13 @@ class MediaPipeline internal constructor(
 
         fun maybeTickWatchdog(now: Long) {
             refreshIdleFpsAndStall(now)
+            if (parkedOnDummy && now >= surfaceHandoffDeadlineMs.get()) {
+                Log.w(TAG, "Surface handoff deadline expired with no target surface; releasing parked codec")
+                releaseCodec()
+                releaseDummySurface()
+                awaitingIdrAfterReset = true
+                return
+            }
             // MED-01 / v1.0.4: Distinguish genuine MediaCodec wedging from a healthy 1-frame
             // internal HW decoder pipeline resting on a static desktop!
             // - Pre-first-frame (`!hasRenderedFrame`): release wedged codec once `outputDrainWindowMs`
@@ -1125,7 +1654,10 @@ class MediaPipeline internal constructor(
             val needsIdleFpsDecay = fpsWindowStartMs != NO_TIMESTAMP_YET || _renderedFps.value > 0.0
             val sessionActive = sessionConnected.get() || (c != null && activeSurface != null)
 
-            val polled = if (needOutputDrain) {
+            val polled = if (parkedOnDummy) {
+                val remaining = (surfaceHandoffDeadlineMs.get() - now).coerceAtLeast(1L)
+                queue.poll(remaining, TimeUnit.MILLISECONDS)
+            } else if (needOutputDrain) {
                 val remaining = (outputDrainWindowMs - (now - lastInputQueuedMs)).coerceAtLeast(1L)
                 queue.poll(min(OUTPUT_RETRY_POLL_MS, remaining), TimeUnit.MILLISECONDS)
             } else if (needsWatchdog()) {
@@ -1149,9 +1681,6 @@ class MediaPipeline internal constructor(
                 queue.poll(pollMs, TimeUnit.MILLISECONDS)
             } else {
                 queue.take()
-            }
-            if (polled is DecodeItem.Frame) {
-                decrementQueuedFrames()
             }
             return polled
         }
@@ -1200,7 +1729,9 @@ class MediaPipeline internal constructor(
 
                     is DecodeItem.Reset -> {
                         applySurfaceFrameRateHint(activeSurface, 0f)
+                        surfaceHandoffDeadlineMs.set(0L)
                         releaseCodec()
+                        releaseDummySurface()
                         activeConfig = null
                         updateCachedParameterSets(null)
                         awaitingIdrAfterReset = true
@@ -1219,30 +1750,79 @@ class MediaPipeline internal constructor(
                         try {
                             val prevSurface = activeSurface
                             val nextSurface = item.surface
-                            activeSurface = nextSurface
                             if (nextSurface == null) {
-                                applySurfaceFrameRateHint(prevSurface, 0f)
-                                releaseCodec()
-                                hasRenderedFrame = false
-                                fpsWindowStartMs = NO_TIMESTAMP_YET
-                                fpsWindowCount = 0
-                                _firstFrameRendered.value = false
-                                _renderedFps.value = 0.0
-                                _renderStalled.value = false
-                                awaitingIdrAfterReset = true
-                                resetWatchdog()
-                            } else if (codec == null || prevSurface !== nextSurface) {
-                                hasRenderedFrame = false
-                                _firstFrameRendered.value = false
-                                _renderStalled.value = false
-                                resetWatchdog()
-                                val cfg = activeConfig ?: currentConfig
-                                if (cfg != null) {
-                                    activeConfig = cfg
-                                    ensureConfigured(cfg, nextSurface)
-                                } else {
-                                    releaseCodec()
+                                val liveCodec = codec
+                                val canPark = liveCodec != null && clockMs() < surfaceHandoffDeadlineMs.get()
+                                val dummy = if (canPark) getOrCreateDummySurface() else null
+                                if (canPark && dummy != null && liveCodec.setOutputSurface(dummy)) {
+                                    parkedOnDummy = true
+                                    activeSurface = null
+                                    hasRenderedFrame = false
+                                    _firstFrameRendered.value = false
+                                    _renderStalled.value = false
                                     awaitingIdrAfterReset = true
+                                } else {
+                                    activeSurface = null
+                                    applySurfaceFrameRateHint(prevSurface, 0f)
+                                    releaseCodec()
+                                    hasRenderedFrame = false
+                                    fpsWindowStartMs = NO_TIMESTAMP_YET
+                                    fpsWindowCount = 0
+                                    _firstFrameRendered.value = false
+                                    _renderedFps.value = 0.0
+                                    _renderStalled.value = false
+                                    awaitingIdrAfterReset = true
+                                    resetWatchdog()
+                                }
+                            } else {
+                                surfaceHandoffDeadlineMs.set(0L)
+                                val liveCodec = codec
+                                if (liveCodec != null && (parkedOnDummy || prevSurface !== nextSurface)) {
+                                    val targetCfg = activeConfig ?: currentConfig
+                                    if (surfaceValidator(nextSurface) &&
+                                        isCodecCompatible(liveCodec, codecConfig, targetCfg) &&
+                                        liveCodec.setOutputSurface(nextSurface)
+                                    ) {
+                                        parkedOnDummy = false
+                                        activeSurface = nextSurface
+                                        hasRenderedFrame = false
+                                        _firstFrameRendered.value = false
+                                        _renderStalled.value = false
+                                        awaitingIdrAfterReset = true
+                                        applySurfaceFrameRateHint(nextSurface, (targetCfg?.fps ?: 60u).toFloat())
+                                        resetWatchdog()
+                                    } else {
+                                        parkedOnDummy = false
+                                        activeSurface = nextSurface
+                                        hasRenderedFrame = false
+                                        _firstFrameRendered.value = false
+                                        _renderStalled.value = false
+                                        resetWatchdog()
+                                        val cfg = activeConfig ?: currentConfig
+                                        if (cfg != null) {
+                                            activeConfig = cfg
+                                            ensureConfigured(cfg, nextSurface)
+                                        } else {
+                                            releaseCodec()
+                                            awaitingIdrAfterReset = true
+                                        }
+                                    }
+                                } else if (liveCodec == null) {
+                                    activeSurface = nextSurface
+                                    hasRenderedFrame = false
+                                    _firstFrameRendered.value = false
+                                    _renderStalled.value = false
+                                    resetWatchdog()
+                                    val cfg = activeConfig ?: currentConfig
+                                    if (cfg != null) {
+                                        activeConfig = cfg
+                                        ensureConfigured(cfg, nextSurface)
+                                    } else {
+                                        releaseCodec()
+                                        awaitingIdrAfterReset = true
+                                    }
+                                } else {
+                                    activeSurface = nextSurface
                                 }
                             }
                             item.surfaceToRelease?.let { oldSurf ->
@@ -1256,142 +1836,196 @@ class MediaPipeline internal constructor(
                     }
 
                     is DecodeItem.Config -> {
-                        val sameConfig = sameVideoConfig(activeConfig, item.config)
+                        val prevConfig = activeConfig
+                        val sameConfig = sameVideoConfig(prevConfig, item.config)
                         activeConfig = item.config
                         updateCachedParameterSets(item.config)
                         val surf = activeSurface
-                        if (surf != null && (!sameConfig || codec == null)) {
-                            ensureConfigured(item.config, surf)
+                        val liveCodec = codec
+                        if (surf == null) {
+                            if (liveCodec != null && !isCodecCompatible(liveCodec, codecConfig, item.config)) {
+                                releaseCodec()
+                                releaseDummySurface()
+                                awaitingIdrAfterReset = true
+                            }
+                        } else {
+                            if (liveCodec == null) {
+                                ensureConfigured(item.config, surf)
+                            } else if (sameConfig) {
+                                if (prevConfig?.fps != item.config.fps) {
+                                    applySurfaceFrameRateHint(surf, item.config.fps.toFloat())
+                                }
+                            } else if (isCodecCompatible(liveCodec, codecConfig, item.config)) {
+                                applySurfaceFrameRateHint(surf, item.config.fps.toFloat())
+                            } else {
+                                ensureConfigured(item.config, surf)
+                            }
                         }
                     }
 
-                    is DecodeItem.Frame -> {
-                        val surf = activeSurface
-                        val cfg = activeConfig
-                        if (surf == null || !surfaceValidator(surf)) {
-                            releaseCodec()
-                            continue
-                        }
-                        if (cfg == null) {
-                            requestIdrThrottled(FfiIdrReason.INITIAL)
-                            continue
-                        }
-                        if (awaitingIdrAfterReset && !item.frame.isIdr) {
-                            requestIdrThrottled(FfiIdrReason.RECOVERY)
-                            continue
-                        }
-                        var c = codec
-                        if (c == null) {
-                            c = ensureConfigured(cfg, surf) ?: continue
-                        }
-                        if (item.frame.data.isEmpty()) {
-                            continue
-                        }
-
-                        val startNs = System.nanoTime()
-                        val inputDeadlineMs = clockMs() + INPUT_RETRY_BUDGET_MS
+                    is DecodeItem.Frame, is DecodeItem.DirectFrame -> {
+                        if (!tryClaimVideoItem(item)) continue
+                        val directItem = item as? DecodeItem.DirectFrame
+                        val frameIsIdr = directItem?.isIdr ?: (item as DecodeItem.Frame).frame.isIdr
+                        val frameTimestampUs = directItem?.timestampUs ?: (item as DecodeItem.Frame).frame.timestampUs
+                        val frameDataLen = directItem?.length ?: (item as DecodeItem.Frame).frame.data.size
                         try {
-                            if (unrenderedInputs > 0) {
-                                drainOutputBuffers(c, immediate = true)
+                            if (parkedOnDummy) {
+                                if (clockMs() >= surfaceHandoffDeadlineMs.get()) {
+                                    parkedOnDummy = false
+                                    releaseCodec()
+                                    awaitingIdrAfterReset = true
+                                }
+                                continue
                             }
-                            // Symmetric retry loop for BOTH P-frames and IDRs so a momentarily full
-                            // MediaCodec input queue drains output instead of truncating the GOP.
-                            var inIdx = c.dequeueInputBuffer(0L)
-                            var retryAttempts = 0
-                            while (inIdx < 0 && running.get() && retryAttempts < MAX_INPUT_RETRY_ATTEMPTS && clockMs() < inputDeadlineMs) {
-                                retryAttempts++
-                                drainOutputBuffers(c, immediate = true)
-                                inIdx = c.dequeueInputBuffer(INPUT_TIMEOUT_US)
+                            val surf = activeSurface
+                            val cfg = activeConfig
+                            if (surf == null || !surfaceValidator(surf)) {
+                                releaseCodec()
+                                continue
+                            }
+                            if (cfg == null) {
+                                requestIdrThrottled(FfiIdrReason.INITIAL)
+                                continue
+                            }
+                            if (awaitingIdrAfterReset && !frameIsIdr) {
+                                requestIdrThrottled(FfiIdrReason.RECOVERY)
+                                continue
+                            }
+                            var c = codec
+                            if (c == null) {
+                                c = ensureConfigured(cfg, surf) ?: continue
+                            }
+                            if (frameDataLen <= 0) {
+                                continue
                             }
 
-                            var queued = false
-                            var droppedOversized = false
-                            if (inIdx >= 0) {
-                                val inputBuf = c.getInputBuffer(inIdx)
-                                if (inputBuf != null) {
-                                    inputBuf.clear()
-                                    val cachedSps = if (cfg.codec == FfiVideoCodec.HEVC) cachedHevcSets.sps else cachedH264Sets.sps
-                                    val cachedPps = if (cfg.codec == FfiVideoCodec.HEVC) cachedHevcSets.pps else cachedH264Sets.pps
-                                    val cachedVps = if (cfg.codec == FfiVideoCodec.HEVC) cachedHevcSets.vps else null
-                                    val writtenLen = AnnexBParser.writeNormalizedFrame(
-                                        frameData = item.frame.data,
-                                        codec = cfg.codec,
-                                        isIdr = item.frame.isIdr,
-                                        cachedSps = cachedSps,
-                                        cachedPps = cachedPps,
-                                        cachedVps = cachedVps,
-                                        dst = inputBuf,
-                                    )
-                                    if (writtenLen < 0) {
-                                        c.queueInputBuffer(inIdx, 0, 0, 0L, 0)
-                                        Log.w(
-                                            TAG,
-                                            "Dropping oversized frame (${item.frame.data.size} bytes, isIdr=${item.frame.isIdr}) exceeding MediaCodec input capacity (${inputBuf.capacity()})",
-                                        )
-                                        droppedOversized = true
-                                        // Any oversized dropped frame (including mid-stream IDR)
-                                        // breaks GOP reference integrity; always request recovery.
-                                        awaitingIdrAfterReset = true
-                                        requestIdrThrottled(
-                                            if (item.frame.isIdr) FfiIdrReason.DECODE_ERROR else FfiIdrReason.RECOVERY,
-                                        )
-                                    } else if (writtenLen == 0) {
-                                        c.queueInputBuffer(inIdx, 0, 0, 0L, 0)
-                                        droppedOversized = true
-                                    } else {
-                                        val flags = if (item.frame.isIdr) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                                        val rawPtsUs = item.frame.timestampUs.toLong().coerceAtLeast(0L)
-                                        val ptsUs = if (rawPtsUs <= lastSubmittedPtsUs) {
-                                            lastSubmittedPtsUs + 1L
+                            val startNs = System.nanoTime()
+                            val inputDeadlineMs = clockMs() + INPUT_RETRY_BUDGET_MS
+                            try {
+                                if (unrenderedInputs > 0) {
+                                    drainOutputBuffers(c, immediate = true)
+                                }
+                                // Symmetric retry loop for BOTH P-frames and IDRs so a momentarily full
+                                // MediaCodec input queue drains output instead of truncating the GOP.
+                                var inIdx = c.dequeueInputBuffer(0L)
+                                var retryAttempts = 0
+                                while (inIdx < 0 && running.get() && retryAttempts < MAX_INPUT_RETRY_ATTEMPTS && clockMs() < inputDeadlineMs) {
+                                    retryAttempts++
+                                    drainOutputBuffers(c, immediate = true)
+                                    inIdx = c.dequeueInputBuffer(INPUT_TIMEOUT_US)
+                                }
+
+                                var queued = false
+                                var droppedOversized = false
+                                if (inIdx >= 0) {
+                                    val inputBuf = c.getInputBuffer(inIdx)
+                                    if (inputBuf != null) {
+                                        inputBuf.clear()
+                                        val cachedSps = if (cfg.codec == FfiVideoCodec.HEVC) cachedHevcSets.sps else cachedH264Sets.sps
+                                        val cachedPps = if (cfg.codec == FfiVideoCodec.HEVC) cachedHevcSets.pps else cachedH264Sets.pps
+                                        val cachedVps = if (cfg.codec == FfiVideoCodec.HEVC) cachedHevcSets.vps else null
+                                        val writtenLen = if (directItem != null) {
+                                            AnnexBParser.writeNormalizedFrame(
+                                                frameBuf = directItem.buffer,
+                                                frameLen = directItem.length,
+                                                codec = cfg.codec,
+                                                isIdr = directItem.isIdr,
+                                                cachedSps = cachedSps,
+                                                cachedPps = cachedPps,
+                                                cachedVps = cachedVps,
+                                                dst = inputBuf,
+                                            )
                                         } else {
-                                            rawPtsUs
+                                            AnnexBParser.writeNormalizedFrame(
+                                                frameData = (item as DecodeItem.Frame).frame.data,
+                                                codec = cfg.codec,
+                                                isIdr = frameIsIdr,
+                                                cachedSps = cachedSps,
+                                                cachedPps = cachedPps,
+                                                cachedVps = cachedVps,
+                                                dst = inputBuf,
+                                            )
                                         }
-                                        lastSubmittedPtsUs = ptsUs
-                                        c.queueInputBuffer(inIdx, 0, writtenLen, ptsUs, flags)
-                                        queued = true
-                                        unrenderedInputs++
-                                        inputsSinceLastRender++
-                                        lastInputQueuedMs = clockMs()
-                                        if (item.frame.isIdr) {
-                                            awaitingIdrAfterReset = false
+                                        if (writtenLen < 0) {
+                                            c.queueInputBuffer(inIdx, 0, 0, 0L, 0)
+                                            Log.w(
+                                                TAG,
+                                                "Dropping oversized frame ($frameDataLen bytes, isIdr=$frameIsIdr) exceeding MediaCodec input capacity (${inputBuf.capacity()})",
+                                            )
+                                            droppedOversized = true
+                                            // Any oversized dropped frame (including mid-stream IDR)
+                                            // breaks GOP reference integrity; always request recovery.
+                                            if (c.supportsAdaptivePlayback) {
+                                                releaseCodec()
+                                            }
+                                            awaitingIdrAfterReset = true
+                                            requestIdrThrottled(
+                                                if (frameIsIdr) FfiIdrReason.DECODE_ERROR else FfiIdrReason.RECOVERY,
+                                            )
+                                        } else if (writtenLen == 0) {
+                                            c.queueInputBuffer(inIdx, 0, 0, 0L, 0)
+                                            droppedOversized = true
+                                        } else {
+                                            val flags = if (frameIsIdr) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                                            val rawPtsUs = frameTimestampUs.toLong().coerceAtLeast(0L)
+                                            val ptsUs = if (rawPtsUs <= lastSubmittedPtsUs) {
+                                                lastSubmittedPtsUs + 1L
+                                            } else {
+                                                rawPtsUs
+                                            }
+                                            lastSubmittedPtsUs = ptsUs
+                                            c.queueInputBuffer(inIdx, 0, writtenLen, ptsUs, flags)
+                                            queued = true
+                                            unrenderedInputs++
+                                            inputsSinceLastRender++
+                                            lastInputQueuedMs = clockMs()
+                                            if (frameIsIdr) {
+                                                awaitingIdrAfterReset = false
+                                            }
                                         }
                                     }
                                 }
-                            }
 
-                            if (queued) {
-                                drainOutputBuffers(c, immediate = queuedFrameCount.get() > 0)
-                                val elapsedDecodeMs = ((System.nanoTime() - startNs) / 1_000_000L)
-                                    .coerceIn(0L, 65535L)
-                                    .toInt()
-                                lastDecodeDurationMs.set(elapsedDecodeMs)
-                            } else if (!droppedOversized) {
-                                // MED-01: Release wedged codec when input acquisition fails or returns
-                                // a null ByteBuffer so we neither leak buffer indices nor deadlock recovery.
-                                Log.w(
-                                    TAG,
-                                    "MediaCodec input buffer unavailable (inIdx=$inIdx, retries=$retryAttempts); releasing codec",
-                                )
+                                if (queued) {
+                                    drainOutputBuffers(c, immediate = queuedFrameCount.get() > 0)
+                                    val elapsedDecodeMs = ((System.nanoTime() - startNs) / 1_000_000L)
+                                        .coerceIn(0L, 65535L)
+                                        .toInt()
+                                    lastDecodeDurationMs.set(elapsedDecodeMs)
+                                } else if (!droppedOversized) {
+                                    // MED-01: Release wedged codec when input acquisition fails or returns
+                                    // a null ByteBuffer so we neither leak buffer indices nor deadlock recovery.
+                                    Log.w(
+                                        TAG,
+                                        "MediaCodec input buffer unavailable (inIdx=$inIdx, retries=$retryAttempts); releasing codec",
+                                    )
+                                    releaseCodec()
+                                    awaitingIdrAfterReset = true
+                                    requestIdrThrottled(FfiIdrReason.DECODE_ERROR)
+                                }
+                            } catch (ce: MediaCodec.CodecException) {
+                                Log.e(TAG, "MediaCodec CodecException: recoverable=${ce.isRecoverable}", ce)
+                                releaseCodec()
+                                awaitingIdrAfterReset = true
+                                requestIdrThrottled(FfiIdrReason.DECODE_ERROR)
+                            } catch (t: Throwable) {
+                                Log.e(TAG, "Decode error", t)
                                 releaseCodec()
                                 awaitingIdrAfterReset = true
                                 requestIdrThrottled(FfiIdrReason.DECODE_ERROR)
                             }
-                        } catch (ce: MediaCodec.CodecException) {
-                            Log.e(TAG, "MediaCodec CodecException: recoverable=${ce.isRecoverable}", ce)
-                            releaseCodec()
-                            awaitingIdrAfterReset = true
-                            requestIdrThrottled(FfiIdrReason.DECODE_ERROR)
-                        } catch (t: Throwable) {
-                            Log.e(TAG, "Decode error", t)
-                            releaseCodec()
-                            awaitingIdrAfterReset = true
-                            requestIdrThrottled(FfiIdrReason.DECODE_ERROR)
+                        } finally {
+                            if (directItem != null) {
+                                returnDirectBuffer(directItem.buffer)
+                            }
                         }
                     }
                 }
             }
         } finally {
             releaseCodec()
+            releaseDummySurface()
             releasePendingLatchesInQueue()
             val lingering = ownedTextureSurface
             ownedTextureSurface = null

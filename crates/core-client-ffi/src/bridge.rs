@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread::{self, JoinHandle, ThreadId};
 use std::time::Instant;
@@ -97,6 +97,7 @@ pub enum CallbackItem {
     HostLockState(FfiHostLockState),
     Stats(FfiSessionStats),
     Error(FfiError),
+    DirectPullBarrier(crate::direct_pull::DirectPullBarrierGuard),
 }
 
 struct QueuedCallback {
@@ -518,6 +519,7 @@ fn run_callback_loop(state: Arc<CallbackQueueState>, listener: Arc<dyn SessionLi
             CallbackItem::HostLockState(lock) => listener.on_host_lock_state(lock),
             CallbackItem::Stats(stats) => listener.on_stats(stats),
             CallbackItem::Error(err) => listener.on_error(err),
+            CallbackItem::DirectPullBarrier(guard) => drop(guard),
         }));
         if dispatch_res.is_err() {
             tracing::warn!(
@@ -594,6 +596,9 @@ pub async fn forward_session_events(
     last_state: Arc<RwLock<FfiSessionState>>,
     last_monitors: Arc<RwLock<FfiMonitorList>>,
     last_lock_state: Arc<RwLock<FfiHostLockState>>,
+    last_video_dual_atlas: Arc<AtomicBool>,
+    direct_video_pull_enabled: Arc<AtomicBool>,
+    direct_video_queue: Arc<crate::direct_pull::DirectVideoQueue>,
     rate_tracker: Arc<Mutex<RateTracker>>,
     lifecycle_gen: Arc<AtomicU64>,
     session_gen: u64,
@@ -611,6 +616,11 @@ pub async fn forward_session_events(
                 }
                 *guard = ffi_state.clone();
                 dispatcher.push_for_gen(session_gen, CallbackItem::StateChanged(ffi_state));
+                if direct_video_pull_enabled.load(Ordering::Acquire) {
+                    if let Some(guard) = direct_video_queue.allocate_barrier(session_gen) {
+                        dispatcher.push_for_gen(session_gen, CallbackItem::DirectPullBarrier(guard));
+                    }
+                }
             }
             SessionEvent::AuthRejected { code, reason } => {
                 dispatcher.push_for_gen(
@@ -630,25 +640,45 @@ pub async fn forward_session_events(
                 );
             }
             SessionEvent::VideoConfig(vc) => {
+                last_video_dual_atlas.store(vc.is_dual_atlas, Ordering::Release);
                 dispatcher.push_for_gen(session_gen, CallbackItem::VideoConfig(vc.into()));
+                if direct_video_pull_enabled.load(Ordering::Acquire) {
+                    if let Some(guard) = direct_video_queue.allocate_barrier(session_gen) {
+                        dispatcher.push_for_gen(session_gen, CallbackItem::DirectPullBarrier(guard));
+                    }
+                }
             }
             SessionEvent::VideoFrame {
                 seq_id,
                 timestamp_us,
                 frame,
             } => {
-                dispatcher.push_for_gen(
-                    session_gen,
-                    CallbackItem::VideoFrame(FfiVideoFrame {
+                if direct_video_pull_enabled.load(Ordering::Acquire) {
+                    direct_video_queue.push_frame(
+                        session_gen,
                         seq_id,
                         timestamp_us,
-                        is_idr: frame.is_idr,
-                        data: frame.data,
-                    }),
-                );
+                        frame.is_idr,
+                        frame.data,
+                    );
+                } else {
+                    dispatcher.push_for_gen(
+                        session_gen,
+                        CallbackItem::VideoFrame(FfiVideoFrame {
+                            seq_id,
+                            timestamp_us,
+                            is_idr: frame.is_idr,
+                            data: frame.data,
+                        }),
+                    );
+                }
             }
             SessionEvent::VideoDiscontinuity { last_seq_id } => {
-                dispatcher.push_video_discontinuity(session_gen, last_seq_id);
+                if direct_video_pull_enabled.load(Ordering::Acquire) {
+                    direct_video_queue.push_discontinuity(session_gen, last_seq_id);
+                } else {
+                    dispatcher.push_video_discontinuity(session_gen, last_seq_id);
+                }
             }
             SessionEvent::AudioConfig(ac) => {
                 dispatcher.push_for_gen(session_gen, CallbackItem::AudioConfig(ac.into()));
@@ -722,7 +752,8 @@ pub async fn forward_session_events(
             | SessionEvent::MonitorsRequested
             | SessionEvent::SystemAction(_)
             | SessionEvent::MediaAck(_)
-            | SessionEvent::IdrRequested { .. } => {}
+            | SessionEvent::IdrRequested { .. }
+            | SessionEvent::SessionModeChanged(_) => {}
         }
     }
 }

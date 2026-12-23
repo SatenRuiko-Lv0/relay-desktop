@@ -76,6 +76,16 @@ pub const MAX_BITRATE_KBPS: u32 = 200_000;
 /// `FrameHeader::flags` bit0 for `VIDEO_FRAME`: indicates an IDR keyframe.
 pub const FLAG_VIDEO_IDR: u8 = 0x01;
 
+/// `FrameHeader::flags` bit0 for `VIDEO_CONFIG`: indicates a vertical dual-monitor preview atlas (`832x1024`).
+pub const FLAG_VIDEO_CONFIG_DUAL_ATLAS: u8 = 0x01;
+
+/// `FrameHeader::flags` bit0 for `AUTH_HELLO`: indicates a read-only non-preempting live preview session.
+pub const FLAG_AUTH_HELLO_PREVIEW: u8 = 0x01;
+/// `FrameHeader::flags` bit1 for `AUTH_HELLO`: client supports hardware `AES-256-GCM`.
+pub const FLAG_AUTH_HELLO_AES256GCM: u8 = 0x02;
+/// `FrameHeader::flags` bit0 for `AUTH_CHALLENGE`: host selected `AES-256-GCM`.
+pub const FLAG_AUTH_CHALLENGE_AES256GCM: u8 = 0x01;
+
 /// `FrameHeader::flags` bit0 for `PING_PONG`: `0 = Ping`, `1 = Pong`.
 pub const FLAG_PING_PONG_IS_PONG: u8 = 0x01;
 
@@ -298,6 +308,7 @@ pub enum FrameType {
     RequestMonitors = 0x44,
     SystemAction = 0x45,
     HostLockState = 0x46,
+    SessionModeConfig = 0x47,
 }
 
 impl FrameType {
@@ -375,7 +386,8 @@ impl FrameType {
             Self::DisplayConfig
             | Self::QualityConfig
             | Self::SwitchMonitor
-            | Self::RequestMonitors => 64,
+            | Self::RequestMonitors
+            | Self::SessionModeConfig => 64,
             Self::MonitorList => 4096,
             Self::SystemAction => 256,
             Self::HostLockState => 320,
@@ -421,6 +433,7 @@ impl TryFrom<u8> for FrameType {
             0x44 => Ok(Self::RequestMonitors),
             0x45 => Ok(Self::SystemAction),
             0x46 => Ok(Self::HostLockState),
+            0x47 => Ok(Self::SessionModeConfig),
             other => Err(ProtoError::InvalidFrameType(other)),
         }
     }
@@ -533,6 +546,10 @@ pub struct VideoConfig {
     pub fps: u8,
     #[serde(deserialize_with = "serde_bounded::deserialize_vec::<u8, MAX_EXTRADATA_LEN, _>")]
     pub extradata: Vec<u8>,
+    /// Carried out-of-band in `FrameHeader::flags` (`FLAG_VIDEO_CONFIG_DUAL_ATLAS`) so Postcard
+    /// payload bytes stay 100% wire-compatible with older clients.
+    #[serde(skip)]
+    pub is_dual_atlas: bool,
 }
 
 impl VideoConfig {
@@ -668,6 +685,14 @@ pub struct AuthHello {
     pub capabilities: ClientCapabilities,
     #[serde(with = "serde_sig64")]
     pub sig_c: [u8; 64],
+    /// Carried out-of-band in `FrameHeader::flags` (`FLAG_AUTH_HELLO_PREVIEW`) so Postcard
+    /// payload bytes and Ed25519 signature transcript stay 100% wire-compatible.
+    #[serde(skip)]
+    pub is_preview: bool,
+    /// Carried out-of-band in `FrameHeader::flags` (`FLAG_AUTH_HELLO_AES256GCM`) so Postcard
+    /// payload bytes and Ed25519 signature transcript stay 100% wire-compatible.
+    #[serde(skip)]
+    pub supports_aes256gcm: bool,
 }
 
 impl AuthHello {
@@ -691,6 +716,10 @@ pub struct AuthChallenge {
     pub mac_h: [u8; 32],
     #[serde(with = "serde_sig64")]
     pub sig_h: [u8; 64],
+    /// Carried out-of-band in `FrameHeader::flags` (`FLAG_AUTH_CHALLENGE_AES256GCM`) so Postcard
+    /// payload bytes and Ed25519 signature transcript stay 100% wire-compatible.
+    #[serde(skip)]
+    pub use_aes256gcm: bool,
 }
 
 /// `AUTH_CONFIRM` (`0x0A`) payload.
@@ -1296,6 +1325,44 @@ impl HostLockState {
     }
 }
 
+/// Operating mode for an authenticated E2EE session (`SESSION_MODE_CONFIG`, `0x47`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum SessionMode {
+    #[default]
+    Interactive = 0,
+    Preview = 1,
+}
+
+/// `SESSION_MODE_CONFIG` (`0x47`) payload (Client -> Host, Mode B Control).
+/// Enables read-only low-bitrate home live preview and 1-RTT in-place upgrade to `Interactive`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionModeConfig {
+    pub mode: SessionMode,
+    pub max_bitrate_kbps: u32,
+    pub target_fps: u8,
+    pub composite_dual_monitor: bool,
+    pub target_monitor_index: u32,
+}
+
+impl SessionModeConfig {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.max_bitrate_kbps > MAX_BITRATE_KBPS {
+            return Err(ProtoError::InvalidPayload(format!(
+                "SESSION_MODE_CONFIG max_bitrate_kbps {} exceeds {MAX_BITRATE_KBPS}",
+                self.max_bitrate_kbps
+            )));
+        }
+        if self.target_fps > MAX_VIDEO_FPS {
+            return Err(ProtoError::InvalidPayload(format!(
+                "SESSION_MODE_CONFIG target_fps {} exceeds {MAX_VIDEO_FPS}",
+                self.target_fps
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Typed enumeration of all canonical protocol payloads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FramePayload {
@@ -1332,6 +1399,7 @@ pub enum FramePayload {
     RequestMonitors(RequestMonitors),
     SystemAction(SystemAction),
     HostLockState(HostLockState),
+    SessionModeConfig(SessionModeConfig),
 }
 
 impl FramePayload {
@@ -1371,13 +1439,27 @@ impl FramePayload {
             Self::RequestMonitors(_) => FrameType::RequestMonitors,
             Self::SystemAction(_) => FrameType::SystemAction,
             Self::HostLockState(_) => FrameType::HostLockState,
+            Self::SessionModeConfig(_) => FrameType::SessionModeConfig,
         }
     }
 
     /// Returns the canonical `flags` byte derived from this payload.
     pub const fn default_flags(&self) -> u8 {
         match self {
+            Self::VideoConfig(v) if v.is_dual_atlas => FLAG_VIDEO_CONFIG_DUAL_ATLAS,
             Self::VideoFrame(v) if v.is_idr => FLAG_VIDEO_IDR,
+            Self::AuthHello(h) => {
+                (if h.is_preview {
+                    FLAG_AUTH_HELLO_PREVIEW
+                } else {
+                    0
+                }) | (if h.supports_aes256gcm {
+                    FLAG_AUTH_HELLO_AES256GCM
+                } else {
+                    0
+                })
+            }
+            Self::AuthChallenge(c) if c.use_aes256gcm => FLAG_AUTH_CHALLENGE_AES256GCM,
             Self::PingPong(p) if p.is_pong => FLAG_PING_PONG_IS_PONG,
             _ => 0,
         }
@@ -1417,6 +1499,7 @@ impl FramePayload {
             Self::SwitchMonitor(_) | Self::RequestMonitors(_) => Ok(()),
             Self::SystemAction(v) => v.validate(),
             Self::HostLockState(v) => v.validate(),
+            Self::SessionModeConfig(v) => v.validate(),
         }
     }
 
@@ -1491,6 +1574,7 @@ impl FramePayload {
             Self::RequestMonitors(v) => postcard::experimental::serialized_size(v)?,
             Self::SystemAction(v) => postcard::experimental::serialized_size(v)?,
             Self::HostLockState(v) => postcard::experimental::serialized_size(v)?,
+            Self::SessionModeConfig(v) => postcard::experimental::serialized_size(v)?,
         };
         let max_len = self.frame_type().max_payload_len();
         if len > max_len {
@@ -1601,6 +1685,9 @@ impl FramePayload {
             Self::HostLockState(v) => {
                 postcard::to_io(v, out)?;
             }
+            Self::SessionModeConfig(v) => {
+                postcard::to_io(v, out)?;
+            }
         }
         Ok(())
     }
@@ -1615,7 +1702,11 @@ impl FramePayload {
             });
         }
         let decoded = match header.frame_type {
-            FrameType::VideoConfig => Self::VideoConfig(decode_exact_postcard(payload)?),
+            FrameType::VideoConfig => {
+                let mut cfg: VideoConfig = decode_exact_postcard(payload)?;
+                cfg.is_dual_atlas = (header.flags & FLAG_VIDEO_CONFIG_DUAL_ATLAS) != 0;
+                Self::VideoConfig(cfg)
+            }
             FrameType::VideoFrame => Self::VideoFrame(VideoFrame {
                 is_idr: (header.flags & FLAG_VIDEO_IDR) != 0,
                 data: payload.to_vec(),
@@ -1624,8 +1715,17 @@ impl FramePayload {
             FrameType::AudioFrame => Self::AudioFrame(AudioFrame {
                 data: payload.to_vec(),
             }),
-            FrameType::AuthHello => Self::AuthHello(decode_exact_postcard(payload)?),
-            FrameType::AuthChallenge => Self::AuthChallenge(decode_exact_postcard(payload)?),
+            FrameType::AuthHello => {
+                let mut hello: AuthHello = decode_exact_postcard(payload)?;
+                hello.is_preview = (header.flags & FLAG_AUTH_HELLO_PREVIEW) != 0;
+                hello.supports_aes256gcm = (header.flags & FLAG_AUTH_HELLO_AES256GCM) != 0;
+                Self::AuthHello(hello)
+            }
+            FrameType::AuthChallenge => {
+                let mut challenge: AuthChallenge = decode_exact_postcard(payload)?;
+                challenge.use_aes256gcm = (header.flags & FLAG_AUTH_CHALLENGE_AES256GCM) != 0;
+                Self::AuthChallenge(challenge)
+            }
             FrameType::AuthConfirm => Self::AuthConfirm(decode_exact_postcard(payload)?),
             FrameType::AuthReject => Self::AuthReject(decode_exact_postcard(payload)?),
             FrameType::PairRequest => Self::PairRequest(decode_exact_postcard(payload)?),
@@ -1659,6 +1759,9 @@ impl FramePayload {
             FrameType::RequestMonitors => Self::RequestMonitors(decode_exact_postcard(payload)?),
             FrameType::SystemAction => Self::SystemAction(decode_exact_postcard(payload)?),
             FrameType::HostLockState => Self::HostLockState(decode_exact_postcard(payload)?),
+            FrameType::SessionModeConfig => {
+                Self::SessionModeConfig(decode_exact_postcard(payload)?)
+            }
         };
         decoded.validate()?;
         Ok(decoded)
@@ -1792,6 +1895,7 @@ mod tests {
                 height: 2160,
                 fps: 120,
                 extradata: vec![0xAA; 200],
+                is_dual_atlas: true,
             }),
             VideoFrame(super::VideoFrame {
                 is_idr: true,
@@ -1818,6 +1922,8 @@ mod tests {
                     dpi: 320,
                 },
                 sig_c: [4u8; 64],
+                is_preview: true,
+                supports_aes256gcm: false,
             }),
             AuthChallenge(super::AuthChallenge {
                 e_h_pub: [5u8; 32],
@@ -1825,6 +1931,7 @@ mod tests {
                 host_id_pub: [7u8; 32],
                 mac_h: [8u8; 32],
                 sig_h: [9u8; 64],
+                use_aes256gcm: false,
             }),
             AuthConfirm(super::AuthConfirm { mac_c: [10u8; 32] }),
             AuthReject(super::AuthReject {

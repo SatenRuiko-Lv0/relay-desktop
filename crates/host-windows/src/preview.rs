@@ -255,6 +255,82 @@ pub fn scale_bgra_to_bgr24_hq(
 }
 
 #[cfg(windows)]
+mod wic_ctx {
+    use std::cell::RefCell;
+
+    use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+    use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_MULTITHREADED,
+    };
+
+    use crate::error::HostError;
+
+    thread_local! {
+        static WIC_STATE: RefCell<Option<WicSlot>> = const { RefCell::new(None) };
+    }
+
+    struct WicSlot {
+        factory: Option<IWICImagingFactory>,
+        should_uninit: bool,
+    }
+
+    impl Drop for WicSlot {
+        fn drop(&mut self) {
+            self.factory.take();
+            if self.should_uninit {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    pub(super) fn with_wic_factory<R>(
+        f: impl FnOnce(&IWICImagingFactory) -> Result<R, HostError>,
+    ) -> Result<R, HostError> {
+        WIC_STATE.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+                unsafe {
+                    let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+                    let should_uninit = hr == S_OK || hr == S_FALSE;
+                    if !should_uninit && hr != RPC_E_CHANGED_MODE {
+                        return Err(HostError::Capture(format!(
+                            "CoInitializeEx failed: 0x{:08X}",
+                            hr.0 as u32
+                        )));
+                    }
+                    let factory: IWICImagingFactory = match CoCreateInstance(
+                        &CLSID_WICImagingFactory,
+                        None,
+                        CLSCTX_INPROC_SERVER,
+                    ) {
+                        Ok(fac) => fac,
+                        Err(e) => {
+                            if should_uninit {
+                                CoUninitialize();
+                            }
+                            return Err(HostError::Capture(format!(
+                                "WIC factory init failed: {e}"
+                            )));
+                        }
+                    };
+                    *slot = Some(WicSlot {
+                        factory: Some(factory),
+                        should_uninit,
+                    });
+                }
+            }
+            let factory = slot
+                .as_ref()
+                .and_then(|s| s.factory.as_ref())
+                .ok_or_else(|| HostError::Capture("WIC factory unavailable".into()))?;
+            f(factory)
+        })
+    }
+}
+
+#[cfg(windows)]
 fn scale_bgra_to_bgr24_wic(
     src: &[u8],
     src_w: u32,
@@ -263,15 +339,10 @@ fn scale_bgra_to_bgr24_wic(
     dst_w: u32,
     dst_h: u32,
 ) -> Result<Vec<u8>, HostError> {
-    use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
     use windows::Win32::Graphics::Imaging::{
-        CLSID_WICImagingFactory, GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppBGRA,
-        IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
-        WICBitmapInterpolationModeHighQualityCubic, WICBitmapPaletteTypeCustom,
-    };
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-        COINIT_MULTITHREADED,
+        GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone,
+        WICBitmapInterpolationModeFant, WICBitmapInterpolationModeHighQualityCubic,
+        WICBitmapPaletteTypeCustom,
     };
 
     let sw = src_w.max(1) as usize;
@@ -295,31 +366,7 @@ fn scale_bgra_to_bgr24_wic(
         .checked_mul(dh as usize)
         .ok_or_else(|| HostError::Capture("preview dst size overflow".into()))?;
 
-    struct ComGuard {
-        should_uninit: bool,
-    }
-    impl Drop for ComGuard {
-        fn drop(&mut self) {
-            if self.should_uninit {
-                unsafe { CoUninitialize() };
-            }
-        }
-    }
-
-    unsafe {
-        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let should_uninit = hr == S_OK || hr == S_FALSE;
-        if !should_uninit && hr != RPC_E_CHANGED_MODE {
-            return Err(HostError::Capture(format!(
-                "CoInitializeEx failed: 0x{:08X}",
-                hr.0 as u32
-            )));
-        }
-        let _com = ComGuard { should_uninit };
-
-        let factory: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
-                .map_err(|e| HostError::Capture(format!("WIC factory init failed: {e}")))?;
+    wic_ctx::with_wic_factory(|factory| unsafe {
         let src_bmp = factory
             .CreateBitmapFromMemory(
                 src_w,
@@ -361,7 +408,7 @@ fn scale_bgra_to_bgr24_wic(
             .CopyPixels(std::ptr::null(), dst_stride, &mut bgr24)
             .map_err(|e| HostError::Capture(format!("WIC CopyPixels failed: {e}")))?;
         Ok(bgr24)
-    }
+    })
 }
 
 /// Encodes tightly packed `24bpp BGR` pixels into a bounded JFIF JPEG using Windows Imaging
@@ -383,43 +430,15 @@ pub fn encode_bgr24_to_jpeg(
     #[cfg(windows)]
     {
         use windows::core::{PCWSTR, PWSTR};
-        use windows::Win32::Foundation::{HGLOBAL, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+        use windows::Win32::Foundation::HGLOBAL;
         use windows::Win32::Graphics::Imaging::{
-            CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR,
-            IWICImagingFactory, WICBitmapEncoderNoCache,
+            GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR, WICBitmapEncoderNoCache,
         };
         use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, PROPBAG2};
-        use windows::Win32::System::Com::{
-            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-            COINIT_MULTITHREADED, STREAM_SEEK_END, STREAM_SEEK_SET,
-        };
+        use windows::Win32::System::Com::{STREAM_SEEK_END, STREAM_SEEK_SET};
         use windows::Win32::System::Variant::VARIANT;
 
-        struct ComGuard {
-            should_uninit: bool,
-        }
-        impl Drop for ComGuard {
-            fn drop(&mut self) {
-                if self.should_uninit {
-                    unsafe { CoUninitialize() };
-                }
-            }
-        }
-
-        unsafe {
-            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let should_uninit = hr == S_OK || hr == S_FALSE;
-            if !should_uninit && hr != RPC_E_CHANGED_MODE {
-                return Err(HostError::Capture(format!(
-                    "CoInitializeEx failed: 0x{:08X}",
-                    hr.0 as u32
-                )));
-            }
-            let _com = ComGuard { should_uninit };
-
-            let factory: IWICImagingFactory =
-                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
-                    .map_err(|e| HostError::Capture(format!("WIC factory init failed: {e}")))?;
+        wic_ctx::with_wic_factory(|factory| unsafe {
             let stream = CreateStreamOnHGlobal(HGLOBAL::default(), true)
                 .map_err(|e| HostError::Capture(format!("CreateStreamOnHGlobal failed: {e}")))?;
             let encoder = factory
@@ -511,7 +530,7 @@ pub fn encode_bgr24_to_jpeg(
                 ));
             }
             Ok(out)
-        }
+        })
     }
 
     #[cfg(not(windows))]
@@ -1134,6 +1153,8 @@ mod tests {
                 height: h,
                 stride,
                 bgra: Arc::new(bgra),
+                #[cfg(windows)]
+                gpu_surface: None,
                 dirty: true,
                 frame_hash: hash,
             }
@@ -1221,6 +1242,8 @@ mod tests {
                 height: h,
                 stride,
                 bgra: Arc::new(bgra),
+                #[cfg(windows)]
+                gpu_surface: None,
                 dirty: true,
                 frame_hash: hash,
             }

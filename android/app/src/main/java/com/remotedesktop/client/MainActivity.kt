@@ -24,7 +24,9 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
+import com.remotedesktop.client.bridge.AudioEventSink
 import com.remotedesktop.client.bridge.CursorEventSink
+import com.remotedesktop.client.bridge.NativeVideoPull
 import com.remotedesktop.client.bridge.RustBridge
 import com.remotedesktop.client.bridge.VideoEventSink
 import com.remotedesktop.client.cursor.CursorStateModel
@@ -32,6 +34,7 @@ import com.remotedesktop.client.input.TouchEngine
 import com.remotedesktop.client.input.TouchFeedbackEvent
 import com.remotedesktop.client.input.TouchInputDispatcher
 import com.remotedesktop.client.input.ViewportTransform
+import com.remotedesktop.client.media.AudioPipeline
 import com.remotedesktop.client.media.MediaFeedbackListener
 import com.remotedesktop.client.media.MediaPipeline
 import com.remotedesktop.client.ui.AndroidClipboardBridge
@@ -47,8 +50,11 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
+import uniffi.core_client_ffi.FfiAudioConfig
+import uniffi.core_client_ffi.FfiAudioFrame
 import uniffi.core_client_ffi.FfiCursorImage
 import uniffi.core_client_ffi.FfiCursorState
 import uniffi.core_client_ffi.FfiDirectPathKind
@@ -229,6 +235,7 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var rustBridge: RustBridge
     private lateinit var mediaPipeline: MediaPipeline
+    private lateinit var audioPipeline: AudioPipeline
     private lateinit var cursorModel: CursorStateModel
     private lateinit var touchEngine: TouchEngine
     private lateinit var clipboardBridge: AndroidClipboardBridge
@@ -241,6 +248,7 @@ class MainActivity : ComponentActivity() {
     private var maxDisplayRefreshHz by mutableStateOf(60)
     private var desiredSessionFps: Int = 60
     private var isSessionActiveForRefresh: Boolean = false
+    private var isActivityForeground: Boolean = false
     private var pendingDeepLinkUri by mutableStateOf<String?>(null)
     private var activeHistoryEntryId: Long? = null
     private var activeSessionStartElapsedMs: Long = 0L
@@ -310,8 +318,17 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun isInteractiveSessionConnected(): Boolean =
+        rustBridge.sessionState.value is FfiSessionState.Connected &&
+            !rustBridge.isPreviewSession.value &&
+            !rustBridge.silentActionInProgress.value
+
+    private fun syncAudioMuteState() {
+        audioPipeline.setMuted(!isActivityForeground || !appPreferences.settings.value.enableRemoteAudio)
+    }
+
     private val pendingClipboardPushRunnable = Runnable {
-        if (!isDestroyed && hasWindowFocus() && rustBridge.sessionState.value is FfiSessionState.Connected) {
+        if (!isDestroyed && hasWindowFocus() && isInteractiveSessionConnected()) {
             clipboardBridge.pushLocalClipboardIfChanged()
         }
     }
@@ -366,6 +383,9 @@ class MainActivity : ComponentActivity() {
                 }
             }
         )
+        audioPipeline = AudioPipeline().apply {
+            setMuted(!appPreferences.settings.value.enableRemoteAudio)
+        }
 
         touchEngine = TouchEngine(
             dispatcher = object : TouchInputDispatcher {
@@ -426,7 +446,7 @@ class MainActivity : ComponentActivity() {
 
         clipboardBridge = AndroidClipboardBridge(
             context = this,
-            canSend = { !isDestroyed && hasWindowFocus() && rustBridge.sessionState.value is FfiSessionState.Connected },
+            canSend = { !isDestroyed && hasWindowFocus() && isInteractiveSessionConnected() },
             sendClipboardChecked = { seqHash, text -> rustBridge.sendClipboard(seqHash, text) },
         )
 
@@ -450,12 +470,23 @@ class MainActivity : ComponentActivity() {
                     state is FfiSessionState.AuthRejected
                 ) {
                     mediaPipeline.resetSession()
+                    audioPipeline.resetSession()
                 }
             }
 
             override fun onStatsUpdated(stats: FfiSessionStats) {
                 mediaPipeline.updateEwmaRttMs(stats.ewmaRttMs)
                 cursorModel.updateEwmaRttMs(stats.ewmaRttMs)
+            }
+        })
+
+        rustBridge.attachAudioSink(object : AudioEventSink {
+            override fun onAudioConfig(config: FfiAudioConfig) {
+                audioPipeline.onAudioConfig(config)
+            }
+
+            override fun onAudioFrame(frame: FfiAudioFrame) {
+                audioPipeline.onAudioFrame(frame)
             }
         })
 
@@ -477,17 +508,26 @@ class MainActivity : ComponentActivity() {
 
         lifecycleScope.launch {
             rustBridge.inboundClipboard.collect { evt ->
-                clipboardBridge.applyInboundFromHost(evt.seqHash, evt.text)
+                if (isInteractiveSessionConnected()) {
+                    clipboardBridge.applyInboundFromHost(evt.seqHash, evt.text)
+                }
             }
         }
 
         lifecycleScope.launch {
-            rustBridge.sessionState.collect { state ->
+            combine(
+                rustBridge.sessionState,
+                rustBridge.isPreviewSession,
+                rustBridge.silentActionInProgress,
+            ) { state, isPreview, silentAction ->
+                Triple(state, isPreview, silentAction)
+            }.collect { (state, isPreview, silentAction) ->
+                if (isPreview || silentAction) {
+                    updateKeepScreenOn(FfiSessionState.Disconnected)
+                    return@collect
+                }
                 updateKeepScreenOn(state)
                 if (state is FfiSessionState.Connected) {
-                    if (rustBridge.silentActionInProgress.value) {
-                        return@collect
-                    }
                     val room = rustBridge.activeRoomId.value.orEmpty()
                     val name = rustBridge.activeHostName.value ?: room
                     val txLabel = formatHistoryTransportLabel(state.transport, rustBridge.stats.value.directPath)
@@ -546,9 +586,31 @@ class MainActivity : ComponentActivity() {
             height = dm.heightPixels,
             refreshHz = maxDisplayRefreshHz,
             dpi = dm.densityDpi,
-            supportedCodecs = listOf(FfiVideoCodec.H264),
         )
 
+        lifecycleScope.launch {
+            appPreferences.settings.collect {
+                syncAudioMuteState()
+            }
+        }
+
+        lifecycleScope.launch {
+            rustBridge.directVideoQueueHandle.collect { handle ->
+                if (handle > 0L && NativeVideoPull.isAvailable) {
+                    mediaPipeline.attachDirectPull(
+                        queueHandle = handle,
+                        pollFn = NativeVideoPull::nativePollFrame,
+                        onFatalError = { rustBridge.enableDirectVideoPull(false) },
+                    )
+                } else {
+                    mediaPipeline.detachDirectPull()
+                }
+            }
+        }
+
+        if (NativeVideoPull.isAvailable) {
+            rustBridge.enableDirectVideoPull(true)
+        }
         rustBridge.initialize(
             storageDir = filesDir.absolutePath,
             capabilities = caps,
@@ -714,6 +776,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        isActivityForeground = true
+        syncAudioMuteState()
         clipboardBridge.start()
         registerNetworkCallback()
     }
@@ -729,7 +793,7 @@ class MainActivity : ComponentActivity() {
             if (orientationController.shouldReapplyImmersiveSystemBarsOnFocus()) {
                 applySystemBarsImmersive(enabled = true)
             }
-            if (rustBridge.sessionState.value is FfiSessionState.Connected) {
+            if (isInteractiveSessionConnected()) {
                 // On Android 10+, clipboard access becomes valid right after gaining window focus.
                 cancelPendingClipboardPush()
                 window.decorView.postDelayed(pendingClipboardPushRunnable, 150L)
@@ -742,6 +806,8 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        isActivityForeground = false
+        syncAudioMuteState()
         cancelPendingClipboardPush()
         unregisterNetworkCallback()
         clipboardBridge.stop()
@@ -762,7 +828,7 @@ class MainActivity : ComponentActivity() {
         if (super.dispatchKeyEvent(event)) {
             return true
         }
-        if (rustBridge.sessionState.value is FfiSessionState.Connected) {
+        if (isInteractiveSessionConnected()) {
             if (event.keyCode != KeyEvent.KEYCODE_BACK &&
                 event.keyCode != KeyEvent.KEYCODE_HOME &&
                 event.keyCode != KeyEvent.KEYCODE_VOLUME_UP &&
@@ -793,7 +859,11 @@ class MainActivity : ComponentActivity() {
         clipboardBridge.stop()
         rustBridge.attachVideoSink(null)
         rustBridge.attachCursorSink(null)
+        rustBridge.attachAudioSink(null)
+        rustBridge.enableDirectVideoPull(false)
+        mediaPipeline.detachDirectPull()
         mediaPipeline.stop()
+        audioPipeline.stop()
         rustBridge.close()
         super.onDestroy()
     }

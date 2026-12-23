@@ -4,6 +4,7 @@ uniffi::setup_scaffolding!();
 
 pub mod bridge;
 pub mod controller;
+pub mod direct_pull;
 pub mod error;
 pub mod pairing;
 pub mod types;

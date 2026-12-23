@@ -1,5 +1,7 @@
 package com.remotedesktop.client.media
 
+import com.remotedesktop.client.bridge.NativeVideoPull
+import android.graphics.SurfaceTexture
 import android.media.MediaCodec
 import android.view.Surface
 import android.view.SurfaceHolder
@@ -44,6 +46,7 @@ class MediaPipelineTest {
         private val dequeueOutputBehavior: (callIndex: Int) -> OutputPollResult = { OutputPollResult.TryAgain },
         private val onQueueInput: ((flags: Int, size: Int) -> Unit)? = null,
         private val onStopAndRelease: (() -> Unit)? = null,
+        private val onSetOutputSurface: ((Surface) -> Boolean)? = null,
     ) : VideoCodecAdapter {
         private val inputBuf = ByteBuffer.allocate(4096)
         private val dequeueCalls = AtomicInteger(0)
@@ -87,6 +90,9 @@ class MediaPipelineTest {
         override fun releaseOutputBuffer(index: Int, render: Boolean) {
             renderedOutputs.add(index to render)
         }
+
+        override fun setOutputSurface(surface: Surface): Boolean =
+            onSetOutputSurface?.invoke(surface) ?: false
 
         override fun stopAndRelease() {
             onStopAndRelease?.invoke()
@@ -1104,6 +1110,256 @@ class MediaPipelineTest {
             // bounded poll MUST drain & render output 2 and clear renderStalledFlow!
             allowSecondOutput.set(true)
             waitUntil { adapters[0].renderedOutputs.contains(2 to true) && !pipeline.renderStalledFlow.value }
+        } finally {
+            pipeline.stop()
+        }
+    }
+
+    @Test
+    fun `beginSurfaceHandoff parks live codec on dummy surface and reattaches with zero rebuild`() {
+        val nowMs = AtomicLong(1_000L)
+        val feedback = RecordingFeedback()
+        val createCount = AtomicInteger(0)
+        val surfaceSwitches = CopyOnWriteArrayList<Surface>()
+        val dummySurface = mockk<Surface>(relaxed = true)
+        val nextSurface = mockk<Surface>(relaxed = true)
+        val nextHolder = mockk<SurfaceHolder>(relaxed = true)
+        every { nextHolder.surface } returns nextSurface
+        val previewTex = mockk<SurfaceTexture>(relaxed = true)
+        val adapters = CopyOnWriteArrayList<FakeCodecAdapter>()
+
+        val pipeline = MediaPipeline(
+            feedback = feedback,
+            codecFactory = VideoCodecFactory { cfg, _ ->
+                createCount.incrementAndGet()
+                FakeCodecAdapter(
+                    config = cfg,
+                    onSetOutputSurface = { s ->
+                        surfaceSwitches.add(s)
+                        true
+                    },
+                ).also { adapters.add(it) }
+            },
+            surfaceValidator = { true },
+            clockMs = { nowMs.get() },
+            handoffDummySurfaceProvider = { dummySurface },
+        )
+
+        try {
+            val cfg = FfiVideoConfig(FfiVideoCodec.H264, 832u, 1024u, 12u, ByteArray(0))
+            val idrPayload = byteArrayOf(0, 0, 0, 1, 0x65, 1, 2, 3)
+
+            pipeline.onSurfaceTextureAvailable(previewTex, 832, 1024)
+            pipeline.setSessionConnected(true)
+            pipeline.onVideoConfig(cfg)
+            pipeline.onVideoFrame(FfiVideoFrame(1u, 100uL, true, idrPayload))
+            waitUntil { adapters.isNotEmpty() && adapters[0].queuedFrames.size == 1 }
+
+            // Arm handoff window, destroy TextureView surface, then attach SurfaceView surface.
+            pipeline.beginSurfaceHandoff(1_500L)
+            pipeline.onSurfaceTextureDestroyed(previewTex)
+            assertFalse(adapters[0].released)
+            assertTrue(surfaceSwitches.contains(dummySurface))
+
+            nowMs.set(1_200L)
+            pipeline.surfaceCreated(nextHolder)
+            waitUntil { surfaceSwitches.contains(nextSurface) }
+
+            assertEquals(1, createCount.get())
+            assertFalse(adapters[0].released)
+            assertEquals(dummySurface, surfaceSwitches[0])
+            assertEquals(nextSurface, surfaceSwitches[1])
+        } finally {
+            pipeline.stop()
+        }
+    }
+
+    @Test
+    fun `attachDirectPull handles buffer resize frame delivery discontinuity recovery and close`() {
+        val feedback = RecordingFeedback()
+        val adapters = CopyOnWriteArrayList<FakeCodecAdapter>()
+        val nextOutId = AtomicInteger(1)
+        val pipeline = MediaPipeline(
+            feedback = feedback,
+            codecFactory = VideoCodecFactory { cfg, _ ->
+                FakeCodecAdapter(
+                    config = cfg,
+                    dequeueOutputBehavior = { _ ->
+                        val pending = adapters.firstOrNull()?.queuedFrames?.size ?: 0
+                        val current = nextOutId.get()
+                        if (current <= pending) {
+                            OutputPollResult.FrameReady(nextOutId.getAndIncrement(), 64)
+                        } else {
+                            OutputPollResult.TryAgain
+                        }
+                    },
+                ).also { adapters.add(it) }
+            },
+            surfaceValidator = { true },
+            clockMs = { 1_000L },
+        )
+
+        val step = AtomicInteger(0)
+        val observedResizedCap = AtomicInteger(0)
+        val idr1 = byteArrayOf(0, 0, 0, 1, 0x65, 1, 2, 3, 4)
+        val pGap = byteArrayOf(0, 0, 0, 1, 0x41, 5, 6, 7)
+        val idr2 = byteArrayOf(0, 0, 0, 1, 0x65, 9, 8, 7, 6)
+        val postGapReady = CountDownLatch(1)
+        val closeGate = CountDownLatch(1)
+
+        try {
+            val (holder, _) = mockHolderWithSurface()
+            val cfg = FfiVideoConfig(FfiVideoCodec.H264, 1920u, 1080u, 60u, ByteArray(0))
+            pipeline.surfaceCreated(holder)
+            pipeline.setSessionConnected(true)
+            pipeline.onVideoConfig(cfg)
+
+            pipeline.attachDirectPull(
+                queueHandle = 42L,
+                pollFn = { _, dst, metaOut, _ ->
+                when (step.getAndIncrement()) {
+                    0 -> {
+                        // Force growth above initial 2 MiB slot and retry the same head frame.
+                        metaOut[3] = (MediaPipeline.INITIAL_DIRECT_BUFFER_BYTES + 512).toLong()
+                        NativeVideoPull.STATUS_BUFFER_TOO_SMALL
+                    }
+                    1 -> {
+                        observedResizedCap.set(dst.capacity())
+                        dst.put(idr1)
+                        metaOut[0] = 10L
+                        metaOut[1] = 100L
+                        metaOut[2] = 1L
+                        metaOut[3] = idr1.size.toLong()
+                        NativeVideoPull.STATUS_FRAME
+                    }
+                    2 -> {
+                        metaOut[0] = 10L
+                        NativeVideoPull.STATUS_DISCONTINUITY
+                    }
+                    3 -> {
+                        // Post-discontinuity P-frame must be dropped until next IDR arrives.
+                        dst.put(pGap)
+                        metaOut[0] = 11L
+                        metaOut[1] = 200L
+                        metaOut[2] = 0L
+                        metaOut[3] = pGap.size.toLong()
+                        NativeVideoPull.STATUS_FRAME
+                    }
+                    4 -> {
+                        postGapReady.await(2, TimeUnit.SECONDS)
+                        dst.put(idr2)
+                        metaOut[0] = 12L
+                        metaOut[1] = 300L
+                        metaOut[2] = 1L
+                        metaOut[3] = idr2.size.toLong()
+                        NativeVideoPull.STATUS_FRAME
+                    }
+                    else -> {
+                        closeGate.await(2, TimeUnit.SECONDS)
+                        NativeVideoPull.STATUS_CLOSED
+                    }
+                }
+            },
+            )
+
+            waitUntil {
+                pipeline.firstFrameRenderedFlow.value &&
+                    observedResizedCap.get() > MediaPipeline.INITIAL_DIRECT_BUFFER_BYTES &&
+                    feedback.idrRequests.contains(FfiIdrReason.RECOVERY)
+            }
+            assertTrue(feedback.acks.any { it.first == 10u })
+            assertEquals(1, adapters[0].queuedFrames.size)
+
+            // Wait briefly so post-gap P-frame is processed and verified dropped before delivering idr2.
+            Thread.sleep(60)
+            assertEquals(1, adapters[0].queuedFrames.size)
+
+            postGapReady.countDown()
+            waitUntil { adapters[0].queuedFrames.size == 2 }
+            assertArrayEquals(idr1, adapters[0].queuedPayloads[0])
+            assertArrayEquals(idr2, adapters[0].queuedPayloads[1])
+            assertTrue(feedback.acks.any { it.first == 12u })
+
+            closeGate.countDown()
+            pipeline.detachDirectPull()
+        } finally {
+            postGapReady.countDown()
+            closeGate.countDown()
+            pipeline.stop()
+        }
+    }
+
+    @Test
+    fun `stale surface destroy callbacks after new surface attaches do not clear active surface`() {
+        val feedback = RecordingFeedback()
+        val adapters = CopyOnWriteArrayList<FakeCodecAdapter>()
+        val pipeline = MediaPipeline(
+            feedback = feedback,
+            codecFactory = VideoCodecFactory { cfg, _ ->
+                FakeCodecAdapter(cfg).also { adapters.add(it) }
+            },
+            surfaceValidator = { true },
+            clockMs = { 1_000L },
+        )
+        try {
+            val texOld = mockk<SurfaceTexture>(relaxed = true)
+            val (holderNew, _) = mockHolderWithSurface()
+            val cfg = FfiVideoConfig(FfiVideoCodec.H264, 1280u, 720u, 60u, ByteArray(0))
+            val idr = byteArrayOf(0, 0, 0, 1, 0x65, 1, 2, 3)
+
+            pipeline.onSurfaceTextureAvailable(texOld, 800, 600)
+            pipeline.setSessionConnected(true)
+            pipeline.onVideoConfig(cfg)
+            pipeline.surfaceCreated(holderNew)
+
+            // Outgoing TextureView destroy arrives late — must NOT clear holderNew.
+            pipeline.onSurfaceTextureDestroyed(texOld)
+            pipeline.onVideoFrame(FfiVideoFrame(1u, 100uL, true, idr))
+            waitUntil { adapters.isNotEmpty() && adapters.last().queuedFrames.size == 1 }
+            assertFalse(adapters.last().released)
+
+            // Stale SurfaceHolder destroy also must NOT clear holderNew.
+            val (staleHolder, _) = mockHolderWithSurface()
+            pipeline.surfaceDestroyed(staleHolder)
+            pipeline.onVideoFrame(FfiVideoFrame(2u, 200uL, false, byteArrayOf(0, 0, 0, 1, 0x41, 4, 5)))
+            waitUntil { adapters.last().queuedFrames.size == 2 }
+            assertFalse(adapters.last().released)
+        } finally {
+            pipeline.stop()
+        }
+    }
+
+    @Test
+    fun `parkedOnDummy codec releases automatically after handoff deadline with no frames`() {
+        val nowMs = AtomicLong(1_000L)
+        val feedback = RecordingFeedback()
+        val dummySurface = mockk<Surface>(relaxed = true)
+        val tex = mockk<SurfaceTexture>(relaxed = true)
+        val adapters = CopyOnWriteArrayList<FakeCodecAdapter>()
+        val pipeline = MediaPipeline(
+            feedback = feedback,
+            codecFactory = VideoCodecFactory { cfg, _ ->
+                FakeCodecAdapter(cfg, onSetOutputSurface = { true }).also { adapters.add(it) }
+            },
+            surfaceValidator = { true },
+            clockMs = { nowMs.get() },
+            handoffDummySurfaceProvider = { dummySurface },
+        )
+        try {
+            val cfg = FfiVideoConfig(FfiVideoCodec.H264, 960u, 540u, 12u, ByteArray(0))
+            pipeline.onSurfaceTextureAvailable(tex, 960, 540)
+            pipeline.setSessionConnected(true)
+            pipeline.onVideoConfig(cfg)
+            pipeline.onVideoFrame(FfiVideoFrame(1u, 100uL, true, byteArrayOf(0, 0, 0, 1, 0x65, 1, 2, 3)))
+            waitUntil { adapters.isNotEmpty() && adapters[0].queuedFrames.size == 1 }
+
+            pipeline.beginSurfaceHandoff(100L)
+            pipeline.onSurfaceTextureDestroyed(tex)
+            assertFalse(adapters[0].released)
+
+            // Advance past handoff deadline with zero incoming frames.
+            nowMs.set(1_200L)
+            waitUntil { adapters[0].released }
         } finally {
             pipeline.stop()
         }

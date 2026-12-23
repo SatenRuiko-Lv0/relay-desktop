@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -15,7 +15,8 @@ use core_client::{
 use core_proto::frame::MAX_UNICODE_TEXT_LEN;
 use core_proto::{
     ClipboardSync, DisplayConfig, KeyEvent, MediaAck, MouseButtonEvent, MouseMoveAbs,
-    MouseMoveRel, MouseWheel, QualityConfig, SystemAction, TouchEvent,
+    MouseMoveRel, MouseWheel, QualityConfig, SessionMode, SessionModeConfig, SystemAction,
+    TouchEvent,
 };
 use core_transport::{DefaultTransportConnector, NetworkRouteCache, SendMetrics, TransportConnector};
 
@@ -31,8 +32,8 @@ use crate::pairing::{
 use crate::types::{
     FfiClientCapabilities, FfiDisplayConfig, FfiGeoPolicyMode, FfiHostLockState, FfiIdrReason,
     FfiMonitorList, FfiMouseButton, FfiOnlineHost, FfiPairedHost, FfiQualityConfig, FfiRelayConfig,
-    FfiRelayGeoPolicyStatus, FfiSavedRelayConfig, FfiSessionState, FfiSessionStats,
-    FfiSystemAction, FfiTouchPoint, FfiTransportMode,
+    FfiRelayGeoPolicyStatus, FfiSavedRelayConfig, FfiSessionModeConfig, FfiSessionState,
+    FfiSessionStats, FfiSystemAction, FfiTouchPoint, FfiTransportMode,
 };
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -100,6 +101,10 @@ pub struct SessionController {
     last_state: Arc<RwLock<FfiSessionState>>,
     last_monitors: Arc<RwLock<FfiMonitorList>>,
     last_lock_state: Arc<RwLock<FfiHostLockState>>,
+    last_video_dual_atlas: Arc<AtomicBool>,
+    direct_video_pull_enabled: Arc<AtomicBool>,
+    direct_video_queue: Arc<crate::direct_pull::DirectVideoQueue>,
+    direct_video_queue_handle: u64,
     last_room_id: RwLock<Option<String>>,
     rate_tracker: Arc<Mutex<RateTracker>>,
 }
@@ -125,6 +130,9 @@ impl SessionController {
     ) -> Result<Arc<Self>, FfiError> {
         let _ = store.load_or_create_identity()?;
         let dispatcher = Arc::new(CallbackDispatcher::spawn(Arc::from(listener))?);
+        let direct_video_queue = Arc::new(crate::direct_pull::DirectVideoQueue::new());
+        let direct_video_queue_handle =
+            crate::direct_pull::register_queue(Arc::clone(&direct_video_queue));
         Ok(Arc::new(Self {
             storage_dir,
             mem_relay_uri: RwLock::new(None),
@@ -140,6 +148,10 @@ impl SessionController {
             last_state: Arc::new(RwLock::new(FfiSessionState::Disconnected)),
             last_monitors: Arc::new(RwLock::new(FfiMonitorList::default())),
             last_lock_state: Arc::new(RwLock::new(FfiHostLockState::default())),
+            last_video_dual_atlas: Arc::new(AtomicBool::new(false)),
+            direct_video_pull_enabled: Arc::new(AtomicBool::new(false)),
+            direct_video_queue,
+            direct_video_queue_handle,
             last_room_id: RwLock::new(None),
             rate_tracker: Arc::new(Mutex::new(RateTracker::new())),
         }))
@@ -169,9 +181,25 @@ impl SessionController {
         cred: ClientCredential,
         identity: core_proto::IdentityKeypair,
     ) -> Result<(), FfiError> {
-        self.stop_directory_watch();
+        self.connect_with_credential_and_mode(cred, identity, None)
+    }
+
+    fn connect_with_credential_and_mode(
+        &self,
+        cred: ClientCredential,
+        identity: core_proto::IdentityKeypair,
+        initial_session_mode: Option<SessionModeConfig>,
+    ) -> Result<(), FfiError> {
+        let is_preview = initial_session_mode
+            .as_ref()
+            .is_some_and(|m| m.mode == SessionMode::Preview);
+        if !is_preview {
+            self.stop_directory_watch();
+        }
         let my_gen = self.lifecycle_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let mut purged_state = self.dispatcher.purge_before_gen(my_gen);
+        self.direct_video_queue.purge_before_gen(my_gen);
+        self.direct_video_queue.reopen();
         if let Some(prev_active) = self.active.lock().unwrap().take() {
             shutdown_active_session(prev_active);
         }
@@ -182,6 +210,8 @@ impl SessionController {
             });
         }
         purged_state |= self.dispatcher.purge_before_gen(my_gen);
+        self.direct_video_queue.purge_before_gen(my_gen);
+        self.last_video_dual_atlas.store(false, Ordering::Release);
 
         {
             let mut room_guard = self.last_room_id.write().unwrap();
@@ -220,7 +250,11 @@ impl SessionController {
             rt_guard.reset();
         }
 
-        let cfg = self.config.read().unwrap().clone();
+        let mut cfg = self.config.read().unwrap().clone();
+        cfg.initial_session_mode = initial_session_mode;
+        if is_preview {
+            cfg.reconnect.enabled = false;
+        }
         let rt = bridge::runtime()?;
 
         let connect_res = {
@@ -250,6 +284,9 @@ impl SessionController {
             Arc::clone(&self.last_state),
             Arc::clone(&self.last_monitors),
             Arc::clone(&self.last_lock_state),
+            Arc::clone(&self.last_video_dual_atlas),
+            Arc::clone(&self.direct_video_pull_enabled),
+            Arc::clone(&self.direct_video_queue),
             Arc::clone(&self.rate_tracker),
             Arc::clone(&self.lifecycle_gen),
             my_gen,
@@ -324,6 +361,8 @@ impl Drop for SessionController {
     fn drop(&mut self) {
         self.stop_directory_watch();
         self.dispatcher.close_and_clear();
+        self.direct_video_queue.close_and_clear();
+        crate::direct_pull::unregister_queue(self.direct_video_queue_handle);
         if let Some(active) = self.active.lock().unwrap().take() {
             active.session_task.abort();
             active.forwarder_task.abort();
@@ -639,6 +678,103 @@ impl SessionController {
         Ok(paired)
     }
 
+    /// Connects to an online host in read-only, non-preempting live preview mode while keeping
+    /// the `/v1/directory` watcher alive and without mutating `self.config`.
+    pub fn connect_online_host_preview(
+        &self,
+        relay_config: FfiRelayConfig,
+        room_id: String,
+        host_id_pub_hex: String,
+        device_name: String,
+        mode_config: FfiSessionModeConfig,
+    ) -> Result<FfiPairedHost, FfiError> {
+        if room_id.trim().is_empty() {
+            return Err(FfiError::InvalidInput {
+                reason: "room_id must not be empty".into(),
+            });
+        }
+        let pub_bytes = hex::decode(host_id_pub_hex.trim()).map_err(|e| FfiError::InvalidInput {
+            reason: format!("invalid host_id_pub_hex: {e}"),
+        })?;
+        let host_id_pub: [u8; 32] = pub_bytes.try_into().map_err(|_| FfiError::InvalidInput {
+            reason: "host_id_pub_hex must decode to 32 bytes".into(),
+        })?;
+
+        let cfg = self.config.read().unwrap().clone();
+        let endpoint = validate_ffi_relay_config(relay_config, cfg.allow_empty_token_for_test)?;
+        let identity = self.store.load_or_create_identity()?;
+
+        let cached = self
+            .store
+            .load_credential(&room_id)?
+            .filter(|c| c.host_id_pub == host_id_pub);
+
+        let cred = if let Some(mut existing) = cached {
+            if existing.relay_config != endpoint {
+                existing.relay_config = endpoint;
+                self.store.save_credential(&existing)?;
+            }
+            existing
+        } else {
+            let connector = Arc::clone(&self.connector);
+            let store = Arc::clone(&self.store);
+            let id_clone = identity.clone();
+            let room_clone = room_id.clone();
+            let clean_name = if device_name.trim().is_empty() {
+                "Android".to_owned()
+            } else {
+                device_name.trim().chars().take(64).collect()
+            };
+            bridge::block_on(async move {
+                enroll_with_vps_key(
+                    &endpoint,
+                    &room_clone,
+                    host_id_pub,
+                    &id_clone,
+                    &clean_name,
+                    connector,
+                    store.as_ref(),
+                    &cfg,
+                )
+                .await
+            })??
+        };
+
+        let paired = FfiPairedHost::from(cred.clone());
+        let proto_mode = SessionModeConfig::from(mode_config);
+        self.connect_with_credential_and_mode(cred, identity, Some(proto_mode))?;
+        Ok(paired)
+    }
+
+    /// Returns whether the latest received `VideoConfig` describes a stacked dual-monitor atlas.
+    pub fn is_video_dual_atlas(&self) -> bool {
+        self.last_video_dual_atlas.load(Ordering::Acquire)
+    }
+
+    /// Toggles zero-copy Rust -> Android `DirectByteBuffer` video frame pulling and returns the
+    /// queue handle to pass to `NativeVideoPull.nativePollFrame`.
+    pub fn enable_direct_video_pull(&self, enabled: bool) -> u64 {
+        self.direct_video_pull_enabled
+            .store(enabled, Ordering::Release);
+        if enabled {
+            self.direct_video_queue.reopen();
+            self.direct_video_queue_handle
+        } else {
+            self.direct_video_queue.close_and_clear();
+            0
+        }
+    }
+
+    /// Requests an in-place session mode transition (e.g. `Preview` -> `Interactive` upgrade).
+    pub fn set_session_mode(&self, config: FfiSessionModeConfig) -> Result<(), FfiError> {
+        let handle = self.require_connected_handle()?;
+        let proto_cfg = SessionModeConfig::from(config);
+        if proto_cfg.mode == SessionMode::Interactive {
+            self.stop_directory_watch();
+        }
+        self.send_with_timeout(async move { handle.send_session_mode(proto_cfg).await })
+    }
+
     /// Removes a paired host credential by `room_id`. Returns `true` if one existed.
     pub fn remove_paired_host(&self, room_id: String) -> Result<bool, FfiError> {
         Ok(self.store.remove_credential(&room_id)?)
@@ -838,6 +974,7 @@ impl SessionController {
     pub fn disconnect(&self) {
         let my_gen = self.lifecycle_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let mut purged_state = self.dispatcher.purge_before_gen(my_gen);
+        self.direct_video_queue.purge_before_gen(my_gen);
         let taken = self.active.lock().unwrap().take();
         if let Some(active) = taken {
             shutdown_active_session(active);
@@ -846,6 +983,8 @@ impl SessionController {
             return;
         }
         purged_state |= self.dispatcher.purge_before_gen(my_gen);
+        self.direct_video_queue.purge_before_gen(my_gen);
+        self.last_video_dual_atlas.store(false, Ordering::Release);
         {
             let mut monitors_guard = self.last_monitors.write().unwrap();
             if self.lifecycle_gen.load(Ordering::SeqCst) != my_gen {
@@ -896,16 +1035,22 @@ impl SessionController {
 
     pub fn send_mouse_move_rel(&self, dx: i32, dy: i32) -> Result<(), FfiError> {
         let handle = self.require_connected_handle()?;
-        self.send_with_timeout(async move {
-            handle.send_mouse_move_rel(MouseMoveRel { dx, dy }).await
-        })
+        handle
+            .try_send_control(core_proto::FramePayload::MouseMoveRel(MouseMoveRel {
+                dx,
+                dy,
+            }))
+            .map_err(Into::into)
     }
 
     pub fn send_mouse_move_abs(&self, x: u16, y: u16) -> Result<(), FfiError> {
         let handle = self.require_connected_handle()?;
-        self.send_with_timeout(async move {
-            handle.send_mouse_move_abs(MouseMoveAbs { x, y }).await
-        })
+        handle
+            .try_send_control(core_proto::FramePayload::MouseMoveAbs(MouseMoveAbs {
+                x,
+                y,
+            }))
+            .map_err(Into::into)
     }
 
     pub fn send_mouse_button(&self, button: FfiMouseButton, pressed: bool) -> Result<(), FfiError> {
@@ -914,14 +1059,19 @@ impl SessionController {
             button: button.into(),
             pressed,
         };
-        self.send_with_timeout(async move { handle.send_mouse_button(ev).await })
+        handle
+            .try_send_control(core_proto::FramePayload::MouseButton(ev))
+            .map_err(Into::into)
     }
 
     pub fn send_mouse_wheel(&self, dx: i16, dy: i16) -> Result<(), FfiError> {
         let handle = self.require_connected_handle()?;
-        self.send_with_timeout(async move {
-            handle.send_mouse_wheel(MouseWheel { dx, dy }).await
-        })
+        handle
+            .try_send_control(core_proto::FramePayload::MouseWheel(MouseWheel {
+                dx,
+                dy,
+            }))
+            .map_err(Into::into)
     }
 
     pub fn send_touch_event(&self, points: Vec<FfiTouchPoint>) -> Result<(), FfiError> {
@@ -930,7 +1080,9 @@ impl SessionController {
             points: points.into_iter().map(Into::into).collect(),
         };
         ev.validate()?;
-        self.send_with_timeout(async move { handle.send_touch_event(ev).await })
+        handle
+            .try_send_control(core_proto::FramePayload::TouchEvent(ev))
+            .map_err(Into::into)
     }
 
     pub fn send_key_event(
@@ -947,7 +1099,9 @@ impl SessionController {
             pressed,
             modifiers,
         };
-        self.send_with_timeout(async move { handle.send_key_event(ev).await })
+        handle
+            .try_send_control(core_proto::FramePayload::KeyEvent(ev))
+            .map_err(Into::into)
     }
 
     pub fn send_unicode_text(&self, text: String) -> Result<(), FfiError> {

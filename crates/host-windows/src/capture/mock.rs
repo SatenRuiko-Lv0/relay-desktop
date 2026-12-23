@@ -185,6 +185,8 @@ impl MockCapturer {
             height: self.height,
             stride,
             bgra: std::sync::Arc::new(bgra),
+            #[cfg(windows)]
+            gpu_surface: None,
             dirty,
             frame_hash,
         };

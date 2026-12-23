@@ -1,5 +1,6 @@
 pub mod color;
 pub mod gpu_nv12;
+pub mod hw_probe;
 pub mod mf_h264;
 
 use core_proto::VideoCodec;

@@ -1,6 +1,43 @@
-use chacha20poly1305::aead::{Aead, AeadInPlace, KeyInit, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, CHACHA20_POLY1305};
 use zeroize::{Zeroize, ZeroizeOnDrop};
+
+/// Negotiated AEAD cipher suite for Mode B records.
+///
+/// Defaults to `ChaCha20Poly1305` for legacy interoperability and upgrades automatically to
+/// `Aes256Gcm` when both peers advertise hardware AES-NI/CLMUL (x86) or AES/PMULL (ARM64).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum CipherSuite {
+    #[default]
+    ChaCha20Poly1305 = 0,
+    Aes256Gcm = 1,
+}
+
+/// Returns the fastest supported cipher suite on the current CPU.
+pub fn preferred_cipher_suite() -> CipherSuite {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::arch::is_x86_feature_detected!("aes")
+            && std::arch::is_x86_feature_detected!("pclmulqdq")
+        {
+            return CipherSuite::Aes256Gcm;
+        }
+        CipherSuite::ChaCha20Poly1305
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("aes")
+            && std::arch::is_aarch64_feature_detected!("pmull")
+        {
+            return CipherSuite::Aes256Gcm;
+        }
+        CipherSuite::ChaCha20Poly1305
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        CipherSuite::ChaCha20Poly1305
+    }
+}
 
 use crate::error::ProtoError;
 use crate::frame::{
@@ -69,6 +106,8 @@ pub struct SessionKeys {
     pub k_c2h_ctrl: [u8; 32],
     pub k_h2c_media: [u8; 32],
     pub k_c2h_media: [u8; 32],
+    #[zeroize(skip)]
+    pub cipher_suite: CipherSuite,
 }
 
 impl std::fmt::Debug for SessionKeys {
@@ -78,6 +117,7 @@ impl std::fmt::Debug for SessionKeys {
             .field("k_c2h_ctrl", &"[REDACTED]")
             .field("k_h2c_media", &"[REDACTED]")
             .field("k_c2h_media", &"[REDACTED]")
+            .field("cipher_suite", &self.cipher_suite)
             .finish()
     }
 }
@@ -302,10 +342,81 @@ pub fn decode_cleartext_for(
     Ok(frame)
 }
 
-/// Encrypts a frame into a Mode B AEAD wire record:
+/// Cached `ring` AEAD key wrapper (ChaCha20-Poly1305 or AES-256-GCM) for hardware-accelerated
+/// Mode B records without reconstructing key schedule state on every frame.
+pub struct DirectionalCipher {
+    key: LessSafeKey,
+    suite: CipherSuite,
+}
+
+impl std::fmt::Debug for DirectionalCipher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectionalCipher")
+            .field("suite", &self.suite)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DirectionalCipher {
+    /// Expands a 32-byte directional key into a reusable `ring::aead::LessSafeKey` using
+    /// `ChaCha20Poly1305` (backward-compatible default).
+    pub fn new(key: &[u8; 32]) -> Result<Self, ProtoError> {
+        Self::new_with_suite(key, CipherSuite::ChaCha20Poly1305)
+    }
+
+    /// Expands a 32-byte directional key for the negotiated [`CipherSuite`].
+    pub fn new_with_suite(key: &[u8; 32], suite: CipherSuite) -> Result<Self, ProtoError> {
+        let alg = match suite {
+            CipherSuite::ChaCha20Poly1305 => &CHACHA20_POLY1305,
+            CipherSuite::Aes256Gcm => &AES_256_GCM,
+        };
+        let unbound = UnboundKey::new(alg, key).map_err(|_| ProtoError::AeadError)?;
+        Ok(Self {
+            key: LessSafeKey::new(unbound),
+            suite,
+        })
+    }
+
+    /// Returns the active [`CipherSuite`] for this cached cipher.
+    pub const fn suite(&self) -> CipherSuite {
+        self.suite
+    }
+
+    #[inline]
+    fn seal_in_place_separate_tag(
+        &self,
+        nonce96: [u8; 12],
+        aad: [u8; 3],
+        buf: &mut [u8],
+    ) -> Result<[u8; AEAD_TAG_LEN], ProtoError> {
+        let nonce = Nonce::assume_unique_for_key(nonce96);
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(nonce, Aad::from(aad), buf)
+            .map_err(|_| ProtoError::AeadError)?;
+        let mut out = [0u8; AEAD_TAG_LEN];
+        out.copy_from_slice(tag.as_ref());
+        Ok(out)
+    }
+
+    #[inline]
+    fn open_in_place<'a>(
+        &self,
+        nonce96: [u8; 12],
+        aad: [u8; 3],
+        in_out: &'a mut [u8],
+    ) -> Result<&'a mut [u8], ProtoError> {
+        let nonce = Nonce::assume_unique_for_key(nonce96);
+        self.key
+            .open_in_place(nonce, Aad::from(aad), in_out)
+            .map_err(|_| ProtoError::AeadError)
+    }
+}
+
+/// Encrypts a frame into a Mode B AEAD wire record using a cached [`DirectionalCipher`]:
 /// `[0x01 || 8B MonotonicNonce BE || ChaCha20-Poly1305(20B Header || Payload) || 16B Tag]`.
-pub fn encrypt_record(
-    key: &[u8; 32],
+pub fn encrypt_record_with_cipher(
+    cipher: &DirectionalCipher,
     channel: Channel,
     direction: Direction,
     nonce_counter: &mut NonceCounter,
@@ -323,21 +434,32 @@ pub fn encrypt_record(
         return Err(err);
     }
 
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
     let nonce96 = make_nonce96(nonce_u64);
     let aad = make_aad(channel, direction);
-    let tag = match cipher.encrypt_in_place_detached(Nonce::from_slice(&nonce96), &aad, &mut out[9..])
-    {
+    let tag = match cipher.seal_in_place_separate_tag(nonce96, aad, &mut out[9..]) {
         Ok(tag) => tag,
-        Err(_) => {
+        Err(err) => {
             if frame.header.frame_type == FrameType::SystemAction && out.len() > 9 {
                 out[9..].zeroize();
             }
-            return Err(ProtoError::AeadError);
+            return Err(err);
         }
     };
     out.extend_from_slice(&tag);
     Ok(out)
+}
+
+/// Encrypts a frame into a Mode B AEAD wire record:
+/// `[0x01 || 8B MonotonicNonce BE || ChaCha20-Poly1305(20B Header || Payload) || 16B Tag]`.
+pub fn encrypt_record(
+    key: &[u8; 32],
+    channel: Channel,
+    direction: Direction,
+    nonce_counter: &mut NonceCounter,
+    frame: &Frame,
+) -> Result<Vec<u8>, ProtoError> {
+    let cipher = DirectionalCipher::new(key)?;
+    encrypt_record_with_cipher(&cipher, channel, direction, nonce_counter, frame)
 }
 
 /// Low-level Mode B AEAD encryption given an explicit `nonce_u64` and `[20B Header || Payload]` plaintext.
@@ -348,23 +470,41 @@ pub fn encrypt_record_with_nonce(
     nonce_u64: u64,
     plaintext: &[u8],
 ) -> Result<Vec<u8>, ProtoError> {
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+    encrypt_record_with_nonce_and_suite(
+        key,
+        CipherSuite::ChaCha20Poly1305,
+        channel,
+        direction,
+        nonce_u64,
+        plaintext,
+    )
+}
+
+/// Low-level Mode B AEAD encryption using an explicit [`CipherSuite`], `nonce_u64`, and plaintext.
+pub fn encrypt_record_with_nonce_and_suite(
+    key: &[u8; 32],
+    suite: CipherSuite,
+    channel: Channel,
+    direction: Direction,
+    nonce_u64: u64,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, ProtoError> {
+    let cipher = DirectionalCipher::new_with_suite(key, suite)?;
     let nonce96 = make_nonce96(nonce_u64);
     let aad = make_aad(channel, direction);
     let mut out = Vec::with_capacity(1 + 8 + plaintext.len() + AEAD_TAG_LEN);
     out.push(EnvelopeKind::Aead as u8);
     out.extend_from_slice(&nonce_u64.to_be_bytes());
     out.extend_from_slice(plaintext);
-    let tag = cipher
-        .encrypt_in_place_detached(Nonce::from_slice(&nonce96), &aad, &mut out[9..])
-        .map_err(|_| ProtoError::AeadError)?;
+    let tag = cipher.seal_in_place_separate_tag(nonce96, aad, &mut out[9..])?;
     out.extend_from_slice(&tag);
     Ok(out)
 }
 
-/// Decrypts a Mode B AEAD wire record with strict pre-decrypt replay checking and post-AEAD commit.
-pub fn decrypt_record(
-    key: &[u8; 32],
+/// Decrypts a Mode B AEAD wire record using a cached [`DirectionalCipher`] with strict
+/// pre-decrypt replay checking and post-AEAD commit.
+pub fn decrypt_record_with_cipher(
+    cipher: &DirectionalCipher,
     channel: Channel,
     direction: Direction,
     replay_guard: &mut ReplayGuard,
@@ -396,27 +536,25 @@ pub fn decrypt_record(
     // Reject duplicate/non-monotonic nonces BEFORE spending CPU on AEAD.
     replay_guard.check(nonce_u64)?;
 
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
     let nonce96 = make_nonce96(nonce_u64);
     let aad = make_aad(channel, direction);
-    let mut plaintext = cipher
-        .decrypt(
-            Nonce::from_slice(&nonce96),
-            Payload {
-                msg: &record[9..],
-                aad: &aad,
-            },
-        )
-        .map_err(|_| ProtoError::AeadError)?;
+    let mut buf = record[9..].to_vec();
+    let plaintext = match cipher.open_in_place(nonce96, aad, &mut buf) {
+        Ok(pt) => pt,
+        Err(err) => {
+            buf.zeroize();
+            return Err(err);
+        }
+    };
 
     // Validate inner 20B header + payload bounds.
     // On authenticated `InvalidFrameType`, commit the nonce so unknown forward-compat frames
     // ignored by a receiver cannot be replayed before the next valid frame, while other decode
     // errors and unauthenticated ciphertexts leave `replay_guard` unchanged.
     let is_sensitive = plaintext.first().copied() == Some(FrameType::SystemAction as u8);
-    let decode_res = Frame::decode_plaintext(&plaintext);
+    let decode_res = Frame::decode_plaintext(plaintext);
     if is_sensitive {
-        plaintext.zeroize();
+        buf.zeroize();
     }
     let frame = match decode_res {
         Ok(frame) => frame,
@@ -430,6 +568,18 @@ pub fn decrypt_record(
     // Commit AFTER AEAD tag + inner frame validation succeeded.
     replay_guard.commit(nonce_u64);
     Ok(frame)
+}
+
+/// Decrypts a Mode B AEAD wire record with strict pre-decrypt replay checking and post-AEAD commit.
+pub fn decrypt_record(
+    key: &[u8; 32],
+    channel: Channel,
+    direction: Direction,
+    replay_guard: &mut ReplayGuard,
+    record: &[u8],
+) -> Result<Frame, ProtoError> {
+    let cipher = DirectionalCipher::new(key)?;
+    decrypt_record_with_cipher(&cipher, channel, direction, replay_guard, record)
 }
 
 /// Wraps an outer wire record with a 4-byte Big-Endian length prefix for QUIC streams.

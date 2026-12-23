@@ -29,11 +29,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.style.TextOverflow
@@ -43,6 +45,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import com.remotedesktop.client.bridge.HostPreviewUiState
 import com.remotedesktop.client.bridge.RelayGeoPolicyUiState
+import com.remotedesktop.client.media.MediaPipeline
+import androidx.compose.ui.graphics.ImageBitmap
 import com.remotedesktop.client.ui.icons.GlassIcons
 import com.remotedesktop.client.ui.liquid.LiquidGlassAmbientBackground
 import com.remotedesktop.client.ui.liquid.ProvideSharedGravityLighting
@@ -53,6 +57,7 @@ import com.remotedesktop.client.ui.theme.LocalEnableLiquidGlass
 import com.remotedesktop.client.ui.theme.appleAccentColor
 import com.remotedesktop.client.ui.theme.isInDarkTheme
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.shader.isRenderEffectSupported
@@ -115,7 +120,16 @@ fun MainShell(
     onExecuteHostPowerAction: (FfiOnlineHost, FfiSystemAction, (Boolean, String) -> Unit) -> Unit = { _, _, cb -> cb(false, "未就绪") },
     onStartDirectoryWatch: () -> Unit = {},
     onStopDirectoryWatch: () -> Unit = {},
+    mediaPipeline: MediaPipeline? = null,
+    livePreviewRoomId: String? = null,
+    livePreviewDualAtlas: Boolean = false,
+    livePreviewFirstFrame: Boolean = false,
+    livePreviewVideoSize: Pair<Int, Int>? = null,
+    onStartLivePreviewStream: (FfiOnlineHost, String, Boolean) -> Unit = { _, _, _ -> },
+    onStopLivePreviewStream: () -> Unit = {},
+    onPreparePreviewHandoff: (ImageBitmap?) -> Unit = {},
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val pagerState = rememberPagerState(initialPage = 0) { RootTab.entries.size }
     val enableFloatingBar = LocalEnableFloatingBottomBar.current
@@ -127,6 +141,12 @@ fun MainShell(
     val latestOnRefreshOnlineHosts by rememberUpdatedState(onRefreshOnlineHosts)
     val latestOnStartDirectoryWatch by rememberUpdatedState(onStartDirectoryWatch)
     val latestOnStopDirectoryWatch by rememberUpdatedState(onStopDirectoryWatch)
+    val latestOnlineHosts by rememberUpdatedState(onlineHosts)
+    val latestHostPrefs by rememberUpdatedState(hostPrefs)
+    val latestEnableLiveStream by rememberUpdatedState(uiSettings.enableHomeLiveVideoStream)
+    val latestPreviewQuality by rememberUpdatedState(uiSettings.previewQuality)
+    val latestOnStartLivePreviewStream by rememberUpdatedState(onStartLivePreviewStream)
+    val latestOnStopLivePreviewStream by rememberUpdatedState(onStopLivePreviewStream)
     val tabs = remember { RootTab.entries.map { PillNavTab(it.label, it.icon) } }
 
     var showVpsDialog by remember { mutableStateOf(false) }
@@ -142,6 +162,53 @@ fun MainShell(
                     latestOnStopDirectoryWatch()
                 }
             }
+        }
+    }
+
+    LaunchedEffect(
+        lifecycleOwner,
+        importedRelayConfig,
+        pagerState.currentPage,
+    ) {
+        if (importedRelayConfig != null && pagerState.currentPage == 0) {
+            lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                fun evaluateLivePreview() {
+                    val allowed = queryDeviceAllowsHomeLiveVideoStream(context, latestEnableLiveStream)
+                    val target = if (allowed) {
+                        selectEligibleLivePreviewHost(latestOnlineHosts, latestHostPrefs)
+                    } else {
+                        null
+                    }
+                    if (target != null) {
+                        latestOnStartLivePreviewStream(target, latestPreviewQuality, !target.locked)
+                    } else {
+                        latestOnStopLivePreviewStream()
+                    }
+                }
+                val watcher = launch {
+                    snapshotFlow {
+                        listOf<Any?>(
+                            latestOnlineHosts,
+                            latestHostPrefs,
+                            latestEnableLiveStream,
+                            latestPreviewQuality,
+                        )
+                    }.collect {
+                        evaluateLivePreview()
+                    }
+                }
+                try {
+                    while (true) {
+                        delay(15_000L)
+                        evaluateLivePreview()
+                    }
+                } finally {
+                    watcher.cancel()
+                    latestOnStopLivePreviewStream()
+                }
+            }
+        } else {
+            latestOnStopLivePreviewStream()
         }
     }
 
@@ -225,6 +292,12 @@ fun MainShell(
                             onClearHostUnlockPassword = onClearHostUnlockPassword,
                             onExecuteHostPowerAction = onExecuteHostPowerAction,
                             onDismissError = onDismissError,
+                            mediaPipeline = mediaPipeline,
+                            livePreviewRoomId = livePreviewRoomId,
+                            livePreviewDualAtlas = livePreviewDualAtlas,
+                            livePreviewFirstFrame = livePreviewFirstFrame,
+                            livePreviewVideoSize = livePreviewVideoSize,
+                            onPreparePreviewHandoff = onPreparePreviewHandoff,
                         )
 
                         1 -> RecordsTabScreen(

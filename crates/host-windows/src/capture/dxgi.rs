@@ -3,17 +3,23 @@ use crate::error::HostError;
 
 #[cfg(windows)]
 mod win_impl {
+    use std::sync::Arc;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use windows::core::Interface;
     use windows::Win32::Foundation::{E_ACCESSDENIED, HMODULE};
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN};
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BOX,
-        D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
-        D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
+        ID3D11VideoDevice, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX,
+        D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+        D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEX2D_VPIV,
+        D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+        D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
+        D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
     };
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_RATIONAL};
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIDevice1, IDXGIFactory1, IDXGIOutput1,
         IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT,
@@ -22,11 +28,12 @@ mod win_impl {
     use windows::Win32::Foundation::RECT;
 
     use super::*;
-    use crate::capture::enumerate_win32_monitors;
+    use crate::capture::{enumerate_win32_monitors, GpuCapturedSurface};
     use crate::pipeline::{dirty_rects_unchanged, hash_frame_bytes};
 
     const MAX_INITIAL_EMPTY_PRESENT_SKIPS: u8 = 5;
     const BGRA_POOL_LEN: usize = 4;
+    const GPU_RING_LEN: usize = 6;
     /// Use per-dirty-rect GPU→staging copies when total dirty area stays below 30% of the frame.
     const PARTIAL_DIRTY_AREA_PCT: u64 = 30;
 
@@ -35,6 +42,7 @@ mod win_impl {
         factory: Option<IDXGIFactory1>,
         device: ID3D11Device,
         context: ID3D11DeviceContext,
+        adapter_luid: i64,
         duplication: IDXGIOutputDuplication,
         staging: ID3D11Texture2D,
         bounds: CaptureBounds,
@@ -46,6 +54,9 @@ mod win_impl {
         last_hash: Option<u64>,
         last_bgra: Option<std::sync::Arc<Vec<u8>>>,
         bgra_pool: Vec<std::sync::Arc<Vec<u8>>>,
+        gpu_ring: Vec<Arc<GpuCapturedSurface>>,
+        gpu_bind_flags: Option<u32>,
+        zero_copy_gpu: bool,
         meta_buf: Vec<u8>,
         has_desktop_image: bool,
         empty_present_skips: u8,
@@ -61,7 +72,7 @@ mod win_impl {
                 return Err(HostError::Capture("DxgiCapturer fps must be > 0".into()));
             }
             unsafe {
-                let (factory, device, context, duplication, bounds, width, height) =
+                let (factory, device, context, adapter_luid, duplication, bounds, width, height) =
                     create_device_and_duplication(monitor_index)?;
                 let staging = create_staging_texture(&device, width as u32, height as u32)?;
 
@@ -70,6 +81,7 @@ mod win_impl {
                     factory,
                     device,
                     context,
+                    adapter_luid,
                     duplication,
                     staging,
                     bounds,
@@ -81,11 +93,119 @@ mod win_impl {
                     last_hash: None,
                     last_bgra: None,
                     bgra_pool: Vec::with_capacity(BGRA_POOL_LEN),
+                    gpu_ring: Vec::with_capacity(GPU_RING_LEN),
+                    gpu_bind_flags: None,
+                    zero_copy_gpu: false,
                     meta_buf: Vec::new(),
                     has_desktop_image: false,
                     empty_present_skips: 0,
                 })
             }
+        }
+
+        unsafe fn acquire_gpu_ring_slot(&mut self) -> Option<Arc<GpuCapturedSurface>> {
+            if let Some(slot) = self
+                .gpu_ring
+                .iter()
+                .find(|s| Arc::strong_count(s) == 1)
+                .cloned()
+            {
+                return Some(slot);
+            }
+            if self.gpu_ring.len() >= GPU_RING_LEN {
+                return None;
+            }
+            let bind_list: Vec<u32> = match self.gpu_bind_flags {
+                Some(cached) => vec![cached],
+                None => vec![
+                    0u32,
+                    D3D11_BIND_RENDER_TARGET.0 as u32,
+                    (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                    D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                ],
+            };
+            for bind_flags in bind_list {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: self.width as u32,
+                    Height: self.height as u32,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: bind_flags,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                let mut tex = None;
+                if self.device.CreateTexture2D(&desc, None, Some(&mut tex)).is_ok() {
+                    if let Some(texture) = tex {
+                        if self.gpu_bind_flags.is_none() {
+                            let vpiv_ok = self.device.cast::<ID3D11VideoDevice>().ok().is_some_and(
+                                |vd| {
+                                    let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                                        InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                                        InputFrameRate: DXGI_RATIONAL {
+                                            Numerator: 60,
+                                            Denominator: 1,
+                                        },
+                                        InputWidth: self.width as u32,
+                                        InputHeight: self.height as u32,
+                                        OutputFrameRate: DXGI_RATIONAL {
+                                            Numerator: 60,
+                                            Denominator: 1,
+                                        },
+                                        OutputWidth: self.width as u32,
+                                        OutputHeight: self.height as u32,
+                                        Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+                                    };
+                                    let Ok(enumerator) =
+                                        vd.CreateVideoProcessorEnumerator(&content_desc)
+                                    else {
+                                        return false;
+                                    };
+                                    let vpiv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                                        FourCC: 0,
+                                        ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                                        Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                                            Texture2D: D3D11_TEX2D_VPIV {
+                                                MipSlice: 0,
+                                                ArraySlice: 0,
+                                            },
+                                        },
+                                    };
+                                    let mut view_opt = None;
+                                    vd.CreateVideoProcessorInputView(
+                                        &texture,
+                                        &enumerator,
+                                        &vpiv_desc,
+                                        Some(&mut view_opt),
+                                    )
+                                    .is_ok()
+                                        && view_opt.is_some()
+                                },
+                            );
+                            if !vpiv_ok {
+                                continue;
+                            }
+                            self.gpu_bind_flags = Some(bind_flags);
+                        }
+                        let surf = Arc::new(GpuCapturedSurface {
+                            device: self.device.clone(),
+                            texture,
+                            adapter_luid: self.adapter_luid,
+                            width: self.width,
+                            height: self.height,
+                        });
+                        self.gpu_ring.push(Arc::clone(&surf));
+                        return Some(surf);
+                    }
+                }
+            }
+            None
         }
 
         fn acquire_pooled_bgra(&mut self, byte_len: usize) -> Vec<u8> {
@@ -124,11 +244,12 @@ mod win_impl {
                         Err(err)
                     }
                 })?;
-                let (factory, device, context, dupl, bounds, w, h) = created;
+                let (factory, device, context, adapter_luid, dupl, bounds, w, h) = created;
                 self.staging = create_staging_texture(&device, w as u32, h as u32)?;
                 self.factory = factory;
                 self.device = device;
                 self.context = context;
+                self.adapter_luid = adapter_luid;
                 self.width = w;
                 self.height = h;
                 self.bounds = bounds;
@@ -136,6 +257,8 @@ mod win_impl {
                 self.last_hash = None;
                 self.last_bgra = None;
                 self.bgra_pool.clear();
+                self.gpu_ring.clear();
+                self.gpu_bind_flags = None;
                 self.has_desktop_image = false;
                 self.empty_present_skips = 0;
                 Ok(())
@@ -145,7 +268,7 @@ mod win_impl {
 
     unsafe fn create_d3d11_on_adapter(
         adapter: Option<&IDXGIAdapter>,
-    ) -> Result<(ID3D11Device, ID3D11DeviceContext), HostError> {
+    ) -> Result<(ID3D11Device, ID3D11DeviceContext, i64), HostError> {
         let mut device = None;
         let mut context = None;
         let driver_type = if adapter.is_some() {
@@ -153,27 +276,54 @@ mod win_impl {
         } else {
             D3D_DRIVER_TYPE_HARDWARE
         };
-        D3D11CreateDevice(
+        let create_res = D3D11CreateDevice(
             adapter,
             driver_type,
             HMODULE::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
             None,
             D3D11_SDK_VERSION,
             Some(&mut device),
             None,
             Some(&mut context),
-        )
-        .map_err(|e| HostError::Capture(format!("D3D11CreateDevice failed: {e}")))?;
+        );
+        if create_res.is_err() {
+            device = None;
+            context = None;
+            D3D11CreateDevice(
+                adapter,
+                driver_type,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .map_err(|e| HostError::Capture(format!("D3D11CreateDevice failed: {e}")))?;
+        }
 
         let device =
             device.ok_or_else(|| HostError::Capture("D3D11CreateDevice returned None".into()))?;
+        if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+            let _ = mt.SetMultithreadProtected(true);
+        }
+        let mut adapter_luid = 0i64;
+        if let Ok(dxgi_dev) = device.cast::<IDXGIDevice>() {
+            if let Ok(ad) = dxgi_dev.GetAdapter() {
+                if let Ok(desc) = ad.GetDesc() {
+                    adapter_luid = ((desc.AdapterLuid.HighPart as i64) << 32)
+                        | (desc.AdapterLuid.LowPart as i64);
+                }
+            }
+        }
         if let Ok(dxgi1) = device.cast::<IDXGIDevice1>() {
             let _ = dxgi1.SetMaximumFrameLatency(1);
         }
         let context =
             context.ok_or_else(|| HostError::Capture("D3D11CreateDevice context None".into()))?;
-        Ok((device, context))
+        Ok((device, context, adapter_luid))
     }
 
     /// Locates the DXGI output matching `monitor_index` across **all** DXGI adapters (supporting
@@ -187,6 +337,7 @@ mod win_impl {
             Option<IDXGIFactory1>,
             ID3D11Device,
             ID3D11DeviceContext,
+            i64,
             IDXGIOutputDuplication,
             CaptureBounds,
             u16,
@@ -260,7 +411,7 @@ mod win_impl {
             };
 
             if let Some((adapter, output, desc)) = chosen {
-                let (device, context) = create_d3d11_on_adapter(Some(&adapter))?;
+                let (device, context, adapter_luid) = create_d3d11_on_adapter(Some(&adapter))?;
                 let rc = desc.DesktopCoordinates;
                 let bounds = CaptureBounds::from_rect(rc.left, rc.top, rc.right, rc.bottom);
                 let width = ((bounds.width.max(2) as u16) & !1).max(2);
@@ -279,7 +430,16 @@ mod win_impl {
                         HostError::Capture(format!("IDXGIOutput1::DuplicateOutput failed: {e}"))
                     }
                 })?;
-                return Ok((Some(factory), device, context, dupl, bounds, width, height));
+                return Ok((
+                    Some(factory),
+                    device,
+                    context,
+                    adapter_luid,
+                    dupl,
+                    bounds,
+                    width,
+                    height,
+                ));
             }
             if monitor_index != 0 {
                 return Err(HostError::Capture(format!(
@@ -289,7 +449,7 @@ mod win_impl {
         }
 
         // Fallback: default hardware adapter EnumOutputs(0) for primary display.
-        let (device, context) = create_d3d11_on_adapter(None)?;
+        let (device, context, adapter_luid) = create_d3d11_on_adapter(None)?;
         let dxgi_device: IDXGIDevice = device
             .cast()
             .map_err(|e| HostError::Capture(format!("IDXGIDevice cast failed: {e}")))?;
@@ -318,7 +478,7 @@ mod win_impl {
                 HostError::Capture(format!("IDXGIOutput1::DuplicateOutput failed: {e}"))
             }
         })?;
-        Ok((CreateDXGIFactory1::<IDXGIFactory1>().ok(), device, context, dupl, bounds, width, height))
+        Ok((CreateDXGIFactory1::<IDXGIFactory1>().ok(), device, context, adapter_luid, dupl, bounds, width, height))
     }
 
     unsafe fn create_staging_texture(
@@ -368,6 +528,10 @@ mod win_impl {
         fn set_target_mode(&mut self, _width: u16, _height: u16, fps: u8) -> Result<(), HostError> {
             self.fps = fps.max(1);
             Ok(())
+        }
+
+        fn set_zero_copy_gpu(&mut self, enabled: bool) {
+            self.zero_copy_gpu = enabled;
         }
 
         fn capture_next(&mut self) -> Result<Option<CapturedFrame>, HostError> {
@@ -432,7 +596,7 @@ mod win_impl {
                         // so unchanged frames skip GPU->CPU copies and 16MB FNV-1a hashing completely.
                         let mut dirty_rects_only: Option<Vec<(i32, i32, i32, i32)>> = None;
                         let mut dxgi_confirmed_move = false;
-                        if self.has_desktop_image && self.last_bgra.is_some() {
+                        if self.has_desktop_image && (self.last_bgra.is_some() || self.zero_copy_gpu) {
                             let meta_bytes = frame_info.TotalMetadataBufferSize as usize;
                             if meta_bytes == 0 && frame_info.AccumulatedFrames == 0 {
                                 early_skip = true;
@@ -501,6 +665,54 @@ mod win_impl {
                         gpu_tex.GetDesc(&mut gpu_desc);
                         let max_w = (self.width as u32).min(gpu_desc.Width);
                         let max_h = (self.height as u32).min(gpu_desc.Height);
+                        if self.zero_copy_gpu {
+                            if let Some(gpu_slot) = self.acquire_gpu_ring_slot() {
+                                let src_box = D3D11_BOX {
+                                    left: 0,
+                                    top: 0,
+                                    front: 0,
+                                    right: max_w,
+                                    bottom: max_h,
+                                    back: 1,
+                                };
+                                self.context.CopySubresourceRegion(
+                                    &gpu_slot.texture,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    &gpu_tex,
+                                    0,
+                                    Some(&src_box),
+                                );
+                                self.seq += 1;
+                                self.content_gen = self.content_gen.wrapping_add(1);
+                                let ts = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_micros() as u64;
+                                let frame_hash = self
+                                    .content_gen
+                                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                                    ^ ((self.width as u64) << 32)
+                                    ^ (self.height as u64);
+                                self.last_hash = Some(frame_hash);
+                                self.last_bgra = None;
+                                let frame = CapturedFrame {
+                                    seq: self.seq,
+                                    timestamp_us: ts,
+                                    width: self.width,
+                                    height: self.height,
+                                    stride: (self.width as usize) * 4,
+                                    bgra: Arc::new(Vec::new()),
+                                    gpu_surface: Some(gpu_slot),
+                                    dirty: true,
+                                    frame_hash,
+                                };
+                                frame.validate()?;
+                                return Ok(Some(frame));
+                            }
+                        }
                         let total_pixels = (max_w as u64).saturating_mul(max_h as u64).max(1);
                         let partial_boxes: Option<Vec<(u32, u32, u32, u32)>> =
                             dirty_rects_only.as_ref().and_then(|rects| {
@@ -656,6 +868,7 @@ mod win_impl {
                             height: self.height,
                             stride: dst_stride,
                             bgra: bgra_arc,
+                            gpu_surface: None,
                             dirty,
                             frame_hash,
                         };

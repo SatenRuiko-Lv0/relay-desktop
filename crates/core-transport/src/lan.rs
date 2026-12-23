@@ -1878,9 +1878,9 @@ impl LanDirectListener {
             .map_err(|e| TransportError::TlsVerification(format!("QUIC server TLS error: {e}")))?;
         let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
         let mut tcfg = quinn::TransportConfig::default();
-        let mut cubic = quinn::congestion::CubicConfig::default();
-        cubic.initial_window(1024 * 1024);
-        tcfg.congestion_controller_factory(Arc::new(cubic));
+        let mut bbr = quinn::congestion::BbrConfig::default();
+        bbr.initial_window(1024 * 1024);
+        tcfg.congestion_controller_factory(Arc::new(bbr));
         tcfg.stream_receive_window((4 * 1024 * 1024u32).into());
         tcfg.receive_window((8 * 1024 * 1024u32).into());
         tcfg.send_window(8 * 1024 * 1024);
@@ -2489,9 +2489,9 @@ impl QuicDirectMedia {
             .map_err(|e| TransportError::TlsVerification(format!("QUIC TLS config error: {e}")))?;
         let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
         let mut tcfg = quinn::TransportConfig::default();
-        let mut cubic = quinn::congestion::CubicConfig::default();
-        cubic.initial_window(1024 * 1024);
-        tcfg.congestion_controller_factory(Arc::new(cubic));
+        let mut bbr = quinn::congestion::BbrConfig::default();
+        bbr.initial_window(1024 * 1024);
+        tcfg.congestion_controller_factory(Arc::new(bbr));
         tcfg.stream_receive_window((4 * 1024 * 1024u32).into());
         tcfg.receive_window((8 * 1024 * 1024u32).into());
         tcfg.send_window(8 * 1024 * 1024);
@@ -4196,6 +4196,12 @@ impl Transport for LanTransport {
             .as_ref()
             .map(|l| l.candidates_lan_fast())
             .or_else(|| self.upgrade_cfg.local_candidates.clone())
+            .or_else(|| {
+                self.client_punch
+                    .as_ref()
+                    .map(|p| p.candidates())
+                    .filter(|c| !c.addrs.is_empty())
+            })
             .or_else(|| self.inner.local_lan_candidates())
     }
 

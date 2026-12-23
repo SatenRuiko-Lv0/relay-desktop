@@ -320,7 +320,7 @@ object AnnexBParser {
     ): Int {
         if (frameData.isEmpty()) return 0
         val hasSc = hasStartCode(frameData)
-        val scExtra = if (hasSc) 0 else 4
+        val scExtra = if (hasSc || codec == FfiVideoCodec.AV1) 0 else 4
 
         var vpsPrefix: ByteArray? = null
         var spsPrefix: ByteArray? = null
@@ -380,7 +380,7 @@ object AnnexBParser {
         writePrefixedUnitIfPresent(dst, vpsPrefix)
         writePrefixedUnitIfPresent(dst, spsPrefix)
         writePrefixedUnitIfPresent(dst, ppsPrefix)
-        if (!hasSc) {
+        if (!hasSc && codec != FfiVideoCodec.AV1) {
             writeStartCode4(dst)
         }
         dst.put(frameData)
@@ -413,5 +413,138 @@ object AnnexBParser {
         if (data.size < 4) return false
         return (data[0] == 0.toByte() && data[1] == 0.toByte() && data[2] == 1.toByte()) ||
             (data[0] == 0.toByte() && data[1] == 0.toByte() && data[2] == 0.toByte() && data[3] == 1.toByte())
+    }
+
+    private inline fun forEachNalRange(
+        buf: ByteBuffer,
+        len: Int,
+        visitor: (bodyStart: Int, bodyEnd: Int) -> Boolean,
+    ) {
+        if (len <= 0) return
+        var i = 0
+        var currentBodyStart = -1
+        while (i <= len - 3) {
+            if (buf.get(i) == 0.toByte() && buf.get(i + 1) == 0.toByte()) {
+                val scLen = if (i <= len - 4 && buf.get(i + 2) == 0.toByte() && buf.get(i + 3) == 1.toByte()) {
+                    4
+                } else if (buf.get(i + 2) == 1.toByte()) {
+                    3
+                } else {
+                    0
+                }
+                if (scLen > 0) {
+                    if (currentBodyStart in 0 until i) {
+                        if (!visitor(currentBodyStart, i)) return
+                    }
+                    currentBodyStart = i + scLen
+                    i += scLen
+                    continue
+                }
+            }
+            i++
+        }
+        if (currentBodyStart in 0 until len) {
+            visitor(currentBodyStart, len)
+        } else if (currentBodyStart < 0) {
+            visitor(0, len)
+        }
+    }
+
+    fun hasStartCode(buf: ByteBuffer, len: Int): Boolean {
+        if (len < 4) return false
+        return (buf.get(0) == 0.toByte() && buf.get(1) == 0.toByte() && buf.get(2) == 1.toByte()) ||
+            (buf.get(0) == 0.toByte() && buf.get(1) == 0.toByte() && buf.get(2) == 0.toByte() && buf.get(3) == 1.toByte())
+    }
+
+    /**
+     * Zero-copy overload reading directly from a pooled `DirectByteBuffer` (`0..frameLen`) and
+     * writing into MediaCodec's input `ByteBuffer` without allocating any intermediate `ByteArray`.
+     */
+    fun writeNormalizedFrame(
+        frameBuf: ByteBuffer,
+        frameLen: Int,
+        codec: FfiVideoCodec,
+        isIdr: Boolean,
+        cachedSps: ByteArray?,
+        cachedPps: ByteArray?,
+        cachedVps: ByteArray?,
+        dst: ByteBuffer,
+    ): Int {
+        if (frameLen <= 0) return 0
+        val hasSc = hasStartCode(frameBuf, frameLen)
+        val scExtra = if (hasSc || codec == FfiVideoCodec.AV1) 0 else 4
+
+        var vpsPrefix: ByteArray? = null
+        var spsPrefix: ByteArray? = null
+        var ppsPrefix: ByteArray? = null
+
+        if (isIdr) {
+            when (codec) {
+                FfiVideoCodec.H264 -> {
+                    if (cachedSps != null || cachedPps != null) {
+                        var hasSps = false
+                        var hasPps = false
+                        forEachNalRange(frameBuf, frameLen) { bodyStart, bodyEnd ->
+                            if (bodyEnd > bodyStart) {
+                                when (frameBuf.get(bodyStart).toInt() and 0x1F) {
+                                    7 -> hasSps = true
+                                    8 -> hasPps = true
+                                }
+                            }
+                            !(hasSps && hasPps)
+                        }
+                        if (!hasSps && cachedSps != null && cachedSps.isNotEmpty()) spsPrefix = cachedSps
+                        if (!hasPps && cachedPps != null && cachedPps.isNotEmpty()) ppsPrefix = cachedPps
+                    }
+                }
+
+                FfiVideoCodec.HEVC -> {
+                    if (cachedVps != null || cachedSps != null || cachedPps != null) {
+                        var hasVps = false
+                        var hasSps = false
+                        var hasPps = false
+                        forEachNalRange(frameBuf, frameLen) { bodyStart, bodyEnd ->
+                            if (bodyEnd - bodyStart > 1) {
+                                when ((frameBuf.get(bodyStart).toInt() ushr 1) and 0x3F) {
+                                    32 -> hasVps = true
+                                    33 -> hasSps = true
+                                    34 -> hasPps = true
+                                }
+                            }
+                            !(hasVps && hasSps && hasPps)
+                        }
+                        if (!hasVps && cachedVps != null && cachedVps.isNotEmpty()) vpsPrefix = cachedVps
+                        if (!hasSps && cachedSps != null && cachedSps.isNotEmpty()) spsPrefix = cachedSps
+                        if (!hasPps && cachedPps != null && cachedPps.isNotEmpty()) ppsPrefix = cachedPps
+                    }
+                }
+
+                FfiVideoCodec.AV1 -> Unit
+            }
+        }
+
+        val vpsLen = vpsPrefix?.let { it.size + (if (hasStartCode(it)) 0 else 4) } ?: 0
+        val spsLen = spsPrefix?.let { it.size + (if (hasStartCode(it)) 0 else 4) } ?: 0
+        val ppsLen = ppsPrefix?.let { it.size + (if (hasStartCode(it)) 0 else 4) } ?: 0
+        val totalLen = vpsLen + spsLen + ppsLen + scExtra + frameLen
+        if (totalLen > dst.remaining()) return -1
+
+        writePrefixedUnitIfPresent(dst, vpsPrefix)
+        writePrefixedUnitIfPresent(dst, spsPrefix)
+        writePrefixedUnitIfPresent(dst, ppsPrefix)
+        if (!hasSc && codec != FfiVideoCodec.AV1) {
+            writeStartCode4(dst)
+        }
+        val prevPos = frameBuf.position()
+        val prevLimit = frameBuf.limit()
+        try {
+            frameBuf.position(0)
+            frameBuf.limit(frameLen)
+            dst.put(frameBuf)
+        } finally {
+            frameBuf.limit(prevLimit)
+            frameBuf.position(prevPos)
+        }
+        return totalLen
     }
 }
