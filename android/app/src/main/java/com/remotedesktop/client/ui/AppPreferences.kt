@@ -12,9 +12,19 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 data class ConnectionHistoryEntry(
+    val id: Long = 0L,
     val roomId: String,
     val hostName: String,
     val connectedAtMs: Long,
+    val durationSec: Long = 0L,
+    val transportLabel: String = "",
+)
+
+data class HostDevicePrefs(
+    val alias: String = "",
+    val defaultFpsMode: String = "global", // "global" | "60" | "90" | "120" | "max"
+    val autoPrivacyScreen: Boolean = false,
+    val showLivePreview: Boolean = true,
 )
 
 data class AppUiSettings(
@@ -56,6 +66,41 @@ class AppPreferences(context: Context) {
     private val _history = MutableStateFlow(loadHistory())
     val history: StateFlow<List<ConnectionHistoryEntry>> = _history.asStateFlow()
 
+    private val _hostPrefs = MutableStateFlow(loadHostPrefs())
+    val hostPrefs: StateFlow<Map<String, HostDevicePrefs>> = _hostPrefs.asStateFlow()
+
+    fun updateHostPrefs(roomId: String, transform: (HostDevicePrefs) -> HostDevicePrefs) {
+        val key = roomId.trim()
+        if (key.isEmpty()) return
+        val current = _hostPrefs.value
+        val prev = current[key] ?: HostDevicePrefs()
+        val raw = transform(prev)
+        val normMode = when (raw.defaultFpsMode.lowercase()) {
+            "60", "90", "120", "max" -> raw.defaultFpsMode.lowercase()
+            else -> "global"
+        }
+        val next = raw.copy(
+            alias = raw.alias.trim().take(32),
+            defaultFpsMode = normMode,
+        )
+        val updated = current.toMutableMap()
+        if (next == HostDevicePrefs()) {
+            updated.remove(key)
+        } else {
+            updated[key] = next
+        }
+        _hostPrefs.value = updated
+        saveHostPrefs(updated)
+    }
+
+    fun removeHostPrefs(roomId: String) {
+        val key = roomId.trim()
+        if (key.isEmpty() || key !in _hostPrefs.value) return
+        val updated = _hostPrefs.value.toMutableMap().apply { remove(key) }
+        _hostPrefs.value = updated
+        saveHostPrefs(updated)
+    }
+
     fun updateSettings(transform: (AppUiSettings) -> AppUiSettings) {
         val raw = transform(_settings.value)
         val next = raw.copy(
@@ -87,17 +132,67 @@ class AppPreferences(context: Context) {
             .apply()
     }
 
-    fun recordConnection(roomId: String, hostName: String) {
-        if (roomId.isBlank()) return
+    fun recordConnection(roomId: String, hostName: String, transportLabel: String = ""): Long {
+        if (roomId.isBlank()) return 0L
+        val nowMs = System.currentTimeMillis()
+        val current = _history.value
+        val top = current.firstOrNull()
+        val cleanName = hostName.ifBlank { roomId }
+        val cleanTx = transportLabel.trim()
+        if (top != null && top.roomId == roomId && (nowMs - top.connectedAtMs) in 0L..14_999L) {
+            val resolvedId = if (top.id > 0L) top.id else maxOf(nowMs, (current.maxOfOrNull { it.id } ?: 0L) + 1L)
+            val updatedTop = top.copy(
+                id = resolvedId,
+                hostName = cleanName,
+                transportLabel = cleanTx.ifBlank { top.transportLabel },
+            )
+            val updated = listOf(updatedTop) + current.drop(1)
+            _history.value = updated
+            saveHistory(updated)
+            return resolvedId
+        }
+        val nextId = maxOf(nowMs, (current.maxOfOrNull { it.id } ?: 0L) + 1L)
         val entry = ConnectionHistoryEntry(
+            id = nextId,
             roomId = roomId,
-            hostName = hostName.ifBlank { roomId },
-            connectedAtMs = System.currentTimeMillis(),
+            hostName = cleanName,
+            connectedAtMs = nowMs,
+            durationSec = 0L,
+            transportLabel = cleanTx,
         )
-        val merged = (listOf(entry) + _history.value.filterNot { it.roomId == roomId && (entry.connectedAtMs - it.connectedAtMs) < 10_000L })
-            .take(30)
+        val merged = (listOf(entry) + current).take(50)
         _history.value = merged
         saveHistory(merged)
+        return nextId
+    }
+
+    fun updateConnectionMetadata(
+        entryId: Long,
+        transportLabel: String? = null,
+        durationSec: Long? = null,
+    ) {
+        if (entryId <= 0L) return
+        val current = _history.value
+        val idx = current.indexOfFirst { it.id == entryId }
+        if (idx < 0) return
+        val existing = current[idx]
+        val nextTx = transportLabel?.trim().takeUnless { it.isNullOrBlank() } ?: existing.transportLabel
+        val nextDur = durationSec?.coerceAtLeast(0L) ?: existing.durationSec
+        if (nextTx == existing.transportLabel && nextDur == existing.durationSec) return
+        val updated = current.toMutableList()
+        updated[idx] = existing.copy(transportLabel = nextTx, durationSec = nextDur)
+        _history.value = updated
+        saveHistory(updated)
+    }
+
+    fun removeHistoryEntry(entryId: Long, connectedAtMs: Long) {
+        val current = _history.value
+        val filtered = current.filterNot {
+            if (entryId > 0L) it.id == entryId else (it.id == 0L && it.connectedAtMs == connectedAtMs)
+        }
+        if (filtered.size == current.size) return
+        _history.value = filtered
+        saveHistory(filtered)
     }
 
     fun clearHistory() {
@@ -146,9 +241,12 @@ class AppPreferences(context: Context) {
                     val obj = arr.getJSONObject(i)
                     add(
                         ConnectionHistoryEntry(
+                            id = obj.optLong("id", 0L),
                             roomId = obj.optString("roomId"),
                             hostName = obj.optString("hostName"),
                             connectedAtMs = obj.optLong("connectedAtMs"),
+                            durationSec = obj.optLong("durationSec", 0L).coerceAtLeast(0L),
+                            transportLabel = obj.optString("transportLabel", ""),
                         )
                     )
                 }
@@ -161,11 +259,51 @@ class AppPreferences(context: Context) {
         for (item in list) {
             arr.put(
                 JSONObject()
+                    .put("id", item.id)
                     .put("roomId", item.roomId)
                     .put("hostName", item.hostName)
                     .put("connectedAtMs", item.connectedAtMs)
+                    .put("durationSec", item.durationSec)
+                    .put("transportLabel", item.transportLabel)
             )
         }
         prefs.edit().putString("connection_history_json", arr.toString()).apply()
+    }
+
+    private fun loadHostPrefs(): Map<String, HostDevicePrefs> {
+        val raw = prefs.getString("host_device_prefs_json", null) ?: return emptyMap()
+        return runCatching {
+            val root = JSONObject(raw)
+            val result = LinkedHashMap<String, HostDevicePrefs>()
+            val keys = root.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val obj = root.optJSONObject(k) ?: continue
+                result[k] = HostDevicePrefs(
+                    alias = obj.optString("alias", "").trim().take(32),
+                    defaultFpsMode = obj.optString("defaultFpsMode", "global").lowercase().let {
+                        if (it in setOf("60", "90", "120", "max")) it else "global"
+                    },
+                    autoPrivacyScreen = obj.optBoolean("autoPrivacyScreen", false),
+                    showLivePreview = obj.optBoolean("showLivePreview", true),
+                )
+            }
+            result
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun saveHostPrefs(map: Map<String, HostDevicePrefs>) {
+        val root = JSONObject()
+        for ((k, v) in map) {
+            root.put(
+                k,
+                JSONObject()
+                    .put("alias", v.alias)
+                    .put("defaultFpsMode", v.defaultFpsMode)
+                    .put("autoPrivacyScreen", v.autoPrivacyScreen)
+                    .put("showLivePreview", v.showLivePreview)
+            )
+        }
+        prefs.edit().putString("host_device_prefs_json", root.toString()).apply()
     }
 }

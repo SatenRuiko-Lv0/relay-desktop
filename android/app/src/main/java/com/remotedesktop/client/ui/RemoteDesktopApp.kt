@@ -130,12 +130,20 @@ fun RemoteDesktopApp(
     val relayGeoPolicy by rustBridge.relayGeoPolicy.collectAsState()
     val uiSettings by appPreferences.settings.collectAsState()
     val connectionHistory by appPreferences.history.collectAsState()
+    val hostPrefs by appPreferences.hostPrefs.collectAsState()
+    val silentActionInProgress by rustBridge.silentActionInProgress.collectAsState()
     val context = LocalContext.current
     val unlockStore = remember(context) { SecureUnlockCredentialStore(context) }
     var unlockStoreVersion by remember { mutableIntStateOf(0) }
     val savedUnlockHostCount = remember(unlockStoreVersion) { unlockStore.savedHostCount() }
+    val savedUnlockHostKeys = remember(unlockStoreVersion, onlineHosts, pairedHosts) {
+        buildSet {
+            onlineHosts.forEach { if (unlockStore.hasCredential(it.roomId)) add(it.roomId) }
+            pairedHosts.forEach { if (unlockStore.hasCredential(it.roomId)) add(it.roomId) }
+        }
+    }
 
-    val showStreamView = when (sessionState) {
+    val showStreamView = !silentActionInProgress && when (sessionState) {
         is FfiSessionState.Connecting,
         is FfiSessionState.WaitingForPeer,
         is FfiSessionState.Authenticating,
@@ -186,8 +194,12 @@ fun RemoteDesktopApp(
                 videoConfig = videoConfig,
                 videoWidth = (decodedVideoSize?.first ?: videoConfig?.width?.toInt() ?: 1920).coerceAtLeast(1),
                 videoHeight = (decodedVideoSize?.second ?: videoConfig?.height?.toInt() ?: 1080).coerceAtLeast(1),
-                currentHostName = activeHostName ?: activeRoomId ?: "当前主机",
+                currentHostName = activeRoomId?.let { hostPrefs[it]?.alias?.takeIf(String::isNotBlank) }
+                    ?: activeHostName
+                    ?: activeRoomId
+                    ?: "当前主机",
                 activeRoomId = activeRoomId,
+                activeHostPref = activeRoomId?.let { hostPrefs[it] },
                 reportedMonitors = reportedMonitors,
                 activeMonitorIndex = activeMonitorIndex,
                 onlineHosts = onlineHosts,
@@ -253,6 +265,22 @@ fun RemoteDesktopApp(
                 importedRelayConfig = importedRelayConfig,
                 onlineHosts = onlineHosts,
                 hostPreviews = hostPreviews,
+                hostPrefs = hostPrefs,
+                savedUnlockHostKeys = savedUnlockHostKeys,
+                silentActionInProgress = silentActionInProgress,
+                onUpdateHostPrefs = { roomId, block -> appPreferences.updateHostPrefs(roomId, block) },
+                onSaveHostUnlockPassword = { roomId, pwd ->
+                    val ok = unlockStore.saveCredential(roomId, pwd)
+                    if (ok) unlockStoreVersion++
+                    ok
+                },
+                onClearHostUnlockPassword = { roomId ->
+                    unlockStore.clearCredential(roomId)
+                    unlockStoreVersion++
+                },
+                onExecuteHostPowerAction = { host, action, cb ->
+                    rustBridge.executeOutOfSessionSystemAction(host, action, cb)
+                },
                 isDiscoveringHosts = isDiscoveringHosts,
                 pairedHosts = pairedHosts,
                 connectionHistory = connectionHistory,
@@ -267,13 +295,19 @@ fun RemoteDesktopApp(
                 onStopDirectoryWatch = { rustBridge.stopDirectoryWatch() },
                 onConnectOnlineHost = { host -> rustBridge.connectOnlineHost(host) },
                 onConnectPairedHost = { roomId -> rustBridge.connect(roomId) },
-                onRemovePairedHost = { roomId -> rustBridge.removePairedHost(roomId) },
+                onRemovePairedHost = { roomId ->
+                    rustBridge.removePairedHost(roomId)
+                    appPreferences.removeHostPrefs(roomId)
+                    unlockStore.clearCredential(roomId)
+                    unlockStoreVersion++
+                },
                 onImportLegacyUri = { uri -> rustBridge.importUri(uri) },
                 onPairWithCode = { cfg, roomId, code, name ->
                     rustBridge.pairWithCodeAndConnect(cfg, roomId, code, name)
                 },
                 onSetTransportMode = { mode -> rustBridge.setTransportMode(mode) },
                 onClearHistory = { appPreferences.clearHistory() },
+                onDeleteHistoryEntry = { entry -> appPreferences.removeHistoryEntry(entry.id, entry.connectedAtMs) },
                 onDismissError = { rustBridge.clearError() },
                 savedUnlockHostCount = savedUnlockHostCount,
                 onClearAllUnlockCredentials = {
@@ -404,6 +438,7 @@ private fun RemoteSessionScreen(
     videoHeight: Int,
     currentHostName: String,
     activeRoomId: String?,
+    activeHostPref: HostDevicePrefs? = null,
     reportedMonitors: List<RemoteDisplayInfo>,
     activeMonitorIndex: Int,
     onlineHosts: List<FfiOnlineHost>,
@@ -440,6 +475,7 @@ private fun RemoteSessionScreen(
     var viewSizeH by remember { mutableFloatStateOf(0f) }
     var panelUiState by remember { mutableStateOf(ControlPanelUiState()) }
     var userPickedFps by remember { mutableStateOf(false) }
+    var appliedHostPrefForRoom by remember { mutableStateOf<String?>(null) }
     var drawerExpanded by remember { mutableStateOf(false) }
     var leftQuickRailExpanded by remember { mutableStateOf(false) }
     var keyboardBarVisible by remember { mutableStateOf(false) }
@@ -599,12 +635,36 @@ private fun RemoteSessionScreen(
     LaunchedEffect(activeRoomId) {
         panelUiState = ControlPanelUiState(directCommitEnabled = panelUiState.directCommitEnabled)
         userPickedFps = false
+        appliedHostPrefForRoom = null
         zoomEnabled = false
         touchEngine.setZoomEnabled(false)
         syncTransformAndCursorImmediately()
         isUnlocking = false
         lastSeenUipiSeq = 0u
         onTargetFpsChanged(panelUiState.selectedFps)
+    }
+
+    LaunchedEffect(sessionState is FfiSessionState.Connected, activeRoomId, activeHostPref) {
+        val room = activeRoomId ?: return@LaunchedEffect
+        val pref = activeHostPref ?: return@LaunchedEffect
+        if (sessionState !is FfiSessionState.Connected || appliedHostPrefForRoom == room) return@LaunchedEffect
+        appliedHostPrefForRoom = room
+        var next = panelUiState
+        var changed = false
+        when (pref.defaultFpsMode) {
+            "60" -> { next = next.copy(selectedFps = 60, maxFpsMode = false); userPickedFps = true; changed = true }
+            "90" -> { next = next.copy(selectedFps = 90, maxFpsMode = false); userPickedFps = true; changed = true }
+            "120" -> { next = next.copy(selectedFps = 120, maxFpsMode = false); userPickedFps = true; changed = true }
+            "max" -> { next = next.copy(maxFpsMode = true); userPickedFps = true; changed = true }
+        }
+        if (pref.autoPrivacyScreen && !next.privacyScreen) {
+            next = next.copy(privacyScreen = true)
+            changed = true
+        }
+        if (changed) {
+            panelUiState = next
+            rustBridge.sendDisplayConfig(buildDisplayConfig(next))
+        }
     }
 
     LaunchedEffect(sessionState, userPickedFps) {
@@ -822,26 +882,45 @@ private fun RemoteSessionScreen(
         }
     }
 
-    DisposableEffect(viewSizeW, viewSizeH, videoWidth, videoHeight) {
+    val density = LocalDensity.current
+    val topLeftStartDp = maxOf(4.dp, safeInsets.topStart)
+    val isLandscapeCanvas = viewSizeW > viewSizeH && viewSizeW > 0f
+    val contentInsetLeftDp = if (isLandscapeCanvas) {
+        topLeftStartDp + (if (showConnectionHud) 60.dp else 56.dp) + 4.dp
+    } else {
+        0.dp
+    }
+    val contentInsetRightDp = if (isLandscapeCanvas) {
+        if (sidebarVisible) 58.dp else (COLLAPSED_SIDEBAR_RESERVED_END_DP + safeInsets.end)
+    } else {
+        0.dp
+    }
+    val contentInsetLeftPx = with(density) { contentInsetLeftDp.toPx() }
+    val contentInsetRightPx = with(density) { contentInsetRightDp.toPx() }
+
+    DisposableEffect(viewSizeW, viewSizeH, videoWidth, videoHeight, contentInsetLeftPx, contentInsetRightPx) {
         touchEngine.updateViewportAndVideo(
             viewWidth = viewSizeW,
             viewHeight = viewSizeH,
             videoWidth = videoWidth.toFloat(),
             videoHeight = videoHeight.toFloat(),
+            contentInsetLeftPx = contentInsetLeftPx,
+            contentInsetRightPx = contentInsetRightPx,
         )
         syncTransformAndCursorImmediately()
         onDispose { }
     }
 
-    val fitRect = remember(viewSizeW, viewSizeH, videoWidth, videoHeight) {
+    val fitRect = remember(viewSizeW, viewSizeH, videoWidth, videoHeight, contentInsetLeftPx, contentInsetRightPx) {
         ViewportTransform(
             viewWidth = viewSizeW,
             viewHeight = viewSizeH,
             videoWidth = videoWidth.toFloat(),
             videoHeight = videoHeight.toFloat(),
+            contentInsetLeftPx = contentInsetLeftPx,
+            contentInsetRightPx = contentInsetRightPx,
         ).aspectFitRect()
     }
-    val density = LocalDensity.current
     val svWidthDp = with(density) { fitRect.width.toDp() }
     val svHeightDp = with(density) { fitRect.height.toDp() }
     val leftStripWidthDp = with(density) { fitRect.left.toDp().value.coerceIn(52f, 64f) }.dp
@@ -863,11 +942,16 @@ private fun RemoteSessionScreen(
                 if (sz.width > 0 && sz.height > 0) {
                     viewSizeW = sz.width.toFloat()
                     viewSizeH = sz.height.toFloat()
+                    val landNow = viewSizeW > viewSizeH
+                    val insL = if (landNow) contentInsetLeftPx else 0f
+                    val insR = if (landNow) contentInsetRightPx else 0f
                     touchEngine.updateViewportAndVideo(
                         viewWidth = viewSizeW,
                         viewHeight = viewSizeH,
                         videoWidth = videoWidth.toFloat(),
                         videoHeight = videoHeight.toFloat(),
+                        contentInsetLeftPx = insL,
+                        contentInsetRightPx = insR,
                     )
                     syncTransformAndCursorImmediately()
                 }
@@ -1388,7 +1472,8 @@ private fun SessionStatusAndTelemetryLayer(
                 }
             }
             val leftBlackBarDp = with(density) { fitLeftPx.toDp() }
-            val maxHudWidthDp = (leftBlackBarDp - 8.dp).coerceIn(50.dp, 64.dp)
+            val topLeftStartDp = maxOf(4.dp, safeInsets.topStart)
+            val maxHudWidthDp = (leftBlackBarDp - topLeftStartDp - 4.dp).coerceIn(50.dp, 60.dp)
             AnimatedVisibility(
                 visible = !leftQuickRailExpanded && !leftMouseTriggersVisible,
                 enter = fadeIn(tween(140)),
@@ -1396,7 +1481,7 @@ private fun SessionStatusAndTelemetryLayer(
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .zIndex(4f)
-                    .padding(start = maxOf(4.dp, safeInsets.start), top = safeInsets.top + 6.dp),
+                    .padding(start = topLeftStartDp, top = safeInsets.top + 6.dp),
             ) {
                 Column(
                     verticalArrangement = Arrangement.spacedBy(6.dp),

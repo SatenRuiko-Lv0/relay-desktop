@@ -155,7 +155,7 @@ pub fn encode_bgra_to_jpeg(
         use windows::core::{PCWSTR, PWSTR};
         use windows::Win32::Foundation::{HGLOBAL, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
         use windows::Win32::Graphics::Imaging::{
-            CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat32bppBGRA,
+            CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR,
             IWICImagingFactory, WICBitmapEncoderNoCache,
         };
         use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, PROPBAG2};
@@ -223,13 +223,28 @@ pub fn encode_bgra_to_jpeg(
             frame
                 .SetSize(w, h)
                 .map_err(|e| HostError::Capture(format!("WIC SetSize failed: {e}")))?;
-            let mut fmt = GUID_WICPixelFormat32bppBGRA;
+            // WIC JPEG encoder does NOT support 32bppBGRA directly; passing BGRA while
+            // SetPixelFormat silently negotiates 24bppBGR causes phase-shifted grayscale
+            // vertical stripes. Explicitly pack into tight 24bppBGR and verify format!
+            let pixel_count = (w as usize) * (h as usize);
+            let mut bgr24 = Vec::with_capacity(pixel_count * 3);
+            for px in bgra[..expected].chunks_exact(4) {
+                bgr24.push(px[0]); // B
+                bgr24.push(px[1]); // G
+                bgr24.push(px[2]); // R
+            }
+            let mut fmt = GUID_WICPixelFormat24bppBGR;
             frame
                 .SetPixelFormat(&mut fmt)
                 .map_err(|e| HostError::Capture(format!("WIC SetPixelFormat failed: {e}")))?;
-            let stride = w * 4;
+            if fmt != GUID_WICPixelFormat24bppBGR {
+                return Err(HostError::Capture(
+                    "WIC JPEG encoder rejected 24bppBGR pixel format".into(),
+                ));
+            }
+            let stride = w * 3;
             frame
-                .WritePixels(h, stride, &bgra[..expected])
+                .WritePixels(h, stride, &bgr24)
                 .map_err(|e| HostError::Capture(format!("WIC WritePixels failed: {e}")))?;
             frame
                 .Commit()
@@ -487,5 +502,89 @@ mod tests {
         assert!(jpeg.len() > 256 && jpeg.len() <= PREVIEW_JPEG_HARD_CAP);
         assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
         assert_eq!(&jpeg[jpeg.len() - 2..], &[0xFF, 0xD9]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn encode_bgra_to_jpeg_preserves_rgb_color_bars_without_stripes() {
+        use windows::Win32::Foundation::{HGLOBAL, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+        use windows::Win32::Graphics::Imaging::{
+            CLSID_WICImagingFactory, GUID_WICPixelFormat24bppBGR, IWICImagingFactory,
+            WICDecodeMetadataCacheOnDemand,
+        };
+        use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+            COINIT_MULTITHREADED, STREAM_SEEK_SET,
+        };
+
+        let w = 120u32;
+        let h = 60u32;
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                let (b, g, r) = if x < 40 {
+                    (0u8, 0u8, 255u8) // Red
+                } else if x < 80 {
+                    (0u8, 255u8, 0u8) // Green
+                } else {
+                    (255u8, 0u8, 0u8) // Blue
+                };
+                bgra[off] = b;
+                bgra[off + 1] = g;
+                bgra[off + 2] = r;
+                bgra[off + 3] = 255;
+            }
+        }
+        let jpeg = encode_bgra_to_jpeg(&bgra, w, h, 0.85).expect("encode rgb bars");
+
+        unsafe {
+            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let should_uninit = hr == S_OK || hr == S_FALSE;
+            assert!(should_uninit || hr == RPC_E_CHANGED_MODE);
+
+            let factory: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
+            let stream = CreateStreamOnHGlobal(HGLOBAL::default(), true).unwrap();
+            let mut written = 0u32;
+            let whr = stream.Write(
+                jpeg.as_ptr() as *const core::ffi::c_void,
+                jpeg.len() as u32,
+                Some(&mut written),
+            );
+            assert!(whr.is_ok() && written as usize == jpeg.len());
+            stream.Seek(0, STREAM_SEEK_SET, None).unwrap();
+
+            let decoder = factory
+                .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+                .unwrap();
+            let frame = decoder.GetFrame(0).unwrap();
+            let mut dw = 0u32;
+            let mut dh = 0u32;
+            frame.GetSize(&mut dw, &mut dh).unwrap();
+            assert_eq!((dw, dh), (w, h));
+            let fmt = frame.GetPixelFormat().unwrap();
+            assert_eq!(fmt, GUID_WICPixelFormat24bppBGR);
+
+            let stride = w * 3;
+            let mut decoded = vec![0u8; (stride * h) as usize];
+            frame.CopyPixels(std::ptr::null(), stride, &mut decoded).unwrap();
+
+            let sample = |x: u32, y: u32| -> (u8, u8, u8) {
+                let off = ((y * stride) + x * 3) as usize;
+                (decoded[off + 2], decoded[off + 1], decoded[off]) // (R, G, B)
+            };
+            let (rr, rg, rb) = sample(20, 30);
+            let (gr, gg, gb) = sample(60, 30);
+            let (br, bg, bb) = sample(100, 30);
+            assert!(rr > 200 && rg < 50 && rb < 50, "Red bar corrupted: ({rr},{rg},{rb})");
+            assert!(gg > 200 && gr < 50 && gb < 50, "Green bar corrupted: ({gr},{gg},{gb})");
+            assert!(bb > 200 && br < 50 && bg < 50, "Blue bar corrupted: ({br},{bg},{bb})");
+
+            if should_uninit {
+                CoUninitialize();
+            }
+        }
     }
 }

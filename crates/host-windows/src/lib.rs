@@ -53,6 +53,26 @@ use crate::pipeline::{
     BlockingPop, BoundedDropOldestChannel, StaticFrameFilter, PIPELINE_CHANNEL_CAP,
 };
 
+fn format_audit_transport(
+    transport: Option<TransportKind>,
+    direct_path: DirectPathKind,
+) -> &'static str {
+    match direct_path {
+        DirectPathKind::LanDirect => "LanDirect",
+        DirectPathKind::P2pIpv6 => "P2pIpv6",
+        DirectPathKind::P2pIpv4 => "P2pIpv4",
+        DirectPathKind::None => match transport {
+            Some(
+                TransportKind::TcpLanDirect
+                | TransportKind::QuicLanDirect
+                | TransportKind::WssLanDirect,
+            ) => "LanDirect",
+            Some(TransportKind::TcpRelay | TransportKind::Quic | TransportKind::Wss) => "TcpRelay",
+            Some(TransportKind::Mock) | None => "",
+        },
+    }
+}
+
 /// Capacity for encoded H.264/HEVC packets awaiting socket transmission.
 /// Backpressure gates *before* encoding at `PRE_ENCODE_BACKPRESSURE_DEPTH = 1` on WAN (zero
 /// bufferbloat) and `PRE_ENCODE_BACKPRESSURE_DEPTH_LAN = 2` on LAN Direct so brief Wi-Fi/QUIC write
@@ -1385,6 +1405,7 @@ impl HostRuntime {
                         }
                         SessionEvent::SessionReplaced { old_device_id, new_device_id } => {
                             info!(%old_device_id, %new_device_id, "session replaced by incoming client");
+                            ipc.device_audit.record_session_end("replaced");
                             ctrl.reset_session_caches();
                             *pending_cursor_tx.lock().unwrap() = None;
                             supports_monitors_ev.store(false, Ordering::Release);
@@ -1433,6 +1454,9 @@ impl HostRuntime {
                             }
                             let mut fps_target_changed = false;
                             if connected.load(Ordering::Acquire) {
+                                ipc.device_audit.update_active_session_transport(
+                                    format_audit_transport(Some(transport), direct_path),
+                                );
                                 let prev_target = *reconf_tx.borrow();
                                 if prev_target.fps != target_fps {
                                     let _ = reconf_tx.send(CaptureTarget {
@@ -1506,6 +1530,11 @@ impl HostRuntime {
                                 .active_transport
                                 .map_or(st.direct_path, |t| effective_direct_path(t, st.direct_path));
                             last_recovery_idr_at = None;
+                            ipc.device_audit.record_session_start(
+                                &device_id,
+                                &device_name,
+                                format_audit_transport(last_connected_transport, last_direct_path),
+                            );
                             let initial_lan = last_direct_path == DirectPathKind::LanDirect;
                             lan_direct_ev.store(initial_lan, Ordering::Release);
                             let init_fps = resolve_effective_session_fps(
@@ -1581,9 +1610,18 @@ impl HostRuntime {
                                 });
                             }
                         }
-                        SessionEvent::StateChanged(SessionState::Disconnected)
+                        ev_end @ (SessionEvent::StateChanged(SessionState::Disconnected)
                         | SessionEvent::StateChanged(SessionState::Failed { .. })
-                        | SessionEvent::DeviceRevoked { .. } => {
+                        | SessionEvent::DeviceRevoked { .. }) => {
+                            let end_reason = match &ev_end {
+                                SessionEvent::StateChanged(SessionState::Disconnected) => {
+                                    "disconnected"
+                                }
+                                SessionEvent::StateChanged(SessionState::Failed { .. }) => "failed",
+                                SessionEvent::DeviceRevoked { .. } => "revoked",
+                                _ => "disconnected",
+                            };
+                            ipc.device_audit.record_session_end(end_reason);
                             ctrl.reset_session_caches();
                             *pending_cursor_tx.lock().unwrap() = None;
                             supports_monitors_ev.store(false, Ordering::Release);

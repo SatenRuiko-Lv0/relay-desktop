@@ -3,6 +3,7 @@ use std::fs;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Once, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -215,6 +216,8 @@ impl HostSettings {
     }
 }
 
+pub const MAX_SESSION_HISTORY: usize = 60;
+
 /// Audit log record for every client device that has ever paired with or connected to this host.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceAuditRecord {
@@ -226,10 +229,31 @@ pub struct DeviceAuditRecord {
     pub last_event: String,
 }
 
-/// Thread-safe persistent connection audit store saved at `<data_dir>/device_audit.json`.
+/// Persistent session timeline record saved at `<data_dir>/connection_history.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionLogEntry {
+    pub id: u64,
+    pub device_id: String,
+    pub device_name: String,
+    pub connected_at_sec: u64,
+    #[serde(default)]
+    pub ended_at_sec: Option<u64>,
+    #[serde(default)]
+    pub duration_sec: u64,
+    #[serde(default)]
+    pub transport: String,
+    #[serde(default)]
+    pub end_reason: String,
+}
+
+/// Thread-safe persistent connection audit & session history store.
 pub struct SharedDeviceAuditStore {
     path: PathBuf,
     records: RwLock<BTreeMap<String, DeviceAuditRecord>>,
+    sessions_path: PathBuf,
+    sessions: RwLock<Vec<SessionLogEntry>>,
+    next_session_id: AtomicU64,
+    active_session_id: RwLock<Option<u64>>,
 }
 
 impl SharedDeviceAuditStore {
@@ -243,10 +267,133 @@ impl SharedDeviceAuditStore {
                 }
             }
         }
-        Self {
+        let sessions_path = data_dir.join("connection_history.json");
+        let mut sessions = Vec::new();
+        let mut normalized_any = false;
+        if let Ok(raw) = fs::read_to_string(&sessions_path) {
+            if let Ok(mut list) = serde_json::from_str::<Vec<SessionLogEntry>>(&raw) {
+                for entry in &mut list {
+                    if entry.ended_at_sec.is_none() {
+                        entry.ended_at_sec = Some(entry.connected_at_sec);
+                        if entry.end_reason.trim().is_empty() {
+                            entry.end_reason = "interrupted".to_owned();
+                        }
+                        normalized_any = true;
+                    }
+                }
+                if list.len() > MAX_SESSION_HISTORY {
+                    list.truncate(MAX_SESSION_HISTORY);
+                    normalized_any = true;
+                }
+                sessions = list;
+            }
+        }
+        let max_id = sessions.iter().map(|s| s.id).max().unwrap_or(0);
+        let store = Self {
             path,
             records: RwLock::new(records),
+            sessions_path,
+            sessions: RwLock::new(sessions),
+            next_session_id: AtomicU64::new(max_id.saturating_add(1).max(1)),
+            active_session_id: RwLock::new(None),
+        };
+        if normalized_any {
+            let snap = store.sessions.read().unwrap().clone();
+            let _ = store.persist_sessions(&snap);
         }
+        store
+    }
+
+    pub fn record_session_start(&self, device_id: &str, device_name: &str, transport: &str) -> u64 {
+        let now = unix_now_sec();
+        let id = self.next_session_id.fetch_add(1, Ordering::AcqRel);
+        let snap = {
+            let mut active = self.active_session_id.write().unwrap();
+            let mut list = self.sessions.write().unwrap();
+            if let Some(prev_id) = active.take() {
+                if let Some(prev) = list.iter_mut().find(|e| e.id == prev_id && e.ended_at_sec.is_none()) {
+                    prev.ended_at_sec = Some(now);
+                    prev.duration_sec = now.saturating_sub(prev.connected_at_sec);
+                    prev.end_reason = "replaced".to_owned();
+                }
+            }
+            list.insert(
+                0,
+                SessionLogEntry {
+                    id,
+                    device_id: device_id.to_owned(),
+                    device_name: if device_name.trim().is_empty() {
+                        device_id.to_owned()
+                    } else {
+                        device_name.to_owned()
+                    },
+                    connected_at_sec: now,
+                    ended_at_sec: None,
+                    duration_sec: 0,
+                    transport: transport.to_owned(),
+                    end_reason: String::new(),
+                },
+            );
+            list.truncate(MAX_SESSION_HISTORY);
+            *active = Some(id);
+            list.clone()
+        };
+        let _ = self.persist_sessions(&snap);
+        id
+    }
+
+    pub fn update_active_session_transport(&self, transport: &str) {
+        if transport.trim().is_empty() {
+            return;
+        }
+        let snap = {
+            let active_id = *self.active_session_id.read().unwrap();
+            let Some(id) = active_id else {
+                return;
+            };
+            let mut list = self.sessions.write().unwrap();
+            let Some(entry) = list.iter_mut().find(|e| e.id == id && e.ended_at_sec.is_none()) else {
+                return;
+            };
+            if entry.transport == transport {
+                return;
+            }
+            entry.transport = transport.to_owned();
+            list.clone()
+        };
+        let _ = self.persist_sessions(&snap);
+    }
+
+    pub fn record_session_end(&self, end_reason: &str) {
+        let now = unix_now_sec();
+        let snap = {
+            let Some(id) = self.active_session_id.write().unwrap().take() else {
+                return;
+            };
+            let mut list = self.sessions.write().unwrap();
+            let Some(entry) = list.iter_mut().find(|e| e.id == id && e.ended_at_sec.is_none()) else {
+                return;
+            };
+            entry.ended_at_sec = Some(now);
+            entry.duration_sec = now.saturating_sub(entry.connected_at_sec);
+            entry.end_reason = end_reason.to_owned();
+            list.clone()
+        };
+        let _ = self.persist_sessions(&snap);
+    }
+
+    pub fn list_sessions(&self) -> Vec<SessionLogEntry> {
+        self.sessions.read().unwrap().clone()
+    }
+
+    pub fn clear_sessions(&self) {
+        let snap = {
+            let active_id = *self.active_session_id.read().unwrap();
+            let mut list = self.sessions.write().unwrap();
+            list.retain(|e| Some(e.id) == active_id && e.ended_at_sec.is_none());
+            list.clone()
+        };
+        let _ = self.persist_sessions(&snap);
     }
 
     pub fn record_paired(&self, device_id: &str, device_name: &str) {
@@ -321,6 +468,12 @@ impl SharedDeviceAuditStore {
         let bytes = serde_json::to_vec_pretty(records)
             .map_err(|e| HostError::Config(format!("failed to serialize device_audit: {e}")))?;
         atomic_write(&self.path, &bytes)
+    }
+
+    fn persist_sessions(&self, sessions: &[SessionLogEntry]) -> Result<(), HostError> {
+        let bytes = serde_json::to_vec_pretty(sessions)
+            .map_err(|e| HostError::Config(format!("failed to serialize connection_history: {e}")))?;
+        atomic_write(&self.sessions_path, &bytes)
     }
 }
 
@@ -700,6 +853,54 @@ mod tests {
         .unwrap();
         assert_eq!(load_relay_endpoint(toml_file.to_str().unwrap()).unwrap(), ep);
         assert!(load_relay_endpoint("nonexistent_file_12345.toml").is_err());
+    }
+
+    #[test]
+    fn device_audit_tracks_sessions_normalizes_stale_truncates_and_clears_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SharedDeviceAuditStore::load(dir.path());
+
+        let s1 = store.record_session_start("dev-a", "Phone A", "TcpRelay");
+        assert!(s1 >= 1);
+        store.update_active_session_transport("LanDirect");
+        let live = store.list_sessions();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].transport, "LanDirect");
+        assert!(live[0].ended_at_sec.is_none());
+
+        // Clearing while a session is live keeps the live entry intact.
+        store.clear_sessions();
+        assert_eq!(store.list_sessions().len(), 1);
+
+        store.record_session_end("disconnected");
+        let after_end = store.list_sessions();
+        assert!(after_end[0].ended_at_sec.is_some());
+        assert_eq!(after_end[0].end_reason, "disconnected");
+
+        // Starting a second session and reloading normalizes the unclosed entry as interrupted.
+        let s2 = store.record_session_start("dev-b", "Phone B", "P2pIpv6");
+        assert!(s2 > s1);
+        let reloaded = SharedDeviceAuditStore::load(dir.path());
+        let rel_list = reloaded.list_sessions();
+        assert_eq!(rel_list.len(), 2);
+        assert_eq!(rel_list[0].id, s2);
+        assert!(rel_list[0].ended_at_sec.is_some());
+        assert_eq!(rel_list[0].end_reason, "interrupted");
+
+        // Overflowing MAX_SESSION_HISTORY truncates to newest entries.
+        for i in 0..(MAX_SESSION_HISTORY + 10) {
+            reloaded.record_session_start(&format!("dev-{i}"), "Client", "TcpRelay");
+            reloaded.record_session_end("disconnected");
+        }
+        assert_eq!(reloaded.list_sessions().len(), MAX_SESSION_HISTORY);
+
+        // Live entry survives clear_sessions while finished entries are removed.
+        let live_id = reloaded.record_session_start("dev-live", "Live Phone", "LanDirect");
+        reloaded.clear_sessions();
+        let remaining = reloaded.list_sessions();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, live_id);
+        assert!(remaining[0].ended_at_sec.is_none());
     }
 }
 

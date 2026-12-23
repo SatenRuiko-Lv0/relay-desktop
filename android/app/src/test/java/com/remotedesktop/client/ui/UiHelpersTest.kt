@@ -1006,4 +1006,158 @@ class UiHelpersTest {
         )
         assertEquals("控制中 · Pixel-9", inSession.badgeLabel)
     }
+
+    @Test
+    fun `history helpers classify days format relative time duration id and transport labels`() {
+        val tz = java.util.TimeZone.getTimeZone("Asia/Shanghai")
+        val cal = java.util.Calendar.getInstance(tz).apply {
+            set(2026, java.util.Calendar.DECEMBER, 24, 14, 30, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }
+        val nowMs = cal.timeInMillis
+
+        assertEquals(HistoryDayBucket.TODAY, classifyHistoryDayBucket(nowMs - 10_000L, nowMs, tz))
+        assertEquals(HistoryDayBucket.YESTERDAY, classifyHistoryDayBucket(nowMs - 24L * 3600_000L, nowMs, tz))
+        assertEquals(HistoryDayBucket.EARLIER, classifyHistoryDayBucket(nowMs - 3L * 24L * 3600_000L, nowMs, tz))
+
+        assertEquals("刚刚", formatRelativeHistoryTime(nowMs - 30_000L, nowMs, tz))
+        assertEquals("5 分钟前", formatRelativeHistoryTime(nowMs - 5L * 60_000L, nowMs, tz))
+        assertEquals("10:30", formatRelativeHistoryTime(nowMs - 4L * 3600_000L, nowMs, tz))
+        assertTrue(formatRelativeHistoryTime(nowMs - 24L * 3600_000L, nowMs, tz).startsWith("昨天 "))
+        assertTrue(formatRelativeHistoryTime(nowMs - 3L * 24L * 3600_000L, nowMs, tz).contains("12月21日"))
+
+        assertNull(formatHistoryDuration(0L))
+        assertEquals("时长 45 秒", formatHistoryDuration(45L))
+        assertEquals("时长 3 分钟", formatHistoryDuration(180L))
+        assertEquals("时长 3 分 12 秒", formatHistoryDuration(192L))
+        assertEquals("时长 2 小时 5 分", formatHistoryDuration(7500L))
+
+        assertEquals("1234567890", abbreviateDeviceId("1234567890"))
+        assertEquals("446d57…abcdef", abbreviateDeviceId("446d576e7a112233abcdef"))
+
+        assertEquals("LAN 直连", formatHistoryTransportLabel(FfiTransportKind.TCP_RELAY, FfiDirectPathKind.LAN_DIRECT))
+        assertEquals("P2P IPv6", formatHistoryTransportLabel(FfiTransportKind.TCP_RELAY, FfiDirectPathKind.P2P_IPV6))
+        assertEquals("P2P IPv4", formatHistoryTransportLabel(FfiTransportKind.TCP_RELAY, FfiDirectPathKind.P2P_IPV4))
+        assertEquals("LAN 直连", formatHistoryTransportLabel(FfiTransportKind.QUIC_LAN_DIRECT, FfiDirectPathKind.NONE))
+        assertEquals("极速中继", formatHistoryTransportLabel(FfiTransportKind.TCP_RELAY, FfiDirectPathKind.NONE))
+        assertEquals("", formatHistoryTransportLabel(null, FfiDirectPathKind.NONE))
+    }
+
+    @Test
+    fun `history scheme 1 helpers filter periods build 7 day bars compute direct pct and collapse by day host`() {
+        val tz = java.util.TimeZone.getTimeZone("Asia/Shanghai")
+        val cal = java.util.Calendar.getInstance(tz).apply {
+            set(2026, java.util.Calendar.DECEMBER, 24, 15, 0, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }
+        val nowMs = cal.timeInMillis
+        val list = listOf(
+            ConnectionHistoryEntry(id = 1, roomId = "r1", hostName = "HostA", connectedAtMs = nowMs - 10_000L, durationSec = 120, transportLabel = "LAN 直连"),
+            ConnectionHistoryEntry(id = 2, roomId = "r1", hostName = "HostA", connectedAtMs = nowMs - 3600_000L, durationSec = 180, transportLabel = "P2P IPv6"),
+            ConnectionHistoryEntry(id = 3, roomId = "r2", hostName = "HostB", connectedAtMs = nowMs - 2L * 86_400_000L, durationSec = 300, transportLabel = "极速中继"),
+            ConnectionHistoryEntry(id = 4, roomId = "r2", hostName = "HostB", connectedAtMs = nowMs - 10L * 86_400_000L, durationSec = 60, transportLabel = "极速中继"),
+        )
+
+        assertEquals(2, filterHistoryByPeriod(list, HistoryPeriodFilter.TODAY, nowMs, tz).size)
+        assertEquals(3, filterHistoryByPeriod(list, HistoryPeriodFilter.LAST_7_DAYS, nowMs, tz).size)
+        assertEquals(4, filterHistoryByPeriod(list, HistoryPeriodFilter.ALL, nowMs, tz).size)
+
+        val bars = computeSevenDayActivityBars(list, nowMs, tz)
+        assertEquals(7, bars.size)
+        assertTrue(bars.last().isToday)
+        assertEquals("今", bars.last().label)
+        assertEquals(2, bars.last().count)
+        assertEquals(1, bars[4].count) // 2 days ago
+
+        assertEquals(50, computeDirectPathPercent(list))
+        assertEquals(0, computeDirectPathPercent(emptyList()))
+
+        val groups = collapseHistoryByDayAndHost(list, nowMs, aliasByRoom = mapOf("r1" to "工作室"), timeZone = tz)
+        assertEquals(3, groups.size)
+        assertEquals("工作室", groups[0].hostName)
+        assertEquals("今天", groups[0].dayLabel)
+        assertEquals(2, groups[0].entries.size)
+        assertEquals(300L, groups[0].totalDurationSec)
+    }
+
+    @Test
+    fun `top-left cutout band reclaims center-left punch hole and protects corner cutouts`() {
+        // Center-left punch-hole in landscape (y = 480..600) does NOT overlap top-left band (0..468)
+        val centerPunch = listOf(CutoutRectPx(left = 0, top = 480, right = 110, bottom = 600))
+        assertEquals(
+            0,
+            computeTopLeftOverlayStartPx(centerPunch, systemBarLeftPx = 0, viewWidthPx = 2400, topBandHeightPx = 468),
+        )
+
+        // Top-left corner punch-hole (y = 16..120) DOES overlap top-left band -> keep right clearance
+        val cornerPunch = listOf(CutoutRectPx(left = 12, top = 16, right = 110, bottom = 120))
+        assertEquals(
+            110,
+            computeTopLeftOverlayStartPx(cornerPunch, systemBarLeftPx = 0, viewWidthPx = 2400, topBandHeightPx = 468),
+        )
+
+        // Right-half cutout never pushes top-left controls
+        val rightPunch = listOf(CutoutRectPx(left = 2290, top = 16, right = 2400, bottom = 120))
+        assertEquals(
+            0,
+            computeTopLeftOverlayStartPx(rightPunch, systemBarLeftPx = 0, viewWidthPx = 2400, topBandHeightPx = 468),
+        )
+    }
+
+    @Test
+    fun `ViewportTransform safe-zone insets leave 16x10 unchanged and prevent overlap on 16x9 and 21x9`() {
+        val insetL = 204f
+        val insetR = 174f
+
+        // 16:10 (2560x1600) on 2400x1080 -> default centered fit already clears both bars unchanged
+        val vt16x10 = com.remotedesktop.client.input.ViewportTransform(
+            viewWidth = 2400f,
+            viewHeight = 1080f,
+            videoWidth = 2560f,
+            videoHeight = 1600f,
+            contentInsetLeftPx = insetL,
+            contentInsetRightPx = insetR,
+        )
+        val r16x10 = vt16x10.aspectFitRect()
+        assertEquals(336f, r16x10.left, 0.5f)
+        assertEquals(1728f, r16x10.width, 0.5f)
+        assertEquals(1080f, r16x10.height, 0.5f)
+
+        // 16:9 (1920x1080) on 2400x1080 -> shifts gently inside safe zone with FULL height (0 shrink!)
+        val vt16x9 = com.remotedesktop.client.input.ViewportTransform(
+            viewWidth = 2400f,
+            viewHeight = 1080f,
+            videoWidth = 1920f,
+            videoHeight = 1080f,
+            contentInsetLeftPx = insetL,
+            contentInsetRightPx = insetR,
+        )
+        val r16x9 = vt16x9.aspectFitRect()
+        assertEquals(1080f, r16x9.height, 0.5f)
+        assertEquals(1920f, r16x9.width, 0.5f)
+        assertTrue("16:9 left (${r16x9.left}) must clear $insetL", r16x9.left >= insetL - 0.5f)
+        assertTrue("16:9 right (${r16x9.left + r16x9.width}) must clear ${2400f - insetR}", r16x9.left + r16x9.width <= 2400f - insetR + 0.5f)
+
+        // 21:9 (2560x1080) on 2400x1080 -> scales cleanly inside [insetL, 2400 - insetR]
+        val vt21x9 = com.remotedesktop.client.input.ViewportTransform(
+            viewWidth = 2400f,
+            viewHeight = 1080f,
+            videoWidth = 2560f,
+            videoHeight = 1080f,
+            contentInsetLeftPx = insetL,
+            contentInsetRightPx = insetR,
+        )
+        val r21x9 = vt21x9.aspectFitRect()
+        assertTrue(r21x9.left >= insetL - 0.5f)
+        assertTrue(r21x9.left + r21x9.width <= 2400f - insetR + 0.5f)
+
+        // Coordinate mapping round-trips accurately at scale 1.0 and 2.5
+        for (sc in listOf(1.0f, 2.5f)) {
+            val zoomed = vt16x9.copy(scale = sc).clamped()
+            val (sx, sy) = zoomed.normalizedToScreen(0.35f, 0.72f)
+            val back = zoomed.screenToNormalized(sx, sy)
+            assertEquals(0.35f, back.normX, 1e-3f)
+            assertEquals(0.72f, back.normY, 1e-3f)
+        }
+    }
 }

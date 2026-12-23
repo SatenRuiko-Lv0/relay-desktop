@@ -858,7 +858,45 @@ async fn handle_http_conn(
                 let b_ts = b["last_seen_sec"].as_u64().unwrap_or(0);
                 b_on.cmp(&a_on).then_with(|| b_ts.cmp(&a_ts))
             });
-            write_json(&mut stream, 200, "OK", &json!({"devices": devices})).await
+            let now_sec = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let history: Vec<serde_json::Value> = state
+                .device_audit
+                .list_sessions()
+                .into_iter()
+                .map(|s| {
+                    let live = s.ended_at_sec.is_none();
+                    let duration_sec = if live {
+                        now_sec.saturating_sub(s.connected_at_sec)
+                    } else {
+                        s.duration_sec
+                    };
+                    json!({
+                        "id": s.id,
+                        "device_id": s.device_id,
+                        "device_name": s.device_name,
+                        "connected_at_sec": s.connected_at_sec,
+                        "ended_at_sec": s.ended_at_sec,
+                        "duration_sec": duration_sec,
+                        "transport": s.transport,
+                        "end_reason": s.end_reason,
+                        "live": live,
+                    })
+                })
+                .collect();
+            write_json(
+                &mut stream,
+                200,
+                "OK",
+                &json!({"devices": devices, "history": history}),
+            )
+            .await
+        }
+        ("POST", "/host/history/clear") => {
+            state.device_audit.clear_sessions();
+            write_json(&mut stream, 200, "OK", &json!({"ok": true})).await
         }
         ("POST", "/host/pairing/create") => {
             let mut requested_ttl_s: Option<f64> = None;

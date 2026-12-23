@@ -30,13 +30,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -47,10 +46,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -139,14 +140,10 @@ internal fun UuRightControlDrawer(
     val totalTrafficMb = formatBytesMb(stats.rxBytes + stats.txBytes)
     val displayRttMs = resolveDisplayRttMs(stats)
     val displayFps = renderedFps?.takeIf { it > 0.0 } ?: stats.rxFps
-    val drawerChipColors = FilterChipDefaults.filterChipColors(
-        containerColor = Color.White.copy(alpha = 0.07f),
-        labelColor = Color(0xFFE5E7EB),
-        iconColor = Color(0xFFD4D4D8),
-        selectedContainerColor = Color.White.copy(alpha = 0.22f),
-        selectedLabelColor = Color.White,
-        selectedLeadingIconColor = Color.White,
-    )
+    val baseDensity = LocalDensity.current
+    val drawerDensity = remember(baseDensity.density, baseDensity.fontScale) {
+        Density(baseDensity.density, baseDensity.fontScale.coerceIn(0.90f, 1.05f))
+    }
     val drawerControlBackdrop = remember { ColorBackdrop(Color(0xFF141518)) }
 
     fun applyDisplayUpdate(updated: ControlPanelUiState) {
@@ -173,9 +170,15 @@ internal fun UuRightControlDrawer(
     ) {
         RemoteLiquidGlassSurface(
             shape = OverlayGlassCardShape26,
-            alphaScale = 0.94f,
+            alphaScale = 1.15f,
             modifier = Modifier.fillMaxSize(),
         ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0x960A0E17)),
+            ) {
+                CompositionLocalProvider(LocalDensity provides drawerDensity) {
             AnimatedContent(
                 targetState = currentPage,
                 transitionSpec = {
@@ -524,19 +527,22 @@ internal fun UuRightControlDrawer(
                             )
 
                             Text(
-                                text = "目标帧率 · 本机最高 ${maxDisplayRefreshHz}Hz",
-                                color = Color(0xFF94A3B8),
+                                text = if (activeVideoFps in 15..240) {
+                                    "目标帧率 · 当前 ${activeVideoFps}fps · 本机最高 ${maxDisplayRefreshHz}Hz"
+                                } else {
+                                    "目标帧率 · 本机最高 ${maxDisplayRefreshHz}Hz"
+                                },
+                                color = Color(0xFFE2E8F0),
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
                             )
                             Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState()),
+                                modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 listOf(60, 90, 120).forEach { fps ->
-                                    FilterChip(
+                                    DrawerGlassOptionChip(
+                                        label = "${fps} 帧",
                                         selected = !panelUiState.maxFpsMode && panelUiState.selectedFps == fps,
                                         onClick = {
                                             onTargetFpsChanged(fps)
@@ -547,34 +553,28 @@ internal fun UuRightControlDrawer(
                                                 )
                                             )
                                         },
-                                        label = { Text("${fps} 帧", fontSize = 11.5.sp) },
-                                        colors = drawerChipColors,
+                                        modifier = Modifier.weight(1f),
                                     )
                                 }
-                                val maxChipLabel = if (panelUiState.maxFpsMode && activeVideoFps in 15..240) {
-                                    "Max (${activeVideoFps}帧)"
-                                } else {
-                                    "Max"
-                                }
-                                FilterChip(
+                                DrawerGlassOptionChip(
+                                    label = "Max",
                                     selected = panelUiState.maxFpsMode,
                                     onClick = {
                                         val targetRefresh = activeVideoFps.takeIf { it in 15..240 } ?: maxDisplayRefreshHz
                                         onTargetFpsChanged(targetRefresh)
                                         applyDisplayUpdate(panelUiState.copy(maxFpsMode = true))
                                     },
-                                    label = { Text(maxChipLabel, fontSize = 11.5.sp) },
-                                    colors = drawerChipColors,
+                                    modifier = Modifier.weight(1f),
                                 )
                             }
                             Text(
                                 text = "Max 取电脑当前屏与本机刷新率的较小值；局域网默认 Max，公网默认 60 帧",
-                                color = Color(0xFF64748B),
+                                color = Color(0xFFC2CFDF),
                                 fontSize = 10.5.sp,
                                 lineHeight = 14.sp,
                             )
 
-                            Text("画质与码率上限", color = Color(0xFF94A3B8), fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            Text("画质与码率上限", color = Color(0xFFE2E8F0), fontSize = 12.sp, fontWeight = FontWeight.Medium)
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -589,7 +589,8 @@ internal fun UuRightControlDrawer(
                                     "原画 25M" to 25000u,
                                     "极清 35M" to 35000u,
                                 ).forEach { (label, kbps) ->
-                                    FilterChip(
+                                    DrawerGlassOptionChip(
+                                        label = label,
                                         selected = panelUiState.selectedMaxBitrate == kbps,
                                         onClick = {
                                             val updated = panelUiState.copy(selectedMaxBitrate = kbps)
@@ -602,13 +603,12 @@ internal fun UuRightControlDrawer(
                                                 )
                                             )
                                         },
-                                        label = { Text(label, fontSize = 11.5.sp) },
-                                        colors = drawerChipColors,
+                                        horizontalPadding = 10.dp,
                                     )
                                 }
                             }
 
-                            Text("视频编码", color = Color(0xFF94A3B8), fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            Text("视频编码", color = Color(0xFFE2E8F0), fontSize = 12.sp, fontWeight = FontWeight.Medium)
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -616,7 +616,8 @@ internal fun UuRightControlDrawer(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 listOf("H.264 极速兼容" to FfiVideoCodec.H264).forEach { (label, codec) ->
-                                    FilterChip(
+                                    DrawerGlassOptionChip(
+                                        label = label,
                                         selected = panelUiState.selectedCodec == codec,
                                         onClick = {
                                             val updated = panelUiState.copy(selectedCodec = codec)
@@ -629,15 +630,14 @@ internal fun UuRightControlDrawer(
                                                 )
                                             )
                                         },
-                                        label = { Text(label, fontSize = 11.5.sp) },
-                                        colors = drawerChipColors,
+                                        horizontalPadding = 10.dp,
                                     )
                                 }
                             }
 
                             Text(
                                 "分辨率（等比 GPU 缩放，不改变电脑桌面排版）",
-                                color = Color(0xFF94A3B8),
+                                color = Color(0xFFE2E8F0),
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
                             )
@@ -652,7 +652,8 @@ internal fun UuRightControlDrawer(
                                     "1080p" to (1920 to 1080),
                                     "720p" to (1280 to 720),
                                 ).forEach { (label, dims) ->
-                                    FilterChip(
+                                    DrawerGlassOptionChip(
+                                        label = label,
                                         selected = panelUiState.selectedWidth == dims.first && panelUiState.selectedHeight == dims.second,
                                         onClick = {
                                             applyDisplayUpdate(
@@ -662,8 +663,7 @@ internal fun UuRightControlDrawer(
                                                 )
                                             )
                                         },
-                                        label = { Text(label, fontSize = 11.5.sp) },
-                                        colors = drawerChipColors,
+                                        horizontalPadding = 10.dp,
                                     )
                                 }
                             }
@@ -1052,6 +1052,44 @@ internal fun UuRightControlDrawer(
                     Spacer(Modifier.height(8.dp))
                 }
             }
+                }
+            }
         }
+    }
+}
+
+@Composable
+private fun DrawerGlassOptionChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    horizontalPadding: Dp = 6.dp,
+) {
+    val shape = RoundedCornerShape(10.dp)
+    val bg = if (selected) Color.White.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.08f)
+    val border = if (selected) Color.White.copy(alpha = 0.62f) else Color.White.copy(alpha = 0.22f)
+    val borderWidth = if (selected) 1.dp else 0.75.dp
+    val textColor = if (selected) Color.White else Color(0xFFE5E7EB)
+    Box(
+        modifier = modifier
+            .height(34.dp)
+            .liquidPressScale()
+            .clip(shape)
+            .background(bg)
+            .border(borderWidth, border, shape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = horizontalPadding),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            color = textColor,
+            fontSize = 11.5.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }

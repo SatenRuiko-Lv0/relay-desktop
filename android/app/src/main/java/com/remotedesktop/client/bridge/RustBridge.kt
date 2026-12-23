@@ -26,9 +26,12 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.core_client_ffi.DirectoryWatcherListener
 import uniffi.core_client_ffi.FfiAudioConfig
 import uniffi.core_client_ffi.FfiAudioFrame
@@ -332,6 +335,9 @@ class RustBridge internal constructor(
 
     private val _relayGeoPolicy = MutableStateFlow(RelayGeoPolicyUiState())
     val relayGeoPolicy: StateFlow<RelayGeoPolicyUiState> = _relayGeoPolicy.asStateFlow()
+
+    private val _silentActionInProgress = MutableStateFlow(false)
+    val silentActionInProgress: StateFlow<Boolean> = _silentActionInProgress.asStateFlow()
 
     private val networkChangedLock = Any()
     private var networkChangedJob: Job? = null
@@ -1332,6 +1338,81 @@ class RustBridge internal constructor(
                     return@withLock
                 }
                 executeConnectOnlineHostLocked(ctrl, cfg, host, deviceName, forceEnroll = true)
+            }
+        }
+    }
+
+    fun executeOutOfSessionSystemAction(
+        host: FfiOnlineHost,
+        action: FfiSystemAction,
+        onResult: (ok: Boolean, message: String) -> Unit,
+    ) {
+        if (closed.get()) {
+            onResult(false, "客户端未就绪")
+            return
+        }
+        if (_silentActionInProgress.value) {
+            onResult(false, "正在执行上一条远程指令，请稍候")
+            return
+        }
+        val actionLabel = when (action) {
+            is FfiSystemAction.LockScreen -> "锁屏"
+            is FfiSystemAction.Restart -> "重启"
+            is FfiSystemAction.Shutdown -> "关机"
+            else -> "指令"
+        }
+        _silentActionInProgress.value = true
+        sessionOpGen.incrementAndGet()
+        scope.launch {
+            var ok = false
+            var msg = "发送${actionLabel}指令失败，请稍后重试"
+            try {
+                sessionOpMutex.withLock {
+                    if (closed.get()) return@withLock
+                    val ctrl = controller
+                    val cfg = _importedRelayConfig.value
+                    if (ctrl == null || cfg == null) {
+                        msg = "请先配置个人 VPS 接入码"
+                        return@withLock
+                    }
+                    executeConnectOnlineHostLocked(ctrl, cfg, host, defaultDeviceName, forceEnroll = false)
+                    val outcome = withTimeoutOrNull(8_000L) {
+                        _sessionState.first {
+                            it is FfiSessionState.Connected ||
+                                it is FfiSessionState.Failed ||
+                                it is FfiSessionState.AuthRejected ||
+                                it is FfiSessionState.Disconnected
+                        }
+                    }
+                    if (outcome is FfiSessionState.Connected) {
+                        ctrl.sendSystemAction(action)
+                        delay(450L)
+                        ok = true
+                        msg = "已向「${host.hostName}」发送${actionLabel}指令"
+                    } else if (outcome is FfiSessionState.AuthRejected) {
+                        msg = "主机拒绝了本次请求，请先正常连接确认授权"
+                    } else {
+                        msg = "连接「${host.hostName}」超时，${actionLabel}未送达"
+                    }
+                    runCatching { ctrl.disconnect() }
+                    _videoConfig.value = null
+                    _monitors.value = emptyList()
+                    _activeMonitorIndex.value = 0
+                }
+            } catch (t: CancellationException) {
+                throw t
+            } catch (t: Throwable) {
+                msg = t.message?.takeIf { it.isNotBlank() }?.let { "${actionLabel}失败：$it" }
+                    ?: "发送${actionLabel}指令失败"
+                runCatching { controller?.disconnect() }
+            } finally {
+                _silentActionInProgress.value = false
+                if (!closed.get() && _importedRelayConfig.value != null) {
+                    startDirectoryWatch()
+                }
+                withContext(Dispatchers.Main) {
+                    onResult(ok, msg)
+                }
             }
         }
     }

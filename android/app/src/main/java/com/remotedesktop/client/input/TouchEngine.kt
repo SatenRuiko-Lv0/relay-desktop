@@ -262,12 +262,16 @@ class TouchEngine(
         viewHeight: Float,
         videoWidth: Float,
         videoHeight: Float,
+        contentInsetLeftPx: Float = 0f,
+        contentInsetRightPx: Float = 0f,
     ) {
         viewportTransform = viewportTransform.withViewportAndVideo(
             viewWidth = viewWidth,
             viewHeight = viewHeight,
             videoWidth = videoWidth,
             videoHeight = videoHeight,
+            contentInsetLeftPx = contentInsetLeftPx,
+            contentInsetRightPx = contentInsetRightPx,
         )
         dispatcher.onViewportTransformChanged(viewportTransform)
     }

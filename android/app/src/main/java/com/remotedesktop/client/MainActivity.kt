@@ -40,6 +40,7 @@ import com.remotedesktop.client.ui.AppPreferences
 import com.remotedesktop.client.ui.KeyEventSender
 import com.remotedesktop.client.ui.RemoteDesktopApp
 import com.remotedesktop.client.ui.StickyModifierTracker
+import com.remotedesktop.client.ui.formatHistoryTransportLabel
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -50,11 +51,13 @@ import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 import uniffi.core_client_ffi.FfiCursorImage
 import uniffi.core_client_ffi.FfiCursorState
+import uniffi.core_client_ffi.FfiDirectPathKind
 import uniffi.core_client_ffi.FfiIdrReason
 import uniffi.core_client_ffi.FfiMouseButton
 import uniffi.core_client_ffi.FfiSessionState
 import uniffi.core_client_ffi.FfiSessionStats
 import uniffi.core_client_ffi.FfiTouchPoint
+import uniffi.core_client_ffi.FfiTransportKind
 import uniffi.core_client_ffi.FfiVideoCodec
 import uniffi.core_client_ffi.FfiVideoConfig
 import uniffi.core_client_ffi.FfiVideoFrame
@@ -239,6 +242,8 @@ class MainActivity : ComponentActivity() {
     private var desiredSessionFps: Int = 60
     private var isSessionActiveForRefresh: Boolean = false
     private var pendingDeepLinkUri by mutableStateOf<String?>(null)
+    private var activeHistoryEntryId: Long? = null
+    private var activeSessionStartElapsedMs: Long = 0L
     private val orientationController = SessionOrientationController()
     private var keepScreenOnTimeoutJob: Job? = null
 
@@ -480,10 +485,25 @@ class MainActivity : ComponentActivity() {
             rustBridge.sessionState.collect { state ->
                 updateKeepScreenOn(state)
                 if (state is FfiSessionState.Connected) {
+                    if (rustBridge.silentActionInProgress.value) {
+                        return@collect
+                    }
                     val room = rustBridge.activeRoomId.value.orEmpty()
                     val name = rustBridge.activeHostName.value ?: room
-                    if (room.isNotBlank()) {
-                        appPreferences.recordConnection(room, name)
+                    val txLabel = formatHistoryTransportLabel(state.transport, rustBridge.stats.value.directPath)
+                    if (activeHistoryEntryId == null) {
+                        if (room.isNotBlank()) {
+                            val id = appPreferences.recordConnection(room, name, txLabel)
+                            if (id > 0L) {
+                                activeHistoryEntryId = id
+                                activeSessionStartElapsedMs = SystemClock.elapsedRealtime()
+                            }
+                        }
+                    } else if (txLabel.isNotBlank()) {
+                        appPreferences.updateConnectionMetadata(
+                            entryId = activeHistoryEntryId!!,
+                            transportLabel = txLabel,
+                        )
                     }
                     if (hasWindowFocus()) {
                         clipboardBridge.pushLocalClipboardIfChanged()
@@ -498,10 +518,22 @@ class MainActivity : ComponentActivity() {
                     stickyModifierTracker.releaseAll()
                     touchEngine.cancelAllActiveInputs()
                     if (state !is FfiSessionState.Reconnecting) {
+                        finalizeActiveHistoryEntry()
                         decodedVideoSizeFlow.value = null
                         clipboardBridge.guard.reset()
                         cursorModel.resetForNewSession()
                     }
+                }
+            }
+        }
+
+        lifecycleScope.launch {
+            rustBridge.stats.collect { st ->
+                val entryId = activeHistoryEntryId ?: return@collect
+                val activeState = rustBridge.sessionState.value as? FfiSessionState.Connected ?: return@collect
+                val txLabel = formatHistoryTransportLabel(activeState.transport, st.directPath)
+                if (txLabel.isNotBlank()) {
+                    appPreferences.updateConnectionMetadata(entryId = entryId, transportLabel = txLabel)
                 }
             }
         }
@@ -743,7 +775,15 @@ class MainActivity : ComponentActivity() {
         return false
     }
 
+    private fun finalizeActiveHistoryEntry() {
+        val entryId = activeHistoryEntryId ?: return
+        activeHistoryEntryId = null
+        val elapsedSec = ((SystemClock.elapsedRealtime() - activeSessionStartElapsedMs) / 1000L).coerceAtLeast(1L)
+        appPreferences.updateConnectionMetadata(entryId = entryId, durationSec = elapsedSec)
+    }
+
     override fun onDestroy() {
+        finalizeActiveHistoryEntry()
         cancelPendingClipboardPush()
         unregisterNetworkCallback()
         keepScreenOnTimeoutJob?.cancel()

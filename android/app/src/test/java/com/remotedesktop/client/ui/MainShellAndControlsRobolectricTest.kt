@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -44,7 +45,10 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import uniffi.core_client_ffi.FfiDirectPathKind
+import uniffi.core_client_ffi.FfiHostScreenState
 import uniffi.core_client_ffi.FfiMouseButton
+import uniffi.core_client_ffi.FfiOnlineHost
+import uniffi.core_client_ffi.FfiRelayConfig
 import uniffi.core_client_ffi.FfiSessionState
 import uniffi.core_client_ffi.FfiSessionStats
 import uniffi.core_client_ffi.FfiTransportKind
@@ -397,5 +401,108 @@ class MainShellAndControlsRobolectricTest {
         closeBtn.performClick()
         composeRule.waitForIdle()
         assertFalse(expanded)
+    }
+
+    @Test
+    fun `host settings gear dialog opens cleanly without nested scroll crash and secret countdown stays single line`() {
+        val sampleHost = FfiOnlineHost(
+            roomId = "room-test-1234567890",
+            hostName = "工作室主机",
+            hostIdPubHex = "aa".repeat(32),
+            width = 2560u,
+            height = 1600u,
+            fps = 120u,
+            inSession = false,
+            activeClientName = null,
+            onlineSinceMs = 100uL,
+            locked = false,
+            screenState = FfiHostScreenState.ACTIVE,
+        )
+        val sampleCfg = FfiRelayConfig(
+            wssUrl = "wss://203.0.113.142:9443/v1/connect",
+            quicAddr = null,
+            relayToken = "tok",
+            tlsSha256 = null,
+            allowInsecureLocal = false,
+        )
+
+        composeRule.setContent {
+            AppTheme(themeMode = ThemeMode.LIGHT, useMonet = false, enableFloatingBottomBar = true) {
+                HostsTabScreen(
+                    topInset = 0.dp,
+                    startInset = 0.dp,
+                    endInset = 0.dp,
+                    bottomBarClearance = 80.dp,
+                    importedRelayConfig = sampleCfg,
+                    onlineHosts = listOf(sampleHost),
+                    isDiscoveringHosts = false,
+                    pairedHosts = emptyList(),
+                    sessionState = FfiSessionState.Disconnected,
+                    statusMessage = null,
+                    lastError = null,
+                    onOpenVpsConfig = {},
+                    onPasteVpsKey = {},
+                    onRefreshOnlineHosts = {},
+                    onConnectOnlineHost = {},
+                    onConnectPairedHost = {},
+                    onRemovePairedHost = {},
+                    onDismissError = {},
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        // Tap gear button -> must open HostSettingsDialog cleanly without nested verticalScroll crash
+        composeRule.onNodeWithContentDescription("单机设置").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithText("场外快捷电源").assertIsDisplayed()
+        composeRule.onNodeWithText("锁屏").assertIsDisplayed()
+        composeRule.onNodeWithText("重启").assertIsDisplayed()
+        composeRule.onNodeWithText("关机").assertIsDisplayed()
+        composeRule.onNodeWithText("解锁密码").assertIsDisplayed()
+        composeRule.onNodeWithText("默认启动帧率").assertIsDisplayed()
+
+        // Inline reboot confirmation appears cleanly
+        composeRule.onNodeWithText("重启").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("确认重启？").assertIsDisplayed()
+
+        // Unlock password editor dialog opens cleanly
+        composeRule.onNodeWithText("录入").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("单机解锁密码").assertIsDisplayed()
+    }
+
+    @Test
+    fun `blurred secret chip keeps countdown pill single line inside narrow container`() {
+        composeRule.setContent {
+            AppTheme(themeMode = ThemeMode.LIGHT, useMonet = false, enableFloatingBottomBar = false) {
+                Box(modifier = Modifier.width(175.dp)) {
+                    BlurredSecretChip(
+                        prefixLabel = "私有节点 · ",
+                        secretText = "203.0.113.142:9443",
+                        revealDurationSec = 5,
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("203.0.113.142:9443", useUnmergedTree = true).performClick()
+        composeRule.waitForIdle()
+
+        val cdNode = composeRule.onNodeWithText("5s", useUnmergedTree = true)
+        cdNode.assertIsDisplayed()
+        val prefixBounds = composeRule.onNodeWithText("私有节点 · ", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        val ipBounds = composeRule.onNodeWithText("203.0.113.142:9443", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        val bounds = cdNode.fetchSemanticsNode().boundsInRoot
+        assertTrue(
+            "Countdown pill must stay on a single line (prefix=$prefixBounds cd=$bounds)",
+            bounds.height <= prefixBounds.height + 1f,
+        )
+        assertTrue(
+            "Countdown pill must not overlap IP pill (ip=$ipBounds cd=$bounds)",
+            bounds.left >= ipBounds.right,
+        )
     }
 }

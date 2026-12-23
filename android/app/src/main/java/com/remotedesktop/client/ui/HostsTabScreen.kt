@@ -25,11 +25,18 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -41,12 +48,17 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.remotedesktop.client.bridge.HostPreviewUiState
 import com.remotedesktop.client.ui.icons.GlassIcons
+import com.remotedesktop.client.ui.liquid.LiquidGlassActionButton
+import com.remotedesktop.client.ui.liquid.LiquidGlassDialog
+import com.remotedesktop.client.ui.liquid.LiquidGlassSwitch
+import com.remotedesktop.client.ui.liquid.LiquidGlassTextField
 import com.remotedesktop.client.ui.liquid.liquidPressScale
 import com.remotedesktop.client.ui.theme.appleAccentColor
 import com.remotedesktop.client.ui.theme.isInDarkTheme
@@ -55,6 +67,7 @@ import uniffi.core_client_ffi.FfiOnlineHost
 import uniffi.core_client_ffi.FfiPairedHost
 import uniffi.core_client_ffi.FfiRelayConfig
 import uniffi.core_client_ffi.FfiSessionState
+import uniffi.core_client_ffi.FfiSystemAction
 
 @Composable
 internal fun HostsTabScreen(
@@ -65,6 +78,9 @@ internal fun HostsTabScreen(
     importedRelayConfig: FfiRelayConfig?,
     onlineHosts: List<FfiOnlineHost>,
     hostPreviews: Map<String, HostPreviewUiState> = emptyMap(),
+    hostPrefs: Map<String, HostDevicePrefs> = emptyMap(),
+    savedUnlockHostKeys: Set<String> = emptySet(),
+    silentActionInProgress: Boolean = false,
     isDiscoveringHosts: Boolean,
     pairedHosts: List<FfiPairedHost>,
     sessionState: FfiSessionState,
@@ -76,6 +92,10 @@ internal fun HostsTabScreen(
     onConnectOnlineHost: (FfiOnlineHost) -> Unit,
     onConnectPairedHost: (String) -> Unit,
     onRemovePairedHost: (String) -> Unit,
+    onUpdateHostPrefs: (String, (HostDevicePrefs) -> HostDevicePrefs) -> Unit = { _, _ -> },
+    onSaveHostUnlockPassword: (String, String) -> Boolean = { _, _ -> false },
+    onClearHostUnlockPassword: (String) -> Unit = {},
+    onExecuteHostPowerAction: (FfiOnlineHost, FfiSystemAction, (Boolean, String) -> Unit) -> Unit = { _, _, cb -> cb(false, "未就绪") },
     onDismissError: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -85,6 +105,7 @@ internal fun HostsTabScreen(
     val warnAmber = if (isDark) Color(0xFFFF9F0A) else Color(0xFFD97706)
     val errRed = MaterialTheme.colorScheme.error
     val colors = MaterialTheme.colorScheme
+    var settingsTargetHost by remember { mutableStateOf<FfiOnlineHost?>(null) }
 
     val onlineRoomIds = remember(onlineHosts) { onlineHosts.map { it.roomId }.toSet() }
     val offlinePaired = remember(pairedHosts, onlineRoomIds) {
@@ -118,17 +139,24 @@ internal fun HostsTabScreen(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    Text(
-                        text = if (importedRelayConfig != null) {
-                            "私有节点 · ${extractRelayHost(importedRelayConfig.wssUrl)}"
-                        } else {
-                            "Relay Desktop · 端到端加密远控"
-                        },
-                        color = colors.onSurfaceVariant,
-                        fontSize = 12.5.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    if (importedRelayConfig != null) {
+                        BlurredSecretChip(
+                            prefixLabel = "私有节点 · ",
+                            secretText = extractRelayHost(importedRelayConfig.wssUrl),
+                            revealDurationSec = 5,
+                            accent = accent,
+                            textColor = colors.onSurfaceVariant,
+                            fontSize = 12.sp,
+                        )
+                    } else {
+                        Text(
+                            text = "Relay Desktop · 端到端加密远控",
+                            color = colors.onSurfaceVariant,
+                            fontSize = 12.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
 
                 Spacer(Modifier.width(8.dp))
@@ -314,7 +342,7 @@ internal fun HostsTabScreen(
                                     fontWeight = FontWeight.SemiBold,
                                 )
                                 Text(
-                                    text = statusMessage ?: extractRelayHost(importedRelayConfig.wssUrl),
+                                    text = statusMessage ?: "私有节点在线 · 点击顶部地址可查看",
                                     color = colors.onSurfaceVariant,
                                     fontSize = 12.sp,
                                     maxLines = 1,
@@ -392,14 +420,17 @@ internal fun HostsTabScreen(
                 }
             } else {
                 items(onlineHosts, key = { it.roomId }) { host ->
+                    val pref = hostPrefs[host.roomId] ?: HostDevicePrefs()
                     OnlineHostCard(
                         host = host,
                         preview = hostPreviews[host.roomId],
+                        hostPref = pref,
                         accent = accent,
                         okGreen = okGreen,
                         warnAmber = warnAmber,
                         isDark = isDark,
                         onConnect = { onConnectOnlineHost(host) },
+                        onOpenSettings = { settingsTargetHost = host },
                     )
                 }
             }
@@ -418,19 +449,19 @@ internal fun HostsTabScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = paired.roomId,
+                                text = hostPrefs[paired.roomId]?.alias?.ifBlank { paired.roomId } ?: paired.roomId,
                                 color = colors.onSurface,
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            Text(
-                                text = extractRelayHost(paired.relayConfig.wssUrl),
-                                color = colors.onSurfaceVariant,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                            BlurredSecretChip(
+                                secretText = extractRelayHost(paired.relayConfig.wssUrl),
+                                revealDurationSec = 5,
+                                accent = accent,
+                                textColor = colors.onSurfaceVariant,
+                                fontSize = 11.5.sp,
                             )
                         }
                         Row(
@@ -473,6 +504,42 @@ internal fun HostsTabScreen(
                 )
             }
         }
+    }
+
+    val activeSettingsHost = settingsTargetHost
+    if (activeSettingsHost != null) {
+        val currentPref = hostPrefs[activeSettingsHost.roomId] ?: HostDevicePrefs()
+        val hasSavedUnlock = activeSettingsHost.roomId in savedUnlockHostKeys
+        val isPaired = pairedHosts.any { it.roomId == activeSettingsHost.roomId }
+        HostSettingsDialog(
+            host = activeSettingsHost,
+            pref = currentPref,
+            hasSavedUnlockPassword = hasSavedUnlock,
+            isPaired = isPaired,
+            silentActionInProgress = silentActionInProgress,
+            accent = accent,
+            okGreen = okGreen,
+            warnAmber = warnAmber,
+            isDark = isDark,
+            onDismiss = { settingsTargetHost = null },
+            onUpdatePref = { transform -> onUpdateHostPrefs(activeSettingsHost.roomId, transform) },
+            onSaveUnlockPassword = { pwd ->
+                onSaveHostUnlockPassword(activeSettingsHost.roomId, pwd)
+            },
+            onClearUnlockPassword = {
+                onClearHostUnlockPassword(activeSettingsHost.roomId)
+            },
+            onPowerAction = { action ->
+                onExecuteHostPowerAction(activeSettingsHost, action) { _, msg ->
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                }
+            },
+            onRemovePaired = {
+                onRemovePairedHost(activeSettingsHost.roomId)
+                settingsTargetHost = null
+            },
+            onRefreshPreview = onRefreshOnlineHosts,
+        )
     }
 }
 
@@ -637,17 +704,19 @@ private fun HostPreviewFallbackWallpaper(
 }
 
 @Composable
-private fun WindowsLogoGlyph(modifier: Modifier = Modifier) {
+private fun WindowsLogoGlyph(
+    modifier: Modifier = Modifier,
+    color: Color = Color(0xFF38BDF8),
+) {
     Canvas(modifier = modifier) {
-        val gap = size.minDimension * 0.12f
+        val gap = size.minDimension * 0.14f
         val cellW = (size.width - gap) / 2f
         val cellH = (size.height - gap) / 2f
-        val r = CornerRadius(1.dp.toPx(), 1.dp.toPx())
-        val c = Color.White
-        drawRoundRect(c, Offset(0f, 0f), Size(cellW, cellH), r)
-        drawRoundRect(c, Offset(cellW + gap, 0f), Size(cellW, cellH), r)
-        drawRoundRect(c, Offset(0f, cellH + gap), Size(cellW, cellH), r)
-        drawRoundRect(c, Offset(cellW + gap, cellH + gap), Size(cellW, cellH), r)
+        val r = CornerRadius(0.9.dp.toPx(), 0.9.dp.toPx())
+        drawRoundRect(color, Offset(0f, 0f), Size(cellW, cellH), r)
+        drawRoundRect(color, Offset(cellW + gap, 0f), Size(cellW, cellH), r)
+        drawRoundRect(color, Offset(0f, cellH + gap), Size(cellW, cellH), r)
+        drawRoundRect(color, Offset(cellW + gap, cellH + gap), Size(cellW, cellH), r)
     }
 }
 
@@ -655,11 +724,13 @@ private fun WindowsLogoGlyph(modifier: Modifier = Modifier) {
 internal fun OnlineHostCard(
     host: FfiOnlineHost,
     preview: HostPreviewUiState? = null,
+    hostPref: HostDevicePrefs = HostDevicePrefs(),
     accent: Color,
     okGreen: Color,
     warnAmber: Color,
     isDark: Boolean,
     onConnect: () -> Unit,
+    onOpenSettings: () -> Unit = {},
 ) {
     val visual = resolveHostCardVisualState(
         host = host,
@@ -667,12 +738,17 @@ internal fun OnlineHostCard(
         okGreen = okGreen,
         warnAmber = warnAmber,
     )
-    val cardShape = RoundedCornerShape(20.dp)
-    val rimColor = if (isDark) Color.White.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.78f)
+    val displayName = hostPref.alias.ifBlank { host.hostName }
+    val liveBitmap = preview?.bitmap
+    val showLive = visual.showLiveBitmap && hostPref.showLivePreview && liveBitmap != null
+    val colors = MaterialTheme.colorScheme
+    val baseDensity = LocalDensity.current
+    val previewShape = RoundedCornerShape(15.dp)
+    val previewRimColor = if (isDark) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.08f)
     val subText = if (visual.isScreenOff) {
-        "点击唤醒并进入 · E2EE"
+        "已息屏 · 点击唤醒 · E2EE"
     } else if (visual.isLocked) {
-        "已锁屏 · 点击进入解锁 · E2EE"
+        "已锁屏 · 点击解锁 · E2EE"
     } else {
         buildString {
             if (host.width.toInt() > 0 && host.height.toInt() > 0) {
@@ -684,185 +760,804 @@ internal fun OnlineHostCard(
         }
     }
 
-    Box(
+    ShellCard(
+        cornerRadius = 20.dp,
         modifier = Modifier
-            .fillMaxWidth()
-            .aspectRatio(16f / 10f)
             .liquidPressScale()
-            .clip(cardShape)
-            .border(0.85.dp, rimColor, cardShape)
             .clickable(onClick = onConnect),
     ) {
-        if (visual.showLiveBitmap && preview?.bitmap != null) {
-            Image(
-                bitmap = preview.bitmap,
-                contentDescription = "${host.hostName} 实时预览",
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
-            )
-            // Subtle top & bottom gradient scrims for crisp badge & title readability
+        Column(modifier = Modifier.fillMaxWidth()) {
+            // Unobstructed 16:10 live preview viewport (tighter 5.dp inset)
             Box(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            0f to Color.Black.copy(alpha = 0.34f),
-                            0.28f to Color.Transparent,
-                            0.62f to Color.Transparent,
-                            1f to Color.Black.copy(alpha = 0.56f),
-                        ),
+                    .fillMaxWidth()
+                    .padding(start = 5.dp, end = 5.dp, top = 5.dp)
+                    .aspectRatio(16f / 10f)
+                    .clip(previewShape)
+                    .border(0.75.dp, previewRimColor, previewShape),
+            ) {
+                if (showLive && liveBitmap != null) {
+                    Image(
+                        bitmap = liveBitmap,
+                        contentDescription = "$displayName 实时预览",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    // Whisper-light top scrim solely for micro-pill legibility; zero bottom bar!
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(
+                                Brush.verticalGradient(
+                                    0f to Color.Black.copy(alpha = 0.24f),
+                                    0.30f to Color.Transparent,
+                                ),
+                            ),
+                    )
+                } else {
+                    HostPreviewFallbackWallpaper(
+                        isScreenOff = visual.isScreenOff,
+                        isPrivacy = visual.isPrivacy || !hostPref.showLivePreview,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    val hintTitle = if (!hostPref.showLivePreview) "已隐藏首页预览" else visual.fallbackHint
+                    val hintSub = if (!hostPref.showLivePreview) "点击画面直接控制" else visual.fallbackSubHint
+                    if (hintTitle != null) {
+                        Column(
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color(0x660B1220))
+                                .border(0.6.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(14.dp))
+                                .padding(horizontal = 13.dp, vertical = 7.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(
+                                    imageVector = when {
+                                        !hostPref.showLivePreview || visual.isPrivacy -> GlassIcons.EyeSlash
+                                        visual.isLocked -> GlassIcons.Lock
+                                        visual.isScreenOff -> GlassIcons.Power
+                                        else -> GlassIcons.Display
+                                    },
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(13.5.dp),
+                                )
+                                Text(
+                                    text = hintTitle,
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                )
+                            }
+                            if (!hintSub.isNullOrBlank()) {
+                                Text(
+                                    text = hintSub,
+                                    color = Color.White.copy(alpha = 0.78f),
+                                    fontSize = 10.sp,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Ultra-slim frosted micro-pills with clamped font scale
+                CompositionLocalProvider(
+                    LocalDensity provides Density(
+                        density = baseDensity.density,
+                        fontScale = baseDensity.fontScale.coerceIn(0.90f, 1.04f),
                     ),
-            )
-        } else {
-            HostPreviewFallbackWallpaper(
-                isScreenOff = visual.isScreenOff,
-                isPrivacy = visual.isPrivacy,
-                modifier = Modifier.fillMaxSize(),
-            )
-            if (visual.fallbackHint != null) {
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .padding(bottom = 26.dp)
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(Color(0x660B1220))
-                        .border(0.65.dp, Color.White.copy(alpha = 0.24f), RoundedCornerShape(16.dp))
-                        .padding(horizontal = 14.dp, vertical = 8.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .align(Alignment.TopCenter)
+                            .padding(7.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(Color(0x78101624))
+                                .border(0.5.dp, Color.White.copy(alpha = 0.22f), CircleShape)
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(5.5.dp)
+                                    .clip(CircleShape)
+                                    .background(visual.badgeDotColor),
+                            )
+                            Text(
+                                text = visual.badgeLabel,
+                                color = Color.White,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(Color(0x78101624))
+                                .border(0.5.dp, Color.White.copy(alpha = 0.22f), CircleShape)
+                                .padding(horizontal = 7.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            WindowsLogoGlyph(
+                                color = Color(0xFF38BDF8),
+                                modifier = Modifier.size(9.5.dp),
+                            )
+                            Text(
+                                text = "Windows",
+                                color = Color.White,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Slim Liquid Glass footer strip BELOW preview + single-host settings gear button
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 5.dp, top = 4.dp, bottom = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(1.dp),
+                ) {
+                    Text(
+                        text = displayName,
+                        color = colors.onSurface,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = subText,
+                        color = colors.onSurfaceVariant,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .liquidPressScale(pressedScale = 0.90f)
+                        .clip(CircleShape)
+                        .clickable(onClick = onOpenSettings),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .background(if (isDark) Color.White.copy(alpha = 0.10f) else Color.Black.copy(alpha = 0.055f))
+                            .border(
+                                0.65.dp,
+                                if (isDark) Color.White.copy(alpha = 0.22f) else Color.Black.copy(alpha = 0.08f),
+                                CircleShape,
+                            ),
+                        contentAlignment = Alignment.Center,
                     ) {
                         Icon(
-                            imageVector = when {
-                                visual.isPrivacy -> GlassIcons.EyeSlash
-                                visual.isLocked -> GlassIcons.Lock
-                                visual.isScreenOff -> GlassIcons.Power
-                                else -> GlassIcons.Display
-                            },
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(14.dp),
-                        )
-                        Text(
-                            text = visual.fallbackHint,
-                            color = Color.White,
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                        )
-                    }
-                    if (!visual.fallbackSubHint.isNullOrBlank()) {
-                        Text(
-                            text = visual.fallbackSubHint,
-                            color = Color.White.copy(alpha = 0.78f),
-                            fontSize = 10.5.sp,
-                            maxLines = 1,
+                            imageVector = GlassIcons.Settings,
+                            contentDescription = "单机设置",
+                            tint = colors.onSurfaceVariant,
+                            modifier = Modifier.size(16.dp),
                         )
                     }
                 }
             }
         }
+    }
+}
 
-        // Top overlay row: live status pill (left) + crisp Windows badge (right)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .align(Alignment.TopCenter)
-                .padding(10.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+@Composable
+private fun HostSettingsDialog(
+    host: FfiOnlineHost,
+    pref: HostDevicePrefs,
+    hasSavedUnlockPassword: Boolean,
+    isPaired: Boolean,
+    silentActionInProgress: Boolean,
+    accent: Color,
+    okGreen: Color,
+    warnAmber: Color,
+    isDark: Boolean,
+    onDismiss: () -> Unit,
+    onUpdatePref: ((HostDevicePrefs) -> HostDevicePrefs) -> Unit,
+    onSaveUnlockPassword: (String) -> Boolean,
+    onClearUnlockPassword: () -> Unit,
+    onPowerAction: (FfiSystemAction) -> Unit,
+    onRemovePaired: () -> Unit,
+    onRefreshPreview: () -> Unit,
+) {
+    val context = LocalContext.current
+    val colors = MaterialTheme.colorScheme
+    val displayName = pref.alias.ifBlank { host.hostName }
+    val errRed = colors.error
+    val baseDensity = LocalDensity.current
+
+    var pendingPowerConfirm by remember { mutableStateOf<String?>(null) } // "reboot" | "shutdown"
+    var confirmRemove by remember { mutableStateOf(false) }
+    var editingAlias by remember { mutableStateOf(false) }
+    var aliasInput by remember(pref.alias, host.hostName) { mutableStateOf(pref.alias.ifBlank { host.hostName }) }
+    var showPasswordEditor by remember { mutableStateOf(false) }
+    var passwordInput by remember { mutableStateOf("") }
+
+    val rowBg = if (isDark) Color.White.copy(alpha = 0.06f) else Color.Black.copy(alpha = 0.035f)
+    val rowRim = if (isDark) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.06f)
+
+    LiquidGlassDialog(
+        onDismissRequest = onDismiss,
+        title = displayName,
+        darkSurface = isDark,
+        maxWidthDp = 360.dp,
+        headerTrailing = {
             Row(
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .background(Color(0x8A0B101B))
-                    .border(0.6.dp, Color.White.copy(alpha = 0.22f), CircleShape)
-                    .padding(horizontal = 9.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
                 Box(
                     modifier = Modifier
-                        .size(6.5.dp)
+                        .size(7.dp)
                         .clip(CircleShape)
-                        .background(visual.badgeDotColor),
+                        .background(if (host.locked) warnAmber else okGreen),
                 )
                 Text(
-                    text = visual.badgeLabel,
-                    color = Color.White,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
+                    text = if (host.locked) "锁屏" else "在线",
+                    color = colors.onSurfaceVariant,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
                 )
             }
-
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(Color(0xE00078D4))
-                    .border(0.5.dp, Color.White.copy(alpha = 0.30f), RoundedCornerShape(8.dp))
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                WindowsLogoGlyph(modifier = Modifier.size(11.dp))
-                Text(
-                    text = "Windows",
-                    color = Color.White,
-                    fontSize = 10.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                )
-            }
-        }
-
-        // Bottom frosted glass info & quick-connect bar
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .align(Alignment.BottomCenter)
-                .background(Color(0xC2101521))
-                .border(0.6.dp, Color.White.copy(alpha = 0.14f))
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+        },
+        dismissButton = {
+            LiquidGlassActionButton(
+                label = "关闭",
+                darkSurface = isDark,
+                onClick = onDismiss,
+            )
+        },
+    ) {
+        CompositionLocalProvider(
+            LocalDensity provides Density(
+                density = baseDensity.density,
+                fontScale = baseDensity.fontScale.coerceIn(0.90f, 1.05f),
+            ),
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = host.hostName,
-                    color = Color.White,
-                    fontSize = 15.5.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = subText,
-                    color = Color.White.copy(alpha = 0.78f),
-                    fontSize = 11.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Spacer(Modifier.width(10.dp))
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(CircleShape)
-                    .background(accent.copy(alpha = 0.88f))
-                    .border(0.75.dp, Color.White.copy(alpha = 0.36f), CircleShape),
-                contentAlignment = Alignment.Center,
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Icon(
-                    imageVector = GlassIcons.Play,
-                    contentDescription = "立即控制",
-                    tint = Color.White,
-                    modifier = Modifier.size(16.dp),
+                Text(
+                    text = if (host.width.toInt() > 0 && host.height.toInt() > 0) {
+                        "${host.width}×${host.height} · ${host.fps}Hz · E2EE 端到端加密"
+                    } else {
+                        "Windows 远程主机 · E2EE 端到端加密"
+                    },
+                    color = colors.onSurfaceVariant,
+                    fontSize = 11.5.sp,
                 )
+
+                // Tier B: Out-of-session quick power controls (lightweight tile row)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(rowBg)
+                        .border(0.65.dp, rowRim, RoundedCornerShape(14.dp))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "场外快捷电源",
+                            color = colors.onSurfaceVariant,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        if (silentActionInProgress) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(11.dp),
+                                    strokeWidth = 1.6.dp,
+                                    color = accent,
+                                )
+                                Text("发送中...", color = accent, fontSize = 10.5.sp)
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        PowerActionTile(
+                            label = "锁屏",
+                            icon = GlassIcons.Lock,
+                            tint = colors.onSurface,
+                            bg = if (isDark) Color.White.copy(alpha = 0.08f) else Color.White.copy(alpha = 0.72f),
+                            rim = rowRim,
+                            enabled = !silentActionInProgress,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                pendingPowerConfirm = null
+                                onPowerAction(FfiSystemAction.LockScreen)
+                            },
+                        )
+                        PowerActionTile(
+                            label = "重启",
+                            icon = GlassIcons.Restart,
+                            tint = warnAmber,
+                            bg = warnAmber.copy(alpha = if (isDark) 0.16f else 0.10f),
+                            rim = warnAmber.copy(alpha = 0.30f),
+                            enabled = !silentActionInProgress,
+                            modifier = Modifier.weight(1f),
+                            onClick = { pendingPowerConfirm = "reboot" },
+                        )
+                        PowerActionTile(
+                            label = "关机",
+                            icon = GlassIcons.Power,
+                            tint = errRed,
+                            bg = errRed.copy(alpha = if (isDark) 0.16f else 0.10f),
+                            rim = errRed.copy(alpha = 0.30f),
+                            enabled = !silentActionInProgress,
+                            modifier = Modifier.weight(1f),
+                            onClick = { pendingPowerConfirm = "shutdown" },
+                        )
+                    }
+
+                    val confirmAct = pendingPowerConfirm
+                    if (confirmAct != null) {
+                        val isShutdown = confirmAct == "shutdown"
+                        val tone = if (isShutdown) errRed else warnAmber
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(tone.copy(alpha = if (isDark) 0.18f else 0.10f))
+                                .border(0.75.dp, tone.copy(alpha = 0.36f), RoundedCornerShape(10.dp))
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = "确认${if (isShutdown) "关机" else "重启"}？",
+                                color = colors.onSurface,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                SmallActionPill(
+                                    label = "取消",
+                                    color = colors.onSurfaceVariant,
+                                    onClick = { pendingPowerConfirm = null },
+                                )
+                                SmallActionPill(
+                                    label = "确认",
+                                    color = tone,
+                                    onClick = {
+                                        pendingPowerConfirm = null
+                                        onPowerAction(
+                                            if (isShutdown) FfiSystemAction.Shutdown
+                                            else FfiSystemAction.Restart,
+                                        )
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Tier A: Per-host preferences & security
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(rowBg)
+                        .border(0.65.dp, rowRim, RoundedCornerShape(14.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(9.dp),
+                ) {
+                    // 1. Per-host unlock credential
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = "解锁密码",
+                                    color = colors.onSurface,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = if (hasSavedUnlockPassword) "已加密" else "未设置",
+                                    color = if (hasSavedUnlockPassword) okGreen else colors.onSurfaceVariant,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(
+                                            (if (hasSavedUnlockPassword) okGreen else colors.onSurfaceVariant)
+                                                .copy(alpha = 0.14f),
+                                        )
+                                        .padding(horizontal = 6.dp, vertical = 1.dp),
+                                )
+                            }
+                            Text(
+                                text = "仅本机 Keystore 存储",
+                                color = colors.onSurfaceVariant,
+                                fontSize = 10.5.sp,
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                            SmallActionPill(
+                                label = if (hasSavedUnlockPassword) "修改" else "录入",
+                                color = accent,
+                                onClick = {
+                                    passwordInput = ""
+                                    showPasswordEditor = true
+                                },
+                            )
+                            if (hasSavedUnlockPassword) {
+                                SmallActionPill(
+                                    label = "清除",
+                                    color = errRed,
+                                    onClick = {
+                                        onClearUnlockPassword()
+                                        Toast.makeText(context, "已清除此主机解锁密码", Toast.LENGTH_SHORT).show()
+                                    },
+                                )
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.55f))
+
+                    // 2. Local alias
+                    if (!editingAlias) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    aliasInput = pref.alias.ifBlank { host.hostName }
+                                    editingAlias = true
+                                }
+                                .padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = "本地备注名",
+                                color = colors.onSurface,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = displayName,
+                                    color = colors.onSurfaceVariant,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Icon(
+                                    imageVector = GlassIcons.ChevronRight,
+                                    contentDescription = null,
+                                    tint = colors.onSurfaceVariant,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            }
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            LiquidGlassTextField(
+                                value = aliasInput,
+                                onValueChange = { aliasInput = it.take(32) },
+                                placeholder = host.hostName,
+                                singleLine = true,
+                                darkSurface = isDark,
+                                modifier = Modifier.weight(1f),
+                            )
+                            SmallActionPill(
+                                label = "保存",
+                                color = accent,
+                                onClick = {
+                                    val cleaned = aliasInput.trim()
+                                    val savedAlias = if (cleaned == host.hostName) "" else cleaned
+                                    onUpdatePref { it.copy(alias = savedAlias) }
+                                    editingAlias = false
+                                },
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.55f))
+
+                    // 3. Default FPS
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "默认启动帧率",
+                            color = colors.onSurface,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        val fpsChoices = listOf(
+                            "global" to "全局",
+                            "60" to "60",
+                            "90" to "90",
+                            "120" to "120",
+                            "max" to "Max",
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            fpsChoices.forEach { (key, label) ->
+                                val selected = pref.defaultFpsMode == key
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(9.dp))
+                                        .background(
+                                            if (selected) accent.copy(alpha = if (isDark) 0.24f else 0.14f)
+                                            else (if (isDark) Color.White.copy(alpha = 0.06f) else Color.Black.copy(alpha = 0.04f)),
+                                        )
+                                        .border(
+                                            0.7.dp,
+                                            if (selected) accent.copy(alpha = 0.45f) else Color.Transparent,
+                                            RoundedCornerShape(9.dp),
+                                        )
+                                        .clickable { onUpdatePref { it.copy(defaultFpsMode = key) } }
+                                        .padding(vertical = 6.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = label,
+                                        color = if (selected) accent else colors.onSurfaceVariant,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.55f))
+
+                    // 4. Auto privacy screen
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onUpdatePref { it.copy(autoPrivacyScreen = !it.autoPrivacyScreen) } },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "连入自动防窥黑屏",
+                            color = colors.onSurface,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        LiquidGlassSwitch(
+                            checked = pref.autoPrivacyScreen,
+                            onCheckedChange = { on -> onUpdatePref { it.copy(autoPrivacyScreen = on) } },
+                            accentColor = accent,
+                        )
+                    }
+
+                    HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.55f))
+
+                    // 5. Home preview toggle + refresh
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onUpdatePref { it.copy(showLivePreview = !it.showLivePreview) } },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "首页实时缩略预览",
+                                color = colors.onSurface,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = "关闭后仅显示磨砂壁纸",
+                                color = colors.onSurfaceVariant,
+                                fontSize = 10.5.sp,
+                            )
+                        }
+                        LiquidGlassSwitch(
+                            checked = pref.showLivePreview,
+                            onCheckedChange = { on ->
+                                onUpdatePref { it.copy(showLivePreview = on) }
+                                if (on) onRefreshPreview()
+                            },
+                            accentColor = accent,
+                        )
+                    }
+                }
+
+                // Bottom metadata row: blurred Room ID + optional remove pairing
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    BlurredSecretChip(
+                        prefixLabel = "ID ",
+                        secretText = abbreviateDeviceId(host.roomId),
+                        revealDurationSec = 5,
+                        accent = accent,
+                        textColor = colors.onSurfaceVariant,
+                        fontSize = 11.sp,
+                        copyValueOnTapWhenRevealed = host.roomId,
+                    )
+                    if (isPaired) {
+                        if (!confirmRemove) {
+                            Text(
+                                text = "移除配对",
+                                color = errRed,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .clickable { confirmRemove = true }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        } else {
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                SmallActionPill(
+                                    label = "取消",
+                                    color = colors.onSurfaceVariant,
+                                    onClick = { confirmRemove = false },
+                                )
+                                SmallActionPill(
+                                    label = "确认移除",
+                                    color = errRed,
+                                    onClick = onRemovePaired,
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
+    }
+
+    if (showPasswordEditor) {
+        LiquidGlassDialog(
+            onDismissRequest = { showPasswordEditor = false },
+            title = "单机解锁密码",
+            darkSurface = isDark,
+            maxWidthDp = 340.dp,
+            confirmButton = {
+                LiquidGlassActionButton(
+                    label = "加密保存",
+                    enabled = passwordInput.isNotEmpty(),
+                    primary = true,
+                    darkSurface = isDark,
+                    onClick = {
+                        val ok = onSaveUnlockPassword(passwordInput)
+                        passwordInput = ""
+                        showPasswordEditor = false
+                        Toast.makeText(
+                            context,
+                            if (ok) "已在本机 Keystore 加密保存" else "保存失败，请重试",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    },
+                )
+            },
+            dismissButton = {
+                LiquidGlassActionButton(
+                    label = "取消",
+                    darkSurface = isDark,
+                    onClick = {
+                        passwordInput = ""
+                        showPasswordEditor = false
+                    },
+                )
+            },
+        ) {
+            Text(
+                text = "输入「$displayName」的 Windows 密码或 PIN，仅在本机硬件 Keystore 加密存储，绝不上传服务器。",
+                color = colors.onSurfaceVariant,
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
+            )
+            LiquidGlassTextField(
+                value = passwordInput,
+                onValueChange = { passwordInput = it.take(128) },
+                placeholder = "Windows 密码或 PIN",
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                darkSurface = isDark,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
+}
+
+@Composable
+private fun PowerActionTile(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    tint: Color,
+    bg: Color,
+    rim: Color,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Column(
+        modifier = modifier
+            .liquidPressScale(enabled = enabled, pressedScale = 0.94f)
+            .clip(RoundedCornerShape(12.dp))
+            .background(bg)
+            .border(0.7.dp, rim, RoundedCornerShape(12.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(vertical = 9.dp, horizontal = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = if (enabled) tint else tint.copy(alpha = 0.45f),
+            modifier = Modifier.size(17.dp),
+        )
+        Text(
+            text = label,
+            color = if (enabled) tint else tint.copy(alpha = 0.45f),
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+        )
     }
 }

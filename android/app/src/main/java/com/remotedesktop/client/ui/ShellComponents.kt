@@ -3,6 +3,10 @@ package com.remotedesktop.client.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.Build
+import android.widget.Toast
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -18,31 +22,43 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kyant.capsule.ContinuousCapsule
+import com.remotedesktop.client.ui.icons.GlassIcons
 import com.remotedesktop.client.ui.liquid.ColorBackdrop
 import com.remotedesktop.client.ui.liquid.LiquidGlassActionButton
 import com.remotedesktop.client.ui.liquid.LiquidGlassCard
 import com.remotedesktop.client.ui.liquid.LiquidGlassDialog
+import kotlinx.coroutines.delay
 import com.remotedesktop.client.ui.liquid.LiquidGlassIconButton
 import com.remotedesktop.client.ui.liquid.LiquidGlassSwitch
 import com.remotedesktop.client.ui.liquid.LiquidGlassTextField
@@ -415,6 +431,122 @@ internal fun VpsKeyConfigDialog(
                     onClick = onClear,
                 )
             }
+        }
+    }
+}
+
+@Composable
+internal fun BlurredSecretChip(
+    secretText: String,
+    modifier: Modifier = Modifier,
+    prefixLabel: String? = null,
+    revealDurationSec: Int = 5,
+    accent: Color = MaterialTheme.colorScheme.primary,
+    textColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+    fontSize: TextUnit = 12.sp,
+    copyValueOnTapWhenRevealed: String? = null,
+) {
+    val context = LocalContext.current
+    val isDark = isInDarkTheme()
+    var remainingSec by remember(secretText) { mutableIntStateOf(0) }
+    val revealed = remainingSec > 0
+
+    LaunchedEffect(remainingSec) {
+        if (remainingSec > 0) {
+            delay(1_000L)
+            remainingSec -= 1
+        }
+    }
+
+    val targetBlur = if (revealed) 0.dp else 6.dp
+    val blurRadius by animateDpAsState(
+        targetValue = targetBlur,
+        animationSpec = tween(durationMillis = 200),
+        label = "secretIpBlur",
+    )
+    val supportsRealBlur = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+    val displayedText = if (revealed || supportsRealBlur) secretText else "•••.•••.•••"
+
+    Row(
+        modifier = modifier
+            .liquidPressScale(pressedScale = 0.96f)
+            .clip(RoundedCornerShape(8.dp))
+            .clickable {
+                if (!revealed) {
+                    remainingSec = revealDurationSec.coerceAtLeast(1)
+                } else if (!copyValueOnTapWhenRevealed.isNullOrBlank()) {
+                    copyToClipboard(context, "ID", copyValueOnTapWhenRevealed)
+                    Toast.makeText(context, "已复制", Toast.LENGTH_SHORT).show()
+                    remainingSec = 0
+                } else {
+                    remainingSec = 0
+                }
+            }
+            .padding(vertical = 1.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        if (!prefixLabel.isNullOrEmpty()) {
+            Text(
+                text = prefixLabel,
+                color = textColor,
+                fontSize = fontSize,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+        Box(
+            modifier = Modifier
+                .weight(1f, fill = false)
+                .clip(RoundedCornerShape(6.dp))
+                .background(if (isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.055f))
+                .padding(horizontal = 6.dp, vertical = 1.5.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = displayedText,
+                color = if (revealed) MaterialTheme.colorScheme.onSurface else textColor,
+                fontSize = fontSize,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = if (revealed) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                modifier = if (supportsRealBlur && blurRadius > 0.dp) {
+                    Modifier.blur(blurRadius)
+                } else {
+                    Modifier
+                },
+            )
+        }
+        if (revealed) {
+            val baseDensity = LocalDensity.current
+            CompositionLocalProvider(
+                LocalDensity provides Density(
+                    density = baseDensity.density,
+                    fontScale = baseDensity.fontScale.coerceIn(0.90f, 1.05f),
+                ),
+            ) {
+                Text(
+                    text = "${remainingSec}s",
+                    color = accent,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(accent.copy(alpha = if (isDark) 0.20f else 0.12f))
+                        .padding(horizontal = 6.dp, vertical = 1.dp),
+                )
+            }
+        } else {
+            Icon(
+                imageVector = GlassIcons.Eye,
+                contentDescription = "点击显示",
+                tint = textColor.copy(alpha = 0.72f),
+                modifier = Modifier.size(13.dp),
+            )
         }
     }
 }

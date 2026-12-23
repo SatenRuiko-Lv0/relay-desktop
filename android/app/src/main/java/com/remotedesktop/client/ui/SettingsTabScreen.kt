@@ -403,13 +403,24 @@ internal fun SettingsTabScreen(
                                 fontSize = 14.5.sp,
                                 fontWeight = FontWeight.Medium,
                             )
-                            Text(
-                                text = importedRelayConfig?.let { extractRelayHost(it.wssUrl) } ?: "未配置",
-                                color = colors.onSurfaceVariant,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            val relayHost = importedRelayConfig?.let { extractRelayHost(it.wssUrl) }
+                            if (relayHost != null) {
+                                BlurredSecretChip(
+                                    secretText = relayHost,
+                                    revealDurationSec = 5,
+                                    accent = accent,
+                                    textColor = colors.onSurfaceVariant,
+                                    fontSize = 12.sp,
+                                )
+                            } else {
+                                Text(
+                                    text = "未配置",
+                                    color = colors.onSurfaceVariant,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                         Spacer(Modifier.width(8.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {

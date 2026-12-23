@@ -85,26 +85,63 @@ data class ViewportTransform(
     /** Temporary 2D screen-space edge shift used by the Wujie radial virtual mouse near all 4 edges. */
     val horizontalOffsetPx: Float = 0f,
     val verticalOffsetPx: Float = 0f,
+    /** Optional horizontal safe-zone insets reserving space for persistent left/right landscape bars. */
+    val contentInsetLeftPx: Float = 0f,
+    val contentInsetRightPx: Float = 0f,
 ) {
     companion object {
         const val MIN_SCALE = 1.0f
         const val MAX_SCALE = 5.0f
     }
 
-    private fun computeAspectFitRect(vw: Float, vh: Float, rw: Float, rh: Float): RectFCompat {
+    private fun computeAspectFitRect(
+        vw: Float,
+        vh: Float,
+        rw: Float,
+        rh: Float,
+        insetLeftPx: Float = 0f,
+        insetRightPx: Float = 0f,
+    ): RectFCompat {
         val viewAspect = vw / vh
         val videoAspect = rw / rh
 
+        val defaultFitW: Float
+        val defaultFitH: Float
+        if (videoAspect > viewAspect) {
+            defaultFitW = vw
+            defaultFitH = vw / videoAspect
+        } else {
+            defaultFitH = vh
+            defaultFitW = vh * videoAspect
+        }
+        val defaultLeft = (vw - defaultFitW) * 0.5f
+        val defaultTop = (vh - defaultFitH) * 0.5f
+
+        val safeL = if (insetLeftPx.isFinite()) insetLeftPx.coerceIn(0f, vw * 0.40f) else 0f
+        val safeR = if (insetRightPx.isFinite()) insetRightPx.coerceIn(0f, vw * 0.40f) else 0f
+        if ((safeL <= 0f && safeR <= 0f) ||
+            (defaultLeft >= safeL - 0.5f && (defaultLeft + defaultFitW) <= (vw - safeR) + 0.5f)
+        ) {
+            return RectFCompat(
+                left = defaultLeft,
+                top = defaultTop,
+                width = max(1f, defaultFitW),
+                height = max(1f, defaultFitH),
+            )
+        }
+
+        val availW = max(1f, vw - safeL - safeR)
+        val availAspect = availW / vh
         val fitW: Float
         val fitH: Float
-        if (videoAspect > viewAspect) {
-            fitW = vw
-            fitH = vw / videoAspect
+        if (videoAspect > availAspect) {
+            fitW = availW
+            fitH = availW / videoAspect
         } else {
             fitH = vh
             fitW = vh * videoAspect
         }
-        val left = (vw - fitW) * 0.5f
+        val left = safeL + (availW - fitW) * 0.5f
         val top = (vh - fitH) * 0.5f
         return RectFCompat(left = left, top = top, width = max(1f, fitW), height = max(1f, fitH))
     }
@@ -114,7 +151,9 @@ data class ViewportTransform(
         val vh = if (viewHeight.isFinite() && viewHeight > 0f) viewHeight else 1f
         val rw = if (videoWidth.isFinite() && videoWidth > 0f) videoWidth else vw
         val rh = if (videoHeight.isFinite() && videoHeight > 0f) videoHeight else vh
-        return computeAspectFitRect(vw, vh, rw, rh)
+        val safeL = if (contentInsetLeftPx.isFinite()) contentInsetLeftPx.coerceAtLeast(0f) else 0f
+        val safeR = if (contentInsetRightPx.isFinite()) contentInsetRightPx.coerceAtLeast(0f) else 0f
+        return computeAspectFitRect(vw, vh, rw, rh, safeL, safeR)
     }
 
     fun clamped(): ViewportTransform {
@@ -123,15 +162,21 @@ data class ViewportTransform(
         val safeVidW = if (videoWidth.isFinite() && videoWidth > 0f) videoWidth else 1920f
         val safeVidH = if (videoHeight.isFinite() && videoHeight > 0f) videoHeight else 1080f
         val safeScale = if (scale.isFinite()) scale.coerceIn(MIN_SCALE, MAX_SCALE) else MIN_SCALE
+        val safeInsetL = if (contentInsetLeftPx.isFinite()) contentInsetLeftPx.coerceAtLeast(0f) else 0f
+        val safeInsetR = if (contentInsetRightPx.isFinite()) contentInsetRightPx.coerceAtLeast(0f) else 0f
 
-        val base = computeAspectFitRect(safeViewW, safeViewH, safeVidW, safeVidH)
-        val maxPanX = max(0f, (base.width * safeScale - safeViewW) * 0.5f)
+        val base = computeAspectFitRect(safeViewW, safeViewH, safeVidW, safeVidH, safeInsetL, safeInsetR)
         val maxPanY = max(0f, (base.height * safeScale - safeViewH) * 0.5f)
 
-        val safePanX = if (safeScale <= MIN_SCALE + 1e-4f || !panX.isFinite()) {
+        val safePanX = if (safeScale <= MIN_SCALE + 1e-4f || !panX.isFinite() || base.width * safeScale <= safeViewW) {
             0f
         } else {
-            panX.coerceIn(-maxPanX, maxPanX)
+            val cx = safeViewW * 0.5f
+            val zoomedLeft0 = cx + (base.left - cx) * safeScale
+            val zoomedRight0 = cx + (base.left + base.width - cx) * safeScale
+            val minPanX = (safeViewW - zoomedRight0).coerceAtMost(0f)
+            val maxPanX = (-zoomedLeft0).coerceAtLeast(0f)
+            panX.coerceIn(minPanX, maxPanX)
         }
         val safePanY = if (safeScale <= MIN_SCALE + 1e-4f || !panY.isFinite()) {
             0f
@@ -150,7 +195,9 @@ data class ViewportTransform(
             panX == safePanX &&
             panY == safePanY &&
             horizontalOffsetPx == safeHorizontalOffset &&
-            verticalOffsetPx == safeVerticalOffset
+            verticalOffsetPx == safeVerticalOffset &&
+            contentInsetLeftPx == safeInsetL &&
+            contentInsetRightPx == safeInsetR
         ) {
             return this
         }
@@ -165,6 +212,8 @@ data class ViewportTransform(
             panY = safePanY,
             horizontalOffsetPx = safeHorizontalOffset,
             verticalOffsetPx = safeVerticalOffset,
+            contentInsetLeftPx = safeInsetL,
+            contentInsetRightPx = safeInsetR,
         )
     }
 
@@ -184,11 +233,15 @@ data class ViewportTransform(
         viewHeight: Float,
         videoWidth: Float,
         videoHeight: Float,
+        contentInsetLeftPx: Float = this.contentInsetLeftPx,
+        contentInsetRightPx: Float = this.contentInsetRightPx,
     ): ViewportTransform = copy(
         viewWidth = viewWidth,
         viewHeight = viewHeight,
         videoWidth = videoWidth,
         videoHeight = videoHeight,
+        contentInsetLeftPx = contentInsetLeftPx,
+        contentInsetRightPx = contentInsetRightPx,
     ).clamped()
 
     fun applyZoomAndPan(

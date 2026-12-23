@@ -181,14 +181,170 @@
     background: var(--input-bg); border: 1px solid var(--card-border); color: var(--sub);
   }
   .dev-list { display: flex; flex-direction: column; gap: 10px; }
-  .dev-item {
+  .audit-summary {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px;
+  }
+  .audit-stat {
+    background: var(--card); border: 1px solid var(--card-border);
+    border-radius: 15px; padding: 13px 16px; box-shadow: var(--shadow);
+    display: flex; flex-direction: column; gap: 3px;
+  }
+  .audit-stat-k { font-size: 11.5px; color: var(--sub); font-weight: 600; }
+  .audit-stat-v { font-size: 18px; font-weight: 700; letter-spacing: -0.2px; }
+  .history-group { display: flex; flex-direction: column; gap: 6px; }
+  .history-group + .history-group { margin-top: 14px; }
+  .history-group-title {
+    font-size: 11.5px; font-weight: 700; color: var(--sub);
+    padding: 0 4px 2px; letter-spacing: 0.2px;
+  }
+  .history-row {
     display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 11px 14px; border-radius: 13px;
+    background: var(--input-bg); border: 1px solid var(--card-border);
+    transition: border-color 0.15s ease;
+  }
+  .history-row.live {
+    border-color: rgba(22, 163, 74, 0.34);
+    background: var(--ok-soft);
+  }
+  .history-left { display: flex; align-items: center; gap: 11px; min-width: 0; flex: 1; }
+  .h-dot {
+    width: 8px; height: 8px; border-radius: 999px; flex-shrink: 0;
+    background: rgba(148, 163, 184, 0.65);
+  }
+  .h-dot.live {
+    background: var(--ok); box-shadow: 0 0 0 4px var(--ok-soft);
+    animation: hPulse 1.8s ease-in-out infinite;
+  }
+  .h-dot.warn { background: var(--warn); }
+  .h-dot.danger { background: var(--danger); }
+  @keyframes hPulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.45; }
+  }
+  .history-meta { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+  .history-title {
+    font-size: 13.5px; font-weight: 700; display: flex; align-items: center;
+    gap: 7px; flex-wrap: wrap; min-width: 0;
+  }
+  .history-sub {
+    font-size: 12px; color: var(--sub); display: flex; gap: 8px;
+    align-items: center; flex-wrap: wrap;
+  }
+  .history-right {
+    display: flex; flex-direction: column; align-items: flex-end; gap: 3px; flex-shrink: 0;
+  }
+  .history-time { font-size: 12px; font-weight: 600; color: var(--text); white-space: nowrap; }
+  .history-dur { font-size: 11.5px; color: var(--sub); white-space: nowrap; }
+  .history-dur.live { color: var(--ok); font-weight: 700; }
+  .history-toggle-wrap { display: flex; justify-content: center; margin-top: 10px; }
+  .dev-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 14px;
     padding: 13px 15px; border-radius: 14px;
     background: var(--input-bg); border: 1px solid var(--card-border);
   }
-  .dev-meta { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-  .dev-name { font-size: 14px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
-  .dev-sub { font-size: 12px; color: var(--sub); display: flex; gap: 12px; flex-wrap: wrap; }
+  .dev-left { display: flex; align-items: center; gap: 12px; min-width: 0; flex: 1; }
+  .dev-avatar {
+    width: 38px; height: 38px; border-radius: 11px; flex-shrink: 0;
+    display: grid; place-items: center;
+    background: var(--accent-soft); color: var(--accent);
+    border: 1px solid rgba(0, 122, 255, 0.22);
+  }
+  .dev-avatar.online {
+    background: var(--ok-soft); color: var(--ok);
+    border-color: rgba(22, 163, 74, 0.36);
+    box-shadow: 0 0 0 3px var(--ok-soft);
+  }
+  .dev-avatar.revoked {
+    background: var(--danger-soft); color: var(--danger);
+    border-color: rgba(220, 38, 38, 0.28);
+  }
+  .dev-meta { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+  .dev-name { font-size: 14px; font-weight: 700; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .dev-sub { font-size: 12px; color: var(--sub); display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .meta-chip {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 2px 7px; border-radius: 7px;
+    background: var(--card); border: 1px solid var(--card-border);
+    font-size: 11.5px; color: var(--sub); white-space: nowrap;
+  }
+  .id-chip {
+    appearance: none; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 2px 8px; border-radius: 7px;
+    background: var(--card); border: 1px solid var(--card-border);
+    color: var(--sub); font-family: ui-monospace, Consolas, monospace;
+    font-size: 11px; font-weight: 600; transition: all 0.14s ease;
+  }
+  .id-chip:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+  .secret-ip-chip {
+    appearance: none; cursor: pointer; border: 1px solid var(--card-border);
+    background: var(--input-bg); color: var(--text);
+    border-radius: 8px; padding: 2px 8px; font-size: 12px;
+    font-family: ui-monospace, Consolas, monospace; font-weight: 600;
+    display: inline-flex; align-items: center; gap: 6px;
+    vertical-align: middle; transition: border-color 0.14s ease, background 0.14s ease;
+  }
+  .secret-ip-chip:hover { border-color: var(--accent); background: var(--accent-soft); }
+  .secret-ip-text { transition: filter 0.22s ease; }
+  .secret-ip-text.blurred { filter: blur(5px); user-select: none; }
+  .secret-ip-cd {
+    font-family: inherit; font-size: 11px; font-weight: 700;
+    color: var(--accent); background: var(--accent-soft);
+    border-radius: 999px; padding: 1px 6px;
+    font-variant-numeric: tabular-nums;
+  }
+  .history-overview {
+    background: var(--input-bg); border: 1px solid var(--card-border);
+    border-radius: 14px; padding: 12px 14px; margin-bottom: 10px;
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .history-overview-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .history-period-group {
+    display: inline-flex; gap: 3px; padding: 3px; border-radius: 9px;
+    background: var(--card); border: 1px solid var(--card-border);
+  }
+  .history-period-btn {
+    border: 0; background: transparent; color: var(--sub);
+    padding: 4px 10px; border-radius: 7px; font-size: 11.5px; font-weight: 600;
+    cursor: pointer; transition: all 0.14s ease;
+  }
+  .history-period-btn.active {
+    background: var(--accent); color: #fff;
+  }
+  .history-overview-metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .history-metric-v { font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .history-metric-k { font-size: 11px; color: var(--sub); margin-top: 1px; }
+  .history-bars { display: grid; grid-template-columns: repeat(7, 1fr); gap: 6px; align-items: end; height: 48px; padding-top: 4px; }
+  .history-bar-col { display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 100%; gap: 3px; }
+  .history-bar-fill {
+    width: 100%; max-width: 24px; border-radius: 5px 5px 2px 2px;
+    background: var(--accent-soft); min-height: 4px; transition: height 0.2s ease;
+  }
+  .history-bar-fill.today { background: var(--accent); }
+  .history-bar-label { font-size: 11px; color: var(--sub); line-height: 1; }
+  .history-bar-label.today { color: var(--accent); font-weight: 700; }
+  .history-fold-wrap {
+    border-radius: 13px; background: var(--input-bg); border: 1px solid var(--card-border);
+    overflow: hidden;
+  }
+  .history-fold-wrap.live { border-color: rgba(22, 163, 74, 0.36); background: var(--ok-soft); }
+  .history-fold-head {
+    width: 100%; border: 0; background: transparent; color: var(--text); text-align: left;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 11px 14px; cursor: pointer; font-family: inherit;
+  }
+  .history-fold-head:hover { background: rgba(148, 163, 184, 0.08); }
+  .history-sub-list {
+    display: flex; flex-direction: column; gap: 6px;
+    padding: 0 12px 11px 32px;
+  }
+  .history-sub-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 7px 10px; border-radius: 9px;
+    background: var(--card); border: 1px solid var(--card-border);
+    font-size: 12px;
+  }
   .switch-row {
     display: flex; align-items: center; justify-content: space-between; gap: 16px;
     padding: 12px 0; border-bottom: 1px solid var(--card-border);
@@ -390,14 +546,45 @@
     <section class="page" id="page-devices">
       <div class="page-head">
         <div>
-          <h1 class="page-title">连接设备与安全审计</h1>
-          <p class="page-sub">查看所有连过本机的设备与连接次数，随时拉黑陌生设备或一键解封</p>
+          <h1 class="page-title">设备与连接记录</h1>
+          <p class="page-sub">查看最近远控会话明细、实时连接状态与已授权设备</p>
         </div>
-        <button class="btn ghost" onclick="refresh()">刷新列表</button>
+        <button class="btn ghost" onclick="refresh()">刷新</button>
       </div>
+
+      <div class="audit-summary">
+        <div class="audit-stat">
+          <div class="audit-stat-k">已授权设备</div>
+          <div class="audit-stat-v" id="auditTrustedCount">0 台</div>
+        </div>
+        <div class="audit-stat">
+          <div class="audit-stat-k">累计远控次数</div>
+          <div class="audit-stat-v" id="auditTotalConnects">0 次</div>
+        </div>
+        <div class="audit-stat">
+          <div class="audit-stat-k">当前远控状态</div>
+          <div class="audit-stat-v" id="auditLiveState">待机</div>
+        </div>
+      </div>
+
       <div class="card">
-        <div id="devList" class="dev-list">
+        <div class="row-between" style="margin-bottom:12px;">
+          <div class="row" style="gap:8px;">
+            <h2 class="card-title" style="margin:0;">最近连接记录</h2>
+            <span class="pill accent" id="historyCountPill">0 条</span>
+          </div>
+          <button type="button" class="btn ghost" id="btnClearHistory" onclick="clearHistory()" style="display:none;">清空记录</button>
+        </div>
+        <div id="historyList" class="dev-list">
           <div class="empty">暂无连接记录</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2 class="card-title">已授权设备</h2>
+        <p class="card-desc">管理曾连接过本机的设备，点击 ID 可复制，随时拉黑或解除信任</p>
+        <div id="devList" class="dev-list">
+          <div class="empty">暂无已授权设备</div>
         </div>
       </div>
     </section>
@@ -537,7 +724,81 @@ let geoLoading = false;
 let geoLoadedOnce = false;
 let vpsInputDirty = false;
 let hostNameDirty = false;
+let historyPeriod = '7d';
+const expandedHistoryKeys = new Set();
+let relayIpRevealUntilMs = 0;
+let relayIpRevealTimer = null;
+let lastRelayWssUrl = '';
 let relayIpcToken = '';
+
+function renderRelayNodeText(relayConfigured, relayWssUrl, relayConfigError) {
+  const el = document.getElementById('relayNodeText');
+  if (!el) return;
+  lastRelayWssUrl = relayConfigured ? (relayWssUrl || '') : '';
+  if (!relayConfigured) {
+    el.textContent = relayConfigError
+      ? `节点配置异常（已安全待机，请重新粘贴接入码）：${relayConfigError}`
+      : '请在下方粘贴你的 VPS 接入码 (rp-cfg://v1/...)';
+    return;
+  }
+  const remainMs = relayIpRevealUntilMs - Date.now();
+  const revealed = remainMs > 0;
+  const remainSec = revealed ? Math.ceil(remainMs / 1000) : 0;
+
+  const prefix = document.createElement('span');
+  prefix.textContent = '已连接至私有节点：';
+
+  const chip = document.createElement('button');
+  chip.type = 'button';
+  chip.className = 'secret-ip-chip';
+  chip.title = revealed ? '点击立即隐藏节点地址' : '点击显示节点地址（5秒后自动模糊）';
+  chip.onclick = toggleRelayIpReveal;
+
+  const urlSpan = document.createElement('span');
+  urlSpan.className = revealed ? 'secret-ip-text' : 'secret-ip-text blurred';
+  urlSpan.textContent = lastRelayWssUrl || '-';
+  chip.appendChild(urlSpan);
+
+  if (revealed) {
+    const cd = document.createElement('span');
+    cd.className = 'secret-ip-cd';
+    cd.textContent = `${remainSec}s`;
+    chip.appendChild(cd);
+  } else {
+    const hint = document.createElement('span');
+    hint.style.fontSize = '11px';
+    hint.style.color = 'var(--sub)';
+    hint.textContent = '点击查看';
+    chip.appendChild(hint);
+  }
+
+  el.replaceChildren(prefix, chip);
+}
+
+function toggleRelayIpReveal() {
+  if (relayIpRevealUntilMs > Date.now()) {
+    relayIpRevealUntilMs = 0;
+    if (relayIpRevealTimer) {
+      clearInterval(relayIpRevealTimer);
+      relayIpRevealTimer = null;
+    }
+    renderRelayNodeText(true, lastRelayWssUrl, null);
+    return;
+  }
+  relayIpRevealUntilMs = Date.now() + 5000;
+  renderRelayNodeText(true, lastRelayWssUrl, null);
+  if (relayIpRevealTimer) clearInterval(relayIpRevealTimer);
+  relayIpRevealTimer = setInterval(() => {
+    if (relayIpRevealUntilMs <= Date.now()) {
+      relayIpRevealUntilMs = 0;
+      clearInterval(relayIpRevealTimer);
+      relayIpRevealTimer = null;
+    }
+    if (currentState && currentState.relay_configured) {
+      renderRelayNodeText(true, currentState.relay_wss_url || lastRelayWssUrl, null);
+    }
+  }, 250);
+}
 
 function initRelayToken() {
   if (typeof window.__RELAY_IPC_TOKEN__ === 'string' && window.__RELAY_IPC_TOKEN__) {
@@ -594,6 +855,385 @@ function fmtTime(sec) {
   const d = new Date(sec * 1000);
   const pad = n => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function fmtRelativeTime(sec) {
+  if (!sec) return '未知';
+  const nowSec = Math.floor(Date.now() / 1000);
+  const diff = Math.max(0, nowSec - sec);
+  if (diff < 60) return '刚刚';
+  if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`;
+  const d = new Date(sec * 1000);
+  const now = new Date();
+  const pad = n => String(n).padStart(2, '0');
+  const hhmm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startYesterday = startToday - 86400000;
+  const startTarget = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  if (startTarget === startToday) return hhmm;
+  if (startTarget === startYesterday) return `昨天 ${hhmm}`;
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${hhmm}`;
+}
+
+function fmtDayGroupLabel(sec) {
+  if (!sec) return '更早';
+  const d = new Date(sec * 1000);
+  const now = new Date();
+  const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startYesterday = startToday - 86400000;
+  const startTarget = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  if (startTarget === startToday) return '今天';
+  if (startTarget === startYesterday) return '昨天';
+  return `${d.getMonth() + 1}月${d.getDate()}日`;
+}
+
+function fmtDuration(sec) {
+  const s = Math.max(0, Math.floor(Number(sec || 0)));
+  if (s < 60) return `${s}秒`;
+  const m = Math.floor(s / 60);
+  const rs = s % 60;
+  if (m < 60) return rs > 0 ? `${m}分${rs}秒` : `${m}分钟`;
+  const h = Math.floor(m / 60);
+  const rm = m % 60;
+  return rm > 0 ? `${h}小时${rm}分` : `${h}小时`;
+}
+
+function resolveEndReasonBadge(reason) {
+  if (reason === 'replaced') return { label: '已被接管', pillCls: 'pill warn', dotCls: 'h-dot warn' };
+  if (reason === 'failed') return { label: '连接中断', pillCls: 'pill danger', dotCls: 'h-dot danger' };
+  if (reason === 'revoked') return { label: '已拦截', pillCls: 'pill danger', dotCls: 'h-dot danger' };
+  if (reason === 'interrupted') return { label: '异常结束', pillCls: 'pill warn', dotCls: 'h-dot warn' };
+  return null;
+}
+
+function shortDeviceId(id) {
+  const s = String(id || '');
+  if (s.length <= 12) return s;
+  return `${s.slice(0, 8)}…${s.slice(-4)}`;
+}
+
+function makePhoneSvg() {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('width', '19');
+  svg.setAttribute('height', '19');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.9');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  const rect = document.createElementNS(ns, 'rect');
+  rect.setAttribute('x', '7');
+  rect.setAttribute('y', '3');
+  rect.setAttribute('width', '10');
+  rect.setAttribute('height', '18');
+  rect.setAttribute('rx', '2.4');
+  const line = document.createElementNS(ns, 'line');
+  line.setAttribute('x1', '11');
+  line.setAttribute('y1', '17.5');
+  line.setAttribute('x2', '13');
+  line.setAttribute('y2', '17.5');
+  svg.append(rect, line);
+  return svg;
+}
+
+async function copyDeviceId(id) {
+  if (!id) return;
+  try {
+    await navigator.clipboard.writeText(String(id));
+    showToast('已复制设备 ID');
+  } catch (_) {
+    showToast('复制失败，请重试');
+  }
+}
+
+async function clearHistory() {
+  if (!window.confirm('确认清空已完成的历史连接记录吗？')) return;
+  try {
+    const r = await apiFetch('/host/history/clear', { method: 'POST', body: '{}' });
+    if (r.ok) {
+      expandedHistoryKeys.clear();
+      showToast('已清空历史连接记录');
+      refresh();
+    } else {
+      showToast('清空失败，请稍后重试');
+    }
+  } catch (_) {
+    showToast('清空失败，请稍后重试');
+  }
+}
+
+function startOfLocalDaySec(sec) {
+  const d = new Date(sec * 1000);
+  return Math.floor(new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime() / 1000);
+}
+
+function isDirectTransportName(tx) {
+  return tx === 'LanDirect' || tx === 'TcpLanDirect' || tx === 'QuicLanDirect' ||
+    tx === 'WssLanDirect' || tx === 'P2pIpv6' || tx === 'P2pIpv4';
+}
+
+function renderAuditHistory(history, devices) {
+  const countPill = document.getElementById('historyCountPill');
+  const clearBtn = document.getElementById('btnClearHistory');
+  const listEl = document.getElementById('historyList');
+  if (!listEl) return;
+
+  const allItems = Array.isArray(history) ? history : [];
+  if (countPill) countPill.textContent = `${allItems.length} 条`;
+  const hasClearable = allItems.some(h => !h.live);
+  if (clearBtn) clearBtn.style.display = hasClearable ? 'inline-flex' : 'none';
+
+  if (allItems.length === 0) {
+    const msg = devices.length > 0
+      ? '升级后的新连接明细将实时记录在此（已授权设备统计见下方）'
+      : '暂无连接记录';
+    const empty = document.createElement('div');
+    empty.className = 'empty';
+    empty.textContent = msg;
+    listEl.replaceChildren(empty);
+    return;
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const todayStart = startOfLocalDaySec(nowSec);
+  const sevenDayStart = todayStart - 6 * 86400;
+
+  const filtered = allItems.filter(h => {
+    const ts = Number(h.connected_at_sec || 0);
+    if (historyPeriod === 'today') return ts >= todayStart;
+    if (historyPeriod === '7d') return ts >= sevenDayStart;
+    return true;
+  });
+
+  const totalDurSec = filtered.reduce((acc, h) => acc + Math.max(0, Number(h.duration_sec || 0)), 0);
+  const activeDevs = new Set(filtered.map(h => h.device_id || h.device_name || '')).size;
+  const directCount = filtered.filter(h => isDirectTransportName(h.transport)).length;
+  const directPct = filtered.length > 0 ? Math.round((directCount / filtered.length) * 100) : 0;
+
+  const frag = document.createDocumentFragment();
+
+  // Scheme 1: Weekly overview card (period filter + 3 metrics + 7-day mini bar chart)
+  const ov = document.createElement('div');
+  ov.className = 'history-overview';
+
+  const ovTop = document.createElement('div');
+  ovTop.className = 'history-overview-top';
+
+  const pGroup = document.createElement('div');
+  pGroup.className = 'history-period-group';
+  for (const [k, label] of [['today', '今天'], ['7d', '近7天'], ['all', '全部']]) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = historyPeriod === k ? 'history-period-btn active' : 'history-period-btn';
+    b.textContent = label;
+    b.onclick = () => {
+      historyPeriod = k;
+      renderAuditHistory(allItems, devices);
+    };
+    pGroup.appendChild(b);
+  }
+
+  const directPill = document.createElement('span');
+  directPill.className = directPct >= 50 ? 'pill ok' : 'pill sky';
+  directPill.textContent = filtered.length > 0 ? `直连占比 ${directPct}%` : '暂无数据';
+
+  ovTop.append(pGroup, directPill);
+
+  const metrics = document.createElement('div');
+  metrics.className = 'history-overview-metrics';
+  for (const [v, k] of [
+    [`${filtered.length} 次`, '连接次数'],
+    [fmtDuration(totalDurSec), '累计时长'],
+    [`${activeDevs} 台`, '活跃设备'],
+  ]) {
+    const box = document.createElement('div');
+    const ve = document.createElement('div');
+    ve.className = 'history-metric-v';
+    ve.textContent = v;
+    const ke = document.createElement('div');
+    ke.className = 'history-metric-k';
+    ke.textContent = k;
+    box.append(ve, ke);
+    metrics.appendChild(box);
+  }
+
+  const dayNames = ['日', '一', '二', '三', '四', '五', '六'];
+  const dayBuckets = [];
+  for (let i = 6; i >= 0; i--) {
+    const start = todayStart - i * 86400;
+    const end = start + 86400;
+    const cnt = allItems.filter(h => {
+      const ts = Number(h.connected_at_sec || 0);
+      return ts >= start && ts < end;
+    }).length;
+    const d = new Date(start * 1000);
+    dayBuckets.push({ label: i === 0 ? '今' : dayNames[d.getDay()], count: cnt, today: i === 0 });
+  }
+  const maxCnt = Math.max(1, ...dayBuckets.map(b => b.count));
+
+  const bars = document.createElement('div');
+  bars.className = 'history-bars';
+  for (const b of dayBuckets) {
+    const col = document.createElement('div');
+    col.className = 'history-bar-col';
+    col.title = `${b.label}: ${b.count} 次`;
+    const fill = document.createElement('div');
+    fill.className = b.today ? 'history-bar-fill today' : 'history-bar-fill';
+    fill.style.height = b.count === 0 ? '4px' : `${Math.max(18, Math.round((b.count / maxCnt) * 30))}px`;
+    if (b.count === 0) fill.style.opacity = '0.35';
+    const lbl = document.createElement('span');
+    lbl.className = b.today ? 'history-bar-label today' : 'history-bar-label';
+    lbl.textContent = b.label;
+    col.append(fill, lbl);
+    bars.appendChild(col);
+  }
+
+  ov.append(ovTop, metrics, bars);
+  frag.appendChild(ov);
+
+  if (filtered.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'empty';
+    empty.textContent = '当前时间范围内暂无连接记录';
+    frag.appendChild(empty);
+    listEl.replaceChildren(frag);
+    return;
+  }
+
+  // Collapse sessions by (dayKey, device_id) while keeping live entries highlighted
+  const groups = [];
+  const byKey = new Map();
+  for (const h of filtered) {
+    const dayLbl = fmtDayGroupLabel(h.connected_at_sec);
+    const key = `${startOfLocalDaySec(Number(h.connected_at_sec || 0))}_${h.device_id || h.device_name || 'unknown'}`;
+    let grp = byKey.get(key);
+    if (!grp) {
+      grp = { key, dayLbl, deviceName: h.device_name || '未命名设备', deviceId: h.device_id || '', items: [] };
+      byKey.set(key, grp);
+      groups.push(grp);
+    }
+    grp.items.push(h);
+  }
+
+  for (const grp of groups) {
+    const hasLive = grp.items.some(i => i.live);
+    const sumDur = grp.items.reduce((acc, i) => acc + Math.max(0, Number(i.duration_sec || 0)), 0);
+    const latest = grp.items[0];
+    const expanded = expandedHistoryKeys.has(grp.key);
+
+    const wrap = document.createElement('div');
+    wrap.className = hasLive ? 'history-fold-wrap live' : 'history-fold-wrap';
+
+    const head = document.createElement('button');
+    head.type = 'button';
+    head.className = 'history-fold-head';
+    head.onclick = () => {
+      if (expandedHistoryKeys.has(grp.key)) expandedHistoryKeys.delete(grp.key);
+      else expandedHistoryKeys.add(grp.key);
+      renderAuditHistory(allItems, devices);
+    };
+
+    const left = document.createElement('div');
+    left.className = 'history-left';
+
+    const dot = document.createElement('span');
+    dot.className = hasLive ? 'h-dot live' : 'h-dot';
+
+    const meta = document.createElement('div');
+    meta.className = 'history-meta';
+
+    const title = document.createElement('div');
+    title.className = 'history-title';
+    const nameSpan = document.createElement('span');
+    nameSpan.textContent = grp.deviceName;
+    title.appendChild(nameSpan);
+
+    if (grp.items.length > 1) {
+      const cntPill = document.createElement('span');
+      cntPill.className = 'pill accent';
+      cntPill.textContent = `${grp.items.length}次`;
+      title.appendChild(cntPill);
+    }
+    if (hasLive) {
+      const livePill = document.createElement('span');
+      livePill.className = 'pill ok';
+      livePill.textContent = '进行中';
+      title.appendChild(livePill);
+    } else if (grp.items.length === 1 && latest.transport) {
+      const tx = resolveTransportBadge({ active_transport: latest.transport });
+      if (tx) {
+        const txPill = document.createElement('span');
+        txPill.className = tx.cls;
+        txPill.textContent = tx.label;
+        title.appendChild(txPill);
+      }
+    }
+
+    const sub = document.createElement('div');
+    sub.className = 'history-sub';
+    sub.textContent = `${grp.dayLbl} · 共 ${fmtDuration(sumDur)} · 最近 ${fmtRelativeTime(latest.connected_at_sec)}`;
+
+    meta.append(title, sub);
+    left.append(dot, meta);
+
+    const chev = document.createElement('span');
+    chev.style.fontSize = '12px';
+    chev.style.color = 'var(--sub)';
+    chev.textContent = expanded ? '▴' : '▾';
+
+    head.append(left, chev);
+    wrap.appendChild(head);
+
+    if (expanded) {
+      const subList = document.createElement('div');
+      subList.className = 'history-sub-list';
+      for (const it of grp.items) {
+        const subRow = document.createElement('div');
+        subRow.className = 'history-sub-item';
+
+        const sl = document.createElement('div');
+        sl.className = 'row';
+        sl.style.gap = '6px';
+        const timeText = document.createElement('span');
+        timeText.style.fontFamily = 'ui-monospace, Consolas, monospace';
+        timeText.textContent = fmtRelativeTime(it.connected_at_sec);
+        timeText.title = fmtTime(it.connected_at_sec);
+        sl.appendChild(timeText);
+
+        if (it.transport) {
+          const tx = resolveTransportBadge({ active_transport: it.transport });
+          if (tx) {
+            const txPill = document.createElement('span');
+            txPill.className = tx.cls;
+            txPill.textContent = tx.label;
+            sl.appendChild(txPill);
+          }
+        }
+        const reasonInfo = it.live ? null : resolveEndReasonBadge(it.end_reason);
+        if (reasonInfo) {
+          const rp = document.createElement('span');
+          rp.className = reasonInfo.pillCls;
+          rp.textContent = reasonInfo.label;
+          sl.appendChild(rp);
+        }
+
+        const sr = document.createElement('span');
+        sr.style.color = it.live ? 'var(--ok)' : 'var(--sub)';
+        sr.style.fontWeight = it.live ? '700' : '500';
+        sr.textContent = it.live ? `进行中 · ${fmtDuration(it.duration_sec)}` : fmtDuration(it.duration_sec);
+
+        subRow.append(sl, sr);
+        subList.appendChild(subRow);
+      }
+      wrap.appendChild(subList);
+    }
+
+    frag.appendChild(wrap);
+  }
+
+  listEl.replaceChildren(frag);
 }
 
 function resolveTransportBadge(st) {
@@ -809,15 +1449,13 @@ async function refresh() {
       document.getElementById('sideStatus').textContent = st.active_sessions > 0 ? '正在远控中' : '已上线待机';
       onlineBadge.className = 'pill ok';
       onlineBadge.textContent = st.active_sessions > 0 ? '● 远控会话中' : '● 已上线';
-      document.getElementById('relayNodeText').textContent = `已连接至私有节点：${st.relay_wss_url || ''}`;
+      renderRelayNodeText(true, st.relay_wss_url || '', null);
     } else {
       dot.classList.remove('ok');
       document.getElementById('sideStatus').textContent = '未配置 VPS';
       onlineBadge.className = 'pill warn';
       onlineBadge.textContent = '未配置节点';
-      document.getElementById('relayNodeText').textContent = st.relay_config_error
-        ? `节点配置异常（已安全待机，请重新粘贴接入码）：${st.relay_config_error}`
-        : '请在下方粘贴你的 VPS 接入码 (rp-cfg://v1/...)';
+      renderRelayNodeText(false, '', st.relay_config_error || null);
     }
 
     document.getElementById('sideMeta').textContent = `Room: ${st.room_id}`;
@@ -907,22 +1545,45 @@ async function refresh() {
     document.getElementById('fps60Btn').className = 'btn ' + (dc.fps > 30 ? 'primary' : 'ghost');
 
     const devices = dv.devices || [];
+    const history = dv.history || [];
+    const trustedCount = devices.filter(d => !d.revoked).length;
+    const totalConnects = devices.reduce((acc, d) => acc + Number(d.connect_count || 0), 0);
+    const elTrusted = document.getElementById('auditTrustedCount');
+    const elTotal = document.getElementById('auditTotalConnects');
+    const elLive = document.getElementById('auditLiveState');
+    if (elTrusted) elTrusted.textContent = `${trustedCount} 台`;
+    if (elTotal) elTotal.textContent = `${totalConnects} 次`;
+    if (elLive) {
+      elLive.textContent = st.active_sessions > 0 ? '正在远控' : '待机';
+      elLive.style.color = st.active_sessions > 0 ? 'var(--ok)' : 'var(--text)';
+    }
     document.getElementById('devCountBadge').textContent = String(devices.length);
+    renderAuditHistory(history, devices);
+
     const listEl = document.getElementById('devList');
     if (devices.length === 0) {
-      listEl.innerHTML = '<div class="empty">还没有设备连接过这台电脑。<br/>在手机 App 中输入同一份 VPS 接入码后即可发现并一键连接。</div>';
+      const empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = '还没有设备连接过这台电脑。在手机 App 中输入同一份 VPS 接入码后即可发现并一键连接。';
+      listEl.replaceChildren(empty);
     } else {
       listEl.replaceChildren();
       for (const d of devices) {
         const item = document.createElement('div');
         item.className = 'dev-item';
 
+        const avatar = document.createElement('div');
+        avatar.className = 'dev-avatar' + (d.revoked ? ' revoked' : (d.online_now ? ' online' : ''));
+        avatar.appendChild(makePhoneSvg());
+
         const meta = document.createElement('div');
         meta.className = 'dev-meta';
 
         const nameRow = document.createElement('div');
         nameRow.className = 'dev-name';
-        nameRow.textContent = d.device_name || '未命名设备';
+        const nameSpan = document.createElement('span');
+        nameSpan.textContent = d.device_name || '未命名设备';
+        nameRow.appendChild(nameSpan);
 
         const badge = document.createElement('span');
         if (d.revoked) {
@@ -930,7 +1591,7 @@ async function refresh() {
           badge.textContent = '已拉黑';
         } else if (d.online_now) {
           badge.className = 'pill ok';
-          badge.textContent = '正在连接';
+          badge.textContent = '● 正在远控';
         } else {
           badge.className = 'pill accent';
           badge.textContent = '已信任';
@@ -939,32 +1600,61 @@ async function refresh() {
 
         const subRow = document.createElement('div');
         subRow.className = 'dev-sub';
-        subRow.textContent = `ID: ${d.device_id}  ·  累计连接 ${d.connect_count || 0} 次  ·  最近活跃: ${fmtTime(d.last_seen_sec)}`;
 
+        const cntChip = document.createElement('span');
+        cntChip.className = 'meta-chip';
+        cntChip.textContent = `累计 ${d.connect_count || 0} 次`;
+
+        const seenChip = document.createElement('span');
+        seenChip.className = 'meta-chip';
+        seenChip.textContent = `最近活跃 ${fmtRelativeTime(d.last_seen_sec)}`;
+        seenChip.title = fmtTime(d.last_seen_sec);
+
+        const idChip = document.createElement('button');
+        idChip.type = 'button';
+        idChip.className = 'id-chip';
+        idChip.textContent = shortDeviceId(d.device_id);
+        idChip.title = `点击复制完整 ID: ${d.device_id || ''}`;
+        idChip.onclick = () => copyDeviceId(d.device_id);
+
+        subRow.append(cntChip, seenChip, idChip);
         meta.append(nameRow, subRow);
+
+        const left = document.createElement('div');
+        left.className = 'dev-left';
+        left.append(avatar, meta);
 
         const actions = document.createElement('div');
         actions.className = 'row';
         if (d.revoked) {
           const unBtn = document.createElement('button');
+          unBtn.type = 'button';
           unBtn.className = 'btn ok-soft';
           unBtn.textContent = '解除拉黑';
           unBtn.onclick = () => deviceAction('/host/devices/unrevoke', d.device_id, '已解除拉黑');
           actions.appendChild(unBtn);
         } else {
           const blkBtn = document.createElement('button');
+          blkBtn.type = 'button';
           blkBtn.className = 'btn danger-soft';
           blkBtn.textContent = '拉黑';
-          blkBtn.onclick = () => deviceAction('/host/devices/revoke', d.device_id, '已拉黑并断开该设备');
+          blkBtn.onclick = () => {
+            if (!window.confirm(`确认拉黑「${d.device_name || '该设备'}」并立即断开其连接吗？`)) return;
+            deviceAction('/host/devices/revoke', d.device_id, '已拉黑并断开该设备');
+          };
           actions.appendChild(blkBtn);
         }
         const rmBtn = document.createElement('button');
+        rmBtn.type = 'button';
         rmBtn.className = 'btn ghost';
-        rmBtn.textContent = '删除记录';
-        rmBtn.onclick = () => deviceAction('/host/devices/remove', d.device_id, '已删除设备记录');
+        rmBtn.textContent = '删除';
+        rmBtn.onclick = () => {
+          if (!window.confirm(`确认删除「${d.device_name || '该设备'}」的授权记录吗？`)) return;
+          deviceAction('/host/devices/remove', d.device_id, '已删除设备记录');
+        };
         actions.appendChild(rmBtn);
 
-        item.append(meta, actions);
+        item.append(left, actions);
         listEl.appendChild(item);
       }
     }

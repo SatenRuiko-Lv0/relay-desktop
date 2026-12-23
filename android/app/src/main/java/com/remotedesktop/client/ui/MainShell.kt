@@ -61,6 +61,7 @@ import uniffi.core_client_ffi.FfiOnlineHost
 import uniffi.core_client_ffi.FfiPairedHost
 import uniffi.core_client_ffi.FfiRelayConfig
 import uniffi.core_client_ffi.FfiSessionState
+import uniffi.core_client_ffi.FfiSystemAction
 import uniffi.core_client_ffi.FfiTransportMode
 
 private enum class RootTab(val label: String, val icon: ImageVector) {
@@ -94,6 +95,7 @@ fun MainShell(
     onPairWithCode: (FfiRelayConfig, String, String, String) -> Unit,
     onSetTransportMode: (FfiTransportMode) -> Unit,
     onClearHistory: () -> Unit,
+    onDeleteHistoryEntry: (ConnectionHistoryEntry) -> Unit = {},
     onDismissError: () -> Unit,
     savedUnlockHostCount: Int = 0,
     onClearAllUnlockCredentials: () -> Unit = {},
@@ -103,6 +105,13 @@ fun MainShell(
     onRefreshRelayGeoPolicy: () -> Unit = {},
     onUpdateRelayGeoPolicy: (FfiGeoPolicyMode) -> Unit = {},
     hostPreviews: Map<String, HostPreviewUiState> = emptyMap(),
+    hostPrefs: Map<String, HostDevicePrefs> = emptyMap(),
+    savedUnlockHostKeys: Set<String> = emptySet(),
+    silentActionInProgress: Boolean = false,
+    onUpdateHostPrefs: (String, (HostDevicePrefs) -> HostDevicePrefs) -> Unit = { _, _ -> },
+    onSaveHostUnlockPassword: (String, String) -> Boolean = { _, _ -> false },
+    onClearHostUnlockPassword: (String) -> Unit = {},
+    onExecuteHostPowerAction: (FfiOnlineHost, FfiSystemAction, (Boolean, String) -> Unit) -> Unit = { _, _, cb -> cb(false, "未就绪") },
     onStartDirectoryWatch: () -> Unit = {},
     onStopDirectoryWatch: () -> Unit = {},
 ) {
@@ -195,6 +204,9 @@ fun MainShell(
                             importedRelayConfig = importedRelayConfig,
                             onlineHosts = onlineHosts,
                             hostPreviews = hostPreviews,
+                            hostPrefs = hostPrefs,
+                            savedUnlockHostKeys = savedUnlockHostKeys,
+                            silentActionInProgress = silentActionInProgress,
                             isDiscoveringHosts = isDiscoveringHosts,
                             pairedHosts = pairedHosts,
                             sessionState = sessionState,
@@ -206,6 +218,10 @@ fun MainShell(
                             onConnectOnlineHost = onConnectOnlineHost,
                             onConnectPairedHost = onConnectPairedHost,
                             onRemovePairedHost = onRemovePairedHost,
+                            onUpdateHostPrefs = onUpdateHostPrefs,
+                            onSaveHostUnlockPassword = onSaveHostUnlockPassword,
+                            onClearHostUnlockPassword = onClearHostUnlockPassword,
+                            onExecuteHostPowerAction = onExecuteHostPowerAction,
                             onDismissError = onDismissError,
                         )
 
@@ -214,12 +230,16 @@ fun MainShell(
                             importedRelayConfig = importedRelayConfig,
                             connectionHistory = connectionHistory,
                             pairedHosts = pairedHosts,
+                            onlineHosts = onlineHosts,
+                            hostPrefs = hostPrefs,
                             topInset = statusTopInset,
                             startInset = startInset,
                             endInset = endInset,
                             bottomBarClearance = effectiveBottomBarClearance,
                             onConnectRoom = onConnectPairedHost,
+                            onConnectOnlineHost = onConnectOnlineHost,
                             onClearHistory = onClearHistory,
+                            onDeleteHistoryEntry = onDeleteHistoryEntry,
                             onImportLegacyUri = onImportLegacyUri,
                             onPairWithCode = onPairWithCode,
                         )
