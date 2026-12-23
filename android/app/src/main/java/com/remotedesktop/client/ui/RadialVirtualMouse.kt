@@ -47,6 +47,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.platform.LocalDensity
@@ -740,11 +741,14 @@ fun RadialVirtualMouseOverlay(
             Box(
                 modifier = Modifier
                     .size(collapsedSizeDp)
-                    .alpha(idleAlpha)
-                    .shadow(10.dp, CircleShape)
+                    .graphicsLayer {
+                        alpha = idleAlpha
+                        clip = false
+                    }
                     .clip(CircleShape)
                     .background(CollapsedOrbFillBrush)
                     .border(1.1.dp, CollapsedOrbRimBrush, CircleShape)
+                    .border(0.6.dp, Color(0x40000000), CircleShape)
                     .semantics {
                         contentDescription = "VirtualMouseToggle"
                         onClick {

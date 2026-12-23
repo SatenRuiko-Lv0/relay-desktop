@@ -12,6 +12,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -19,6 +20,7 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -89,6 +91,7 @@ class MainShellAndControlsRobolectricTest {
     )
 
     @Test
+    @Config(sdk = [35], qualifiers = "w411dp-h520dp-xxhdpi")
     fun `settings tab vertical swipe over LiquidToggle and LiquidSteppedSlider scrolls smoothly without mutating values`() {
         var uiSettings by mutableStateOf(AppUiSettings())
         var transportMode by mutableStateOf(FfiTransportMode.AUTO)
@@ -128,16 +131,18 @@ class MainShellAndControlsRobolectricTest {
             }
         }
 
-        // Navigate to 设置 tab via FloatingPillNavBar
+        // Navigate to 设置 tab via FloatingPillNavBar -> open 操控与鼠标 subpage
         composeRule.onNodeWithText("设置").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("外观与液态玻璃").assertIsDisplayed()
+        composeRule.onNodeWithTag("SettingsCategory_control").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("显示虚拟鼠标轮盘").assertIsDisplayed()
 
-        val initialLiquidGlass = uiSettings.enableLiquidGlass
+        val initialVirtualWheel = uiSettings.showVirtualMouseWheel
         val initialSensitivity = uiSettings.cursorSensitivity
 
         // 1) Vertical swipe starting directly over a LiquidGlassSwitch must scroll LazyColumn without toggling
-        val anchorBefore = composeRule.onNodeWithText("外观与液态玻璃")
+        val anchorBefore = composeRule.onNodeWithText("显示虚拟鼠标轮盘")
             .fetchSemanticsNode().boundsInRoot.top
         composeRule.onAllNodes(
             SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Switch),
@@ -148,7 +153,7 @@ class MainShellAndControlsRobolectricTest {
                 swipeUp(startY = centerY, endY = centerY - 360f)
             }
         composeRule.waitForIdle()
-        val anchorAfter = composeRule.onNodeWithText("外观与液态玻璃")
+        val anchorAfter = composeRule.onNodeWithText("显示虚拟鼠标轮盘")
             .fetchSemanticsNode().boundsInRoot.top
         assertTrue(
             "Vertical swipe over Switch must strictly scroll LazyColumn upward ($anchorAfter < $anchorBefore)",
@@ -156,8 +161,8 @@ class MainShellAndControlsRobolectricTest {
         )
         assertEquals(
             "Vertical scroll over Switch must NOT toggle setting",
-            initialLiquidGlass,
-            uiSettings.enableLiquidGlass,
+            initialVirtualWheel,
+            uiSettings.showVirtualMouseWheel,
         )
 
         // 2) Scroll to pointer sensitivity LiquidSteppedSlider and verify vertical swipe directly over its track scrolls strictly upward without mutating sensitivity
@@ -504,5 +509,120 @@ class MainShellAndControlsRobolectricTest {
             "Countdown pill must not overlap IP pill (ip=$ipBounds cd=$bounds)",
             bounds.left >= ipBounds.right,
         )
+    }
+
+    @Test
+    fun `online host card stacks unlocked dual-monitor previews vertically and collapses when locked`() {
+        val bmp1 = android.graphics.Bitmap.createBitmap(32, 20, android.graphics.Bitmap.Config.ARGB_8888).asImageBitmap()
+        val bmp2 = android.graphics.Bitmap.createBitmap(32, 18, android.graphics.Bitmap.Config.ARGB_8888).asImageBitmap()
+        val host = FfiOnlineHost(
+            roomId = "room-dual-01",
+            hostName = "DualPC",
+            hostIdPubHex = "a".repeat(64),
+            width = 2560u,
+            height = 1600u,
+            fps = 60u,
+            inSession = false,
+            activeClientName = null,
+            onlineSinceMs = 1_000uL,
+            locked = false,
+            screenState = uniffi.core_client_ffi.FfiHostScreenState.ACTIVE,
+        )
+        val dualPreview = com.remotedesktop.client.bridge.HostPreviewUiState(
+            roomId = host.roomId,
+            screenState = uniffi.core_client_ffi.FfiHostScreenState.ACTIVE,
+            locked = false,
+            width = 2560,
+            height = 1600,
+            capturedAtMs = 1000L,
+            bitmap = bmp1,
+            monitorPreviews = listOf(
+                com.remotedesktop.client.bridge.MonitorPreviewTile(0, true, 2560, 1600, bmp1),
+                com.remotedesktop.client.bridge.MonitorPreviewTile(1, false, 1920, 1080, bmp2),
+            ),
+        )
+        val clickedMonitors = mutableListOf<Int>()
+        var isLocked by mutableStateOf(false)
+
+        composeRule.setContent {
+            AppTheme(themeMode = ThemeMode.LIGHT, useMonet = false, enableFloatingBottomBar = false) {
+                Box(modifier = Modifier.width(340.dp)) {
+                    OnlineHostCard(
+                        host = host.copy(locked = isLocked, screenState = if (isLocked) uniffi.core_client_ffi.FfiHostScreenState.LOCKED else uniffi.core_client_ffi.FfiHostScreenState.ACTIVE),
+                        preview = dualPreview.copy(locked = isLocked, screenState = if (isLocked) uniffi.core_client_ffi.FfiHostScreenState.LOCKED else uniffi.core_client_ffi.FfiHostScreenState.ACTIVE),
+                        accent = androidx.compose.ui.graphics.Color(0xFF007AFF),
+                        okGreen = androidx.compose.ui.graphics.Color(0xFF16A34A),
+                        warnAmber = androidx.compose.ui.graphics.Color(0xFFD97706),
+                        isDark = false,
+                        onConnect = { clickedMonitors.add(-1) },
+                        onConnectMonitor = { idx -> clickedMonitors.add(idx) },
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        val mon0 = composeRule.onNodeWithTag("HostPreviewMonitor_0")
+        val mon1 = composeRule.onNodeWithTag("HostPreviewMonitor_1")
+        mon0.assertIsDisplayed()
+        mon1.assertIsDisplayed()
+        val b0 = mon0.fetchSemanticsNode().boundsInRoot
+        val b1 = mon1.fetchSemanticsNode().boundsInRoot
+        assertTrue("Monitor 1 must stack vertically below Monitor 0 (b0=$b0 b1=$b1)", b1.top >= b0.bottom)
+
+        mon0.performClick()
+        mon1.performClick()
+        assertEquals(listOf(0, 1), clickedMonitors)
+
+        isLocked = true
+        composeRule.waitForIdle()
+        assertTrue(composeRule.onAllNodesWithTag("HostPreviewMonitor_1").fetchSemanticsNodes().isEmpty())
+    }
+
+    @Test
+    fun `LeftMoreQuickPill stacks below LeftMonitorSwitchPill and locked monitor pill blocks switch`() {
+        val displays = listOf(
+            RemoteDisplayInfo(0, "主屏", 0, 0, 2560, 1600, true),
+            RemoteDisplayInfo(1, "副屏", 2560, 0, 1920, 1080, false),
+        )
+        var cycleCount = 0
+        var blockedCount = 0
+        var moreCount = 0
+
+        composeRule.setContent {
+            AppTheme(themeMode = ThemeMode.DARK, useMonet = false, enableFloatingBottomBar = false) {
+                androidx.compose.foundation.layout.Column(
+                    verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp),
+                ) {
+                    LeftMonitorSwitchPill(
+                        displays = displays,
+                        activeMonitorIndex = 0,
+                        onCycleMonitor = { cycleCount++ },
+                        isHostLocked = true,
+                        onLockedBlocked = { blockedCount++ },
+                    )
+                    LeftMoreQuickPill(
+                        onOpenQuickRail = { moreCount++ },
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        val monNode = composeRule.onNodeWithTag("LeftMonitorSwitchPill")
+        val moreNode = composeRule.onNodeWithTag("LeftMoreQuickPill")
+        monNode.assertIsDisplayed()
+        moreNode.assertIsDisplayed()
+        val monBounds = monNode.fetchSemanticsNode().boundsInRoot
+        val moreBounds = moreNode.fetchSemanticsNode().boundsInRoot
+        assertEquals(monBounds.width, moreBounds.width, 1f)
+        assertTrue("LeftMoreQuickPill must sit below LeftMonitorSwitchPill", moreBounds.top >= monBounds.bottom)
+
+        monNode.performClick()
+        assertEquals(0, cycleCount)
+        assertEquals(1, blockedCount)
+
+        moreNode.performClick()
+        assertEquals(1, moreCount)
     }
 }

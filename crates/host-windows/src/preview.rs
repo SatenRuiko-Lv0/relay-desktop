@@ -4,6 +4,8 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
+use core_client::{PreviewQualityPreset, LEGACY_PREVIEW_JPEG_BYTES, MAX_PREVIEW_JPEG_BYTES};
+
 use crate::capture::CapturedFrame;
 use crate::error::HostError;
 
@@ -12,26 +14,82 @@ pub const MAX_PREVIEW_HEIGHT: u32 = 360;
 pub const PREVIEW_JPEG_QUALITY: f32 = 0.62;
 pub const PREVIEW_JPEG_FALLBACK_QUALITY: f32 = 0.45;
 pub const PREVIEW_JPEG_SOFT_CAP: usize = 58 * 1024;
-pub const PREVIEW_JPEG_HARD_CAP: usize = 64 * 1024;
+pub const PREVIEW_JPEG_HARD_CAP: usize = LEGACY_PREVIEW_JPEG_BYTES;
+pub const MAX_PREVIEW_HARD_CAP: usize = MAX_PREVIEW_JPEG_BYTES;
+
+pub const MULTI_PREVIEW_MAGIC: [u8; 4] = *b"RDMP";
+pub const MULTI_PREVIEW_VERSION: u8 = 1;
+pub const MAX_MULTI_PREVIEW_MONITORS: usize = 4;
+
+/// Negotiated preview encoding budget & clarity preset applied by the preview encoder thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreviewEncodePolicy {
+    pub max_bytes: usize,
+    pub quality: PreviewQualityPreset,
+}
+
+impl Default for PreviewEncodePolicy {
+    fn default() -> Self {
+        Self {
+            max_bytes: PREVIEW_JPEG_HARD_CAP,
+            quality: PreviewQualityPreset::Hd,
+        }
+    }
+}
+
+impl PreviewEncodePolicy {
+    pub fn effective_hard_cap(self) -> usize {
+        if self.quality == PreviewQualityPreset::Standard {
+            PREVIEW_JPEG_HARD_CAP
+        } else {
+            self.max_bytes.clamp(PREVIEW_JPEG_HARD_CAP, MAX_PREVIEW_HARD_CAP)
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MonitorPreviewInput {
+    pub monitor_index: u32,
+    pub is_primary: bool,
+    pub orig_width: u16,
+    pub orig_height: u16,
+    pub frame: CapturedFrame,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedMultiPreviewEntry {
+    pub monitor_index: u8,
+    pub is_primary: bool,
+    pub orig_width: u16,
+    pub orig_height: u16,
+    pub jpeg: Vec<u8>,
+}
+
+/// Computes aspect-preserving, even thumbnail dimensions strictly `<= (max_w, max_h)` (`>= 2x2`).
+pub fn compute_preview_dims_capped(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    let cap_w = (max_w & !1).max(2);
+    let cap_h = (max_h & !1).max(2);
+    let sw = src_w.max(2);
+    let sh = src_h.max(2);
+    let (mut dw, mut dh) = if sw <= cap_w && sh <= cap_h {
+        (sw, sh)
+    } else {
+        let scale_w = cap_w as f64 / sw as f64;
+        let scale_h = cap_h as f64 / sh as f64;
+        let scale = scale_w.min(scale_h);
+        (
+            ((sw as f64 * scale).round() as u32).clamp(2, cap_w),
+            ((sh as f64 * scale).round() as u32).clamp(2, cap_h),
+        )
+    };
+    dw = (dw & !1).clamp(2, cap_w);
+    dh = (dh & !1).clamp(2, cap_h);
+    (dw, dh)
+}
 
 /// Computes aspect-preserving, even thumbnail dimensions strictly `<= 640x360` (`>= 2x2`).
 pub fn compute_preview_dims(src_w: u32, src_h: u32) -> (u32, u32) {
-    let sw = src_w.max(2);
-    let sh = src_h.max(2);
-    let (mut dw, mut dh) = if sw <= MAX_PREVIEW_WIDTH && sh <= MAX_PREVIEW_HEIGHT {
-        (sw, sh)
-    } else {
-        let scale_w = MAX_PREVIEW_WIDTH as f64 / sw as f64;
-        let scale_h = MAX_PREVIEW_HEIGHT as f64 / sh as f64;
-        let scale = scale_w.min(scale_h);
-        (
-            ((sw as f64 * scale).round() as u32).clamp(2, MAX_PREVIEW_WIDTH),
-            ((sh as f64 * scale).round() as u32).clamp(2, MAX_PREVIEW_HEIGHT),
-        )
-    };
-    dw = (dw & !1).clamp(2, MAX_PREVIEW_WIDTH);
-    dh = (dh & !1).clamp(2, MAX_PREVIEW_HEIGHT);
-    (dw, dh)
+    compute_preview_dims_capped(src_w, src_h, MAX_PREVIEW_WIDTH, MAX_PREVIEW_HEIGHT)
 }
 
 /// Fast strided-safe area/box BGRA downscaler producing tightly packed `dst_w * 4` stride output.
@@ -105,6 +163,36 @@ pub fn downscale_bgra_to_preview(
 }
 
 /// Returns `true` when `>= 99.5%` of stride-4 sampled BGRA pixels are near-black (`<= 3`),
+/// indicating a powered-off, sleeping, or blanked panel (works on any strided source buffer).
+pub fn is_captured_frame_black(bgra: &[u8], w: u32, h: u32, stride: usize) -> bool {
+    let width = w as usize;
+    let height = h as usize;
+    let row_bytes = width * 4;
+    if width == 0 || height == 0 || stride < row_bytes || bgra.len() < stride * (height - 1) + row_bytes {
+        return true;
+    }
+    let step_x = (width / 64).max(1);
+    let step_y = (height / 36).max(1);
+    let mut total = 0u64;
+    let mut black = 0u64;
+    let mut y = 0usize;
+    while y < height {
+        let row = y * stride;
+        let mut x = 0usize;
+        while x < width {
+            let off = row + x * 4;
+            total += 1;
+            if bgra[off] <= 3 && bgra[off + 1] <= 3 && bgra[off + 2] <= 3 {
+                black += 1;
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+    total == 0 || black * 1000 >= total * 995
+}
+
+/// Returns `true` when `>= 99.5%` of stride-4 sampled BGRA pixels are near-black (`<= 3`),
 /// indicating a powered-off, sleeping, or blanked panel.
 pub fn is_preview_frame_black(bgra: &[u8], w: u32, h: u32) -> bool {
     let width = w as usize;
@@ -134,20 +222,162 @@ pub fn is_preview_frame_black(bgra: &[u8], w: u32, h: u32) -> bool {
     total == 0 || black * 1000 >= total * 995
 }
 
-/// Encodes tightly packed `32bpp BGRA` pixels into a bounded JFIF JPEG using Windows Imaging
+fn bgra_to_bgr24(bgra: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let expected = (w as usize) * (h as usize) * 4;
+    let mut bgr24 = Vec::with_capacity((w as usize) * (h as usize) * 3);
+    for px in bgra[..expected].chunks_exact(4) {
+        bgr24.push(px[0]);
+        bgr24.push(px[1]);
+        bgr24.push(px[2]);
+    }
+    bgr24
+}
+
+/// Scales a strided `32bpp BGRA` frame directly to tight `24bpp BGR` using Windows Imaging
+/// Component `IWICBitmapScaler` (`Fant`, falling back to `HighQualityCubic` then software box
+/// downscale) so small text in home preview cards stays crisp.
+pub fn scale_bgra_to_bgr24_hq(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    src_stride: usize,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<u8> {
+    #[cfg(windows)]
+    {
+        if let Ok(buf) = scale_bgra_to_bgr24_wic(src, src_w, src_h, src_stride, dst_w, dst_h) {
+            return buf;
+        }
+    }
+    let scaled_bgra = downscale_bgra_to_preview(src, src_w, src_h, src_stride, dst_w, dst_h);
+    bgra_to_bgr24(&scaled_bgra, dst_w, dst_h)
+}
+
+#[cfg(windows)]
+fn scale_bgra_to_bgr24_wic(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    src_stride: usize,
+    dst_w: u32,
+    dst_h: u32,
+) -> Result<Vec<u8>, HostError> {
+    use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppBGRA,
+        IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
+        WICBitmapInterpolationModeHighQualityCubic, WICBitmapPaletteTypeCustom,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_MULTITHREADED,
+    };
+
+    let sw = src_w.max(1) as usize;
+    let sh = src_h.max(1) as usize;
+    let min_row = sw
+        .checked_mul(4)
+        .ok_or_else(|| HostError::Capture("preview source row overflow".into()))?;
+    let needed = src_stride
+        .checked_mul(sh - 1)
+        .and_then(|v| v.checked_add(min_row))
+        .ok_or_else(|| HostError::Capture("preview source size overflow".into()))?;
+    if src_stride < min_row || src.len() < needed || src_stride > u32::MAX as usize {
+        return Err(HostError::Capture("invalid preview source buffer".into()));
+    }
+    let dw = dst_w.max(2);
+    let dh = dst_h.max(2);
+    let dst_stride = dw
+        .checked_mul(3)
+        .ok_or_else(|| HostError::Capture("preview dst stride overflow".into()))?;
+    let dst_len = (dst_stride as usize)
+        .checked_mul(dh as usize)
+        .ok_or_else(|| HostError::Capture("preview dst size overflow".into()))?;
+
+    struct ComGuard {
+        should_uninit: bool,
+    }
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let should_uninit = hr == S_OK || hr == S_FALSE;
+        if !should_uninit && hr != RPC_E_CHANGED_MODE {
+            return Err(HostError::Capture(format!(
+                "CoInitializeEx failed: 0x{:08X}",
+                hr.0 as u32
+            )));
+        }
+        let _com = ComGuard { should_uninit };
+
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| HostError::Capture(format!("WIC factory init failed: {e}")))?;
+        let src_bmp = factory
+            .CreateBitmapFromMemory(
+                src_w,
+                src_h,
+                &GUID_WICPixelFormat32bppBGRA,
+                src_stride as u32,
+                &src[..needed],
+            )
+            .map_err(|e| HostError::Capture(format!("WIC CreateBitmapFromMemory failed: {e}")))?;
+
+        let scaler = factory
+            .CreateBitmapScaler()
+            .map_err(|e| HostError::Capture(format!("WIC CreateBitmapScaler failed: {e}")))?;
+        if scaler
+            .Initialize(&src_bmp, dw, dh, WICBitmapInterpolationModeFant)
+            .is_err()
+        {
+            scaler
+                .Initialize(&src_bmp, dw, dh, WICBitmapInterpolationModeHighQualityCubic)
+                .map_err(|e| HostError::Capture(format!("WIC scaler Initialize failed: {e}")))?;
+        }
+
+        let converter = factory
+            .CreateFormatConverter()
+            .map_err(|e| HostError::Capture(format!("WIC CreateFormatConverter failed: {e}")))?;
+        converter
+            .Initialize(
+                &scaler,
+                &GUID_WICPixelFormat24bppBGR,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .map_err(|e| HostError::Capture(format!("WIC converter Initialize failed: {e}")))?;
+
+        let mut bgr24 = vec![0u8; dst_len];
+        converter
+            .CopyPixels(std::ptr::null(), dst_stride, &mut bgr24)
+            .map_err(|e| HostError::Capture(format!("WIC CopyPixels failed: {e}")))?;
+        Ok(bgr24)
+    }
+}
+
+/// Encodes tightly packed `24bpp BGR` pixels into a bounded JFIF JPEG using Windows Imaging
 /// Component (WIC) with zero external image crate bloat.
-pub fn encode_bgra_to_jpeg(
-    bgra: &[u8],
+pub fn encode_bgr24_to_jpeg(
+    bgr24: &[u8],
     w: u32,
     h: u32,
     quality: f32,
 ) -> Result<Vec<u8>, HostError> {
     let expected = (w as usize)
         .checked_mul(h as usize)
-        .and_then(|n| n.checked_mul(4))
+        .and_then(|n| n.checked_mul(3))
         .ok_or_else(|| HostError::Capture("preview dimensions overflow".into()))?;
-    if w < 2 || h < 2 || bgra.len() < expected {
-        return Err(HostError::Capture("invalid preview BGRA buffer".into()));
+    if w < 2 || h < 2 || bgr24.len() < expected {
+        return Err(HostError::Capture("invalid preview BGR24 buffer".into()));
     }
 
     #[cfg(windows)]
@@ -223,16 +453,6 @@ pub fn encode_bgra_to_jpeg(
             frame
                 .SetSize(w, h)
                 .map_err(|e| HostError::Capture(format!("WIC SetSize failed: {e}")))?;
-            // WIC JPEG encoder does NOT support 32bppBGRA directly; passing BGRA while
-            // SetPixelFormat silently negotiates 24bppBGR causes phase-shifted grayscale
-            // vertical stripes. Explicitly pack into tight 24bppBGR and verify format!
-            let pixel_count = (w as usize) * (h as usize);
-            let mut bgr24 = Vec::with_capacity(pixel_count * 3);
-            for px in bgra[..expected].chunks_exact(4) {
-                bgr24.push(px[0]); // B
-                bgr24.push(px[1]); // G
-                bgr24.push(px[2]); // R
-            }
             let mut fmt = GUID_WICPixelFormat24bppBGR;
             frame
                 .SetPixelFormat(&mut fmt)
@@ -244,7 +464,7 @@ pub fn encode_bgra_to_jpeg(
             }
             let stride = w * 3;
             frame
-                .WritePixels(h, stride, &bgr24)
+                .WritePixels(h, stride, &bgr24[..expected])
                 .map_err(|e| HostError::Capture(format!("WIC WritePixels failed: {e}")))?;
             frame
                 .Commit()
@@ -303,26 +523,329 @@ pub fn encode_bgra_to_jpeg(
     }
 }
 
+/// Encodes tightly packed `32bpp BGRA` pixels into a bounded JFIF JPEG using Windows Imaging
+/// Component (WIC) with zero external image crate bloat.
+pub fn encode_bgra_to_jpeg(
+    bgra: &[u8],
+    w: u32,
+    h: u32,
+    quality: f32,
+) -> Result<Vec<u8>, HostError> {
+    let expected = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| HostError::Capture("preview dimensions overflow".into()))?;
+    if w < 2 || h < 2 || bgra.len() < expected {
+        return Err(HostError::Capture("invalid preview BGRA buffer".into()));
+    }
+    // WIC JPEG encoder does NOT support 32bppBGRA directly; passing BGRA while
+    // SetPixelFormat silently negotiates 24bppBGR causes phase-shifted grayscale
+    // vertical stripes. Explicitly pack into tight 24bppBGR and verify format!
+    let bgr24 = bgra_to_bgr24(bgra, w, h);
+    encode_bgr24_to_jpeg(&bgr24, w, h, quality)
+}
+
+fn encode_frame_with_ladder(
+    frame: &CapturedFrame,
+    ladder: &[(u32, u32, f32)],
+    budget: usize,
+) -> Result<Option<(u16, u16, Vec<u8>)>, HostError> {
+    let sw = frame.width as u32;
+    let sh = frame.height as u32;
+    if is_captured_frame_black(&frame.bgra, sw, sh, frame.stride) {
+        return Ok(None);
+    }
+    let mut cached_dims: Option<(u32, u32, Vec<u8>)> = None;
+    let mut last_attempt: Option<(u16, u16, Vec<u8>)> = None;
+    for &(max_w, max_h, q) in ladder {
+        let (dw, dh) = compute_preview_dims_capped(sw, sh, max_w, max_h);
+        let bgr = match cached_dims.as_ref() {
+            Some((cw, ch, buf)) if *cw == dw && *ch == dh => buf,
+            _ => {
+                let scaled = scale_bgra_to_bgr24_hq(&frame.bgra, sw, sh, frame.stride, dw, dh);
+                cached_dims = Some((dw, dh, scaled));
+                &cached_dims.as_ref().unwrap().2
+            }
+        };
+        let jpeg = encode_bgr24_to_jpeg(bgr, dw, dh, q)?;
+        let fit = jpeg.len() <= budget;
+        last_attempt = Some((dw as u16, dh as u16, jpeg));
+        if fit {
+            return Ok(last_attempt);
+        }
+    }
+    Ok(last_attempt)
+}
+
+/// Downscales a captured BGRA frame with WIC Fant interpolation, filters out pure-black/screen-off
+/// frames (`Ok(None)`), and encodes a JPEG thumbnail bounded by `policy`.
+pub fn encode_captured_frame_to_preview_with_policy(
+    frame: &CapturedFrame,
+    policy: PreviewEncodePolicy,
+) -> Result<Option<(u16, u16, Vec<u8>)>, HostError> {
+    let hard_cap = policy.effective_hard_cap();
+    let soft_cap = hard_cap.saturating_sub(if hard_cap >= 200 * 1024 {
+        8 * 1024
+    } else {
+        6 * 1024
+    });
+    let ladder: &[(u32, u32, f32)] = if hard_cap >= 200 * 1024 {
+        match policy.quality {
+            PreviewQualityPreset::Ultra => &[
+                (1120, 700, 0.86),
+                (960, 600, 0.80),
+                (800, 500, 0.72),
+                (640, 400, 0.58),
+            ],
+            _ => &[
+                (960, 600, 0.80),
+                (960, 600, 0.68),
+                (800, 500, 0.60),
+                (640, 400, 0.48),
+            ],
+        }
+    } else {
+        &[(640, 360, 0.66), (640, 360, 0.50), (512, 320, 0.40)]
+    };
+    let Some((dw, dh, jpeg)) = encode_frame_with_ladder(frame, ladder, soft_cap)? else {
+        return Ok(None);
+    };
+    if jpeg.len() > hard_cap {
+        return Ok(None);
+    }
+    Ok(Some((dw, dh, jpeg)))
+}
+
 /// Downscales a captured BGRA frame, filters out pure-black/screen-off frames (`Ok(None)`), and
 /// encodes a bounded `<= 64 KiB` JPEG thumbnail.
 pub fn encode_captured_frame_to_preview(
     frame: &CapturedFrame,
 ) -> Result<Option<(u16, u16, Vec<u8>)>, HostError> {
-    let sw = frame.width as u32;
-    let sh = frame.height as u32;
-    let (dw, dh) = compute_preview_dims(sw, sh);
-    let scaled = downscale_bgra_to_preview(&frame.bgra, sw, sh, frame.stride, dw, dh);
-    if is_preview_frame_black(&scaled, dw, dh) {
+    encode_captured_frame_to_preview_with_policy(frame, PreviewEncodePolicy::default())
+}
+
+fn pack_multi_preview_container(entries: &[DecodedMultiPreviewEntry]) -> Vec<u8> {
+    let total_payload: usize = entries.iter().map(|e| 11 + e.jpeg.len()).sum();
+    let mut out = Vec::with_capacity(6 + total_payload);
+    out.extend_from_slice(&MULTI_PREVIEW_MAGIC);
+    out.push(MULTI_PREVIEW_VERSION);
+    out.push(entries.len() as u8);
+    for e in entries {
+        out.push(e.monitor_index);
+        out.push(if e.is_primary { 1 } else { 0 });
+        out.extend_from_slice(&e.orig_width.to_be_bytes());
+        out.extend_from_slice(&e.orig_height.to_be_bytes());
+        out.push(0);
+        out.extend_from_slice(&(e.jpeg.len() as u32).to_be_bytes());
+        out.extend_from_slice(&e.jpeg);
+    }
+    out
+}
+
+/// Parses a big-endian `RDMP` v1 multi-monitor preview container produced by
+/// [`encode_captured_frames_to_multi_preview`]. Returns `None` for raw JPEG or invalid buffers.
+pub fn parse_multi_preview_container(bytes: &[u8]) -> Option<Vec<DecodedMultiPreviewEntry>> {
+    if bytes.len() < 6
+        || bytes[0..4] != MULTI_PREVIEW_MAGIC
+        || bytes[4] != MULTI_PREVIEW_VERSION
+    {
+        return None;
+    }
+    let count = bytes[5] as usize;
+    if !(1..=MAX_MULTI_PREVIEW_MONITORS).contains(&count) {
+        return None;
+    }
+    let mut cursor = 6usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        if cursor + 11 > bytes.len() {
+            return None;
+        }
+        let monitor_index = bytes[cursor];
+        let is_primary = bytes[cursor + 1] != 0;
+        let orig_width = u16::from_be_bytes([bytes[cursor + 2], bytes[cursor + 3]]);
+        let orig_height = u16::from_be_bytes([bytes[cursor + 4], bytes[cursor + 5]]);
+        let jpeg_len = u32::from_be_bytes([
+            bytes[cursor + 7],
+            bytes[cursor + 8],
+            bytes[cursor + 9],
+            bytes[cursor + 10],
+        ]) as usize;
+        cursor += 11;
+        if !(2..=MAX_PREVIEW_HARD_CAP).contains(&jpeg_len) || cursor + jpeg_len > bytes.len() {
+            return None;
+        }
+        out.push(DecodedMultiPreviewEntry {
+            monitor_index,
+            is_primary,
+            orig_width,
+            orig_height,
+            jpeg: bytes[cursor..cursor + jpeg_len].to_vec(),
+        });
+        cursor += jpeg_len;
+    }
+    if cursor != bytes.len() {
+        return None;
+    }
+    Some(out)
+}
+
+/// Encodes 1..=4 monitor frames for out-of-session home previews with policy-negotiated budget.
+///
+/// - When only 1 monitor (or 1 non-black monitor) is present, emits a standard raw JFIF JPEG
+///   (`0xFF 0xD8`) for 100% backwards compatibility with older clients.
+/// - When `>= 2` non-black monitors are present, progressively steps down resolution & quality to
+///   fit **all** monitors inside `policy.effective_hard_cap()` (`RDMP` v1) without ever evicting
+///   a secondary display (eliminating dual->single->dual preview flicker).
+pub fn encode_captured_frames_to_multi_preview_with_policy(
+    inputs: &[MonitorPreviewInput],
+    policy: PreviewEncodePolicy,
+) -> Result<Option<(u16, u16, Vec<u8>)>, HostError> {
+    if inputs.is_empty() {
         return Ok(None);
     }
-    let mut jpeg = encode_bgra_to_jpeg(&scaled, dw, dh, PREVIEW_JPEG_QUALITY)?;
-    if jpeg.len() > PREVIEW_JPEG_SOFT_CAP {
-        jpeg = encode_bgra_to_jpeg(&scaled, dw, dh, PREVIEW_JPEG_FALLBACK_QUALITY)?;
+    let mut sorted: Vec<&MonitorPreviewInput> = inputs.iter().collect();
+    sorted.sort_by_key(|m| m.monitor_index);
+    sorted.truncate(MAX_MULTI_PREVIEW_MONITORS);
+
+    if sorted.len() == 1 {
+        return encode_captured_frame_to_preview_with_policy(&sorted[0].frame, policy);
     }
-    if jpeg.len() > PREVIEW_JPEG_HARD_CAP {
+
+    let hard_cap = policy.effective_hard_cap();
+    let count = sorted.len();
+    let header_reserve = 128 + count * 12;
+    let per_budget = hard_cap.saturating_sub(header_reserve) / count;
+    let ladder: &[(u32, u32, f32)] = if hard_cap >= 200 * 1024 {
+        if count == 2 {
+            match policy.quality {
+                PreviewQualityPreset::Ultra => &[
+                    (960, 600, 0.82),
+                    (800, 500, 0.74),
+                    (640, 400, 0.62),
+                    (512, 320, 0.50),
+                    (384, 240, 0.36),
+                    (288, 180, 0.26),
+                ],
+                _ => &[
+                    (800, 500, 0.76),
+                    (800, 500, 0.64),
+                    (640, 400, 0.56),
+                    (512, 320, 0.46),
+                    (416, 260, 0.38),
+                    (288, 180, 0.26),
+                ],
+            }
+        } else {
+            &[
+                (640, 400, 0.68),
+                (512, 320, 0.56),
+                (416, 260, 0.44),
+                (352, 220, 0.34),
+                (256, 160, 0.24),
+            ]
+        }
+    } else if count == 2 {
+        &[
+            (512, 320, 0.60),
+            (512, 320, 0.46),
+            (416, 260, 0.40),
+            (352, 220, 0.32),
+            (288, 180, 0.24),
+        ]
+    } else {
+        &[
+            (448, 280, 0.54),
+            (352, 220, 0.40),
+            (288, 180, 0.30),
+            (256, 160, 0.24),
+        ]
+    };
+
+    let mut entries: Vec<DecodedMultiPreviewEntry> = Vec::with_capacity(count);
+    let mut surviving_inputs: Vec<&MonitorPreviewInput> = Vec::with_capacity(count);
+    for input in &sorted {
+        let Some((_dw, _dh, jpeg)) = encode_frame_with_ladder(&input.frame, ladder, per_budget)?
+        else {
+            continue;
+        };
+        let orig_w = if input.orig_width > 0 {
+            input.orig_width
+        } else {
+            input.frame.width
+        };
+        let orig_h = if input.orig_height > 0 {
+            input.orig_height
+        } else {
+            input.frame.height
+        };
+        entries.push(DecodedMultiPreviewEntry {
+            monitor_index: input.monitor_index.min(u8::MAX as u32) as u8,
+            is_primary: input.is_primary,
+            orig_width: orig_w,
+            orig_height: orig_h,
+            jpeg,
+        });
+        surviving_inputs.push(input);
+    }
+
+    if entries.is_empty() {
         return Ok(None);
     }
-    Ok(Some((dw as u16, dh as u16, jpeg)))
+    if entries.len() == 1 {
+        return encode_captured_frame_to_preview_with_policy(&surviving_inputs[0].frame, policy);
+    }
+
+    let mut packed = pack_multi_preview_container(&entries);
+    if packed.len() > hard_cap {
+        // NEVER evict secondary monitors! Re-encode ALL surviving monitors together at tighter
+        // emergency tiers so every active display stays visible in the RDMP container.
+        let emergency_tiers: &[(u32, u32, f32)] = &[
+            (384, 240, 0.32),
+            (320, 200, 0.26),
+            (256, 160, 0.22),
+            (208, 130, 0.20),
+        ];
+        for &(ew, eh, eq) in emergency_tiers {
+            let mut shrunk = Vec::with_capacity(surviving_inputs.len());
+            for (idx, input) in surviving_inputs.iter().enumerate() {
+                let sw = input.frame.width as u32;
+                let sh = input.frame.height as u32;
+                let (dw, dh) = compute_preview_dims_capped(sw, sh, ew, eh);
+                let bgr = scale_bgra_to_bgr24_hq(&input.frame.bgra, sw, sh, input.frame.stride, dw, dh);
+                let jpeg = encode_bgr24_to_jpeg(&bgr, dw, dh, eq)?;
+                shrunk.push(DecodedMultiPreviewEntry {
+                    monitor_index: entries[idx].monitor_index,
+                    is_primary: entries[idx].is_primary,
+                    orig_width: entries[idx].orig_width,
+                    orig_height: entries[idx].orig_height,
+                    jpeg,
+                });
+            }
+            let candidate = pack_multi_preview_container(&shrunk);
+            entries = shrunk;
+            packed = candidate;
+            if packed.len() <= hard_cap {
+                break;
+            }
+        }
+    }
+    if packed.len() > hard_cap {
+        return Ok(None);
+    }
+
+    let primary = entries
+        .iter()
+        .find(|e| e.is_primary)
+        .unwrap_or(&entries[0]);
+    Ok(Some((primary.orig_width, primary.orig_height, packed)))
+}
+
+/// Encodes 1..=4 monitor frames for out-of-session home previews using the legacy 64 KiB cap.
+pub fn encode_captured_frames_to_multi_preview(
+    inputs: &[MonitorPreviewInput],
+) -> Result<Option<(u16, u16, Vec<u8>)>, HostError> {
+    encode_captured_frames_to_multi_preview_with_policy(inputs, PreviewEncodePolicy::default())
 }
 
 /// Tracks Windows console display power state (`0 = Off`, `1 = On`, `2 = Dimmed`) using
@@ -586,5 +1109,167 @@ mod tests {
                 CoUninitialize();
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn encode_multi_preview_roundtrips_two_monitors_and_single_falls_back_to_jfif() {
+        let make_frame = |seq: u64, w: u16, h: u16, seed: u8| -> CapturedFrame {
+            let stride = (w as usize) * 4;
+            let mut bgra = vec![0u8; stride * (h as usize)];
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let off = y * stride + x * 4;
+                    bgra[off] = ((x as u32 + seed as u32) % 256) as u8;
+                    bgra[off + 1] = ((y as u32 + seed as u32 * 2) % 256) as u8;
+                    bgra[off + 2] = (((x + y) as u32 + seed as u32 * 3) % 256) as u8;
+                    bgra[off + 3] = 255;
+                }
+            }
+            let hash = CapturedFrame::compute_hash(&bgra);
+            CapturedFrame {
+                seq,
+                timestamp_us: seq * 16_000,
+                width: w,
+                height: h,
+                stride,
+                bgra: Arc::new(bgra),
+                dirty: true,
+                frame_hash: hash,
+            }
+        };
+
+        // Single monitor falls back to plain JFIF JPEG (0xFF 0xD8).
+        let single = vec![MonitorPreviewInput {
+            monitor_index: 0,
+            is_primary: true,
+            orig_width: 2560,
+            orig_height: 1600,
+            frame: make_frame(1, 640, 400, 12),
+        }];
+        let (_, _, single_bytes) = encode_captured_frames_to_multi_preview(&single)
+            .expect("single encode ok")
+            .expect("single non-black");
+        assert_eq!(&single_bytes[..2], &[0xFF, 0xD8]);
+        assert!(parse_multi_preview_container(&single_bytes).is_none());
+
+        // Dual monitor packs into RDMP v1 container <= 64 KiB and parses cleanly.
+        let dual = vec![
+            MonitorPreviewInput {
+                monitor_index: 1,
+                is_primary: false,
+                orig_width: 1920,
+                orig_height: 1080,
+                frame: make_frame(2, 640, 360, 77),
+            },
+            MonitorPreviewInput {
+                monitor_index: 0,
+                is_primary: true,
+                orig_width: 2560,
+                orig_height: 1600,
+                frame: make_frame(3, 640, 400, 23),
+            },
+        ];
+        let (pw, ph, packed) = encode_captured_frames_to_multi_preview(&dual)
+            .expect("dual encode ok")
+            .expect("dual non-black");
+        assert_eq!((pw, ph), (2560, 1600));
+        assert!(packed.len() <= PREVIEW_JPEG_HARD_CAP);
+        assert_eq!(&packed[..4], &MULTI_PREVIEW_MAGIC);
+
+        let parsed = parse_multi_preview_container(&packed).expect("parse RDMP");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].monitor_index, 0);
+        assert!(parsed[0].is_primary);
+        assert_eq!((parsed[0].orig_width, parsed[0].orig_height), (2560, 1600));
+        assert_eq!(&parsed[0].jpeg[..2], &[0xFF, 0xD8]);
+        assert_eq!(&parsed[0].jpeg[parsed[0].jpeg.len() - 2..], &[0xFF, 0xD9]);
+
+        assert_eq!(parsed[1].monitor_index, 1);
+        assert!(!parsed[1].is_primary);
+        assert_eq!((parsed[1].orig_width, parsed[1].orig_height), (1920, 1080));
+        assert_eq!(&parsed[1].jpeg[..2], &[0xFF, 0xD8]);
+        assert_eq!(&parsed[1].jpeg[parsed[1].jpeg.len() - 2..], &[0xFF, 0xD9]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn high_entropy_dual_monitor_never_evicts_secondary_and_256k_hd_scales_higher() {
+        let make_noisy_frame = |seq: u64, w: u16, h: u16, mut seed: u32| -> CapturedFrame {
+            let stride = (w as usize) * 4;
+            let mut bgra = vec![0u8; stride * (h as usize)];
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let r = (seed >> 24) as u8;
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let g = (seed >> 24) as u8;
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let b = (seed >> 24) as u8;
+                    let off = y * stride + x * 4;
+                    bgra[off] = b;
+                    bgra[off + 1] = g;
+                    bgra[off + 2] = r;
+                    bgra[off + 3] = 255;
+                }
+            }
+            let hash = CapturedFrame::compute_hash(&bgra);
+            CapturedFrame {
+                seq,
+                timestamp_us: seq * 16_000,
+                width: w,
+                height: h,
+                stride,
+                bgra: Arc::new(bgra),
+                dirty: true,
+                frame_hash: hash,
+            }
+        };
+
+        let dual = vec![
+            MonitorPreviewInput {
+                monitor_index: 0,
+                is_primary: true,
+                orig_width: 2560,
+                orig_height: 1600,
+                frame: make_noisy_frame(1, 960, 600, 0x1234_5678),
+            },
+            MonitorPreviewInput {
+                monitor_index: 1,
+                is_primary: false,
+                orig_width: 1920,
+                orig_height: 1080,
+                frame: make_noisy_frame(2, 960, 600, 0x9E37_79B9),
+            },
+        ];
+
+        // Even under strict 64 KiB cap with high-entropy noise, BOTH monitors must stay intact!
+        let (_, _, packed_64k) = encode_captured_frames_to_multi_preview_with_policy(
+            &dual,
+            PreviewEncodePolicy {
+                max_bytes: PREVIEW_JPEG_HARD_CAP,
+                quality: PreviewQualityPreset::Standard,
+            },
+        )
+        .expect("64k encode ok")
+        .expect("64k non-black");
+        assert!(packed_64k.len() <= PREVIEW_JPEG_HARD_CAP);
+        let parsed_64k = parse_multi_preview_container(&packed_64k).expect("parse 64k RDMP");
+        assert_eq!(parsed_64k.len(), 2, "must NEVER evict monitor 2 under overflow");
+
+        // Under 256 KiB HD policy, output uses larger crisp budget (> 64 KiB, <= 256 KiB).
+        let (_, _, packed_256k) = encode_captured_frames_to_multi_preview_with_policy(
+            &dual,
+            PreviewEncodePolicy {
+                max_bytes: MAX_PREVIEW_HARD_CAP,
+                quality: PreviewQualityPreset::Hd,
+            },
+        )
+        .expect("256k encode ok")
+        .expect("256k non-black");
+        assert!(packed_256k.len() <= MAX_PREVIEW_HARD_CAP);
+        assert!(packed_256k.len() > PREVIEW_JPEG_HARD_CAP);
+        let parsed_256k = parse_multi_preview_container(&packed_256k).expect("parse 256k RDMP");
+        assert_eq!(parsed_256k.len(), 2);
     }
 }

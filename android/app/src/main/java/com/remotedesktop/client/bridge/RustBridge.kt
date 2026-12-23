@@ -143,6 +143,81 @@ data class RelayGeoPolicyUiState(
     val error: String? = null,
 )
 
+data class MonitorPreviewTile(
+    val monitorIndex: Int,
+    val isPrimary: Boolean,
+    val width: Int,
+    val height: Int,
+    val bitmap: ImageBitmap,
+)
+
+internal data class RawMonitorPreviewEntry(
+    val monitorIndex: Int,
+    val isPrimary: Boolean,
+    val width: Int,
+    val height: Int,
+    val jpegBytes: ByteArray,
+)
+
+internal const val MAX_PREVIEW_PAYLOAD_BYTES = 262_144
+
+internal fun parseHostPreviewContainer(
+    bytes: ByteArray,
+    fallbackWidth: Int = 0,
+    fallbackHeight: Int = 0,
+): List<RawMonitorPreviewEntry> {
+    if (bytes.size >= 6 &&
+        bytes[0] == 'R'.code.toByte() &&
+        bytes[1] == 'D'.code.toByte() &&
+        bytes[2] == 'M'.code.toByte() &&
+        bytes[3] == 'P'.code.toByte() &&
+        bytes[4] == 1.toByte()
+    ) {
+        val count = bytes[5].toInt() and 0xFF
+        if (count !in 1..4) return emptyList()
+        var cursor = 6
+        val entries = ArrayList<RawMonitorPreviewEntry>(count)
+        repeat(count) {
+            if (cursor + 11 > bytes.size) return emptyList()
+            val monIdx = bytes[cursor].toInt() and 0xFF
+            val isPrimary = bytes[cursor + 1] != 0.toByte()
+            val origW = ((bytes[cursor + 2].toInt() and 0xFF) shl 8) or (bytes[cursor + 3].toInt() and 0xFF)
+            val origH = ((bytes[cursor + 4].toInt() and 0xFF) shl 8) or (bytes[cursor + 5].toInt() and 0xFF)
+            val jpegLen = ((bytes[cursor + 7].toInt() and 0xFF) shl 24) or
+                ((bytes[cursor + 8].toInt() and 0xFF) shl 16) or
+                ((bytes[cursor + 9].toInt() and 0xFF) shl 8) or
+                (bytes[cursor + 10].toInt() and 0xFF)
+            cursor += 11
+            if (jpegLen !in 2..MAX_PREVIEW_PAYLOAD_BYTES || cursor + jpegLen > bytes.size) return emptyList()
+            val slice = bytes.copyOfRange(cursor, cursor + jpegLen)
+            cursor += jpegLen
+            entries.add(
+                RawMonitorPreviewEntry(
+                    monitorIndex = monIdx,
+                    isPrimary = isPrimary,
+                    width = origW,
+                    height = origH,
+                    jpegBytes = slice,
+                )
+            )
+        }
+        return if (cursor == bytes.size) entries else emptyList()
+    }
+    return if (bytes.size >= 2) {
+        listOf(
+            RawMonitorPreviewEntry(
+                monitorIndex = 0,
+                isPrimary = true,
+                width = fallbackWidth,
+                height = fallbackHeight,
+                jpegBytes = bytes,
+            )
+        )
+    } else {
+        emptyList()
+    }
+}
+
 data class HostPreviewUiState(
     val roomId: String,
     val screenState: FfiHostScreenState = FfiHostScreenState.UNKNOWN,
@@ -152,6 +227,7 @@ data class HostPreviewUiState(
     val capturedAtMs: Long = 0L,
     val bitmap: ImageBitmap? = null,
     val isCachedFallback: Boolean = false,
+    val monitorPreviews: List<MonitorPreviewTile> = emptyList(),
 )
 
 /**
@@ -342,6 +418,7 @@ class RustBridge internal constructor(
     private val networkChangedLock = Any()
     private var networkChangedJob: Job? = null
     private val geoPolicyGen = AtomicLong(0L)
+    private val desiredPreviewQuality = AtomicReference("hd")
 
     private val _videoConfig = MutableStateFlow<FfiVideoConfig?>(null)
     val videoConfig: StateFlow<FfiVideoConfig?> = _videoConfig.asStateFlow()
@@ -379,6 +456,7 @@ class RustBridge internal constructor(
 
     private val _activeMonitorIndex = MutableStateFlow(0)
     val activeMonitorIndex: StateFlow<Int> = _activeMonitorIndex.asStateFlow()
+    private val pendingConnectMonitorIndex = AtomicReference<Int?>(null)
 
     private val hostLockLock = Any()
     private val hostLockEventSeq = AtomicLong(0L)
@@ -396,6 +474,9 @@ class RustBridge internal constructor(
     val hostLockEvent: StateFlow<HostLockEvent> = _hostLockEvent.asStateFlow()
 
     private fun emitHostLockState(state: FfiHostLockState) {
+        if (state.locked) {
+            pendingConnectMonitorIndex.set(null)
+        }
         synchronized(hostLockLock) {
             _hostLockState.value = state
             _hostLockEvent.value = HostLockEvent(
@@ -561,6 +642,14 @@ class RustBridge internal constructor(
                     )
                 }
                 updateMonitorList(mapped, list.activeIndex.toInt())
+                val wanted = pendingConnectMonitorIndex.getAndSet(null)
+                if (wanted != null &&
+                    !_hostLockState.value.locked &&
+                    wanted != list.activeIndex.toInt() &&
+                    mapped.any { it.index == wanted }
+                ) {
+                    switchMonitor(wanted)
+                }
             }
         }
 
@@ -752,6 +841,7 @@ class RustBridge internal constructor(
                         }
                         created.setCapabilities(capabilities)
                         runCatching { created.setP2pEnabled(_p2pEnabled.value) }
+                        runCatching { created.setPreviewQuality(desiredPreviewQuality.get()) }
                         _deviceId.value = created.deviceId()
                         _pairedHosts.value = created.listPairedHosts()
                         _transportMode.value = created.transportMode()
@@ -1123,7 +1213,9 @@ class RustBridge internal constructor(
         if (!previewCacheLoaded.compareAndSet(false, true)) return
         val dir = previewCacheDir ?: return
         if (!dir.exists() || !dir.isDirectory) return
-        val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".jpg") && f.length() in 1L..65_536L }
+        val files = dir.listFiles { f ->
+            f.isFile && f.name.endsWith(".jpg") && f.length() in 1L..MAX_PREVIEW_PAYLOAD_BYTES.toLong()
+        }
             ?: return
         val current = _hostPreviews.value.toMutableMap()
         var changed = false
@@ -1131,18 +1223,30 @@ class RustBridge internal constructor(
             val roomId = file.name.removeSuffix(".jpg")
             if (roomId in current) continue
             val bytes = runCatching { file.readBytes() }.getOrNull() ?: continue
-            val bmp = runCatching {
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-            }.getOrNull() ?: continue
+            val entries = parseHostPreviewContainer(bytes)
+            val tiles = entries.mapNotNull { entry ->
+                val bmp = runCatching {
+                    BitmapFactory.decodeByteArray(entry.jpegBytes, 0, entry.jpegBytes.size)?.asImageBitmap()
+                }.getOrNull() ?: return@mapNotNull null
+                MonitorPreviewTile(
+                    monitorIndex = entry.monitorIndex,
+                    isPrimary = entry.isPrimary,
+                    width = if (entry.width > 0) entry.width else bmp.width,
+                    height = if (entry.height > 0) entry.height else bmp.height,
+                    bitmap = bmp,
+                )
+            }
+            val firstTile = tiles.firstOrNull() ?: continue
             current[roomId] = HostPreviewUiState(
                 roomId = roomId,
                 screenState = FfiHostScreenState.UNKNOWN,
                 locked = false,
-                width = bmp.width,
-                height = bmp.height,
+                width = firstTile.width,
+                height = firstTile.height,
                 capturedAtMs = file.lastModified(),
-                bitmap = bmp,
+                bitmap = firstTile.bitmap,
                 isCachedFallback = true,
+                monitorPreviews = tiles,
             )
             changed = true
         }
@@ -1155,13 +1259,34 @@ class RustBridge internal constructor(
         val clearsBitmap = preview.screenState == FfiHostScreenState.SCREEN_OFF ||
             preview.screenState == FfiHostScreenState.PRIVACY_BLACKOUT
         val prev = _hostPreviews.value[preview.roomId]
-        val decoded: ImageBitmap? = when {
-            clearsBitmap -> null
-            preview.jpegBytes.isNotEmpty() && preview.jpegBytes.size <= 65_536 -> {
-                val bmp = runCatching {
-                    BitmapFactory.decodeByteArray(preview.jpegBytes, 0, preview.jpegBytes.size)?.asImageBitmap()
-                }.getOrNull()
-                if (bmp != null &&
+        val tiles: List<MonitorPreviewTile> = when {
+            clearsBitmap -> emptyList()
+            preview.jpegBytes.isNotEmpty() && preview.jpegBytes.size <= MAX_PREVIEW_PAYLOAD_BYTES -> {
+                val parsedEntries = parseHostPreviewContainer(
+                    bytes = preview.jpegBytes,
+                    fallbackWidth = preview.width.toInt(),
+                    fallbackHeight = preview.height.toInt(),
+                )
+                val decodedTiles = parsedEntries.mapNotNull { entry ->
+                    val bmp = runCatching {
+                        BitmapFactory.decodeByteArray(entry.jpegBytes, 0, entry.jpegBytes.size)?.asImageBitmap()
+                    }.getOrNull() ?: return@mapNotNull null
+                    MonitorPreviewTile(
+                        monitorIndex = entry.monitorIndex,
+                        isPrimary = entry.isPrimary,
+                        width = if (entry.width > 0) entry.width else bmp.width,
+                        height = if (entry.height > 0) entry.height else bmp.height,
+                        bitmap = bmp,
+                    )
+                }.let { list ->
+                    if (preview.locked || preview.screenState == FfiHostScreenState.LOCKED) {
+                        val primaryOnly = list.filter { it.isPrimary }.ifEmpty { list.take(1) }
+                        primaryOnly
+                    } else {
+                        list
+                    }
+                }
+                if (decodedTiles.isNotEmpty() &&
                     (preview.screenState == FfiHostScreenState.ACTIVE ||
                         preview.screenState == FfiHostScreenState.LOCKED)
                 ) {
@@ -1178,8 +1303,19 @@ class RustBridge internal constructor(
                         }
                     }
                 }
-                bmp ?: prev?.bitmap
+                decodedTiles.ifEmpty { prev?.monitorPreviews.orEmpty() }
             }
+            preview.screenState == FfiHostScreenState.LOCKED ->
+                if (prev?.screenState == FfiHostScreenState.LOCKED && !prev.isCachedFallback) {
+                    prev.monitorPreviews.filter { it.isPrimary }.ifEmpty { prev.monitorPreviews.take(1) }
+                } else {
+                    emptyList()
+                }
+            else -> prev?.monitorPreviews.orEmpty()
+        }
+        val decoded: ImageBitmap? = when {
+            clearsBitmap -> null
+            tiles.isNotEmpty() -> tiles.firstOrNull { it.isPrimary }?.bitmap ?: tiles.first().bitmap
             preview.screenState == FfiHostScreenState.LOCKED ->
                 if (prev?.screenState == FfiHostScreenState.LOCKED && !prev.isCachedFallback) prev.bitmap else null
             else -> prev?.bitmap
@@ -1193,6 +1329,7 @@ class RustBridge internal constructor(
             capturedAtMs = preview.capturedAtMs.toLong(),
             bitmap = decoded,
             isCachedFallback = false,
+            monitorPreviews = tiles,
         )
         _hostPreviews.value = _hostPreviews.value + (preview.roomId to next)
     }
@@ -1214,11 +1351,25 @@ class RustBridge internal constructor(
         }
     }
 
+    fun setPreviewQuality(quality: String) {
+        val norm = when (quality.trim().lowercase()) {
+            "standard", "ultra" -> quality.trim().lowercase()
+            else -> "hd"
+        }
+        desiredPreviewQuality.set(norm)
+        scope.launch {
+            if (closed.get()) return@launch
+            val ctrl = controllerRef.get() ?: return@launch
+            runCatching { ctrl.setPreviewQuality(norm) }
+        }
+    }
+
     fun startDirectoryWatch() {
         scope.launch {
             if (closed.get()) return@launch
             val ctrl = controller ?: return@launch
             val cfg = _importedRelayConfig.value ?: return@launch
+            runCatching { ctrl.setPreviewQuality(desiredPreviewQuality.get()) }
             loadCachedPreviewsIfNeeded()
             val shouldStart = synchronized(directoryWatchLock) {
                 if (activeWatchRelayConfig == cfg) {
@@ -1421,7 +1572,9 @@ class RustBridge internal constructor(
         host: FfiOnlineHost,
         deviceName: String = defaultDeviceName,
         forceEnroll: Boolean = false,
+        targetMonitorIndex: Int? = null,
     ) {
+        pendingConnectMonitorIndex.set(targetMonitorIndex?.takeIf { it >= 0 })
         sessionOpGen.incrementAndGet()
         scope.launch {
             sessionOpMutex.withLock {
@@ -1429,6 +1582,7 @@ class RustBridge internal constructor(
                 val ctrl = controller
                 val cfg = _importedRelayConfig.value
                 if (ctrl == null || cfg == null) {
+                    pendingConnectMonitorIndex.set(null)
                     _lastError.value = "请先配置个人 VPS 接入码"
                     return@withLock
                 }
@@ -1483,6 +1637,7 @@ class RustBridge internal constructor(
     }
 
     fun connect(roomId: String, overrideRelayConfig: FfiRelayConfig? = null) {
+        pendingConnectMonitorIndex.set(null)
         sessionOpGen.incrementAndGet()
         scope.launch {
             sessionOpMutex.withLock {
@@ -1538,6 +1693,7 @@ class RustBridge internal constructor(
     }
 
     fun disconnect() {
+        pendingConnectMonitorIndex.set(null)
         sessionOpGen.incrementAndGet()
         scope.launch {
             sessionOpMutex.withLock {

@@ -9,6 +9,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -32,6 +33,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -44,7 +46,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
@@ -227,9 +231,11 @@ fun LeftTelemetryOverlay(
 }
 
 /**
- * Persistent Liquid Glass monitor pill positioned at the bottom-left edge:
+ * Persistent Liquid Glass monitor pill positioned at the top-left edge:
  * - Single monitor (`displays.size <= 1`): calm non-clickable status pill (`屏1/1`).
- * - Multiple monitors (`displays.size > 1`): interactive Q-elastic Liquid Glass switcher (`屏1/2`...).
+ * - Multiple monitors (`displays.size > 1`) while host is locked: locked/disabled pill invoking
+ *   [onLockedBlocked] instead of switching away from the unlock screen.
+ * - Multiple monitors (`displays.size > 1`) unlocked: interactive Q-elastic Liquid Glass switcher.
  */
 @Composable
 fun LeftMonitorSwitchPill(
@@ -237,10 +243,14 @@ fun LeftMonitorSwitchPill(
     activeMonitorIndex: Int,
     onCycleMonitor: () -> Unit,
     modifier: Modifier = Modifier,
+    isHostLocked: Boolean = false,
+    onLockedBlocked: () -> Unit = {},
 ) {
     val total = displays.size.coerceAtLeast(1)
     val current = activeMonitorIndex.coerceIn(0, total - 1) + 1
-    val canSwitch = total > 1
+    val canSwitch = total > 1 && !isHostLocked
+    val isLockedBlocked = total > 1 && isHostLocked
+    val hasTapAction = total > 1
     val haptic = LocalHapticFeedback.current
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
@@ -252,7 +262,11 @@ fun LeftMonitorSwitchPill(
 
     RemoteLiquidGlassSurface(
         shape = OverlayGlassCardShape15,
-        alphaScale = if (canSwitch) 0.88f else 0.66f,
+        alphaScale = when {
+            canSwitch -> 0.88f
+            isLockedBlocked -> 0.62f
+            else -> 0.66f
+        },
         modifier = modifier
             .width(54.dp)
             .graphicsLayer {
@@ -261,16 +275,24 @@ fun LeftMonitorSwitchPill(
             }
             .testTag("LeftMonitorSwitchPill")
             .semantics {
-                contentDescription = if (canSwitch) "切换显示器" else "当前单显示器 屏1/1"
+                contentDescription = when {
+                    isLockedBlocked -> "锁屏状态下仅支持在解锁屏操作"
+                    canSwitch -> "切换显示器"
+                    else -> "当前单显示器 屏1/1"
+                }
             }
             .then(
-                if (canSwitch) {
+                if (hasTapAction) {
                     Modifier.clickable(
                         interactionSource = interactionSource,
                         indication = null,
                     ) {
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onCycleMonitor()
+                        if (isLockedBlocked) {
+                            onLockedBlocked()
+                        } else {
+                            onCycleMonitor()
+                        }
                     }
                 } else {
                     Modifier
@@ -285,14 +307,100 @@ fun LeftMonitorSwitchPill(
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             Icon(
-                imageVector = GlassIcons.DisplayMulti,
+                imageVector = if (isLockedBlocked) GlassIcons.Lock else GlassIcons.DisplayMulti,
                 contentDescription = null,
-                tint = if (canSwitch) Color.White else Color(0xFFA1A1AA),
+                tint = when {
+                    canSwitch -> Color.White
+                    isLockedBlocked -> Color(0xFFFBBF24)
+                    else -> Color(0xFFA1A1AA)
+                },
                 modifier = Modifier.size(16.dp),
             )
             Text(
                 text = "屏$current/$total",
                 color = if (canSwitch) Color.White else Color(0xFFD4D4D8),
+                fontSize = 9.sp,
+                lineHeight = 11.sp,
+                style = TextStyle(platformStyle = PlatformTextStyle(includeFontPadding = false)),
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Clip,
+            )
+        }
+    }
+}
+
+/**
+ * Matching Liquid Glass `更多` quick-actions pill stacked directly below [LeftMonitorSwitchPill].
+ * Supports both tap and rightward swipe to slide out the 2-column quick-shortcut rail.
+ */
+@Composable
+fun LeftMoreQuickPill(
+    onOpenQuickRail: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val swipeOpenThresholdPx = with(density) { 20.dp.toPx() }
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val pressScale by animateFloatAsState(
+        targetValue = if (pressed) 0.92f else 1f,
+        animationSpec = spring(dampingRatio = 0.42f, stiffness = 420f),
+        label = "morePillBounce",
+    )
+    var dragAccumPx by remember { mutableFloatStateOf(0f) }
+
+    RemoteLiquidGlassSurface(
+        shape = OverlayGlassCardShape15,
+        alphaScale = 0.88f,
+        modifier = modifier
+            .width(54.dp)
+            .graphicsLayer {
+                scaleX = pressScale
+                scaleY = pressScale
+            }
+            .testTag("LeftMoreQuickPill")
+            .semantics { contentDescription = "展开左侧快捷栏" }
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+            ) {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onOpenQuickRail()
+            }
+            .pointerInput(swipeOpenThresholdPx) {
+                detectHorizontalDragGestures(
+                    onDragStart = { dragAccumPx = 0f },
+                    onHorizontalDrag = { _, dragAmount ->
+                        dragAccumPx += dragAmount
+                        if (dragAccumPx >= swipeOpenThresholdPx) {
+                            dragAccumPx = 0f
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onOpenQuickRail()
+                        }
+                    },
+                    onDragEnd = { dragAccumPx = 0f },
+                    onDragCancel = { dragAccumPx = 0f },
+                )
+            },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 6.dp, horizontal = 3.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Icon(
+                imageVector = GlassIcons.MoreHoriz,
+                contentDescription = null,
+                tint = Color.White,
+                modifier = Modifier.size(16.dp),
+            )
+            Text(
+                text = "更多",
+                color = Color.White,
                 fontSize = 9.sp,
                 lineHeight = 11.sp,
                 style = TextStyle(platformStyle = PlatformTextStyle(includeFontPadding = false)),

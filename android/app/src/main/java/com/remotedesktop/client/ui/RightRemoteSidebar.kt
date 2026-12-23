@@ -79,6 +79,7 @@ internal fun RightRemoteSidebar(
     keyboardBarVisible: Boolean,
     showConnectionHud: Boolean,
     onSendMouseWheel: (Short, Short) -> Unit,
+    onPrepareScrollTarget: () -> Unit = {},
     onScrollStripStateChanged: (scrolling: Boolean, fingerYPx: Float, trackHeightPx: Float) -> Unit,
     onToggleDrawer: () -> Unit,
     onToggleKeyboard: () -> Unit,
@@ -98,6 +99,7 @@ internal fun RightRemoteSidebar(
     val latestTouchSettings by rememberUpdatedState(touchSettings)
     val latestDrawerExpanded by rememberUpdatedState(drawerExpanded)
     val latestOnSendWheel by rememberUpdatedState(onSendMouseWheel)
+    val latestOnPrepareScrollTarget by rememberUpdatedState(onPrepareScrollTarget)
     val latestOnScrollState by rememberUpdatedState(onScrollStripStateChanged)
     var inertiaJob by remember { mutableStateOf<Job?>(null) }
 
@@ -184,6 +186,7 @@ internal fun RightRemoteSidebar(
                                         prevMoveMs = ch.uptimeMillis
                                         lastNonZeroMoveMs = ch.uptimeMillis
                                         latestOnScrollState(true, curY, trackHeightPx)
+                                        latestOnPrepareScrollTarget()
                                         val ts = latestTouchSettings
                                         val (wheelDy, rem) = WheelScrollIntegrator.accumulate(
                                             prevAccumPx = scrollAccum,

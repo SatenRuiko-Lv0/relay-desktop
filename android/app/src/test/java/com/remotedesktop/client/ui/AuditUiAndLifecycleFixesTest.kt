@@ -419,7 +419,7 @@ class AuditUiAndLifecycleFixesTest {
             }
         }
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("跟随 (2560×1440) · 60帧 · 8M").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("跟随 (2560×1440) · 60帧 · 15M").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("防窥黑屏").performScrollTo().performClick()
         composeRule.waitForIdle()
         assertEquals(1, sentConfigs.size)

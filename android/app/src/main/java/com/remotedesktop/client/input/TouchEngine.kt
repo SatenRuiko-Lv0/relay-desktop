@@ -617,6 +617,57 @@ class TouchEngine(
         dispatcher.sendMouseWheel(dx, dy)
     }
 
+    /** Clears stale interaction coordinates whenever the captured monitor changes. */
+    fun onMonitorSwitched() {
+        lastDirectTouchNorm = null
+        fallbackCursorNormX = 0.5f
+        fallbackCursorNormY = 0.5f
+    }
+
+    /**
+     * Moves the real Windows cursor onto a valid point inside the actively captured monitor right
+     * before an external wheel strip (e.g. RightRemoteSidebar) emits `WM_MOUSEWHEEL`, so Windows
+     * delivers scroll input to the currently viewed window instead of an off-screen monitor.
+     */
+    fun syncCursorForExternalScroll() {
+        val target = when {
+            mode == InputMode.DIRECT_TOUCH -> {
+                val recent = lastDirectTouchNorm
+                if (recent != null &&
+                    recent.first.isFinite() && recent.second.isFinite() &&
+                    recent.first in 0.01f..0.99f && recent.second in 0.01f..0.99f
+                ) {
+                    recent
+                } else {
+                    val cur = currentCursorNormalized()
+                    if (cur.first.isFinite() && cur.second.isFinite() &&
+                        cur.first in 0.02f..0.98f && cur.second in 0.02f..0.98f
+                    ) {
+                        cur
+                    } else {
+                        0.5f to 0.5f
+                    }
+                }
+            }
+            else -> {
+                val cur = currentCursorNormalized()
+                if (cur.first.isFinite() && cur.second.isFinite() &&
+                    cur.first in 0.02f..0.98f && cur.second in 0.02f..0.98f
+                ) {
+                    cur
+                } else {
+                    0.5f to 0.5f
+                }
+            }
+        }
+        val nx = target.first.coerceIn(0f, 1f)
+        val ny = target.second.coerceIn(0f, 1f)
+        fallbackCursorNormX = nx
+        fallbackCursorNormY = ny
+        dispatcher.onLocalCursorAbs(nx, ny)
+        dispatcher.sendMouseMoveAbs(normalizedToU16(nx), normalizedToU16(ny))
+    }
+
     private fun syncHostCursorToVisiblePointer() {
         val (nx, ny) = currentCursorNormalized()
         dispatcher.sendMouseMoveAbs(normalizedToU16(nx), normalizedToU16(ny))

@@ -47,6 +47,9 @@ data class AppUiSettings(
     val radialMouseNormX: Float = -1f,
     val radialMouseNormY: Float = -1f,
     val quickShortcutsJson: String = "",
+    val defaultResolutionMode: String = "native", // "native" | "1080p" | "720p"
+    val defaultBitrateKbps: Int = 15000, // 8000 | 15000 | 25000 | 35000
+    val previewQuality: String = "hd", // "standard" | "hd" | "ultra"
 ) {
     fun toTouchSettings(): TouchSettings = TouchSettings(
         pointerSensitivity = cursorSensitivity,
@@ -103,10 +106,25 @@ class AppPreferences(context: Context) {
 
     fun updateSettings(transform: (AppUiSettings) -> AppUiSettings) {
         val raw = transform(_settings.value)
+        val normResMode = when (raw.defaultResolutionMode.trim().lowercase()) {
+            "1080p", "720p" -> raw.defaultResolutionMode.trim().lowercase()
+            else -> "native"
+        }
+        val normBitrate = when (raw.defaultBitrateKbps) {
+            8000, 15000, 25000, 35000 -> raw.defaultBitrateKbps
+            else -> 15000
+        }
+        val normPreviewQuality = when (raw.previewQuality.trim().lowercase()) {
+            "standard", "ultra" -> raw.previewQuality.trim().lowercase()
+            else -> "hd"
+        }
         val next = raw.copy(
             sidebarVerticalBias = if (raw.sidebarVerticalBias.isFinite()) raw.sidebarVerticalBias.coerceIn(0f, 1f) else 0.5f,
             radialMouseNormX = if (raw.radialMouseNormX.isFinite() && raw.radialMouseNormX in 0f..1f) raw.radialMouseNormX else -1f,
             radialMouseNormY = if (raw.radialMouseNormY.isFinite() && raw.radialMouseNormY in 0f..1f) raw.radialMouseNormY else -1f,
+            defaultResolutionMode = normResMode,
+            defaultBitrateKbps = normBitrate,
+            previewQuality = normPreviewQuality,
         )
         _settings.value = next
         prefs.edit()
@@ -129,6 +147,9 @@ class AppPreferences(context: Context) {
             .putFloat("radial_mouse_norm_x", next.radialMouseNormX)
             .putFloat("radial_mouse_norm_y", next.radialMouseNormY)
             .putString("quick_shortcuts_json", next.quickShortcutsJson)
+            .putString("default_resolution_mode", next.defaultResolutionMode)
+            .putInt("default_bitrate_kbps", next.defaultBitrateKbps)
+            .putString("preview_quality", next.previewQuality)
             .apply()
     }
 
@@ -229,6 +250,15 @@ class AppPreferences(context: Context) {
                 if (it.isFinite() && it in 0f..1f) it else -1f
             },
             quickShortcutsJson = prefs.getString("quick_shortcuts_json", "").orEmpty(),
+            defaultResolutionMode = prefs.getString("default_resolution_mode", "native").orEmpty().lowercase().let {
+                if (it in setOf("1080p", "720p")) it else "native"
+            },
+            defaultBitrateKbps = prefs.getInt("default_bitrate_kbps", 15000).let {
+                if (it in setOf(8000, 15000, 25000, 35000)) it else 15000
+            },
+            previewQuality = prefs.getString("preview_quality", "hd").orEmpty().lowercase().let {
+                if (it in setOf("standard", "ultra")) it else "hd"
+            },
         )
     }
 

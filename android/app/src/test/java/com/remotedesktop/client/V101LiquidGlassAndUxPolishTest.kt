@@ -369,16 +369,19 @@ class V101LiquidGlassAndUxPolishTest {
         composeRule.onNodeWithText("设置").performClick()
         composeRule.waitForIdle()
 
-        composeRule.onNodeWithTag("SettingsLazyColumn").performScrollToIndex(4)
+        composeRule.onNodeWithTag("SettingsCategory_network").performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("SettingsSubPageLazyColumn").performScrollToIndex(1)
         composeRule.waitForIdle()
         composeRule.onNodeWithText("连接与传输方式").assertIsDisplayed()
         composeRule.onNodeWithText("智能直连 (推荐)").assertIsDisplayed()
 
-        composeRule.onNodeWithTag("SettingsLazyColumn").performScrollToIndex(5)
+        composeRule.onNodeWithTag("SettingsSubPageLazyColumn").performScrollToIndex(2)
         composeRule.waitForIdle()
         composeRule.onNodeWithText("私有 VPS 节点与安全凭据").assertIsDisplayed()
 
-        composeRule.onNodeWithTag("SettingsLazyColumn").performScrollToIndex(6)
+        composeRule.onNodeWithTag("SettingsSubPageLazyColumn").performScrollToIndex(3)
         composeRule.waitForIdle()
         composeRule.onNodeWithText("VPS 中继地域防火墙 (GeoIP)").assertIsDisplayed()
         composeRule.onNodeWithText("VPS 服务端地域接入策略").assertIsDisplayed()
@@ -707,5 +710,70 @@ class V101LiquidGlassAndUxPolishTest {
         assertTrue(confirmed)
         assertFalse(dismissed)
         assertFalse(showDialog)
+    }
+
+    @Test
+    @Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi")
+    fun `Settings 3A hub renders 4 categories with live summaries and display subpage persists edits`() {
+        var uiSettings by mutableStateOf(AppUiSettings())
+        composeRule.setContent {
+            AppTheme(
+                themeMode = ThemeMode.DARK,
+                useMonet = false,
+                enableFloatingBottomBar = true,
+                enableLiquidGlass = true,
+            ) {
+                MainShell(
+                    deviceId = "DEV-SET-3A",
+                    sessionState = FfiSessionState.Disconnected,
+                    transportMode = FfiTransportMode.TCP_RELAY,
+                    savedRelayUri = null,
+                    importedRelayConfig = null,
+                    onlineHosts = emptyList(),
+                    isDiscoveringHosts = false,
+                    pairedHosts = emptyList(),
+                    connectionHistory = emptyList(),
+                    statusMessage = null,
+                    lastError = null,
+                    uiSettings = uiSettings,
+                    onUpdateUiSettings = { block -> uiSettings = block(uiSettings) },
+                    onSaveRelayUri = {},
+                    onClearRelayUri = {},
+                    onRefreshOnlineHosts = {},
+                    onConnectOnlineHost = {},
+                    onConnectPairedHost = {},
+                    onRemovePairedHost = {},
+                    onImportLegacyUri = {},
+                    onPairWithCode = { _, _, _, _ -> },
+                    onSetTransportMode = {},
+                    onClearHistory = {},
+                    onDismissError = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("设置").performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("SettingsCategory_display").assertIsDisplayed()
+        composeRule.onNodeWithTag("SettingsCategory_control").assertIsDisplayed()
+        composeRule.onNodeWithTag("SettingsCategory_network").assertIsDisplayed()
+        composeRule.onNodeWithTag("SettingsCategory_appearance").assertIsDisplayed()
+        composeRule.onNodeWithText("原画跟随 · 15M · 预览高清").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("SettingsCategory_display").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("极清").performClick()
+        composeRule.onNodeWithText("1080p").performClick()
+        composeRule.onNodeWithTag("DefaultBitrate_25000").performScrollTo().performClick()
+        composeRule.waitForIdle()
+
+        assertEquals("ultra", uiSettings.previewQuality)
+        assertEquals("1080p", uiSettings.defaultResolutionMode)
+        assertEquals(25000, uiSettings.defaultBitrateKbps)
+
+        composeRule.onNodeWithTag("SettingsSubPageBack").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("1080p · 25M · 预览极清").assertIsDisplayed()
     }
 }

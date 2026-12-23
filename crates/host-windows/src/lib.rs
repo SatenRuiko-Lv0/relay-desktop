@@ -19,10 +19,10 @@ use std::thread::JoinHandle as ThreadJoinHandle;
 use std::time::{Duration, Instant};
 
 use core_client::{
-    run_host_directory_announcer_with_preview, validate_endpoint_config, FileTrustStoreRepo,
+    run_host_directory_announcer_with_directive, validate_endpoint_config, FileTrustStoreRepo,
     HostAnnounceStatus, HostHandle, HostPreviewUpload, HostScreenState, HostSessionManager,
-    HostTransportAcceptor, RelayHostAcceptor, SessionConfig, SessionEvent, SessionState,
-    TrustStoreRepository,
+    HostTransportAcceptor, PreviewWatchDirective, RelayHostAcceptor, SessionConfig, SessionEvent,
+    SessionState, TrustStoreRepository,
 };
 use core_proto::{
     CursorState, FlowConfig, HostLockState, IdrReason, MonitorInfo, RelayEndpointConfig,
@@ -492,12 +492,49 @@ enum PreviewEncodeJob {
         screen_state: HostScreenState,
         locked: bool,
     },
+    MultiFrame {
+        frames: Vec<preview::MonitorPreviewInput>,
+        screen_state: HostScreenState,
+        locked: bool,
+    },
     MetadataOnly {
         screen_state: HostScreenState,
         locked: bool,
         width: u16,
         height: u16,
     },
+}
+
+/// Returns `true` when a remote `SwitchMonitor` request should be rejected because the Windows
+/// session is locked and the target monitor does not host the unlock screen (primary monitor).
+pub(crate) fn should_reject_monitor_switch_while_locked(
+    host_locked: bool,
+    requested_index: u32,
+    primary_index: u32,
+) -> bool {
+    host_locked && requested_index != primary_index
+}
+
+fn primary_monitor_index(list: &core_proto::MonitorList) -> u32 {
+    list.monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .map(|m| m.index)
+        .unwrap_or(0)
+}
+
+fn combine_preview_hashes(items: &[preview::MonitorPreviewInput]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325u64;
+    let mix = |acc: &mut u64, v: u64| {
+        *acc ^= v;
+        *acc = acc.wrapping_mul(0x0000_0100_0000_01b3u64);
+    };
+    mix(&mut h, items.len() as u64);
+    for item in items {
+        mix(&mut h, item.monitor_index as u64);
+        mix(&mut h, item.frame.frame_hash);
+    }
+    h
 }
 
 fn unix_now_ms() -> u64 {
@@ -800,7 +837,10 @@ impl HostRuntime {
         let display_power_watcher = preview::DisplayPowerWatcher::new(config.mock_capture);
         let display_power_state = display_power_watcher.state_atomic();
         let preview_watch_active = Arc::new(AtomicBool::new(false));
-        let (preview_watch_tx, mut preview_watch_rx) = watch::channel(false);
+        let preview_policy = Arc::new(Mutex::new(preview::PreviewEncodePolicy::default()));
+        let preview_policy_epoch = Arc::new(AtomicU64::new(0));
+        let (preview_directive_tx, mut preview_directive_rx) =
+            watch::channel(PreviewWatchDirective::default());
         let (preview_upload_tx, preview_upload_rx) =
             watch::channel::<Option<HostPreviewUpload>>(None);
         let (preview_enc_tx, preview_enc_rx) =
@@ -869,23 +909,25 @@ impl HostRuntime {
         if let Some(ep) = relay_config {
             let shut = shutdown_rx.clone();
             async_tasks.push(tokio::spawn(async move {
-                run_host_directory_announcer_with_preview(
+                run_host_directory_announcer_with_directive(
                     ep,
                     announce_status_rx,
-                    preview_watch_tx,
+                    preview_directive_tx,
                     preview_upload_rx,
                     shut,
                 )
                 .await;
             }));
         } else {
-            drop(preview_watch_tx);
+            drop(preview_directive_tx);
             drop(preview_upload_rx);
         }
 
-        // Forward directory preview_watch toggles immediately to the capture thread.
+        // Forward directory preview directives (active, budget, quality) immediately to capture & encoder threads.
         {
             let watch_flag = Arc::clone(&preview_watch_active);
+            let policy_slot = Arc::clone(&preview_policy);
+            let policy_epoch = Arc::clone(&preview_policy_epoch);
             let wake_watch = Arc::clone(&capture_wake);
             let mut shut_watch = shutdown_rx.clone();
             async_tasks.push(tokio::spawn(async move {
@@ -899,14 +941,29 @@ impl HostRuntime {
                                 break;
                             }
                         }
-                        chg = preview_watch_rx.changed() => {
+                        chg = preview_directive_rx.changed() => {
                             if chg.is_err() {
                                 watch_flag.store(false, Ordering::Release);
                                 wake_watch.notify();
                                 break;
                             }
-                            let active = *preview_watch_rx.borrow_and_update();
-                            watch_flag.store(active, Ordering::Release);
+                            let dir = *preview_directive_rx.borrow_and_update();
+                            let next_policy = preview::PreviewEncodePolicy {
+                                max_bytes: dir.max_preview_bytes,
+                                quality: dir.quality,
+                            };
+                            let mut policy_changed = false;
+                            {
+                                let mut g = policy_slot.lock().unwrap();
+                                if *g != next_policy {
+                                    *g = next_policy;
+                                    policy_changed = true;
+                                }
+                            }
+                            if policy_changed {
+                                policy_epoch.fetch_add(1, Ordering::AcqRel);
+                            }
+                            watch_flag.store(dir.active, Ordering::Release);
                             wake_watch.notify();
                         }
                     }
@@ -959,10 +1016,12 @@ impl HostRuntime {
         {
             let upload_tx = preview_upload_tx;
             let ann_prev = announce_status_tx.clone();
+            let policy_enc = Arc::clone(&preview_policy);
             let t = std::thread::Builder::new()
                 .name("rh-preview-enc".into())
                 .spawn(move || {
                     while let Ok(job) = preview_enc_rx.recv() {
+                        let active_policy = *policy_enc.lock().unwrap();
                         match job {
                             PreviewEncodeJob::MetadataOnly {
                                 screen_state,
@@ -984,7 +1043,10 @@ impl HostRuntime {
                                 frame,
                                 screen_state,
                                 locked,
-                            } => match preview::encode_captured_frame_to_preview(&frame) {
+                            } => match preview::encode_captured_frame_to_preview_with_policy(
+                                &frame,
+                                active_policy,
+                            ) {
                                 Ok(Some((w, h, jpeg))) => {
                                     update_announce_screen_state(&ann_prev, locked, screen_state);
                                     let _ = upload_tx.send(Some(HostPreviewUpload {
@@ -1013,6 +1075,48 @@ impl HostRuntime {
                                 }
                                 Err(err) => {
                                     debug!(%err, "preview thumbnail encode skipped");
+                                }
+                            },
+                            PreviewEncodeJob::MultiFrame {
+                                frames,
+                                screen_state,
+                                locked,
+                            } => match preview::encode_captured_frames_to_multi_preview_with_policy(
+                                &frames,
+                                active_policy,
+                            ) {
+                                Ok(Some((w, h, bytes))) => {
+                                    update_announce_screen_state(&ann_prev, locked, screen_state);
+                                    let _ = upload_tx.send(Some(HostPreviewUpload {
+                                        screen_state,
+                                        locked,
+                                        width: w,
+                                        height: h,
+                                        captured_at_ms: unix_now_ms(),
+                                        jpeg_bytes: Some(bytes),
+                                    }));
+                                }
+                                Ok(None) => {
+                                    let (fb_w, fb_h) = frames
+                                        .first()
+                                        .map(|m| (m.orig_width, m.orig_height))
+                                        .unwrap_or((1920, 1080));
+                                    update_announce_screen_state(
+                                        &ann_prev,
+                                        locked,
+                                        HostScreenState::ScreenOff,
+                                    );
+                                    let _ = upload_tx.send(Some(HostPreviewUpload {
+                                        screen_state: HostScreenState::ScreenOff,
+                                        locked,
+                                        width: fb_w,
+                                        height: fb_h,
+                                        captured_at_ms: unix_now_ms(),
+                                        jpeg_bytes: None,
+                                    }));
+                                }
+                                Err(err) => {
+                                    debug!(%err, "multi-monitor preview encode skipped");
                                 }
                             },
                         }
@@ -1046,6 +1150,7 @@ impl HostRuntime {
             let shut_flag = Arc::clone(&shutdown_flag);
             let wake_sig = Arc::clone(&capture_wake);
             let preview_watch_cap = Arc::clone(&preview_watch_active);
+            let preview_policy_epoch_cap = Arc::clone(&preview_policy_epoch);
             let power_state_cap = Arc::clone(&display_power_state);
             let disp_mgr_cap = Arc::clone(&display_mgr);
             let ann_cap = announce_status_tx.clone();
@@ -1072,6 +1177,7 @@ impl HostRuntime {
                         rtt_cap,
                         cap_pacing_us,
                         preview_watch_cap,
+                        preview_policy_epoch_cap,
                         power_state_cap,
                         disp_mgr_cap,
                         ann_cap,
@@ -1585,6 +1691,8 @@ impl HostRuntime {
                                 let dry_init = ctrl.is_dry_run();
                                 let uipi_init = ctrl.uipi_blocked_seq();
                                 let locked_init_flag = Arc::clone(&host_locked_ev);
+                                let ipc_init_lock = Arc::clone(&ipc);
+                                let supports_mon_init = Arc::clone(&supports_monitors_ev);
                                 tokio::spawn(async move {
                                     let (locked, svc_ready) = tokio::task::spawn_blocking(move || {
                                         if dry_init {
@@ -1599,6 +1707,17 @@ impl HostRuntime {
                                     .await
                                     .unwrap_or((false, false));
                                     locked_init_flag.store(locked, Ordering::Release);
+                                    if locked {
+                                        let list_now = ipc_init_lock.current_monitor_list();
+                                        let primary_idx = primary_monitor_index(&list_now);
+                                        if list_now.active_index != primary_idx {
+                                            let _ = ipc_init_lock.switch_monitor(primary_idx);
+                                            if supports_mon_init.load(Ordering::Acquire) {
+                                                let updated = ipc_init_lock.current_monitor_list();
+                                                let _ = sess_init.send_monitor_list(updated).await;
+                                            }
+                                        }
+                                    }
                                     let _ = sess_init
                                         .send_host_lock_state(HostLockState {
                                             locked,
@@ -1884,6 +2003,26 @@ impl HostRuntime {
                         }
                         SessionEvent::SwitchMonitor(sm) => {
                             supports_monitors_ev.store(true, Ordering::Release);
+                            let list_now = ipc.current_monitor_list();
+                            let primary_idx = primary_monitor_index(&list_now);
+                            if should_reject_monitor_switch_while_locked(
+                                host_locked_ev.load(Ordering::Acquire),
+                                sm.monitor_index,
+                                primary_idx,
+                            ) {
+                                info!(
+                                    requested = sm.monitor_index,
+                                    primary_idx,
+                                    "rejected SwitchMonitor while Windows session is locked"
+                                );
+                                let updated = if list_now.active_index != primary_idx {
+                                    ipc.switch_monitor(primary_idx).unwrap_or(list_now)
+                                } else {
+                                    list_now
+                                };
+                                let _ = handle.session().send_monitor_list(updated).await;
+                                continue;
+                            }
                             match ipc.switch_monitor(sm.monitor_index) {
                                 Ok(list) => {
                                     let is_lan = lan_direct_ev.load(Ordering::Acquire);
@@ -2251,13 +2390,31 @@ impl HostRuntime {
                                 }
                                 let polled = lock_poll_state.lock().unwrap().take();
                                 if let Some((locked, svc_ready, prev_locked_global)) = polled {
-                                    if !locked {
+                                    if locked {
+                                        let list_now = ipc_poll.current_monitor_list();
+                                        let primary_idx = primary_monitor_index(&list_now);
+                                        if list_now.active_index != primary_idx {
+                                            info!(
+                                                from = list_now.active_index,
+                                                to = primary_idx,
+                                                "auto-switching capture back to primary unlock screen on lock"
+                                            );
+                                            if let Ok(updated) = ipc_poll.switch_monitor(primary_idx)
+                                            {
+                                                if supports_monitors_poll.load(Ordering::Acquire) {
+                                                    let _ = sess_poll
+                                                        .send_monitor_list(updated)
+                                                        .await;
+                                                }
+                                            }
+                                        }
+                                    } else {
                                         *last_lock_hint_poll.lock().unwrap() = None;
                                     }
                                     if prev_locked_global && !locked {
-                                        // Desktop just unlocked: always trigger fresh VideoConfig +
-                                        // IDR and immediate WGC -> DXGI capture recovery even if
-                                        // client never polled QueryLockState.
+                                        // Desktop just unlocked: stay on primary monitor, always
+                                        // trigger fresh VideoConfig + IDR and immediate WGC -> DXGI
+                                        // capture recovery even if client never polled QueryLockState.
                                         ipc_poll
                                             .need_video_config_flag
                                             .store(true, Ordering::Release);
@@ -2265,6 +2422,10 @@ impl HostRuntime {
                                             .force_idr_flag
                                             .store(true, Ordering::Release);
                                         dxgi_recovery_poll.store(true, Ordering::Release);
+                                        if supports_monitors_poll.load(Ordering::Acquire) {
+                                            let list = ipc_poll.current_monitor_list();
+                                            let _ = sess_poll.send_monitor_list(list).await;
+                                        }
                                     }
                                     if supports_lock_poll.load(Ordering::Acquire) {
                                         let uipi_seq = ctrl_poll.uipi_blocked_seq();
@@ -2403,6 +2564,7 @@ fn run_capture_thread(
     ewma_rtt: Arc<AtomicU64>,
     pacing_interval_us: Arc<AtomicU64>,
     preview_watch_active: Arc<AtomicBool>,
+    preview_policy_epoch: Arc<AtomicU64>,
     display_power_state: Arc<AtomicU8>,
     disp_mgr: Arc<dyn DisplayManager>,
     announce_status_tx: watch::Sender<HostAnnounceStatus>,
@@ -2420,15 +2582,19 @@ fn run_capture_thread(
     let mut next_deadline: Option<Instant> = None;
 
     let mut capturer: Option<AutoCapturer> = None;
+    let mut idle_extra_capturers: Vec<(u32, Option<AutoCapturer>, Option<CapturedFrame>)> =
+        Vec::new();
     let mut winlogon_reader: Option<crate::winlogon_capture::WinlogonShmReader> = None;
     let mut was_host_locked = false;
     let mut last_winlogon_ping: Option<Instant> = None;
     let mut last_preview_watch = false;
+    let mut seen_preview_policy_epoch = preview_policy_epoch.load(Ordering::Acquire);
     let mut last_preview_sent_at: Option<Instant> = None;
     let mut last_preview_hash: u64 = 0;
     let mut last_preview_state = HostScreenState::Unknown;
     let mut last_preview_locked = false;
     let mut idle_no_frame_count: u8 = 0;
+    let mut idle_partial_multi_ticks: u32 = 0;
     let mut target = CaptureTarget {
         width: (init_target.width.max(2) & !1).max(2),
         height: (init_target.height.max(2) & !1).max(2),
@@ -2485,12 +2651,18 @@ fn run_capture_thread(
         }
 
         let watch_on = preview_watch_active.load(Ordering::Acquire);
+        let cur_policy_epoch = preview_policy_epoch.load(Ordering::Acquire);
         if watch_on != last_preview_watch {
             last_preview_watch = watch_on;
             last_preview_sent_at = None;
             last_preview_hash = 0;
             last_preview_state = HostScreenState::Unknown;
             idle_no_frame_count = 0;
+            idle_partial_multi_ticks = 0;
+        }
+        if cur_policy_epoch != seen_preview_policy_epoch {
+            seen_preview_policy_epoch = cur_policy_epoch;
+            last_preview_hash = 0;
         }
 
         if !connected.load(Ordering::Acquire) {
@@ -2500,6 +2672,7 @@ fn run_capture_thread(
             no_frame_since = None;
             if !watch_on {
                 idle_no_frame_count = 0;
+                idle_extra_capturers.clear();
                 if winlogon_reader.take().is_some() || was_host_locked {
                     system_ops::stop_winlogon_capture();
                     was_host_locked = false;
@@ -2538,6 +2711,7 @@ fn run_capture_thread(
             };
 
             if disp_mgr.current().privacy_screen {
+                idle_extra_capturers.clear();
                 let locked = mode != crate::config::CaptureMode::Mock && system_ops::is_session_locked();
                 emit_meta(
                     HostScreenState::PrivacyBlackout,
@@ -2557,6 +2731,7 @@ fn run_capture_thread(
             }
 
             if display_power_state.load(Ordering::Acquire) == 0 {
+                idle_extra_capturers.clear();
                 if winlogon_reader.take().is_some() || was_host_locked {
                     system_ops::stop_winlogon_capture();
                     was_host_locked = false;
@@ -2586,6 +2761,7 @@ fn run_capture_thread(
 
             let locked = mode != crate::config::CaptureMode::Mock && system_ops::is_session_locked();
             if locked {
+                idle_extra_capturers.clear();
                 if !was_host_locked {
                     was_host_locked = true;
                     capturer = None;
@@ -2743,6 +2919,212 @@ fn run_capture_thread(
                 }
             }
 
+            let mut idle_monitors = if mode == crate::config::CaptureMode::Mock {
+                mock_monitors.clone()
+            } else {
+                crate::capture::enumerate_monitors()
+            };
+            idle_monitors.sort_by_key(|m| m.index);
+            idle_monitors.truncate(preview::MAX_MULTI_PREVIEW_MONITORS);
+
+            if idle_monitors.len() >= 2 {
+                // Capture primary target monitor via `capturer` (keeping cached `last_frame` on static desktop).
+                let target_meta = idle_monitors
+                    .iter()
+                    .find(|m| m.index == target.monitor_index)
+                    .cloned();
+                let mut target_frame_out: Option<CapturedFrame> = None;
+                if let Some(ref mut c) = capturer {
+                    match c.capture_next() {
+                        Ok(Some(frame)) => {
+                            last_frame = Some(frame.clone());
+                            target_frame_out = Some(frame);
+                        }
+                        Ok(None) => {
+                            target_frame_out = last_frame.clone();
+                        }
+                        Err(err) => {
+                            debug!(%err, monitor_index = target.monitor_index, "idle multi-preview capture error");
+                            capturer = None;
+                            target_frame_out = last_frame.clone();
+                        }
+                    }
+                }
+
+                // Prune extra capturers for monitors that vanished or match `target.monitor_index`.
+                idle_extra_capturers.retain(|(idx, _, _)| {
+                    *idx != target.monitor_index && idle_monitors.iter().any(|m| m.index == *idx)
+                });
+
+                let mut collected: Vec<preview::MonitorPreviewInput> =
+                    Vec::with_capacity(idle_monitors.len());
+                if let (Some(tm), Some(tf)) = (target_meta, target_frame_out) {
+                    collected.push(preview::MonitorPreviewInput {
+                        monitor_index: tm.index,
+                        is_primary: tm.is_primary,
+                        orig_width: tm.width,
+                        orig_height: tm.height,
+                        frame: tf,
+                    });
+                }
+
+                for mon in idle_monitors
+                    .iter()
+                    .filter(|m| m.index != target.monitor_index)
+                {
+                    let pos = match idle_extra_capturers
+                        .iter()
+                        .position(|(idx, _, _)| *idx == mon.index)
+                    {
+                        Some(p) => p,
+                        None => {
+                            idle_extra_capturers.push((mon.index, None, None));
+                            idle_extra_capturers.len() - 1
+                        }
+                    };
+                    let entry = &mut idle_extra_capturers[pos];
+                    if entry.1.is_none() {
+                        let init_extra = if mode == crate::config::CaptureMode::Mock {
+                            let bounds = CaptureBounds::from_rect(
+                                mon.left,
+                                mon.top,
+                                mon.left.saturating_add(mon.width as i32),
+                                mon.top.saturating_add(mon.height as i32),
+                            );
+                            AutoCapturer::new_mock_with_options(
+                                mon.width,
+                                mon.height,
+                                target.fps,
+                                bounds,
+                                mon.index,
+                                mock_timeout_after_first,
+                            )
+                        } else {
+                            AutoCapturer::new_for_monitor(
+                                mon.width,
+                                mon.height,
+                                target.fps,
+                                mode,
+                                mon.index,
+                            )
+                        };
+                        match init_extra {
+                            Ok(c) => entry.1 = Some(c),
+                            Err(err) => {
+                                debug!(%err, monitor_index = mon.index, "idle extra preview capturer unavailable");
+                            }
+                        }
+                    }
+                    let mut extra_frame_out: Option<CapturedFrame> = None;
+                    if let Some(ref mut ec) = entry.1 {
+                        let warmup_attempts = if entry.2.is_none() { 6 } else { 1 };
+                        let mut extra_result: Option<CapturedFrame> = None;
+                        for attempt in 0..warmup_attempts {
+                            if attempt > 0 {
+                                if connected.load(Ordering::Acquire)
+                                    || shutdown_flag.load(Ordering::Acquire)
+                                    || *shutdown_rx.borrow()
+                                {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(25));
+                            }
+                            match ec.capture_next() {
+                                Ok(Some(f)) => {
+                                    entry.2 = Some(f.clone());
+                                    extra_result = Some(f);
+                                    break;
+                                }
+                                Ok(None) => {
+                                    extra_result = entry.2.clone();
+                                }
+                                Err(err) => {
+                                    debug!(%err, monitor_index = mon.index, "idle extra preview capture error");
+                                    entry.1 = None;
+                                    extra_result = entry.2.clone();
+                                    break;
+                                }
+                            }
+                        }
+                        extra_frame_out = extra_result;
+                    }
+                    if let Some(ef) = extra_frame_out {
+                        collected.push(preview::MonitorPreviewInput {
+                            monitor_index: mon.index,
+                            is_primary: mon.is_primary,
+                            orig_width: mon.width,
+                            orig_height: mon.height,
+                            frame: ef,
+                        });
+                    }
+                }
+
+                if !collected.is_empty() {
+                    if collected.len() < idle_monitors.len() && idle_partial_multi_ticks < 3 {
+                        idle_partial_multi_ticks += 1;
+                        debug!(
+                            collected = collected.len(),
+                            expected = idle_monitors.len(),
+                            tick = idle_partial_multi_ticks,
+                            "suppressing partial idle multi-monitor preview while secondary warms up"
+                        );
+                        capture_wake.wait_preview_interval(
+                            Duration::from_millis(250),
+                            &connected,
+                            &preview_watch_active,
+                            &shutdown_flag,
+                        );
+                        continue;
+                    }
+                    if collected.len() >= idle_monitors.len() {
+                        idle_partial_multi_ticks = 0;
+                    }
+                    collected.sort_by_key(|m| m.monitor_index);
+                    idle_no_frame_count = 0;
+                    let combined_hash = combine_preview_hashes(&collected);
+                    if combined_hash != last_preview_hash
+                        || last_preview_state != HostScreenState::Active
+                        || last_preview_locked
+                    {
+                        let _ = preview_enc_tx.try_send(PreviewEncodeJob::MultiFrame {
+                            frames: collected,
+                            screen_state: HostScreenState::Active,
+                            locked: false,
+                        });
+                        last_preview_hash = combined_hash;
+                        last_preview_state = HostScreenState::Active;
+                        last_preview_locked = false;
+                        last_preview_sent_at = Some(Instant::now());
+                        update_announce_screen_state(
+                            &announce_status_tx,
+                            false,
+                            HostScreenState::Active,
+                        );
+                    }
+                } else {
+                    idle_no_frame_count = idle_no_frame_count.saturating_add(1);
+                    if idle_no_frame_count >= 2 {
+                        emit_meta(
+                            HostScreenState::ScreenOff,
+                            false,
+                            &mut last_preview_state,
+                            &mut last_preview_locked,
+                            &mut last_preview_sent_at,
+                            &mut last_preview_hash,
+                        );
+                    }
+                }
+
+                capture_wake.wait_preview_interval(
+                    PREVIEW_INTERVAL,
+                    &connected,
+                    &preview_watch_active,
+                    &shutdown_flag,
+                );
+                continue;
+            }
+
+            idle_extra_capturers.clear();
             if let Some(ref mut c) = capturer {
                 match c.capture_next() {
                     Ok(Some(frame)) => {
@@ -2827,6 +3209,9 @@ fn run_capture_thread(
                 &shutdown_flag,
             );
             continue;
+        }
+        if !idle_extra_capturers.is_empty() {
+            idle_extra_capturers.clear();
         }
         if boost_guard.is_none() && mode != crate::config::CaptureMode::Mock {
             boost_guard = Some(os_timing::SessionBoostGuard::acquire());
@@ -3685,5 +4070,16 @@ mod pacing_tests {
             resolve_effective_session_fps(HostFpsSelection::Fixed(120), false, None, 120, 60),
             120
         );
+    }
+
+    #[test]
+    fn lock_screen_monitor_switch_guard_allows_only_primary() {
+        assert!(!should_reject_monitor_switch_while_locked(true, 0, 0));
+        assert!(should_reject_monitor_switch_while_locked(true, 1, 0));
+        assert!(should_reject_monitor_switch_while_locked(true, 2, 0));
+        assert!(!should_reject_monitor_switch_while_locked(false, 0, 0));
+        assert!(!should_reject_monitor_switch_while_locked(false, 1, 0));
+        assert!(!should_reject_monitor_switch_while_locked(true, 1, 1));
+        assert!(should_reject_monitor_switch_while_locked(true, 0, 1));
     }
 }

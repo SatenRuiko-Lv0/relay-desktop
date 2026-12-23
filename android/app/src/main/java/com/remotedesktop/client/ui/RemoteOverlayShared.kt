@@ -149,10 +149,30 @@ data class ControlPanelUiState(
     val selectedHeight: Int = 0,
     val selectedFps: Int = 60,
     val maxFpsMode: Boolean = false,
-    val selectedMaxBitrate: UInt = 8000u,
+    val selectedMaxBitrate: UInt = 15000u,
     val selectedCodec: FfiVideoCodec = FfiVideoCodec.H264,
     val directCommitEnabled: Boolean = true,
 )
+
+internal fun resolveResolutionModeDims(mode: String): Pair<Int, Int> = when (mode.trim().lowercase()) {
+    "1080p" -> 1920 to 1080
+    "720p" -> 1280 to 720
+    else -> 0 to 0
+}
+
+internal fun buildInitialControlPanelUiState(
+    uiSettings: AppUiSettings,
+    directCommitEnabled: Boolean = true,
+): ControlPanelUiState {
+    val (w, h) = resolveResolutionModeDims(uiSettings.defaultResolutionMode)
+    val bitrate = uiSettings.defaultBitrateKbps.coerceIn(2000, 35000).toUInt()
+    return ControlPanelUiState(
+        selectedWidth = w,
+        selectedHeight = h,
+        selectedMaxBitrate = bitrate,
+        directCommitEnabled = directCommitEnabled,
+    )
+}
 
 internal fun buildDisplayConfig(state: ControlPanelUiState): FfiDisplayConfig = FfiDisplayConfig(
     targetWidth = state.selectedWidth.coerceAtLeast(0).toUShort(),

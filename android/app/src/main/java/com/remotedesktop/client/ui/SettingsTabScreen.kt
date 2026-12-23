@@ -2,6 +2,14 @@ package com.remotedesktop.client.ui
 
 import android.os.Build
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -40,6 +48,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -71,6 +80,15 @@ import uniffi.core_client_ffi.FfiVpsRegion
 
 private val NetworkModeCardShape = ContinuousRoundedRectangle(15.dp)
 private val GeoOptionShape = ContinuousRoundedRectangle(12.dp)
+private val CategoryIconShape = ContinuousRoundedRectangle(10.dp)
+
+internal enum class SettingsSubPage(val title: String) {
+    HUB("设置"),
+    DISPLAY_QUALITY("画面与画质"),
+    CONTROL_MOUSE("操控与鼠标"),
+    NETWORK_NODE("网络与安全节点"),
+    APPEARANCE("外观与液态玻璃"),
+}
 
 @Composable
 internal fun SettingsTabScreen(
@@ -97,8 +115,13 @@ internal fun SettingsTabScreen(
     val colors = MaterialTheme.colorScheme
     val latestOnRefreshGeoPolicy by rememberUpdatedState(onRefreshRelayGeoPolicy)
 
+    var activeSubPage by remember { mutableStateOf(SettingsSubPage.HUB) }
     var pendingGeoConfirmMode by remember { mutableStateOf<FfiGeoPolicyMode?>(null) }
     var pendingUserGeoUpdate by remember { mutableStateOf(false) }
+
+    BackHandler(enabled = activeSubPage != SettingsSubPage.HUB) {
+        activeSubPage = SettingsSubPage.HUB
+    }
 
     LaunchedEffect(importedRelayConfig?.wssUrl, importedRelayConfig?.relayToken) {
         if (importedRelayConfig != null) {
@@ -122,17 +145,231 @@ internal fun SettingsTabScreen(
         }
     }
 
-    val sensitivitySteps = remember { listOf(60, 100, 125, 160, 220) }
-    val sensitivityIndex = remember(uiSettings.cursorSensitivity) {
-        val current = (uiSettings.cursorSensitivity * 100f).roundToInt()
-        sensitivitySteps.indices.minByOrNull { abs(sensitivitySteps[it] - current) } ?: 2
+    val displaySummary = remember(
+        uiSettings.defaultResolutionMode,
+        uiSettings.defaultBitrateKbps,
+        uiSettings.previewQuality,
+    ) {
+        val res = when (uiSettings.defaultResolutionMode) {
+            "1080p" -> "1080p"
+            "720p" -> "720p"
+            else -> "原画跟随"
+        }
+        val bitrate = "${(uiSettings.defaultBitrateKbps / 1000).coerceAtLeast(1)}M"
+        val prev = when (uiSettings.previewQuality) {
+            "standard" -> "预览标准"
+            "ultra" -> "预览极清"
+            else -> "预览高清"
+        }
+        "$res · $bitrate · $prev"
     }
-    val scrollSteps = remember { listOf(60, 100, 150, 200) }
-    val scrollIndex = remember(uiSettings.scrollSpeed) {
-        val current = (uiSettings.scrollSpeed * 100f).roundToInt()
-        scrollSteps.indices.minByOrNull { abs(scrollSteps[it] - current) } ?: 1
+    val controlSummary = remember(
+        uiSettings.defaultInputMode,
+        uiSettings.cursorSensitivity,
+        uiSettings.scrollSpeed,
+    ) {
+        val mode = if (uiSettings.defaultInputMode == InputMode.TRACKPAD) "传统鼠标" else "Win 触控"
+        String.format(
+            Locale.US,
+            "%s · 灵敏度 %.2fx · 滚轮 %.1fx",
+            mode,
+            uiSettings.cursorSensitivity,
+            uiSettings.scrollSpeed,
+        )
+    }
+    val networkSummary = remember(p2pEnabled, importedRelayConfig, relayGeoPolicy.status) {
+        val tx = if (p2pEnabled) "智能直连" else "仅走中继"
+        val node = when {
+            importedRelayConfig == null -> "未配置节点"
+            relayGeoPolicy.status?.effective == FfiGeoPolicyMode.BLOCK_CN -> "拦截CN"
+            relayGeoPolicy.status?.effective == FfiGeoPolicyMode.BLOCK_NON_CN -> "拦截海外"
+            relayGeoPolicy.status?.effective == FfiGeoPolicyMode.ALLOW_ALL -> "全部放行"
+            else -> "已配置节点"
+        }
+        "$tx · $node"
+    }
+    val appearanceSummary = remember(uiSettings.enableLiquidGlass, uiSettings.enableFloatingBottomBar) {
+        val glass = if (uiSettings.enableLiquidGlass) "液态玻璃开" else "简约纯色"
+        val bar = if (uiSettings.enableFloatingBottomBar) "悬浮底栏" else "贴底导航"
+        "$glass · $bar"
     }
 
+    AnimatedContent(
+        targetState = activeSubPage,
+        transitionSpec = {
+            val goingForward = targetState != SettingsSubPage.HUB
+            if (goingForward) {
+                (slideInHorizontally(tween(240)) { it / 3 } + fadeIn(tween(200))) togetherWith
+                    (slideOutHorizontally(tween(220)) { -it / 5 } + fadeOut(tween(150)))
+            } else {
+                (slideInHorizontally(tween(220)) { -it / 5 } + fadeIn(tween(200))) togetherWith
+                    (slideOutHorizontally(tween(240)) { it / 3 } + fadeOut(tween(150)))
+            }
+        },
+        label = "SettingsSubPageTransition",
+        modifier = Modifier.fillMaxSize(),
+    ) { page ->
+        when (page) {
+            SettingsSubPage.HUB -> {
+                SettingsHubContent(
+                    uiSettings = uiSettings,
+                    importedRelayConfig = importedRelayConfig,
+                    displaySummary = displaySummary,
+                    controlSummary = controlSummary,
+                    networkSummary = networkSummary,
+                    appearanceSummary = appearanceSummary,
+                    accent = accent,
+                    isDark = isDark,
+                    topInset = topInset,
+                    startInset = startInset,
+                    endInset = endInset,
+                    bottomBarClearance = bottomBarClearance,
+                    onUpdateUiSettings = onUpdateUiSettings,
+                    onOpenSubPage = { activeSubPage = it },
+                    onOpenVpsConfig = onOpenVpsConfig,
+                )
+            }
+
+            SettingsSubPage.DISPLAY_QUALITY -> {
+                SettingsDisplayQualitySubPage(
+                    uiSettings = uiSettings,
+                    accent = accent,
+                    isDark = isDark,
+                    topInset = topInset,
+                    startInset = startInset,
+                    endInset = endInset,
+                    bottomBarClearance = bottomBarClearance,
+                    onBack = { activeSubPage = SettingsSubPage.HUB },
+                    onUpdateUiSettings = onUpdateUiSettings,
+                )
+            }
+
+            SettingsSubPage.CONTROL_MOUSE -> {
+                SettingsControlMouseSubPage(
+                    uiSettings = uiSettings,
+                    accent = accent,
+                    topInset = topInset,
+                    startInset = startInset,
+                    endInset = endInset,
+                    bottomBarClearance = bottomBarClearance,
+                    onBack = { activeSubPage = SettingsSubPage.HUB },
+                    onUpdateUiSettings = onUpdateUiSettings,
+                )
+            }
+
+            SettingsSubPage.NETWORK_NODE -> {
+                SettingsNetworkNodeSubPage(
+                    p2pEnabled = p2pEnabled,
+                    importedRelayConfig = importedRelayConfig,
+                    relayGeoPolicy = relayGeoPolicy,
+                    savedUnlockHostCount = savedUnlockHostCount,
+                    accent = accent,
+                    isDark = isDark,
+                    topInset = topInset,
+                    startInset = startInset,
+                    endInset = endInset,
+                    bottomBarClearance = bottomBarClearance,
+                    onBack = { activeSubPage = SettingsSubPage.HUB },
+                    onSelectNetworkMode = onSelectNetworkMode,
+                    onRefreshRelayGeoPolicy = onRefreshRelayGeoPolicy,
+                    onSelectGeoPolicy = { targetMode ->
+                        val status = relayGeoPolicy.status
+                        if (status == null || relayGeoPolicy.loading || targetMode == status.configured) {
+                            return@SettingsNetworkNodeSubPage
+                        }
+                        val targetEffective = resolveTargetGeoEffective(targetMode, status.vpsRegion)
+                        val triggersLockoutConfirm =
+                            (targetEffective == FfiGeoPolicyMode.BLOCK_CN || targetEffective == FfiGeoPolicyMode.BLOCK_NON_CN) &&
+                                targetEffective != status.effective
+                        if (triggersLockoutConfirm) {
+                            pendingGeoConfirmMode = targetMode
+                        } else {
+                            pendingUserGeoUpdate = true
+                            onUpdateRelayGeoPolicy(targetMode)
+                        }
+                    },
+                    onOpenVpsConfig = onOpenVpsConfig,
+                    onClearRelayUri = onClearRelayUri,
+                    onClearAllUnlockCredentials = onClearAllUnlockCredentials,
+                )
+            }
+
+            SettingsSubPage.APPEARANCE -> {
+                SettingsAppearanceSubPage(
+                    uiSettings = uiSettings,
+                    accent = accent,
+                    topInset = topInset,
+                    startInset = startInset,
+                    endInset = endInset,
+                    bottomBarClearance = bottomBarClearance,
+                    onBack = { activeSubPage = SettingsSubPage.HUB },
+                    onUpdateUiSettings = onUpdateUiSettings,
+                )
+            }
+        }
+    }
+
+    val confirmMode = pendingGeoConfirmMode
+    if (confirmMode != null) {
+        val targetEffective = resolveTargetGeoEffective(confirmMode, relayGeoPolicy.status?.vpsRegion)
+        val targetDetail = if (confirmMode == FfiGeoPolicyMode.AUTO) {
+            "智能默认（生效：${formatGeoEffectiveBadge(targetEffective)}）"
+        } else {
+            formatGeoEffectiveBadge(confirmMode)
+        }
+        LiquidGlassDialog(
+            onDismissRequest = { pendingGeoConfirmMode = null },
+            title = "确认切换地域访问策略？",
+            darkSurface = isDark,
+            confirmButton = {
+                LiquidGlassActionButton(
+                    label = "确认切换",
+                    destructive = true,
+                    darkSurface = isDark,
+                    onClick = {
+                        pendingGeoConfirmMode = null
+                        pendingUserGeoUpdate = true
+                        onUpdateRelayGeoPolicy(confirmMode)
+                    },
+                )
+            },
+            dismissButton = {
+                LiquidGlassActionButton(
+                    label = "取消",
+                    darkSurface = isDark,
+                    onClick = { pendingGeoConfirmMode = null },
+                )
+            },
+        ) {
+            Text(
+                text = "即将切换为：$targetDetail\n切换该策略可能导致当前处于被拦截区域的手机/电脑立即无法连接中继，确定应用吗？",
+                fontSize = 13.5.sp,
+                lineHeight = 19.sp,
+                color = colors.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SettingsHubContent(
+    uiSettings: AppUiSettings,
+    importedRelayConfig: FfiRelayConfig?,
+    displaySummary: String,
+    controlSummary: String,
+    networkSummary: String,
+    appearanceSummary: String,
+    accent: Color,
+    isDark: Boolean,
+    topInset: Dp,
+    startInset: Dp,
+    endInset: Dp,
+    bottomBarClearance: Dp,
+    onUpdateUiSettings: ((AppUiSettings) -> AppUiSettings) -> Unit,
+    onOpenSubPage: (SettingsSubPage) -> Unit,
+    onOpenVpsConfig: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
     LazyColumn(
         contentPadding = PaddingValues(
             start = startInset + 16.dp,
@@ -140,7 +377,7 @@ internal fun SettingsTabScreen(
             top = topInset + 12.dp,
             bottom = bottomBarClearance + 16.dp,
         ),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
         modifier = Modifier
             .fillMaxSize()
             .testTag("SettingsLazyColumn"),
@@ -167,64 +404,368 @@ internal fun SettingsTabScreen(
         }
 
         item {
-            SectionHeader("外观与液态玻璃")
-            Spacer(Modifier.height(4.dp))
             ShellCard {
                 Column(modifier = Modifier.fillMaxWidth()) {
-                    SettingSwitchRow(
-                        title = "液态玻璃质感",
-                        summary = "全界面（含投屏左右边栏与抽屉）启用半透明高光玻璃卡片与圆角",
-                        checked = uiSettings.enableLiquidGlass,
-                        accent = accent,
-                        icon = GlassIcons.LiquidDrop,
-                        onCheckedChange = { on -> onUpdateUiSettings { it.copy(enableLiquidGlass = on) } },
+                    SettingsCategoryRow(
+                        icon = GlassIcons.Display,
+                        badgeColor = Color(0xFF0A84FF),
+                        title = "画面与画质",
+                        summary = displaySummary,
+                        isDark = isDark,
+                        modifier = Modifier.testTag("SettingsCategory_display"),
+                        onClick = { onOpenSubPage(SettingsSubPage.DISPLAY_QUALITY) },
                     )
-                    if (uiSettings.enableLiquidGlass && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        HorizontalDivider(
-                            color = colors.outlineVariant,
-                            modifier = Modifier.padding(horizontal = 16.dp),
-                        )
-                        SettingSwitchRow(
-                            title = "实时光学折射模糊",
-                            summary = "悬浮胶囊底栏启用 AGSL 实时背景模糊与边缘折射高光",
-                            checked = uiSettings.enableBlur,
-                            accent = accent,
-                            icon = GlassIcons.BlurLayers,
-                            onCheckedChange = { on -> onUpdateUiSettings { it.copy(enableBlur = on) } },
-                        )
-                    }
                     HorizontalDivider(
                         color = colors.outlineVariant,
-                        modifier = Modifier.padding(horizontal = 16.dp),
+                        modifier = Modifier.padding(start = 64.dp, end = 16.dp),
                     )
-                    SettingSwitchRow(
-                        title = "悬浮胶囊底栏",
-                        summary = "关闭后切换为贴底导航栏",
-                        checked = uiSettings.enableFloatingBottomBar,
+                    SettingsCategoryRow(
+                        icon = GlassIcons.Mouse,
+                        badgeColor = Color(0xFF5E5CE6),
+                        title = "操控与鼠标",
+                        summary = controlSummary,
+                        isDark = isDark,
+                        modifier = Modifier.testTag("SettingsCategory_control"),
+                        onClick = { onOpenSubPage(SettingsSubPage.CONTROL_MOUSE) },
+                    )
+                    HorizontalDivider(
+                        color = colors.outlineVariant,
+                        modifier = Modifier.padding(start = 64.dp, end = 16.dp),
+                    )
+                    SettingsCategoryRow(
+                        icon = GlassIcons.Shield,
+                        badgeColor = Color(0xFF30D158),
+                        title = "网络与安全节点",
+                        summary = networkSummary,
+                        isDark = isDark,
+                        modifier = Modifier.testTag("SettingsCategory_network"),
+                        onClick = { onOpenSubPage(SettingsSubPage.NETWORK_NODE) },
+                    )
+                    HorizontalDivider(
+                        color = colors.outlineVariant,
+                        modifier = Modifier.padding(start = 64.dp, end = 16.dp),
+                    )
+                    SettingsCategoryRow(
+                        icon = GlassIcons.LiquidDrop,
+                        badgeColor = Color(0xFF00B4D8),
+                        title = "外观与液态玻璃",
+                        summary = appearanceSummary,
+                        isDark = isDark,
+                        modifier = Modifier.testTag("SettingsCategory_appearance"),
+                        onClick = { onOpenSubPage(SettingsSubPage.APPEARANCE) },
+                    )
+                }
+            }
+        }
+
+        item {
+            ShellCard {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Text(
+                            text = "当前私有节点",
+                            color = colors.onSurface,
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        val relayHost = importedRelayConfig?.let { extractRelayHost(it.wssUrl) }
+                        if (relayHost != null) {
+                            BlurredSecretChip(
+                                secretText = relayHost,
+                                revealDurationSec = 5,
+                                accent = accent,
+                                textColor = colors.onSurfaceVariant,
+                                fontSize = 12.sp,
+                            )
+                        } else {
+                            Text(
+                                text = "未配置",
+                                color = colors.onSurfaceVariant,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    SmallActionPill(label = "修改", color = accent, onClick = onOpenVpsConfig)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsCategoryRow(
+    icon: ImageVector,
+    badgeColor: Color,
+    title: String,
+    summary: String,
+    isDark: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 64.dp)
+            .liquidPressScale(pressedScale = 0.985f)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(CategoryIconShape)
+                .background(badgeColor.copy(alpha = if (isDark) 0.22f else 0.14f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = badgeColor,
+                modifier = Modifier.size(19.dp),
+            )
+        }
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = title,
+                color = colors.onSurface,
+                fontSize = 15.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = summary,
+                color = colors.onSurfaceVariant,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Icon(
+            imageVector = GlassIcons.ChevronRight,
+            contentDescription = null,
+            tint = colors.onSurfaceVariant.copy(alpha = 0.60f),
+            modifier = Modifier.size(18.dp),
+        )
+    }
+}
+
+@Composable
+private fun SettingsSubPageHeader(
+    title: String,
+    accent: Color,
+    onBack: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .defaultMinSize(minHeight = 40.dp)
+                .liquidPressScale(pressedScale = 0.96f)
+                .clip(CircleShape)
+                .clickable(onClick = onBack)
+                .padding(end = 10.dp, top = 4.dp, bottom = 4.dp)
+                .testTag("SettingsSubPageBack"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Icon(
+                imageVector = GlassIcons.ChevronLeft,
+                contentDescription = "返回设置",
+                tint = accent,
+                modifier = Modifier.size(20.dp),
+            )
+            Text(
+                text = "设置",
+                color = accent,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        }
+        Text(
+            text = title,
+            color = colors.onBackground,
+            fontSize = 26.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(horizontal = 2.dp),
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SettingsDisplayQualitySubPage(
+    uiSettings: AppUiSettings,
+    accent: Color,
+    isDark: Boolean,
+    topInset: Dp,
+    startInset: Dp,
+    endInset: Dp,
+    bottomBarClearance: Dp,
+    onBack: () -> Unit,
+    onUpdateUiSettings: ((AppUiSettings) -> AppUiSettings) -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val previewModes = remember { listOf("standard", "hd", "ultra") }
+    val previewIdx = previewModes.indexOf(uiSettings.previewQuality).coerceAtLeast(1)
+    val resModes = remember { listOf("native", "1080p", "720p") }
+    val resIdx = resModes.indexOf(uiSettings.defaultResolutionMode).coerceAtLeast(0)
+    val bitrateOptions = remember {
+        listOf(
+            8000 to "高清 8M",
+            15000 to "超清 15M",
+            25000 to "原画 25M",
+            35000 to "极清 35M",
+        )
+    }
+
+    LazyColumn(
+        contentPadding = PaddingValues(
+            start = startInset + 16.dp,
+            end = endInset + 16.dp,
+            top = topInset + 8.dp,
+            bottom = bottomBarClearance + 16.dp,
+        ),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("SettingsSubPageLazyColumn"),
+    ) {
+        item {
+            SettingsSubPageHeader(
+                title = "画面与画质",
+                accent = accent,
+                onBack = onBack,
+            )
+        }
+
+        item {
+            SectionHeader("首页实时预览")
+            Spacer(Modifier.height(4.dp))
+            ShellCard {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = "缩略图清晰度",
+                        color = colors.onSurface,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    SegmentedOptionRow(
+                        options = listOf("标准 64K", "高清 256K", "极清"),
+                        selectedIndex = previewIdx,
                         accent = accent,
-                        icon = GlassIcons.FloatingDock,
-                        onCheckedChange = { on -> onUpdateUiSettings { it.copy(enableFloatingBottomBar = on) } },
+                        onSelect = { idx ->
+                            val q = previewModes.getOrElse(idx) { "hd" }
+                            onUpdateUiSettings { it.copy(previewQuality = q) }
+                        },
                     )
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        HorizontalDivider(
-                            color = colors.outlineVariant,
-                            modifier = Modifier.padding(horizontal = 16.dp),
+                    Text(
+                        text = "升级 VPS 中继至 v1.0.9 后自动生效高清/极清预览；旧版中继将自动兼容回退至 64K",
+                        color = colors.onSurfaceVariant,
+                        fontSize = 11.5.sp,
+                        lineHeight = 16.sp,
+                    )
+                }
+            }
+        }
+
+        item {
+            SectionHeader("默认投屏画面")
+            Spacer(Modifier.height(4.dp))
+            ShellCard {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "默认分辨率",
+                            color = colors.onSurface,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium,
                         )
-                        SettingSwitchRow(
-                            title = "莫奈动态取色",
-                            summary = "跟随壁纸主色；关闭则使用系统蓝",
-                            checked = uiSettings.useMonet,
+                        SegmentedOptionRow(
+                            options = listOf("原画跟随", "1080p", "720p"),
+                            selectedIndex = resIdx,
                             accent = accent,
-                            icon = GlassIcons.Sparkles,
-                            onCheckedChange = { on -> onUpdateUiSettings { it.copy(useMonet = on) } },
+                            onSelect = { idx ->
+                                val mode = resModes.getOrElse(idx) { "native" }
+                                onUpdateUiSettings { it.copy(defaultResolutionMode = mode) }
+                            },
                         )
+                        Text(
+                            text = "公网中继连接也将直接应用所选分辨率，不再强制降至 1000P",
+                            color = colors.onSurfaceVariant,
+                            fontSize = 11.5.sp,
+                            lineHeight = 16.sp,
+                        )
+                    }
+
+                    HorizontalDivider(color = colors.outlineVariant)
+
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "默认清晰度与码率上限",
+                            color = colors.onSurface,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            bitrateOptions.forEach { (kbps, label) ->
+                                val selected = uiSettings.defaultBitrateKbps == kbps
+                                CompactPresetChip(
+                                    label = label,
+                                    selected = selected,
+                                    accent = accent,
+                                    isDark = isDark,
+                                    modifier = Modifier.testTag("DefaultBitrate_$kbps"),
+                                    onClick = {
+                                        onUpdateUiSettings { it.copy(defaultBitrateKbps = kbps) }
+                                    },
+                                )
+                            }
+                        }
                     }
                 }
             }
         }
 
         item {
-            SectionHeader("远控画面与触控体验")
+            SectionHeader("显示选项")
             Spacer(Modifier.height(4.dp))
             ShellCard {
                 Column(modifier = Modifier.fillMaxWidth()) {
@@ -236,7 +777,10 @@ internal fun SettingsTabScreen(
                         icon = GlassIcons.ScreenRotate,
                         onCheckedChange = { on -> onUpdateUiSettings { it.copy(autoLandscape = on) } },
                     )
-                    HorizontalDivider(color = colors.outlineVariant, modifier = Modifier.padding(horizontal = 16.dp))
+                    HorizontalDivider(
+                        color = colors.outlineVariant,
+                        modifier = Modifier.padding(horizontal = 16.dp),
+                    )
                     SettingSwitchRow(
                         title = "左侧黑边网络统计",
                         summary = "在左侧安全区竖排显示时长、延迟、渲染帧率与码率",
@@ -245,7 +789,58 @@ internal fun SettingsTabScreen(
                         icon = GlassIcons.Gauge,
                         onCheckedChange = { on -> onUpdateUiSettings { it.copy(showConnectionHud = on) } },
                     )
-                    HorizontalDivider(color = colors.outlineVariant, modifier = Modifier.padding(horizontal = 16.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsControlMouseSubPage(
+    uiSettings: AppUiSettings,
+    accent: Color,
+    topInset: Dp,
+    startInset: Dp,
+    endInset: Dp,
+    bottomBarClearance: Dp,
+    onBack: () -> Unit,
+    onUpdateUiSettings: ((AppUiSettings) -> AppUiSettings) -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val sensitivitySteps = remember { listOf(60, 100, 125, 160, 220) }
+    val sensitivityIndex = remember(uiSettings.cursorSensitivity) {
+        val current = (uiSettings.cursorSensitivity * 100f).roundToInt()
+        sensitivitySteps.indices.minByOrNull { abs(sensitivitySteps[it] - current) } ?: 2
+    }
+    val scrollSteps = remember { listOf(60, 100, 150, 200) }
+    val scrollIndex = remember(uiSettings.scrollSpeed) {
+        val current = (uiSettings.scrollSpeed * 100f).roundToInt()
+        scrollSteps.indices.minByOrNull { abs(scrollSteps[it] - current) } ?: 1
+    }
+
+    LazyColumn(
+        contentPadding = PaddingValues(
+            start = startInset + 16.dp,
+            end = endInset + 16.dp,
+            top = topInset + 8.dp,
+            bottom = bottomBarClearance + 16.dp,
+        ),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("SettingsSubPageLazyColumn"),
+    ) {
+        item {
+            SettingsSubPageHeader(
+                title = "操控与鼠标",
+                accent = accent,
+                onBack = onBack,
+            )
+        }
+
+        item {
+            ShellCard {
+                Column(modifier = Modifier.fillMaxWidth()) {
                     SettingSwitchRow(
                         title = "显示虚拟鼠标轮盘",
                         summary = "展开后支持刚性跟随拖动、左/右/中键与滚轮精细操作",
@@ -329,6 +924,49 @@ internal fun SettingsTabScreen(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun SettingsNetworkNodeSubPage(
+    p2pEnabled: Boolean,
+    importedRelayConfig: FfiRelayConfig?,
+    relayGeoPolicy: RelayGeoPolicyUiState,
+    savedUnlockHostCount: Int,
+    accent: Color,
+    isDark: Boolean,
+    topInset: Dp,
+    startInset: Dp,
+    endInset: Dp,
+    bottomBarClearance: Dp,
+    onBack: () -> Unit,
+    onSelectNetworkMode: (Boolean) -> Unit,
+    onRefreshRelayGeoPolicy: () -> Unit,
+    onSelectGeoPolicy: (FfiGeoPolicyMode) -> Unit,
+    onOpenVpsConfig: () -> Unit,
+    onClearRelayUri: () -> Unit,
+    onClearAllUnlockCredentials: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    LazyColumn(
+        contentPadding = PaddingValues(
+            start = startInset + 16.dp,
+            end = endInset + 16.dp,
+            top = topInset + 8.dp,
+            bottom = bottomBarClearance + 16.dp,
+        ),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("SettingsSubPageLazyColumn"),
+    ) {
+        item {
+            SettingsSubPageHeader(
+                title = "网络与安全节点",
+                accent = accent,
+                onBack = onBack,
+            )
         }
 
         item {
@@ -480,63 +1118,156 @@ internal fun SettingsTabScreen(
                 accent = accent,
                 isDark = isDark,
                 onRefresh = onRefreshRelayGeoPolicy,
-                onSelectPolicy = { targetMode ->
-                    val status = relayGeoPolicy.status
-                    if (status == null || relayGeoPolicy.loading || targetMode == status.configured) {
-                        return@RelayGeoPolicyCard
-                    }
-                    val targetEffective = resolveTargetGeoEffective(targetMode, status.vpsRegion)
-                    val triggersLockoutConfirm =
-                        (targetEffective == FfiGeoPolicyMode.BLOCK_CN || targetEffective == FfiGeoPolicyMode.BLOCK_NON_CN) &&
-                            targetEffective != status.effective
-                    if (triggersLockoutConfirm) {
-                        pendingGeoConfirmMode = targetMode
-                    } else {
-                        pendingUserGeoUpdate = true
-                        onUpdateRelayGeoPolicy(targetMode)
-                    }
-                },
+                onSelectPolicy = onSelectGeoPolicy,
             )
         }
     }
+}
 
-    val confirmMode = pendingGeoConfirmMode
-    if (confirmMode != null) {
-        val targetEffective = resolveTargetGeoEffective(confirmMode, relayGeoPolicy.status?.vpsRegion)
-        val targetDetail = if (confirmMode == FfiGeoPolicyMode.AUTO) {
-            "智能默认（生效：${formatGeoEffectiveBadge(targetEffective)}）"
-        } else {
-            formatGeoEffectiveBadge(confirmMode)
+@Composable
+private fun SettingsAppearanceSubPage(
+    uiSettings: AppUiSettings,
+    accent: Color,
+    topInset: Dp,
+    startInset: Dp,
+    endInset: Dp,
+    bottomBarClearance: Dp,
+    onBack: () -> Unit,
+    onUpdateUiSettings: ((AppUiSettings) -> AppUiSettings) -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    LazyColumn(
+        contentPadding = PaddingValues(
+            start = startInset + 16.dp,
+            end = endInset + 16.dp,
+            top = topInset + 8.dp,
+            bottom = bottomBarClearance + 16.dp,
+        ),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("SettingsSubPageLazyColumn"),
+    ) {
+        item {
+            SettingsSubPageHeader(
+                title = "外观与液态玻璃",
+                accent = accent,
+                onBack = onBack,
+            )
         }
-        LiquidGlassDialog(
-            onDismissRequest = { pendingGeoConfirmMode = null },
-            title = "确认切换地域访问策略？",
-            darkSurface = isDark,
-            confirmButton = {
-                LiquidGlassActionButton(
-                    label = "确认切换",
-                    destructive = true,
-                    darkSurface = isDark,
-                    onClick = {
-                        pendingGeoConfirmMode = null
-                        pendingUserGeoUpdate = true
-                        onUpdateRelayGeoPolicy(confirmMode)
-                    },
-                )
-            },
-            dismissButton = {
-                LiquidGlassActionButton(
-                    label = "取消",
-                    darkSurface = isDark,
-                    onClick = { pendingGeoConfirmMode = null },
-                )
-            },
+
+        item {
+            SegmentedOptionRow(
+                options = listOf("跟随系统", "浅色", "深色"),
+                selectedIndex = uiSettings.themeMode.id.coerceIn(0, 2),
+                accent = accent,
+                onSelect = { idx ->
+                    onUpdateUiSettings { it.copy(themeMode = ThemeMode.fromId(idx)) }
+                },
+            )
+        }
+
+        item {
+            ShellCard {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    SettingSwitchRow(
+                        title = "液态玻璃质感",
+                        summary = "全界面（含投屏左右边栏与抽屉）启用半透明高光玻璃卡片与圆角",
+                        checked = uiSettings.enableLiquidGlass,
+                        accent = accent,
+                        icon = GlassIcons.LiquidDrop,
+                        onCheckedChange = { on -> onUpdateUiSettings { it.copy(enableLiquidGlass = on) } },
+                    )
+                    if (uiSettings.enableLiquidGlass && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        HorizontalDivider(
+                            color = colors.outlineVariant,
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        )
+                        SettingSwitchRow(
+                            title = "实时光学折射模糊",
+                            summary = "悬浮胶囊底栏启用 AGSL 实时背景模糊与边缘折射高光",
+                            checked = uiSettings.enableBlur,
+                            accent = accent,
+                            icon = GlassIcons.BlurLayers,
+                            onCheckedChange = { on -> onUpdateUiSettings { it.copy(enableBlur = on) } },
+                        )
+                    }
+                    HorizontalDivider(
+                        color = colors.outlineVariant,
+                        modifier = Modifier.padding(horizontal = 16.dp),
+                    )
+                    SettingSwitchRow(
+                        title = "悬浮胶囊底栏",
+                        summary = "关闭后切换为贴底导航栏",
+                        checked = uiSettings.enableFloatingBottomBar,
+                        accent = accent,
+                        icon = GlassIcons.FloatingDock,
+                        onCheckedChange = { on -> onUpdateUiSettings { it.copy(enableFloatingBottomBar = on) } },
+                    )
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        HorizontalDivider(
+                            color = colors.outlineVariant,
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        )
+                        SettingSwitchRow(
+                            title = "莫奈动态取色",
+                            summary = "跟随壁纸主色；关闭则使用系统蓝",
+                            checked = uiSettings.useMonet,
+                            accent = accent,
+                            icon = GlassIcons.Sparkles,
+                            onCheckedChange = { on -> onUpdateUiSettings { it.copy(useMonet = on) } },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompactPresetChip(
+    label: String,
+    selected: Boolean,
+    accent: Color,
+    isDark: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val liquid = LocalEnableLiquidGlass.current
+    val fill = when {
+        selected && liquid -> if (isDark) Color.White.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.92f)
+        selected -> accent.copy(alpha = 0.14f)
+        liquid -> if (isDark) Color.White.copy(alpha = 0.05f) else Color.Black.copy(alpha = 0.04f)
+        else -> colors.surfaceContainerHigh
+    }
+    val borderColor = when {
+        selected && liquid -> if (isDark) Color.White.copy(alpha = 0.44f) else Color.Black.copy(alpha = 0.14f)
+        selected -> accent.copy(alpha = 0.55f)
+        else -> if (isDark) Color.White.copy(alpha = 0.12f) else Color.White.copy(alpha = 0.78f)
+    }
+    Surface(
+        shape = GeoOptionShape,
+        color = fill,
+        shadowElevation = if (selected && !isDark) 2.dp else 0.dp,
+        modifier = modifier
+            .heightIn(min = 40.dp)
+            .liquidPressScale(pressedScale = 0.96f)
+            .border(if (selected) 1.dp else 0.75.dp, borderColor, GeoOptionShape)
+            .clip(GeoOptionShape)
+            .semantics { this.selected = selected }
+            .clickable(role = Role.Tab, onClick = onClick),
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
         ) {
             Text(
-                text = "即将切换为：$targetDetail\n切换该策略可能导致当前处于被拦截区域的手机/电脑立即无法连接中继，确定应用吗？",
-                fontSize = 13.5.sp,
-                lineHeight = 19.sp,
-                color = colors.onSurfaceVariant,
+                text = label,
+                color = if (selected) colors.onSurface else colors.onSurfaceVariant,
+                fontSize = 12.5.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1,
             )
         }
     }
@@ -589,7 +1320,7 @@ private fun SimplifiedNetworkModeOption(
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = title,
-                color = if (selected) colors.onSurface else colors.onSurface,
+                color = colors.onSurface,
                 fontSize = 14.sp,
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
             )

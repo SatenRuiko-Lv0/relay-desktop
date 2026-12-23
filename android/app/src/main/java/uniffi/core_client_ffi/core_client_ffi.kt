@@ -931,6 +931,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_set_p2p_enabled(
     ): Int
+    external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_set_preview_quality(
+    ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_set_relay_geo_policy(
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_set_transport_mode(
@@ -1085,6 +1087,8 @@ internal object UniffiLib {
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_set_capabilities(`ptr`: Long,`caps`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_set_p2p_enabled(`ptr`: Long,`enabled`: Byte,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_core_client_ffi_fn_method_sessioncontroller_set_preview_quality(`ptr`: Long,`quality`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_set_relay_geo_policy(`ptr`: Long,`relayConfig`: RustBuffer.ByValue,`mode`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
@@ -1351,6 +1355,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_set_p2p_enabled() and 0xFFFF) != 34958) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_set_preview_quality() and 0xFFFF) != 8570) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_set_relay_geo_policy() and 0xFFFF) != 11434) {
@@ -2146,6 +2153,12 @@ public interface SessionControllerInterface {
     fun `setP2pEnabled`(`enabled`: kotlin.Boolean)
     
     /**
+     * Updates the desired out-of-session home preview clarity tier (`"standard"`, `"hd"`, or
+     * `"ultra"`). If a directory watcher is active, propagates the update live without reconnect.
+     */
+    fun `setPreviewQuality`(`quality`: kotlin.String)
+    
+    /**
      * Updates the live VPS GeoIP access-guard policy (`Auto`, `BlockCn`, `BlockNonCn`, or `AllowAll`)
      * over `/v1/directory` and returns the updated status snapshot.
      */
@@ -2931,6 +2944,23 @@ open class SessionController: Disposable, AutoCloseable, SessionControllerInterf
         it,
         
         FfiConverterBoolean.lower(`enabled`),_status)
+}
+    }
+    
+    
+
+    
+    /**
+     * Updates the desired out-of-session home preview clarity tier (`"standard"`, `"hd"`, or
+     * `"ultra"`). If a directory watcher is active, propagates the update live without reconnect.
+     */override fun `setPreviewQuality`(`quality`: kotlin.String)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_core_client_ffi_fn_method_sessioncontroller_set_preview_quality(
+        it,
+        
+        FfiConverterString.lower(`quality`),_status)
 }
     }
     

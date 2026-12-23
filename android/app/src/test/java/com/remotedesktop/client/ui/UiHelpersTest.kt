@@ -1160,4 +1160,194 @@ class UiHelpersTest {
             assertEquals(0.72f, back.normY, 1e-3f)
         }
     }
+
+    @Test
+    fun `parseHostPreviewContainer decodes RDMP v1 dual monitor, raw JPEG fallback, and rejects malformed`() {
+        val jpeg1 = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x11, 0x22, 0xFF.toByte(), 0xD9.toByte())
+        val jpeg2 = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x33, 0x44, 0x55, 0xFF.toByte(), 0xD9.toByte())
+
+        fun packEntry(idx: Int, primary: Boolean, w: Int, h: Int, data: ByteArray): ByteArray {
+            val out = ByteArray(11 + data.size)
+            out[0] = idx.toByte()
+            out[1] = if (primary) 1 else 0
+            out[2] = ((w ushr 8) and 0xFF).toByte()
+            out[3] = (w and 0xFF).toByte()
+            out[4] = ((h ushr 8) and 0xFF).toByte()
+            out[5] = (h and 0xFF).toByte()
+            out[6] = 0
+            val len = data.size
+            out[7] = ((len ushr 24) and 0xFF).toByte()
+            out[8] = ((len ushr 16) and 0xFF).toByte()
+            out[9] = ((len ushr 8) and 0xFF).toByte()
+            out[10] = (len and 0xFF).toByte()
+            System.arraycopy(data, 0, out, 11, data.size)
+            return out
+        }
+
+        val e1 = packEntry(0, true, 2560, 1600, jpeg1)
+        val e2 = packEntry(1, false, 1920, 1080, jpeg2)
+        val rdmp = byteArrayOf('R'.code.toByte(), 'D'.code.toByte(), 'M'.code.toByte(), 'P'.code.toByte(), 1, 2) + e1 + e2
+
+        val parsed = com.remotedesktop.client.bridge.parseHostPreviewContainer(rdmp)
+        assertEquals(2, parsed.size)
+        assertEquals(0, parsed[0].monitorIndex)
+        assertTrue(parsed[0].isPrimary)
+        assertEquals(2560, parsed[0].width)
+        assertEquals(1600, parsed[0].height)
+        assertTrue(parsed[0].jpegBytes.contentEquals(jpeg1))
+        assertEquals(1, parsed[1].monitorIndex)
+        assertFalse(parsed[1].isPrimary)
+        assertEquals(1920, parsed[1].width)
+        assertEquals(1080, parsed[1].height)
+        assertTrue(parsed[1].jpegBytes.contentEquals(jpeg2))
+
+        // Raw JPEG fallback
+        val single = com.remotedesktop.client.bridge.parseHostPreviewContainer(jpeg1, 640, 360)
+        assertEquals(1, single.size)
+        assertEquals(0, single[0].monitorIndex)
+        assertTrue(single[0].isPrimary)
+        assertEquals(640, single[0].width)
+        assertEquals(360, single[0].height)
+        assertTrue(single[0].jpegBytes.contentEquals(jpeg1))
+
+        // Truncated RDMP rejected cleanly
+        val truncated = rdmp.copyOfRange(0, rdmp.size - 2)
+        assertTrue(com.remotedesktop.client.bridge.parseHostPreviewContainer(truncated).isEmpty())
+
+        // > 64 KiB dual-monitor RDMP (~140 KiB total, two 70 KiB tiles) decodes cleanly
+        val hdJpeg1 = ByteArray(70_000) { 0x41 }.also { it[0] = 0xFF.toByte(); it[1] = 0xD8.toByte() }
+        val hdJpeg2 = ByteArray(70_000) { 0x42 }.also { it[0] = 0xFF.toByte(); it[1] = 0xD8.toByte() }
+        val hdBuf = java.io.ByteArrayOutputStream()
+        hdBuf.write(byteArrayOf('R'.code.toByte(), 'D'.code.toByte(), 'M'.code.toByte(), 'P'.code.toByte(), 1, 2))
+        listOf(hdJpeg1 to 0, hdJpeg2 to 1).forEach { (j, idx) ->
+            hdBuf.write(byteArrayOf(idx.toByte(), (if (idx == 0) 1 else 0).toByte(), 0x0A, 0x00, 0x06, 0x40, 0))
+            hdBuf.write(
+                byteArrayOf(
+                    ((j.size ushr 24) and 0xFF).toByte(),
+                    ((j.size ushr 16) and 0xFF).toByte(),
+                    ((j.size ushr 8) and 0xFF).toByte(),
+                    (j.size and 0xFF).toByte(),
+                )
+            )
+            hdBuf.write(j)
+        }
+        val hdParsed = com.remotedesktop.client.bridge.parseHostPreviewContainer(hdBuf.toByteArray())
+        assertEquals(2, hdParsed.size)
+        assertEquals(70_000, hdParsed[0].jpegBytes.size)
+        assertEquals(70_000, hdParsed[1].jpegBytes.size)
+
+        // Single entry > 256 KiB rejected cleanly
+        val oversized = java.io.ByteArrayOutputStream()
+        val bigLen = 262_145
+        oversized.write(byteArrayOf('R'.code.toByte(), 'D'.code.toByte(), 'M'.code.toByte(), 'P'.code.toByte(), 1, 1))
+        oversized.write(byteArrayOf(0, 1, 0x0A, 0x00, 0x06, 0x40, 0))
+        oversized.write(
+            byteArrayOf(
+                ((bigLen ushr 24) and 0xFF).toByte(),
+                ((bigLen ushr 16) and 0xFF).toByte(),
+                ((bigLen ushr 8) and 0xFF).toByte(),
+                (bigLen and 0xFF).toByte(),
+            )
+        )
+        oversized.write(ByteArray(bigLen) { 0x11 })
+        assertTrue(com.remotedesktop.client.bridge.parseHostPreviewContainer(oversized.toByteArray()).isEmpty())
+    }
+
+    @Test
+    fun `buildInitialControlPanelUiState applies native resolution and 15M bitrate defaults`() {
+        val defaultState = buildInitialControlPanelUiState(AppUiSettings())
+        assertEquals(0, defaultState.selectedWidth)
+        assertEquals(0, defaultState.selectedHeight)
+        assertEquals(15000u, defaultState.selectedMaxBitrate)
+
+        val customState = buildInitialControlPanelUiState(
+            AppUiSettings(defaultResolutionMode = "1080p", defaultBitrateKbps = 25000),
+        )
+        assertEquals(1920, customState.selectedWidth)
+        assertEquals(1080, customState.selectedHeight)
+        assertEquals(25000u, customState.selectedMaxBitrate)
+
+        val lowState = buildInitialControlPanelUiState(
+            AppUiSettings(defaultResolutionMode = "720p", defaultBitrateKbps = 8000),
+        )
+        assertEquals(1280, lowState.selectedWidth)
+        assertEquals(720, lowState.selectedHeight)
+        assertEquals(8000u, lowState.selectedMaxBitrate)
+    }
+
+    @Test
+    fun `WheelScrollIntegrator emits exact Windows WHEEL_DELTA 120 multiples`() {
+        assertEquals(120, com.remotedesktop.client.input.WheelScrollIntegrator.DEFAULT_NOTCH_DELTA)
+        val stepPx = com.remotedesktop.client.input.WheelScrollIntegrator.stepPxForDensity(2.0f)
+        val (deltaPos, _) = com.remotedesktop.client.input.WheelScrollIntegrator.accumulate(
+            prevAccumPx = 0f,
+            dyPx = stepPx,
+            stepPx = stepPx,
+            naturalScroll = true,
+            scrollSpeed = 1.0f,
+        )
+        assertEquals(120.toShort(), deltaPos)
+        val (deltaNeg, _) = com.remotedesktop.client.input.WheelScrollIntegrator.accumulate(
+            prevAccumPx = 0f,
+            dyPx = -stepPx,
+            stepPx = stepPx,
+            naturalScroll = true,
+            scrollSpeed = 1.0f,
+        )
+        assertEquals((-120).toShort(), deltaNeg)
+    }
+
+    @Test
+    fun `TouchEngine syncCursorForExternalScroll targets last direct touch and resets on monitor switch`() {
+        val sentAbs = mutableListOf<Pair<UShort, UShort>>()
+        val engine = com.remotedesktop.client.input.TouchEngine(
+            dispatcher = object : com.remotedesktop.client.input.TouchInputDispatcher {
+                override fun sendMouseMoveRel(dx: Int, dy: Int) {}
+                override fun sendMouseMoveAbs(x: UShort, y: UShort) { sentAbs.add(x to y) }
+                override fun sendMouseButton(button: uniffi.core_client_ffi.FfiMouseButton, pressed: Boolean) {}
+                override fun sendMouseClick(button: uniffi.core_client_ffi.FfiMouseButton) {}
+                override fun sendMouseWheel(dx: Short, dy: Short) {}
+                override fun sendTouchEvent(points: List<uniffi.core_client_ffi.FfiTouchPoint>) {}
+                override fun onLocalCursorDelta(dxNorm: Float, dyNorm: Float) {}
+                override fun onLocalCursorAbs(normX: Float, normY: Float) {}
+                override fun getLocalCursorNormalized(): Pair<Float, Float>? = null
+                override fun onViewportTransformChanged(transform: com.remotedesktop.client.input.ViewportTransform) {}
+                override fun onTouchFeedback(event: com.remotedesktop.client.input.TouchFeedbackEvent) {}
+            },
+            touchSlopPx = 16f,
+            density = 2f,
+        )
+        engine.updateViewportAndVideo(2400f, 1080f, 1920f, 1080f)
+        engine.setInputMode(com.remotedesktop.client.input.InputMode.DIRECT_TOUCH)
+
+        // Tap inside video at (0.25, 0.75) of video rect (left=240, w=1920, top=0, h=1080)
+        engine.onTouchFrame(
+            com.remotedesktop.client.input.TouchFrame(
+                action = com.remotedesktop.client.input.TouchActionType.DOWN,
+                actionIndex = 0,
+                eventTimeMs = 10L,
+                pointers = listOf(com.remotedesktop.client.input.PointerSample(0, 720f, 810f)),
+            )
+        )
+        engine.onTouchFrame(
+            com.remotedesktop.client.input.TouchFrame(
+                action = com.remotedesktop.client.input.TouchActionType.UP,
+                actionIndex = 0,
+                eventTimeMs = 20L,
+                pointers = listOf(com.remotedesktop.client.input.PointerSample(0, 720f, 810f)),
+            )
+        )
+
+        engine.syncCursorForExternalScroll()
+        assertEquals(1, sentAbs.size)
+        assertTrue(sentAbs[0].first.toInt() in 16000..16800)
+        assertTrue(sentAbs[0].second.toInt() in 48800..49500)
+
+        // After switching monitors, fallback resets to monitor center (0.5, 0.5)
+        engine.onMonitorSwitched()
+        engine.syncCursorForExternalScroll()
+        assertEquals(2, sentAbs.size)
+        assertTrue(sentAbs[1].first.toInt() in 32500..33000)
+        assertTrue(sentAbs[1].second.toInt() in 32500..33000)
+    }
 }

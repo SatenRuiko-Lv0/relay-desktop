@@ -308,8 +308,12 @@ class V100GeoAndP2pFeatureTest {
         composeRule.waitForIdle()
         assertEquals(1, refreshCalls)
 
+        // Open Network & Security Node subpage
+        composeRule.onNodeWithTag("SettingsCategory_network").performClick()
+        composeRule.waitForIdle()
+
         // 1) Simplified 2-mode selector present (no legacy 4-chip protocol names)
-        composeRule.onNodeWithTag("SettingsLazyColumn").performScrollToIndex(4)
+        composeRule.onNodeWithTag("SettingsSubPageLazyColumn").performScrollToIndex(1)
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("SettingsNetworkModeDirect").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("SettingsNetworkModeRelay").performScrollTo().assertIsDisplayed()
@@ -324,7 +328,7 @@ class V100GeoAndP2pFeatureTest {
         assertTrue(p2pEnabled)
 
         // 2) GeoIP policy card (OVERSEAS + BLOCK_CN) & refresh button
-        composeRule.onNodeWithTag("SettingsLazyColumn").performScrollToIndex(6)
+        composeRule.onNodeWithTag("SettingsSubPageLazyColumn").performScrollToIndex(3)
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("RelayGeoPolicyCard").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("海外节点").performScrollTo().assertIsDisplayed()
@@ -702,7 +706,9 @@ class V100GeoAndP2pFeatureTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithText("设置").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("SettingsLazyColumn").performScrollToIndex(6)
+        composeRule.onNodeWithTag("SettingsCategory_network").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("SettingsSubPageLazyColumn").performScrollToIndex(3)
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("RelayGeoPolicyCard").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("海外节点").performScrollTo().assertIsDisplayed()

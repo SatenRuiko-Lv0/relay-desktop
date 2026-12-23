@@ -3279,3 +3279,133 @@ async fn geo_policy_directory_toggle_persists_to_toml_and_reports_health() {
     let _ = running.shutdown_tx.send(true);
     let _ = running.join_handle.await;
 }
+
+#[tokio::test]
+async fn directory_negotiates_256k_preview_cap_and_highest_watcher_quality() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, running, _cfg_path) = spawn_test_relay(dir.path()).await;
+    let sha = cfg.tls_sha256_bytes().unwrap();
+
+    // 1. Host announces -> receives max_preview_bytes = 262144 and preview_watch = false.
+    let mut host_ws = connect_wss_path(running.wss_addr, sha, "/v1/directory")
+        .await
+        .unwrap();
+    host_ws
+        .send(Message::Text(
+            serde_json::json!({
+                "relay_token": cfg.relay_token,
+                "action": "announce_host",
+                "room_id": "room-256k",
+                "host_name": "PC",
+                "host_id_pub_hex": "aa".repeat(32),
+                "width": 2560,
+                "height": 1600,
+                "fps": 60,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let ack_txt = match host_ws.next().await.unwrap().unwrap() {
+        Message::Text(t) => t,
+        other => panic!("unexpected host ack: {other:?}"),
+    };
+    let ack: serde_json::Value = serde_json::from_str(ack_txt.as_ref()).unwrap();
+    assert_eq!(ack["ok"], true);
+    assert_eq!(ack["max_preview_bytes"], 262_144);
+    assert_eq!(ack["preview_watch"], false);
+
+    // 2. Watcher subscribes with preview_quality = "ultra" -> host gets preview_watch event.
+    let mut watch_ws = connect_wss_path(running.wss_addr, sha, "/v1/directory")
+        .await
+        .unwrap();
+    watch_ws
+        .send(Message::Text(
+            serde_json::json!({
+                "relay_token": cfg.relay_token,
+                "action": "watch_directory",
+                "preview_quality": "ultra",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let _hosts_msg = watch_ws.next().await.unwrap().unwrap();
+
+    let pw_txt = match host_ws.next().await.unwrap().unwrap() {
+        Message::Text(t) => t,
+        other => panic!("unexpected preview_watch msg: {other:?}"),
+    };
+    let pw: serde_json::Value = serde_json::from_str(pw_txt.as_ref()).unwrap();
+    assert_eq!(pw["event"], "preview_watch");
+    assert_eq!(pw["active"], true);
+    assert_eq!(pw["max_preview_bytes"], 262_144);
+    assert_eq!(pw["preview_quality"], "ultra");
+
+    // 3. ~200 KiB base64 preview_frame is accepted and broadcast to watcher.
+    let big_b64 = "A".repeat(200 * 1024);
+    host_ws
+        .send(Message::Text(
+            serde_json::json!({
+                "relay_token": cfg.relay_token,
+                "action": "preview_frame",
+                "room_id": "room-256k",
+                "screen_state": "active",
+                "locked": false,
+                "width": 960,
+                "height": 600,
+                "captured_at_ms": 1_700_000_000_123u64,
+                "preview_b64": big_b64,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let p_ack_txt = match host_ws.next().await.unwrap().unwrap() {
+        Message::Text(t) => t,
+        other => panic!("unexpected preview ack: {other:?}"),
+    };
+    let p_ack: serde_json::Value = serde_json::from_str(p_ack_txt.as_ref()).unwrap();
+    assert_eq!(p_ack["ok"], true);
+
+    let bcast_txt = match watch_ws.next().await.unwrap().unwrap() {
+        Message::Text(t) => t,
+        other => panic!("unexpected watcher preview: {other:?}"),
+    };
+    let bcast: serde_json::Value = serde_json::from_str(bcast_txt.as_ref()).unwrap();
+    assert_eq!(bcast["event"], "preview");
+    assert_eq!(bcast["preview"]["preview_b64"].as_str().unwrap().len(), 200 * 1024);
+
+    // 4. Oversized (> MAX_PREVIEW_B64_LEN) preview_frame is rejected cleanly.
+    let too_big = "B".repeat(relay_server::hub::MAX_PREVIEW_B64_LEN + 64);
+    host_ws
+        .send(Message::Text(
+            serde_json::json!({
+                "relay_token": cfg.relay_token,
+                "action": "preview_frame",
+                "room_id": "room-256k",
+                "screen_state": "active",
+                "locked": false,
+                "width": 960,
+                "height": 600,
+                "captured_at_ms": 1_700_000_000_124u64,
+                "preview_b64": too_big,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let rej_txt = match host_ws.next().await.unwrap().unwrap() {
+        Message::Text(t) => t,
+        other => panic!("unexpected reject msg: {other:?}"),
+    };
+    let rej: serde_json::Value = serde_json::from_str(rej_txt.as_ref()).unwrap();
+    assert_eq!(rej["ok"], false);
+
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+}

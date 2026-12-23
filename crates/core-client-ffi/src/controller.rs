@@ -7,9 +7,10 @@ use tokio::task::JoinHandle;
 
 use core_client::{
     clear_relay_config_uri, discover_online_hosts, enroll_with_vps_key, fetch_relay_geo_policy,
-    load_relay_config_uri, run_directory_watcher, save_relay_config_uri, set_relay_geo_policy,
-    ClientCredential, ClientError, ClientSession, CredentialStore, FileCredentialStore,
-    InMemoryCredentialStore, SessionConfig, SessionHandle, SessionState,
+    load_relay_config_uri, run_directory_watcher_with_quality, save_relay_config_uri,
+    set_relay_geo_policy, ClientCredential, ClientError, ClientSession, CredentialStore,
+    FileCredentialStore, InMemoryCredentialStore, PreviewQualityPreset, SessionConfig,
+    SessionHandle, SessionState,
 };
 use core_proto::frame::MAX_UNICODE_TEXT_LEN;
 use core_proto::{
@@ -93,6 +94,8 @@ pub struct SessionController {
     config: RwLock<SessionConfig>,
     active: Mutex<Option<ActiveSession>>,
     directory_watch_stop: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+    desired_preview_quality: RwLock<PreviewQualityPreset>,
+    directory_preview_quality_tx: Mutex<Option<tokio::sync::watch::Sender<PreviewQualityPreset>>>,
     lifecycle_gen: Arc<AtomicU64>,
     last_state: Arc<RwLock<FfiSessionState>>,
     last_monitors: Arc<RwLock<FfiMonitorList>>,
@@ -131,6 +134,8 @@ impl SessionController {
             config: RwLock::new(config),
             active: Mutex::new(None),
             directory_watch_stop: Mutex::new(None),
+            desired_preview_quality: RwLock::new(PreviewQualityPreset::Hd),
+            directory_preview_quality_tx: Mutex::new(None),
             lifecycle_gen: Arc::new(AtomicU64::new(0)),
             last_state: Arc::new(RwLock::new(FfiSessionState::Disconnected)),
             last_monitors: Arc::new(RwLock::new(FfiMonitorList::default())),
@@ -464,13 +469,17 @@ impl SessionController {
         let endpoint = validate_ffi_relay_config(relay_config, allow_empty)?;
         let rt = bridge::runtime()?;
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let initial_quality = *self.desired_preview_quality.read().unwrap();
+        let (quality_tx, quality_rx) = tokio::sync::watch::channel(initial_quality);
         *self.directory_watch_stop.lock().unwrap() = Some(stop_tx);
+        *self.directory_preview_quality_tx.lock().unwrap() = Some(quality_tx);
         let listener: Arc<dyn DirectoryWatcherListener> = Arc::from(listener);
         let listener_hosts = Arc::clone(&listener);
         let listener_prev = Arc::clone(&listener);
         rt.spawn(async move {
-            run_directory_watcher(
+            run_directory_watcher_with_quality(
                 endpoint,
+                quality_rx,
                 stop_rx,
                 move |hosts| {
                     let mapped: Vec<FfiOnlineHost> =
@@ -491,11 +500,29 @@ impl SessionController {
         Ok(())
     }
 
+    /// Updates the desired out-of-session home preview clarity tier (`"standard"`, `"hd"`, or
+    /// `"ultra"`). If a directory watcher is active, propagates the update live without reconnect.
+    pub fn set_preview_quality(&self, quality: String) {
+        let preset = PreviewQualityPreset::from_wire_str(&quality);
+        *self.desired_preview_quality.write().unwrap() = preset;
+        if let Some(tx) = self.directory_preview_quality_tx.lock().unwrap().as_ref() {
+            let _ = tx.send_if_modified(|cur| {
+                if *cur != preset {
+                    *cur = preset;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+
     /// Stops any active `/v1/directory` live watcher immediately.
     pub fn stop_directory_watch(&self) {
         if let Some(tx) = self.directory_watch_stop.lock().unwrap().take() {
             let _ = tx.send(true);
         }
+        *self.directory_preview_quality_tx.lock().unwrap() = None;
     }
 
     /// Queries the VPS `/v1/directory` for the active GeoIP access-guard policy & statistics.

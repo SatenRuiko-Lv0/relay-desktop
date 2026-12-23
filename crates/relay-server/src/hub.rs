@@ -23,7 +23,35 @@ const MAX_EARLY_HOST_MEDIA_FRAMES: usize = 32;
 const MAX_EARLY_HOST_MEDIA_BYTES: usize = 1024 * 1024;
 pub const MAX_ACTIVE_ROOMS: usize = 1024;
 pub const MAX_ONLINE_HOSTS: usize = 256;
-pub const MAX_PREVIEW_B64_LEN: usize = 96 * 1024;
+pub const MAX_PREVIEW_BYTES: usize = 256 * 1024;
+pub const MAX_PREVIEW_B64_LEN: usize = 360 * 1024;
+pub const PREVIEW_TIER_STANDARD: u8 = 1;
+pub const PREVIEW_TIER_HD: u8 = 2;
+pub const PREVIEW_TIER_ULTRA: u8 = 3;
+
+pub fn sanitize_preview_quality(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "standard" => "standard",
+        "ultra" => "ultra",
+        _ => "hd",
+    }
+}
+
+pub fn preview_quality_to_tier(raw: &str) -> u8 {
+    match sanitize_preview_quality(raw) {
+        "standard" => PREVIEW_TIER_STANDARD,
+        "ultra" => PREVIEW_TIER_ULTRA,
+        _ => PREVIEW_TIER_HD,
+    }
+}
+
+pub fn preview_tier_to_str(tier: u8) -> &'static str {
+    match tier {
+        PREVIEW_TIER_STANDARD => "standard",
+        PREVIEW_TIER_ULTRA => "ultra",
+        _ => "hd",
+    }
+}
 pub const DIRECTORY_EVENT_BROADCAST_CAP: usize = 64;
 pub const DEFAULT_MAX_CONCURRENT_CONNS: usize = 1024;
 pub const DEFAULT_MAX_CONNS_PER_IP: usize = 64;
@@ -398,7 +426,9 @@ pub struct RelayHub {
     active_token: RwLock<String>,
     token_epoch_tx: watch::Sender<u64>,
     preview_watcher_count: AtomicUsize,
+    preview_watchers: Mutex<HashMap<u64, u8>>,
     preview_watch_tx: watch::Sender<bool>,
+    preview_watch_state_tx: watch::Sender<(bool, u8)>,
     directory_events_tx: broadcast::Sender<DirectoryBroadcastEvent>,
     inner: Mutex<HubInner>,
     quic_conns: Mutex<HashMap<u64, quinn::Connection>>,
@@ -460,12 +490,15 @@ impl RelayHub {
     ) -> Arc<Self> {
         let (token_epoch_tx, _) = watch::channel(0u64);
         let (preview_watch_tx, _) = watch::channel(false);
+        let (preview_watch_state_tx, _) = watch::channel((false, PREVIEW_TIER_HD));
         let (directory_events_tx, _) = broadcast::channel(DIRECTORY_EVENT_BROADCAST_CAP);
         Arc::new(Self {
             active_token: RwLock::new(initial_token),
             token_epoch_tx,
             preview_watcher_count: AtomicUsize::new(0),
+            preview_watchers: Mutex::new(HashMap::new()),
             preview_watch_tx,
+            preview_watch_state_tx,
             directory_events_tx,
             inner: Mutex::new(HubInner::default()),
             quic_conns: Mutex::new(HashMap::new()),
@@ -581,13 +614,87 @@ impl RelayHub {
         self.preview_watch_tx.subscribe()
     }
 
+    pub fn subscribe_preview_watch_state(&self) -> watch::Receiver<(bool, u8)> {
+        self.preview_watch_state_tx.subscribe()
+    }
+
     pub fn has_preview_watchers(&self) -> bool {
         self.preview_watcher_count.load(Ordering::Acquire) > 0
     }
 
+    fn publish_preview_watch_state(&self, watchers: &HashMap<u64, u8>) {
+        let count = watchers.len();
+        self.preview_watcher_count.store(count, Ordering::Release);
+        let active = count > 0;
+        let max_tier = watchers
+            .values()
+            .copied()
+            .max()
+            .unwrap_or(PREVIEW_TIER_HD);
+        let _ = self.preview_watch_tx.send_if_modified(|cur| {
+            if *cur != active {
+                *cur = active;
+                true
+            } else {
+                false
+            }
+        });
+        let next_state = (active, max_tier);
+        let _ = self.preview_watch_state_tx.send_if_modified(|cur| {
+            if *cur != next_state {
+                *cur = next_state;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    pub fn register_preview_watcher_with_quality(&self, quality: &str) -> u64 {
+        let watcher_id = self.next_directory_id();
+        let tier = preview_quality_to_tier(quality);
+        let watchers = {
+            let mut map = self.preview_watchers.lock().unwrap();
+            map.insert(watcher_id, tier);
+            map
+        };
+        self.publish_preview_watch_state(&watchers);
+        watcher_id
+    }
+
+    pub fn update_preview_watcher_quality(&self, watcher_id: u64, quality: &str) {
+        let tier = preview_quality_to_tier(quality);
+        let watchers = {
+            let mut map = self.preview_watchers.lock().unwrap();
+            if let Some(slot) = map.get_mut(&watcher_id) {
+                if *slot == tier {
+                    return;
+                }
+                *slot = tier;
+            } else {
+                return;
+            }
+            map
+        };
+        self.publish_preview_watch_state(&watchers);
+    }
+
+    pub fn unregister_preview_watcher_by_id(&self, watcher_id: u64) {
+        let watchers = {
+            let mut map = self.preview_watchers.lock().unwrap();
+            if map.remove(&watcher_id).is_none() {
+                return;
+            }
+            map
+        };
+        self.publish_preview_watch_state(&watchers);
+    }
+
     pub fn register_preview_watcher(&self) {
-        if self.preview_watcher_count.fetch_add(1, Ordering::AcqRel) == 0 {
+        let prev = self.preview_watcher_count.fetch_add(1, Ordering::AcqRel);
+        if prev == 0 {
             let _ = self.preview_watch_tx.send(true);
+            let _ = self.preview_watch_state_tx.send((true, PREVIEW_TIER_HD));
         }
     }
 
@@ -595,10 +702,12 @@ impl RelayHub {
         let prev = self.preview_watcher_count.fetch_sub(1, Ordering::AcqRel);
         if prev == 1 {
             let _ = self.preview_watch_tx.send(false);
+            let _ = self.preview_watch_state_tx.send((false, PREVIEW_TIER_HD));
         } else if prev == 0 {
             // Defensive saturation guard against double-drop misuse.
             self.preview_watcher_count.store(0, Ordering::Release);
             let _ = self.preview_watch_tx.send(false);
+            let _ = self.preview_watch_state_tx.send((false, PREVIEW_TIER_HD));
         }
     }
 
@@ -1940,5 +2049,29 @@ mod tests {
         let rejected = hub.register(&reg_pkt(Role::Client, Channel::Control, "r-cap", "tok", 999));
         assert!(!rejected.accepted);
         assert_eq!(rejected.initial_reply.status, RelayStatus::AuthRejected);
+    }
+
+    #[test]
+    fn preview_watcher_tracks_highest_quality_tier_and_cleans_up() {
+        let hub = RelayHub::new("tok".to_string());
+        let mut rx = hub.subscribe_preview_watch_state();
+        assert_eq!(*rx.borrow(), (false, PREVIEW_TIER_HD));
+
+        let w1 = hub.register_preview_watcher_with_quality("standard");
+        assert_eq!(*rx.borrow_and_update(), (true, PREVIEW_TIER_STANDARD));
+        assert!(hub.has_preview_watchers());
+
+        let w2 = hub.register_preview_watcher_with_quality("ultra");
+        assert_eq!(*rx.borrow_and_update(), (true, PREVIEW_TIER_ULTRA));
+
+        hub.update_preview_watcher_quality(w2, "hd");
+        assert_eq!(*rx.borrow_and_update(), (true, PREVIEW_TIER_HD));
+
+        hub.unregister_preview_watcher_by_id(w2);
+        assert_eq!(*rx.borrow_and_update(), (true, PREVIEW_TIER_STANDARD));
+
+        hub.unregister_preview_watcher_by_id(w1);
+        assert_eq!(*rx.borrow_and_update(), (false, PREVIEW_TIER_HD));
+        assert!(!hub.has_preview_watchers());
     }
 }

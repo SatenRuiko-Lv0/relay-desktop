@@ -22,11 +22,58 @@ use crate::pairing::pair_with_bundle;
 
 /// WebSocket path exposed on the relay server's TLS WSS listener for host presence discovery.
 pub const VPS_DIRECTORY_PATH: &str = "/v1/directory";
-pub const MAX_PREVIEW_JPEG_BYTES: usize = 64 * 1024;
-pub const MAX_PREVIEW_B64_LEN: usize = 96 * 1024;
+pub const LEGACY_PREVIEW_JPEG_BYTES: usize = 64 * 1024;
+pub const MAX_PREVIEW_JPEG_BYTES: usize = 256 * 1024;
+pub const MAX_PREVIEW_B64_LEN: usize = 360 * 1024;
 const PREVIEW_NONCE_LEN: usize = 12;
 const PREVIEW_TAG_LEN: usize = 16;
 const PREVIEW_KEY_INFO: &[u8] = b"relay-desktop-host-preview-v1";
+
+/// User-selected clarity tier for out-of-session home previews.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewQualityPreset {
+    Standard,
+    #[default]
+    Hd,
+    Ultra,
+}
+
+impl PreviewQualityPreset {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Hd => "hd",
+            Self::Ultra => "ultra",
+        }
+    }
+
+    pub fn from_wire_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "standard" => Self::Standard,
+            "ultra" => Self::Ultra,
+            _ => Self::Hd,
+        }
+    }
+}
+
+/// Relay-negotiated preview directive pushed to the host announcer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreviewWatchDirective {
+    pub active: bool,
+    pub max_preview_bytes: usize,
+    pub quality: PreviewQualityPreset,
+}
+
+impl Default for PreviewWatchDirective {
+    fn default() -> Self {
+        Self {
+            active: false,
+            max_preview_bytes: LEGACY_PREVIEW_JPEG_BYTES,
+            quality: PreviewQualityPreset::Hd,
+        }
+    }
+}
 
 const DIRECTORY_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const DIRECTORY_IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -186,6 +233,10 @@ struct DirectoryServerMsg {
     active: Option<bool>,
     #[serde(default)]
     preview_watch: Option<bool>,
+    #[serde(default)]
+    max_preview_bytes: Option<usize>,
+    #[serde(default)]
+    preview_quality: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -572,6 +623,40 @@ fn set_preview_watch(tx: Option<&watch::Sender<bool>>, active: bool) {
     }
 }
 
+fn set_preview_directive(
+    tx: Option<&watch::Sender<PreviewWatchDirective>>,
+    next: PreviewWatchDirective,
+) {
+    if let Some(sender) = tx {
+        sender.send_if_modified(|cur| {
+            if *cur != next {
+                *cur = next;
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
+fn apply_server_directive(
+    current: &mut PreviewWatchDirective,
+    active_opt: Option<bool>,
+    max_bytes_opt: Option<usize>,
+    quality_opt: Option<&str>,
+) -> PreviewWatchDirective {
+    if let Some(active) = active_opt {
+        current.active = active;
+    }
+    if let Some(max_bytes) = max_bytes_opt {
+        current.max_preview_bytes = max_bytes.clamp(LEGACY_PREVIEW_JPEG_BYTES, MAX_PREVIEW_JPEG_BYTES);
+    }
+    if let Some(q) = quality_opt {
+        current.quality = PreviewQualityPreset::from_wire_str(q);
+    }
+    *current
+}
+
 /// Long-running Host task that announces this machine to the personal VPS `/v1/directory`,
 /// streams live status changes (display size, active client), enforces bounded send/ack
 /// liveness timeouts (reconnecting before relay's 70s eviction), and auto-reconnects on drops.
@@ -583,6 +668,7 @@ pub async fn run_host_directory_announcer(
     run_host_directory_announcer_impl(
         endpoint,
         status_rx,
+        None,
         None,
         None,
         shutdown_rx,
@@ -606,6 +692,32 @@ pub async fn run_host_directory_announcer_with_preview(
         endpoint,
         status_rx,
         Some(preview_watch_tx),
+        None,
+        Some(preview_rx),
+        shutdown_rx,
+        DIRECTORY_CONNECT_TIMEOUT,
+        DIRECTORY_IO_TIMEOUT,
+        DIRECTORY_KEEPALIVE_INTERVAL,
+        DIRECTORY_RECONNECT_DELAY,
+    )
+    .await;
+}
+
+/// Host directory announcer publishing full relay-negotiated preview directives
+/// (`active`, `max_preview_bytes`, `preview_quality`). Falls back cleanly to `64 KiB` against
+/// legacy relay servers that omit `max_preview_bytes`.
+pub async fn run_host_directory_announcer_with_directive(
+    endpoint: RelayEndpointConfig,
+    status_rx: watch::Receiver<HostAnnounceStatus>,
+    preview_directive_tx: watch::Sender<PreviewWatchDirective>,
+    preview_rx: watch::Receiver<Option<HostPreviewUpload>>,
+    shutdown_rx: watch::Receiver<bool>,
+) {
+    run_host_directory_announcer_impl(
+        endpoint,
+        status_rx,
+        None,
+        Some(preview_directive_tx),
         Some(preview_rx),
         shutdown_rx,
         DIRECTORY_CONNECT_TIMEOUT,
@@ -631,6 +743,7 @@ pub async fn run_host_directory_announcer_with_timeouts(
         status_rx,
         None,
         None,
+        None,
         shutdown_rx,
         connect_timeout,
         io_timeout,
@@ -645,6 +758,7 @@ async fn run_host_directory_announcer_impl(
     endpoint: RelayEndpointConfig,
     mut status_rx: watch::Receiver<HostAnnounceStatus>,
     preview_watch_tx: Option<watch::Sender<bool>>,
+    preview_directive_tx: Option<watch::Sender<PreviewWatchDirective>>,
     mut preview_rx: Option<watch::Receiver<Option<HostPreviewUpload>>>,
     mut shutdown_rx: watch::Receiver<bool>,
     connect_timeout: Duration,
@@ -653,7 +767,9 @@ async fn run_host_directory_announcer_impl(
     reconnect_delay: Duration,
 ) {
     loop {
+        let mut current_directive = PreviewWatchDirective::default();
         set_preview_watch(preview_watch_tx.as_ref(), false);
+        set_preview_directive(preview_directive_tx.as_ref(), current_directive);
         if *shutdown_rx.borrow() {
             return;
         }
@@ -718,9 +834,14 @@ async fn run_host_directory_announcer_impl(
                         }
                         continue;
                     }
-                    if let Some(active) = msg.preview_watch {
-                        set_preview_watch(preview_watch_tx.as_ref(), active);
-                    }
+                    let next_dir = apply_server_directive(
+                        &mut current_directive,
+                        msg.preview_watch,
+                        msg.max_preview_bytes,
+                        msg.preview_quality.as_deref(),
+                    );
+                    set_preview_watch(preview_watch_tx.as_ref(), next_dir.active);
+                    set_preview_directive(preview_directive_tx.as_ref(), next_dir);
                 }
             }
             _ => {
@@ -756,6 +877,10 @@ async fn run_host_directory_announcer_impl(
                 res = shutdown_rx.changed() => {
                     if res.is_err() || *shutdown_rx.borrow() {
                         set_preview_watch(preview_watch_tx.as_ref(), false);
+                        set_preview_directive(
+                            preview_directive_tx.as_ref(),
+                            PreviewWatchDirective::default(),
+                        );
                         ch.close().await;
                         return;
                     }
@@ -767,6 +892,10 @@ async fn run_host_directory_announcer_impl(
                 changed = status_rx.changed() => {
                     if changed.is_err() {
                         set_preview_watch(preview_watch_tx.as_ref(), false);
+                        set_preview_directive(
+                            preview_directive_tx.as_ref(),
+                            PreviewWatchDirective::default(),
+                        );
                         ch.close().await;
                         return;
                     }
@@ -789,7 +918,10 @@ async fn run_host_directory_announcer_impl(
                             .and_then(|rx| rx.borrow_and_update().clone());
                         let watch_on = preview_watch_tx
                             .as_ref()
-                            .is_some_and(|tx| *tx.borrow());
+                            .is_some_and(|tx| *tx.borrow())
+                            || preview_directive_tx
+                                .as_ref()
+                                .is_some_and(|tx| tx.borrow().active);
                         if watch_on {
                             if let Some(upload) = maybe_upload {
                                 match encrypt_host_preview(
@@ -845,9 +977,14 @@ async fn run_host_directory_announcer_impl(
                         Ok(Some(txt)) => {
                             if let Ok(msg) = serde_json::from_str::<DirectoryServerMsg>(&txt) {
                                 if msg.event.as_deref() == Some("preview_watch") {
-                                    if let Some(active) = msg.active {
-                                        set_preview_watch(preview_watch_tx.as_ref(), active);
-                                    }
+                                    let next_dir = apply_server_directive(
+                                        &mut current_directive,
+                                        msg.active,
+                                        msg.max_preview_bytes,
+                                        msg.preview_quality.as_deref(),
+                                    );
+                                    set_preview_watch(preview_watch_tx.as_ref(), next_dir.active);
+                                    set_preview_directive(preview_directive_tx.as_ref(), next_dir);
                                 }
                                 if let Some(ok) = msg.ok {
                                     awaiting_ack_deadline = None;
@@ -865,6 +1002,10 @@ async fn run_host_directory_announcer_impl(
         }
 
         set_preview_watch(preview_watch_tx.as_ref(), false);
+        set_preview_directive(
+            preview_directive_tx.as_ref(),
+            PreviewWatchDirective::default(),
+        );
         ch.close().await;
         if sleep_or_shutdown(reconnect_delay, &mut shutdown_rx).await {
             return;
@@ -879,6 +1020,22 @@ async fn run_host_directory_announcer_impl(
 /// respond with `unknown action`.
 pub async fn run_directory_watcher<FHosts, FPreview>(
     endpoint: RelayEndpointConfig,
+    shutdown_rx: watch::Receiver<bool>,
+    on_hosts: FHosts,
+    on_preview: FPreview,
+) where
+    FHosts: FnMut(Vec<OnlineHostEntry>) + Send + 'static,
+    FPreview: FnMut(HostPreviewFrame) + Send + 'static,
+{
+    let (_tx, rx) = watch::channel(PreviewQualityPreset::Hd);
+    run_directory_watcher_with_quality(endpoint, rx, shutdown_rx, on_hosts, on_preview).await;
+}
+
+/// Variant of [`run_directory_watcher`] that sends the client's desired `preview_quality` tier
+/// on subscribe and dynamically pushes `set_preview_quality` updates without reconnecting.
+pub async fn run_directory_watcher_with_quality<FHosts, FPreview>(
+    endpoint: RelayEndpointConfig,
+    mut quality_rx: watch::Receiver<PreviewQualityPreset>,
     mut shutdown_rx: watch::Receiver<bool>,
     mut on_hosts: FHosts,
     mut on_preview: FPreview,
@@ -915,9 +1072,11 @@ pub async fn run_directory_watcher<FHosts, FPreview>(
             }
         };
 
+        let initial_quality = *quality_rx.borrow_and_update();
         let sub_req = json!({
             "relay_token": endpoint.relay_token,
             "action": "watch_directory",
+            "preview_quality": initial_quality.as_str(),
         })
         .to_string();
         if !matches!(
@@ -1012,6 +1171,24 @@ pub async fn run_directory_watcher<FHosts, FPreview>(
                 _ = ack_sleep => {
                     tracing::debug!("directory watcher keepalive pong timed out; reconnecting");
                     break;
+                }
+                q_chg = quality_rx.changed() => {
+                    if q_chg.is_ok() {
+                        let q = *quality_rx.borrow_and_update();
+                        let req = json!({
+                            "relay_token": endpoint.relay_token,
+                            "action": "set_preview_quality",
+                            "preview_quality": q.as_str(),
+                        })
+                        .to_string();
+                        if !matches!(
+                            tokio::time::timeout(DIRECTORY_IO_TIMEOUT, ch.send_text(req)).await,
+                            Ok(Ok(()))
+                        ) {
+                            break;
+                        }
+                        awaiting_ack_deadline.get_or_insert_with(|| tokio::time::Instant::now() + DIRECTORY_IO_TIMEOUT);
+                    }
                 }
                 _ = keepalive.tick() => {
                     let ping = json!({
@@ -1128,4 +1305,51 @@ pub async fn enroll_with_vps_key(
         relay_config: endpoint.clone(),
     };
     pair_with_bundle(&bundle, identity, device_name, connector, store, config).await
+}
+
+#[cfg(test)]
+mod preview_negotiation_tests {
+    use super::*;
+
+    #[test]
+    fn preview_roundtrip_accepts_200kib_and_directive_defaults_to_legacy_64k() {
+        let host_pub = [0x42u8; 32];
+        let payload = vec![0xABu8; 200 * 1024];
+        let upload = HostPreviewUpload {
+            screen_state: HostScreenState::Active,
+            locked: false,
+            width: 960,
+            height: 600,
+            captured_at_ms: 1_700_000_000_000,
+            jpeg_bytes: Some(payload.clone()),
+        };
+        let b64 = encrypt_host_preview("tok-256k", &host_pub, "room-a", &upload)
+            .expect("encrypt 200k")
+            .expect("some b64");
+        let dec = decrypt_host_preview(
+            "tok-256k",
+            &host_pub,
+            "room-a",
+            HostScreenState::Active,
+            false,
+            960,
+            600,
+            1_700_000_000_000,
+            &b64,
+        )
+        .expect("decrypt 200k");
+        assert_eq!(dec, payload);
+
+        let mut dir = PreviewWatchDirective::default();
+        assert_eq!(dir.max_preview_bytes, LEGACY_PREVIEW_JPEG_BYTES);
+        assert_eq!(dir.quality, PreviewQualityPreset::Hd);
+        // Legacy relay omits max_preview_bytes & preview_quality -> stays 64 KiB
+        let legacy = apply_server_directive(&mut dir, Some(true), None, None);
+        assert!(legacy.active);
+        assert_eq!(legacy.max_preview_bytes, LEGACY_PREVIEW_JPEG_BYTES);
+        // Upgraded relay advertises 256 KiB and ultra tier
+        let upgraded = apply_server_directive(&mut dir, Some(true), Some(262_144), Some("ultra"));
+        assert_eq!(upgraded.max_preview_bytes, MAX_PREVIEW_JPEG_BYTES);
+        assert_eq!(upgraded.quality, PreviewQualityPreset::Ultra);
+    }
 }

@@ -157,6 +157,10 @@ fun RemoteDesktopApp(
         onSessionActiveChanged(showStreamView, uiSettings.autoLandscape)
     }
 
+    LaunchedEffect(uiSettings.previewQuality) {
+        rustBridge.setPreviewQuality(uiSettings.previewQuality)
+    }
+
     LaunchedEffect(
         uiSettings.defaultInputMode,
         uiSettings.cursorSensitivity,
@@ -200,6 +204,8 @@ fun RemoteDesktopApp(
                     ?: "当前主机",
                 activeRoomId = activeRoomId,
                 activeHostPref = activeRoomId?.let { hostPrefs[it] },
+                defaultResolutionMode = uiSettings.defaultResolutionMode,
+                defaultBitrateKbps = uiSettings.defaultBitrateKbps,
                 reportedMonitors = reportedMonitors,
                 activeMonitorIndex = activeMonitorIndex,
                 onlineHosts = onlineHosts,
@@ -294,6 +300,9 @@ fun RemoteDesktopApp(
                 onStartDirectoryWatch = { rustBridge.startDirectoryWatch() },
                 onStopDirectoryWatch = { rustBridge.stopDirectoryWatch() },
                 onConnectOnlineHost = { host -> rustBridge.connectOnlineHost(host) },
+                onConnectOnlineHostMonitor = { host, monitorIndex ->
+                    rustBridge.connectOnlineHost(host, targetMonitorIndex = monitorIndex)
+                },
                 onConnectPairedHost = { roomId -> rustBridge.connect(roomId) },
                 onRemovePairedHost = { roomId ->
                     rustBridge.removePairedHost(roomId)
@@ -439,6 +448,8 @@ private fun RemoteSessionScreen(
     currentHostName: String,
     activeRoomId: String?,
     activeHostPref: HostDevicePrefs? = null,
+    defaultResolutionMode: String = "native",
+    defaultBitrateKbps: Int = 15000,
     reportedMonitors: List<RemoteDisplayInfo>,
     activeMonitorIndex: Int,
     onlineHosts: List<FfiOnlineHost>,
@@ -473,7 +484,16 @@ private fun RemoteSessionScreen(
     var reportedZoomScale by remember { mutableFloatStateOf(touchEngine.viewportTransform.scale) }
     var viewSizeW by remember { mutableFloatStateOf(0f) }
     var viewSizeH by remember { mutableFloatStateOf(0f) }
-    var panelUiState by remember { mutableStateOf(ControlPanelUiState()) }
+    var panelUiState by remember {
+        val (w, h) = resolveResolutionModeDims(defaultResolutionMode)
+        mutableStateOf(
+            ControlPanelUiState(
+                selectedWidth = w,
+                selectedHeight = h,
+                selectedMaxBitrate = defaultBitrateKbps.coerceIn(2000, 35000).toUInt(),
+            )
+        )
+    }
     var userPickedFps by remember { mutableStateOf(false) }
     var appliedHostPrefForRoom by remember { mutableStateOf<String?>(null) }
     var drawerExpanded by remember { mutableStateOf(false) }
@@ -633,7 +653,13 @@ private fun RemoteSessionScreen(
     }
 
     LaunchedEffect(activeRoomId) {
-        panelUiState = ControlPanelUiState(directCommitEnabled = panelUiState.directCommitEnabled)
+        val (w, h) = resolveResolutionModeDims(defaultResolutionMode)
+        panelUiState = ControlPanelUiState(
+            selectedWidth = w,
+            selectedHeight = h,
+            selectedMaxBitrate = defaultBitrateKbps.coerceIn(2000, 35000).toUInt(),
+            directCommitEnabled = panelUiState.directCommitEnabled,
+        )
         userPickedFps = false
         appliedHostPrefForRoom = null
         zoomEnabled = false
@@ -644,27 +670,52 @@ private fun RemoteSessionScreen(
         onTargetFpsChanged(panelUiState.selectedFps)
     }
 
-    LaunchedEffect(sessionState is FfiSessionState.Connected, activeRoomId, activeHostPref) {
+    LaunchedEffect(
+        sessionState is FfiSessionState.Connected,
+        activeRoomId,
+        activeHostPref,
+        defaultResolutionMode,
+        defaultBitrateKbps,
+    ) {
         val room = activeRoomId ?: return@LaunchedEffect
-        val pref = activeHostPref ?: return@LaunchedEffect
-        if (sessionState !is FfiSessionState.Connected || appliedHostPrefForRoom == room) return@LaunchedEffect
+        val connectedState = sessionState as? FfiSessionState.Connected ?: return@LaunchedEffect
+        if (appliedHostPrefForRoom == room) return@LaunchedEffect
         appliedHostPrefForRoom = room
-        var next = panelUiState
-        var changed = false
-        when (pref.defaultFpsMode) {
-            "60" -> { next = next.copy(selectedFps = 60, maxFpsMode = false); userPickedFps = true; changed = true }
-            "90" -> { next = next.copy(selectedFps = 90, maxFpsMode = false); userPickedFps = true; changed = true }
-            "120" -> { next = next.copy(selectedFps = 120, maxFpsMode = false); userPickedFps = true; changed = true }
-            "max" -> { next = next.copy(maxFpsMode = true); userPickedFps = true; changed = true }
+        val latestStats = rustBridge.stats.value
+        val activeTx = resolveActiveTransport(connectedState, latestStats)
+        val isLan = latestStats.directPath == FfiDirectPathKind.LAN_DIRECT || isLanDirectTransport(activeTx)
+        val (resW, resH) = resolveResolutionModeDims(defaultResolutionMode)
+        val targetBitrate = defaultBitrateKbps.coerceIn(2000, 35000).toUInt()
+        var next = panelUiState.copy(
+            selectedWidth = resW,
+            selectedHeight = resH,
+            selectedMaxBitrate = targetBitrate,
+        )
+        when (activeHostPref?.defaultFpsMode) {
+            "60" -> { next = next.copy(selectedFps = 60, maxFpsMode = false); userPickedFps = true }
+            "90" -> { next = next.copy(selectedFps = 90, maxFpsMode = false); userPickedFps = true }
+            "120" -> { next = next.copy(selectedFps = 120, maxFpsMode = false); userPickedFps = true }
+            "max" -> { next = next.copy(maxFpsMode = true); userPickedFps = true }
+            else -> {
+                next = next.copy(
+                    maxFpsMode = isLan,
+                    selectedFps = if (isLan) maxDisplayRefreshHz.coerceIn(60, 240) else 60,
+                )
+            }
         }
-        if (pref.autoPrivacyScreen && !next.privacyScreen) {
+        if (activeHostPref?.autoPrivacyScreen == true) {
             next = next.copy(privacyScreen = true)
-            changed = true
         }
-        if (changed) {
-            panelUiState = next
-            rustBridge.sendDisplayConfig(buildDisplayConfig(next))
-        }
+        panelUiState = next
+        onTargetFpsChanged(next.selectedFps)
+        rustBridge.sendDisplayConfig(buildDisplayConfig(next))
+        rustBridge.sendQualityConfig(
+            FfiQualityConfig(
+                maxBitrateKbps = next.selectedMaxBitrate,
+                minBitrateKbps = computePresetMinBitrateKbps(next.selectedMaxBitrate),
+                preferCodec = next.selectedCodec,
+            )
+        )
     }
 
     LaunchedEffect(sessionState, userPickedFps) {
@@ -1066,13 +1117,24 @@ private fun RemoteSessionScreen(
             rightReservedEndDp = rightReservedEndDp,
             zoomScale = reportedZoomScale,
             onCycleMonitor = {
+                if (rustBridge.hostLockState.value.locked) {
+                    showBanner("锁屏状态下仅支持在解锁屏操作")
+                    return@SessionStatusAndTelemetryLayer
+                }
                 val next = (activeMonitorIndex + 1) % effectiveDisplays.size
                 effectiveStickyTracker.releaseAll()
                 touchEngine.cancelAllActiveInputs()
+                touchEngine.onMonitorSwitched()
                 panelUiState = panelUiState.copy(selectedWidth = 0, selectedHeight = 0)
                 rustBridge.switchMonitor(next)
                 showBanner("已切换至显示器 ${next + 1}")
             },
+            onOpenLeftQuickRail = {
+                drawerExpanded = false
+                keyboardBarVisible = false
+                leftQuickRailExpanded = true
+            },
+            onShowBanner = ::showBanner,
             onResetZoom = {
                 touchEngine.resetZoom()
                 syncTransformAndCursorImmediately()
@@ -1233,6 +1295,7 @@ private fun RemoteSessionScreen(
             },
             onDisconnect = ::performDisconnect,
             onSendMouseWheel = { dx, dy -> touchEngine.sendSyncedMouseWheel(dx, dy) },
+            onPrepareScrollTarget = { touchEngine.syncCursorForExternalScroll() },
             onRightDrawerExpandedChange = { expanded ->
                 if (expanded) {
                     keyboardBarVisible = false
@@ -1253,19 +1316,29 @@ private fun RemoteSessionScreen(
             displays = effectiveDisplays,
             activeMonitorIndex = activeMonitorIndex,
             onCycleMonitor = {
+                if (rustBridge.hostLockState.value.locked) {
+                    showBanner("锁屏状态下仅支持在解锁屏操作")
+                    return@SessionRightControlsLayer
+                }
                 if (effectiveDisplays.size > 1) {
                     val next = (activeMonitorIndex + 1) % effectiveDisplays.size
                     effectiveStickyTracker.releaseAll()
                     touchEngine.cancelAllActiveInputs()
+                    touchEngine.onMonitorSwitched()
                     panelUiState = panelUiState.copy(selectedWidth = 0, selectedHeight = 0)
                     rustBridge.switchMonitor(next)
                     showBanner("已切换至显示器 ${next + 1}")
                 }
             },
             onSelectMonitor = { targetIndex ->
+                if (rustBridge.hostLockState.value.locked && targetIndex != 0) {
+                    showBanner("锁屏状态下仅支持在解锁屏操作")
+                    return@SessionRightControlsLayer
+                }
                 if (effectiveDisplays.size > 1 && targetIndex != activeMonitorIndex) {
                     effectiveStickyTracker.releaseAll()
                     touchEngine.cancelAllActiveInputs()
+                    touchEngine.onMonitorSwitched()
                     panelUiState = panelUiState.copy(selectedWidth = 0, selectedHeight = 0)
                     rustBridge.switchMonitor(targetIndex)
                     showBanner("已切换至显示器 ${targetIndex + 1}")
@@ -1336,6 +1409,7 @@ private fun RemoteSessionScreen(
                 safeInsets = safeInsets,
                 topHandleOffsetDp = if (showConnectionHud) safeInsets.top + 114.dp else safeInsets.top + 32.dp,
                 leftMouseTriggersVisible = leftMouseTriggersVisible,
+                showEdgeHandle = false,
                 onExpandedChange = { next ->
                     if (next) {
                         drawerExpanded = false
@@ -1434,10 +1508,13 @@ private fun SessionStatusAndTelemetryLayer(
     rightReservedEndDp: Dp,
     zoomScale: Float,
     onCycleMonitor: () -> Unit,
+    onOpenLeftQuickRail: () -> Unit = {},
+    onShowBanner: (String) -> Unit = {},
     onResetZoom: () -> Unit,
 ) {
     val firstFrameRendered by mediaPipeline.firstFrameRenderedFlow.collectAsState()
     val renderStalled by mediaPipeline.renderStalledFlow.collectAsState()
+    val hostLockState by rustBridge.hostLockState.collectAsState()
     val density = LocalDensity.current
 
     Box(modifier = Modifier.fillMaxSize().zIndex(3f)) {
@@ -1451,7 +1528,6 @@ private fun SessionStatusAndTelemetryLayer(
         }
         if (isConnected) {
             if (firstFrameRendered && renderStalled) {
-                val hostLockState by rustBridge.hostLockState.collectAsState()
                 if (!hostLockState.locked) {
                     Surface(
                         modifier = Modifier
@@ -1505,6 +1581,12 @@ private fun SessionStatusAndTelemetryLayer(
                         displays = effectiveDisplays,
                         activeMonitorIndex = activeMonitorIndex,
                         onCycleMonitor = onCycleMonitor,
+                        isHostLocked = hostLockState.locked,
+                        onLockedBlocked = { onShowBanner("锁屏状态下仅支持在解锁屏操作") },
+                        modifier = Modifier.width(54.dp),
+                    )
+                    LeftMoreQuickPill(
+                        onOpenQuickRail = onOpenLeftQuickRail,
                         modifier = Modifier.width(54.dp),
                     )
                 }
@@ -1564,6 +1646,7 @@ private fun SessionRightControlsLayer(
     onRequestIdr: () -> Unit,
     onDisconnect: () -> Unit,
     onSendMouseWheel: (Short, Short) -> Unit,
+    onPrepareScrollTarget: () -> Unit = {},
     onRightDrawerExpandedChange: (Boolean) -> Unit,
     keyboardDockedTop: Boolean,
     onToggleKeyboardDock: () -> Unit,
@@ -1647,6 +1730,7 @@ private fun SessionRightControlsLayer(
         onRequestIdr = onRequestIdr,
         onDisconnect = onDisconnect,
         onSendMouseWheel = onSendMouseWheel,
+        onPrepareScrollTarget = onPrepareScrollTarget,
         onRightDrawerExpandedChange = onRightDrawerExpandedChange,
         excessRttMs = excessRttMs,
         renderStalled = renderStalled,

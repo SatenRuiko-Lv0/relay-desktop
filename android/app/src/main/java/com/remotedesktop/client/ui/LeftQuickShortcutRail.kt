@@ -303,6 +303,7 @@ fun LeftQuickShortcutEdgeAndRail(
     onUpdateItems: (List<QuickShortcutItem>) -> Unit,
     modifier: Modifier = Modifier,
     leftMouseTriggersVisible: Boolean = false,
+    showEdgeHandle: Boolean = true,
 ) {
     @Suppress("UNUSED_VARIABLE")
     val unusedCompatTopOffset = topHandleOffsetDp
@@ -317,7 +318,7 @@ fun LeftQuickShortcutEdgeAndRail(
     Box(modifier = modifier.fillMaxSize()) {
         // Center-left pull handle (cleanly separated between top-left telemetry HUD and bottom-left monitor pill)
         AnimatedVisibility(
-            visible = !expanded && !leftMouseTriggersVisible,
+            visible = showEdgeHandle && !expanded && !leftMouseTriggersVisible,
             enter = fadeIn(tween(140)),
             exit = fadeOut(tween(100)),
             modifier = Modifier.align(Alignment.CenterStart),

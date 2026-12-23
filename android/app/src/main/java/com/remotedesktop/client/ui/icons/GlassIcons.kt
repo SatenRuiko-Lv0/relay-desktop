@@ -1284,6 +1284,29 @@ object GlassIcons {
         }
     }
 
+    /** Three clean horizontal dots (SF Symbols: ellipsis) for the left-side `更多` quick-actions pill. */
+    val MoreHoriz: ImageVector by lazy {
+        icon("MoreHoriz") {
+            path(fill = strokeBrush) {
+                // Left dot (cx=5.8, cy=12, r=1.7)
+                moveTo(5.8f - 1.7f, 12f)
+                arcTo(1.7f, 1.7f, 0f, true, true, 5.8f + 1.7f, 12f)
+                arcTo(1.7f, 1.7f, 0f, true, true, 5.8f - 1.7f, 12f)
+                close()
+                // Center dot (cx=12, cy=12, r=1.7)
+                moveTo(12f - 1.7f, 12f)
+                arcTo(1.7f, 1.7f, 0f, true, true, 12f + 1.7f, 12f)
+                arcTo(1.7f, 1.7f, 0f, true, true, 12f - 1.7f, 12f)
+                close()
+                // Right dot (cx=18.2, cy=12, r=1.7)
+                moveTo(18.2f - 1.7f, 12f)
+                arcTo(1.7f, 1.7f, 0f, true, true, 18.2f + 1.7f, 12f)
+                arcTo(1.7f, 1.7f, 0f, true, true, 18.2f - 1.7f, 12f)
+                close()
+            }
+        }
+    }
+
     val KeyboardHide: ImageVector by lazy {
         icon("KeyboardHide") {
             path(
@@ -1364,6 +1387,7 @@ object GlassIcons {
             "ArrowDown" to ArrowDown,
             "SendArrow" to SendArrow,
             "KeyboardHide" to KeyboardHide,
+            "MoreHoriz" to MoreHoriz,
         )
     }
 }

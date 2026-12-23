@@ -130,6 +130,7 @@ internal fun UuRightControlDrawer(
     onClose: () -> Unit,
     videoWidth: Int = 0,
     videoHeight: Int = 0,
+    isHostLocked: Boolean = false,
 ) {
     val haptic = LocalHapticFeedback.current
     var currentPage by remember { mutableStateOf(DrawerPage.HOME) }
@@ -426,17 +427,25 @@ internal fun UuRightControlDrawer(
                                     if (displays.size > 1) {
                                         displays.forEach { disp ->
                                             val selected = disp.index == activeMonitorIndex
+                                            val lockedDisabled = isHostLocked && disp.index != 0
                                             Box(
                                                 modifier = Modifier
                                                     .defaultMinSize(minHeight = 36.dp)
                                                     .clip(CircleShape)
                                                     .background(
-                                                        if (selected) Color.White.copy(alpha = 0.22f)
-                                                        else Color.White.copy(alpha = 0.08f),
+                                                        when {
+                                                            lockedDisabled -> Color.White.copy(alpha = 0.04f)
+                                                            selected -> Color.White.copy(alpha = 0.22f)
+                                                            else -> Color.White.copy(alpha = 0.08f)
+                                                        },
                                                     )
                                                     .border(
                                                         0.75.dp,
-                                                        if (selected) Color.White.copy(alpha = 0.48f) else Color.White.copy(alpha = 0.14f),
+                                                        when {
+                                                            lockedDisabled -> Color.White.copy(alpha = 0.08f)
+                                                            selected -> Color.White.copy(alpha = 0.48f)
+                                                            else -> Color.White.copy(alpha = 0.14f)
+                                                        },
                                                         CircleShape,
                                                     )
                                                     .clickable {
@@ -447,8 +456,12 @@ internal fun UuRightControlDrawer(
                                                 contentAlignment = Alignment.Center,
                                             ) {
                                                 Text(
-                                                    text = "屏 ${disp.index + 1}",
-                                                    color = if (selected) Color.White else Color(0xFFD4D4D8),
+                                                    text = if (lockedDisabled) "屏 ${disp.index + 1} · 锁" else "屏 ${disp.index + 1}",
+                                                    color = when {
+                                                        lockedDisabled -> Color(0xFF94A3B8).copy(alpha = 0.55f)
+                                                        selected -> Color.White
+                                                        else -> Color(0xFFD4D4D8)
+                                                    },
                                                     fontSize = 11.5.sp,
                                                     fontWeight = FontWeight.SemiBold,
                                                 )

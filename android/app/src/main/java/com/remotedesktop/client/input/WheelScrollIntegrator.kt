@@ -11,8 +11,8 @@ import kotlin.math.pow
  * travel, and pausing a finger before lifting suppresses accidental tail inertia.
  */
 object WheelScrollIntegrator {
-    const val DEFAULT_STEP_DP = 10f
-    const val DEFAULT_NOTCH_DELTA = 90
+    const val DEFAULT_STEP_DP = 13f
+    const val DEFAULT_NOTCH_DELTA = 120
     const val MAX_WHEEL_DELTA = 600
     const val DEFAULT_BASE_DECAY_60HZ = 0.86f
     const val MIN_INERTIA_VEL_DP_PER_SEC = 45f

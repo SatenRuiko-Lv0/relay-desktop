@@ -584,6 +584,7 @@ class V062UxAndLiquidGlassTest {
     }
 
     @Test
+    @Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi")
     fun `app preferences defaults to DIRECT_TOUCH and enables Liquid Glass with customizable shortcuts`() {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         ctx.getSharedPreferences("remote_desktop_ui_prefs", Context.MODE_PRIVATE).edit().clear().apply()
@@ -636,7 +637,9 @@ class V062UxAndLiquidGlassTest {
         composeRule.onNodeWithText("设置").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithText("外观与液态玻璃").assertIsDisplayed()
-        composeRule.onNodeWithText("液态玻璃质感").assertIsDisplayed()
+        composeRule.onNodeWithTag("SettingsCategory_appearance").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("液态玻璃质感").performScrollTo().assertIsDisplayed()
     }
 
     @OptIn(ExperimentalComposeUiApi::class)

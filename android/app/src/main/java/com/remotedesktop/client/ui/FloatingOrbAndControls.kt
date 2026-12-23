@@ -100,6 +100,7 @@ fun FloatingOrbAndControls(
     onRequestIdr: () -> Unit,
     onDisconnect: () -> Unit,
     onSendMouseWheel: (Short, Short) -> Unit = { _, _ -> },
+    onPrepareScrollTarget: () -> Unit = {},
     onRightDrawerExpandedChange: (Boolean) -> Unit = {},
     keyboardDockedTop: Boolean = false,
     onToggleKeyboardDock: () -> Unit = {},
@@ -310,6 +311,7 @@ fun FloatingOrbAndControls(
                 },
                 videoWidth = videoWidth,
                 videoHeight = videoHeight,
+                isHostLocked = isHostLocked,
             )
         }
 
@@ -325,6 +327,7 @@ fun FloatingOrbAndControls(
             keyboardBarVisible = keyboardBarVisible,
             showConnectionHud = showConnectionHud,
             onSendMouseWheel = onSendMouseWheel,
+            onPrepareScrollTarget = onPrepareScrollTarget,
             onScrollStripStateChanged = { scrolling, fingerY, trackH ->
                 rightBarScrolling = scrolling
                 if (scrolling) {

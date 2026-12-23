@@ -20,8 +20,9 @@ use tracing::{debug, warn};
 
 use crate::geo::GeoPolicyMode;
 use crate::hub::{
-    sanitize_screen_state, DirectoryBroadcastEvent, HostPreviewSnapshot, OnlineHostInfo,
-    PeerRegistrationGuard, RelayHub, RelayOutbound, MAX_PREVIEW_B64_LEN,
+    preview_tier_to_str, sanitize_screen_state, DirectoryBroadcastEvent, HostPreviewSnapshot,
+    OnlineHostInfo, PeerRegistrationGuard, RelayHub, RelayOutbound, MAX_PREVIEW_B64_LEN,
+    MAX_PREVIEW_BYTES,
 };
 use crate::tcp_relay::{configure_raw_tcp_socket, AbortOnDrop, WRITER_DRAIN_TIMEOUT};
 
@@ -35,9 +36,9 @@ const MAX_WS_FEED_BATCH: usize = 32;
 /// Hard pre-authentication WebSocket message/frame cap (8 KiB) preventing unauthenticated 16 MiB
 /// OOM amplification on both `/v1/connect` and `/v1/directory`.
 pub const PRE_AUTH_MAX_WS_MSG_LEN: usize = 8 * 1024;
-/// Post-authentication `/v1/directory` cap (128 KiB) accommodating base64-encoded encrypted
-/// `<= 64 KiB` desktop preview thumbnails without reopening pre-auth OOM risk.
-pub const POST_AUTH_DIRECTORY_MAX_WS_MSG_LEN: usize = 128 * 1024;
+/// Post-authentication `/v1/directory` cap (448 KiB) accommodating base64-encoded encrypted
+/// `<= 256 KiB` desktop preview thumbnails without reopening pre-auth OOM risk.
+pub const POST_AUTH_DIRECTORY_MAX_WS_MSG_LEN: usize = 448 * 1024;
 const MAX_DIRECTORY_NAME_CHARS: usize = 64;
 
 struct DirectoryAnnounceGuard {
@@ -53,10 +54,11 @@ impl Drop for DirectoryAnnounceGuard {
 
 struct DirectoryWatcherGuard {
     hub: Arc<RelayHub>,
+    watcher_id: u64,
 }
 impl Drop for DirectoryWatcherGuard {
     fn drop(&mut self) {
-        self.hub.unregister_preview_watcher();
+        self.hub.unregister_preview_watcher_by_id(self.watcher_id);
     }
 }
 
@@ -446,6 +448,8 @@ struct DirectoryRequest {
     #[serde(default)]
     preview_b64: Option<String>,
     #[serde(default)]
+    preview_quality: Option<String>,
+    #[serde(default)]
     policy: Option<String>,
 }
 
@@ -600,9 +604,12 @@ async fn handle_directory_ws(
             let mut dir_events_rx = hub.subscribe_directory_events();
             let mut epoch_rx = hub.subscribe_token_epoch();
             let initial_epoch = *epoch_rx.borrow();
-            hub.register_preview_watcher();
+            let watcher_id = hub.register_preview_watcher_with_quality(
+                req.preview_quality.as_deref().unwrap_or("hd"),
+            );
             let _watch_guard = DirectoryWatcherGuard {
                 hub: Arc::clone(&hub),
+                watcher_id,
             };
 
             let initial_hosts = hub.list_online_hosts();
@@ -672,10 +679,18 @@ async fn handle_directory_ws(
                                     if !hub.token_matches(&upd.relay_token) {
                                         break;
                                     }
-                                    if upd.action == "ping"
-                                        && !send_dir_json(&mut ws, json!({ "ok": true, "event": "pong" })).await
-                                    {
-                                        break;
+                                    if upd.action == "ping" {
+                                        if !send_dir_json(&mut ws, json!({ "ok": true, "event": "pong" })).await {
+                                            break;
+                                        }
+                                    } else if upd.action == "set_preview_quality" {
+                                        hub.update_preview_watcher_quality(
+                                            watcher_id,
+                                            upd.preview_quality.as_deref().unwrap_or("hd"),
+                                        );
+                                        if !send_dir_json(&mut ws, json!({ "ok": true })).await {
+                                            break;
+                                        }
                                     }
                                 }
                             }
@@ -750,14 +765,16 @@ async fn handle_directory_ws(
                 room_id: room_id.clone(),
                 dir_id,
             };
-            let mut preview_watch_rx = hub.subscribe_preview_watch();
-            let initial_watch = *preview_watch_rx.borrow_and_update();
+            let mut preview_watch_rx = hub.subscribe_preview_watch_state();
+            let (initial_watch, initial_tier) = *preview_watch_rx.borrow_and_update();
             if !send_dir_json(
                 &mut ws,
                 json!({
                     "ok": true,
                     "preview_watch": initial_watch,
                     "interval_ms": PREVIEW_WATCH_INTERVAL_MS,
+                    "max_preview_bytes": MAX_PREVIEW_BYTES,
+                    "preview_quality": preview_tier_to_str(initial_tier),
                 }),
             )
             .await
@@ -780,13 +797,15 @@ async fn handle_directory_ws(
                         if watch_chg.is_err() {
                             break;
                         }
-                        let active = *preview_watch_rx.borrow_and_update();
+                        let (active, tier) = *preview_watch_rx.borrow_and_update();
                         if !send_dir_json(
                             &mut ws,
                             json!({
                                 "event": "preview_watch",
                                 "active": active,
                                 "interval_ms": PREVIEW_WATCH_INTERVAL_MS,
+                                "max_preview_bytes": MAX_PREVIEW_BYTES,
+                                "preview_quality": preview_tier_to_str(tier),
                             }),
                         )
                         .await
