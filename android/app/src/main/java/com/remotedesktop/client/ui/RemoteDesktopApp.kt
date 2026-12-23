@@ -500,12 +500,20 @@ private fun RemoteSessionScreen(
         applyCombinedCanvasShift()
     }
 
+    fun resetVirtualMouseShift() {
+        virtualMouseShiftState = Offset.Zero
+        applyCombinedCanvasShift()
+    }
+
+    LaunchedEffect(virtualMouseExpanded) {
+        cursorModel.setLocalPositionLocked(virtualMouseExpanded)
+    }
+
     LaunchedEffect(showVirtualMouseWheel) {
         if (!showVirtualMouseWheel) {
             virtualMouseExpanded = false
             virtualMouseBtnPressed = false
-            virtualMouseShiftState = Offset.Zero
-            applyCombinedCanvasShift()
+            resetVirtualMouseShift()
         }
     }
 
@@ -516,8 +524,8 @@ private fun RemoteSessionScreen(
     var imeLockedFocusY by remember { mutableFloatStateOf(-1f) }
     val sessionConnected = sessionState is FfiSessionState.Connected
 
-    LaunchedEffect(imeBottomPx, viewSizeH, sessionConnected, showUnlockPasswordDialog) {
-        if (!sessionConnected || showUnlockPasswordDialog) {
+    LaunchedEffect(imeBottomPx, viewSizeH, sessionConnected, showUnlockPasswordDialog, virtualMouseExpanded) {
+        if (!sessionConnected || showUnlockPasswordDialog || virtualMouseExpanded) {
             imeLockedFocusY = -1f
             if (imeLiftYState != 0f) {
                 imeLiftYState = 0f
@@ -593,7 +601,8 @@ private fun RemoteSessionScreen(
             virtualMouseInteracting = false
             leftMouseTriggersVisible = false
             isUnlocking = false
-            touchEngine.setCanvasEdgeOffsets(0f, 0f)
+            cursorModel.setLocalPositionLocked(false)
+            resetVirtualMouseShift()
             syncTransformAndCursorImmediately()
         }
     }
@@ -674,6 +683,7 @@ private fun RemoteSessionScreen(
         }
         onDispose {
             cursorModel.setHostJumpListener(null)
+            cursorModel.setLocalPositionLocked(false)
         }
     }
 
@@ -686,7 +696,8 @@ private fun RemoteSessionScreen(
         virtualMouseBtnPressed = false
         virtualMouseInteracting = false
         leftMouseTriggersVisible = false
-        touchEngine.setCanvasEdgeOffsets(0f, 0f)
+        cursorModel.setLocalPositionLocked(false)
+        resetVirtualMouseShift()
         syncTransformAndCursorImmediately()
         effectiveStickyTracker.releaseAll()
         touchEngine.cancelAllActiveInputs()
@@ -958,7 +969,11 @@ private fun RemoteSessionScreen(
                 onCollapsedPosNormChanged = onUpdateRadialMouseNormPos,
                 onCanvasEdgeShiftChange = { shift -> applyEdgeShiftImmediately(shift) },
                 onExpandAtArrowTipScreenPos = { arrowTip ->
-                    touchEngine.setCanvasEdgeOffsets(0f, 0f)
+                    keyboardBarVisible = false
+                    if (imeLiftYState != 0f) {
+                        imeLiftYState = 0f
+                    }
+                    resetVirtualMouseShift()
                     val norm = touchEngine.viewportTransform.screenToNormalized(arrowTip.x, arrowTip.y)
                     touchEngine.setCursorNormalizedForVirtualMouse(norm.normX, norm.normY)
                     cursorUnshiftedPosState.value = touchEngine.currentCursorUnliftedScreenPos()
@@ -1021,7 +1036,7 @@ private fun RemoteSessionScreen(
                 if (!enabled) {
                     virtualMouseExpanded = false
                     virtualMouseBtnPressed = false
-                    touchEngine.setCanvasEdgeOffsets(0f, 0f)
+                    resetVirtualMouseShift()
                     syncTransformAndCursorImmediately()
                 }
                 onToggleVirtualMouseWheel(enabled)
@@ -1128,7 +1143,8 @@ private fun RemoteSessionScreen(
                 virtualMouseInteracting = false
                 leftMouseTriggersVisible = false
                 panelUiState = ControlPanelUiState(directCommitEnabled = panelUiState.directCommitEnabled)
-                touchEngine.setCanvasEdgeOffsets(0f, 0f)
+                cursorModel.setLocalPositionLocked(false)
+                resetVirtualMouseShift()
                 syncTransformAndCursorImmediately()
                 effectiveStickyTracker.releaseAll()
                 touchEngine.cancelAllActiveInputs()

@@ -60,8 +60,11 @@ import androidx.compose.ui.unit.dp
 import com.remotedesktop.client.input.TouchSettings
 import com.remotedesktop.client.input.WheelScrollIntegrator
 import com.remotedesktop.client.ui.icons.GlassIcons
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
@@ -130,13 +133,13 @@ fun RadialVirtualMouseOverlay(
     val haptic = LocalHapticFeedback.current
     val hostView = LocalView.current
 
-    // Wujie-calibrated dimensions: 42dp orb, 136dp wheel (0dp edge-shift pad), 14dp touch-guard halo
+    // Wujie-calibrated dimensions: 42dp orb, 136dp wheel (0dp edge-shift pad), 18dp touch-guard halo
     val collapsedSizeDp = 42.dp
     val collapsedSizePx = with(density) { collapsedSizeDp.toPx() }
     val wheelSizeDp = 136.dp
     val wheelSizePx = with(density) { wheelSizeDp.toPx() }
     val wheelRadiusPx = wheelSizePx * 0.5f
-    val touchHaloDp = 14.dp
+    val touchHaloDp = 18.dp
     val touchHaloPx = with(density) { touchHaloDp.toPx() }
     val wheelCenterRadiusPx = with(density) { 28.dp.toPx() }
 
@@ -199,6 +202,13 @@ fun RadialVirtualMouseOverlay(
             latestSendButton(btn, pressed)
         }
         latestOnAnyButtonPressed(anyHeld)
+        latestOnInteractingChange(
+            isCollapsedDragging ||
+                activeRadialZone != RadialMouseZone.OUTSIDE ||
+                leftBarLeftHeld ||
+                leftBarRightHeld ||
+                anyHeld,
+        )
     }
 
     fun endWheelGesture() {
@@ -206,7 +216,7 @@ fun RadialVirtualMouseOverlay(
         wheelGestureState.zone = RadialMouseZone.OUTSIDE
         wheelGestureState.scrollAccum = 0f
         wheelGestureState.didScrollDrag = false
-        wheelGestureState.guardPointerId = MotionEvent.INVALID_POINTER_ID
+        wheelGestureState.activeButtonDragSlopPx = buttonDragSlopPx
         activeRadialZone = RadialMouseZone.OUTSIDE
         isCenterDragging = false
         isPetalDragging = false
@@ -224,12 +234,15 @@ fun RadialVirtualMouseOverlay(
         wheelGestureState.scrollAccum = 0f
         wheelGestureState.didScrollDrag = false
         wheelGestureState.guardPointerId = MotionEvent.INVALID_POINTER_ID
+        wheelGestureState.absorbedPointerIds.clear()
+        wheelGestureState.activeButtonDragSlopPx = buttonDragSlopPx
         activeRadialZone = RadialMouseZone.OUTSIDE
         isCenterDragging = false
         isPetalDragging = false
         leftBarLeftHeld = false
         leftBarRightHeld = false
         latestOnAnyButtonPressed(false)
+        latestOnInteractingChange(false)
     }
 
     var hasInitializedPos by remember { mutableStateOf(containerWidthPx > 0f && containerHeightPx > 0f) }
@@ -465,11 +478,17 @@ fun RadialVirtualMouseOverlay(
                             expanded = true,
                         )
                         if (target != edgeShiftAnim.value) {
-                            edgeShiftAnim.animateTo(
-                                targetValue = target,
-                                animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing),
-                            ) {
-                                applyEdgeShiftAtomic(value)
+                            try {
+                                edgeShiftAnim.animateTo(
+                                    targetValue = target,
+                                    animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing),
+                                ) {
+                                    applyEdgeShiftAtomic(value)
+                                }
+                            } catch (_: CancellationException) {
+                                // `snapEdgeShiftAtomic` interrupts `edgeShiftAnim` via MutatorMutex;
+                                // keep the snapshotFlow collector alive unless the scope itself cancelled.
+                                currentCoroutineContext().ensureActive()
                             }
                         }
                     }
@@ -581,10 +600,22 @@ fun RadialVirtualMouseOverlay(
         }
     }
 
+    var leftBarLingerActive by remember { mutableStateOf(false) }
+    LaunchedEffect(expanded, showLeftMouseButtons, hasActiveLeftDrawer, isCenterDragging, leftBarLeftHeld, leftBarRightHeld) {
+        if (!expanded || !showLeftMouseButtons || hasActiveLeftDrawer) {
+            leftBarLingerActive = false
+        } else if (isCenterDragging || leftBarLeftHeld || leftBarRightHeld) {
+            leftBarLingerActive = true
+        } else if (leftBarLingerActive) {
+            delay(450L)
+            leftBarLingerActive = false
+        }
+    }
+
     val leftTriggersVisible = expanded &&
         showLeftMouseButtons &&
         !hasActiveLeftDrawer &&
-        (isCenterDragging || leftBarLeftHeld || leftBarRightHeld)
+        (isCenterDragging || leftBarLeftHeld || leftBarRightHeld || leftBarLingerActive)
     val triggerContentWidthDp = with(density) { leftBarWidthPx.coerceAtLeast(58.dp.toPx()).toDp() }
 
     LaunchedEffect(leftTriggersVisible) {
@@ -833,10 +864,10 @@ fun RadialVirtualMouseOverlay(
         }
 
         // Expanded radial wheel + built-in 0-lag cursor arrow: immediate 0ms hide on collapse (zero ghost!)
+        // Pure fadeIn avoids scaleIn coordinate skew during early rapid taps.
         AnimatedVisibility(
             visible = expanded,
-            enter = scaleIn(initialScale = 0.76f, animationSpec = tween(140, easing = FastOutSlowInEasing)) +
-                fadeIn(tween(110)),
+            enter = fadeIn(tween(90)),
             exit = ExitTransition.None,
             modifier = Modifier.offset {
                 val (ux, uy) = currentCursorUnshiftedPos()

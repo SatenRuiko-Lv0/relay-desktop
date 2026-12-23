@@ -200,19 +200,15 @@ impl ControlDispatcher {
                 self.push_record(InputRecord::MouseMoveAbs { x: m.x, y: m.y });
                 let bounds = *self.capture_bounds.read().unwrap();
                 let mut cur = self.virtual_cursor.lock().unwrap();
+                // Always echo the exact requested absolute coordinate so an immediate
+                // GetCursorInfo() race right after SendInput never sends back a stale pre-move pos.
                 if !self.dry_run {
-                    if let Some((nx, ny, visible)) = query_os_cursor_info_in_bounds(bounds) {
-                        cur.x = nx;
-                        cur.y = ny;
+                    if let Some((_nx, _ny, visible)) = query_os_cursor_info_in_bounds(bounds) {
                         cur.visible = visible;
-                    } else {
-                        cur.x = m.x;
-                        cur.y = m.y;
                     }
-                } else {
-                    cur.x = m.x;
-                    cur.y = m.y;
                 }
+                cur.x = m.x;
+                cur.y = m.y;
                 Ok(Some(CursorState {
                     visible: cur.visible,
                     x: cur.x,
@@ -431,6 +427,19 @@ mod tests {
             .unwrap();
         assert_eq!(cs_max.x, 65535);
         assert_eq!(cs_max.y, 0);
+    }
+
+    #[test]
+    fn dispatcher_mouse_move_abs_echoes_exact_requested_coords() {
+        let d = ControlDispatcher::new(true);
+        for (x, y) in [(0u16, 0u16), (12345u16, 54321u16), (65535u16, 32768u16)] {
+            let cs = d
+                .dispatch_input(&InputEvent::MouseMoveAbs(MouseMoveAbs { x, y }))
+                .unwrap()
+                .expect("MouseMoveAbs must echo CursorState");
+            assert_eq!(cs.x, x);
+            assert_eq!(cs.y, y);
+        }
     }
 
     #[test]

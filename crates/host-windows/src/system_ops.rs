@@ -187,6 +187,12 @@ impl ServiceResponse {
 #[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct UnlockDiag {
+    #[serde(default)]
+    pub initial_desktop: String,
+    #[serde(default)]
+    pub phase1_fg: String,
+    #[serde(default)]
+    pub phase1_steps: u8,
     pub desktop: String,
     pub set_desk_err: u32,
     pub fg_before: String,
@@ -214,6 +220,8 @@ impl UnlockDiag {
         let mut s = serde_json::to_string(self).unwrap_or_else(|_| "{\"reason\":\"ser_err\"}".into());
         if s.len() > 1536 {
             let mut shrunk = self.clone();
+            shrunk.initial_desktop.truncate(32);
+            shrunk.phase1_fg.truncate(32);
             shrunk.desktop.truncate(32);
             shrunk.fg_before.truncate(32);
             shrunk.fg_after.truncate(32);
@@ -240,6 +248,7 @@ pub(crate) fn unlock_diag_user_message(reason: &str, blocker: &str) -> String {
             "锁屏验证尝试过多已暂时锁定，请稍后再试或直接在画面上操作".into()
         }
         ("no_password_box", _) => "未找到密码输入框，请直接在锁屏画面上点击".into(),
+        ("curtain_not_dismissed", _) => "锁屏界面未能唤醒密码框，请直接在锁屏画面上点击".into(),
         ("desktop_mismatch", _) | ("attach_failed", _) => {
             "无法连接到系统锁屏桌面，请直接在锁屏画面上操作".into()
         }
@@ -560,6 +569,61 @@ pub(crate) fn is_winlogon_desktop_name(name: &str) -> bool {
         .eq_ignore_ascii_case("winlogon")
 }
 
+/// Returns `true` when a Win32 desktop object name (`UOI_NAME`) can host the Windows 10/11
+/// lock curtain (`LockApp.exe` on `Default`) or screen saver while `WTS_SESSIONSTATE_LOCK` is set.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const MEDIUM_INTEGRITY_RID: u32 = 0x2000;
+pub(crate) const HIGH_INTEGRITY_RID: u32 = 0x3000;
+pub(crate) const SYSTEM_INTEGRITY_RID: u32 = 0x4000;
+
+/// Full Win32 desktop access mask (`DESKTOP_READOBJECTS | CREATEWINDOW | CREATEMENU |
+/// HOOKCONTROL | JOURNALRECORD | JOURNALPLAYBACK | ENUMERATE | WRITEOBJECTS | SWITCHDESKTOP`).
+/// On Windows 11 Build 26300, `0x0181` allows `SetThreadDesktop` yet causes `SendInput` to fail
+/// with `ERROR_ACCESS_DENIED (5)` on the lock screen; `0x01FF` + `DF_ALLOWOTHERACCOUNTHOOK` works.
+pub(crate) const DESKTOP_INPUT_ATTACH_ACCESS: u32 = 0x01FF;
+
+/// Returns `true` when Windows UIPI blocks `SendInput` from `(self_rid, self_uiaccess)` to
+/// `(target_rid, target_uiaccess)`. Notably catches `CredentialUIBroker.exe` (`0x200A`, Medium+10)
+/// and same-integrity `UIAccess` targets when the caller does not hold `UIAccess`.
+pub(crate) const fn is_target_uipi_protected(
+    self_rid: u32,
+    self_uiaccess: bool,
+    target_rid: u32,
+    target_uiaccess: bool,
+) -> bool {
+    target_rid > self_rid || (target_rid == self_rid && target_uiaccess && !self_uiaccess)
+}
+
+/// Returns `true` for Windows credential/secure XAML dialogs where ASCII text should be typed
+/// with hardware scancodes (`KEYEVENTF_SCANCODE`) instead of `KEYEVENTF_UNICODE` (`VK_PACKET`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn is_secure_credential_exe_name(exe_lowercase: &str) -> bool {
+    matches!(
+        exe_lowercase,
+        "credentialuibroker.exe" | "logonui.exe" | "consent.exe" | "lockapp.exe"
+    )
+}
+
+pub(crate) fn is_lock_curtain_desktop_name(name: &str) -> bool {
+    let trimmed = name.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+    trimmed.eq_ignore_ascii_case("default") || trimmed.eq_ignore_ascii_case("screen-saver")
+}
+
+/// Returns `true` strictly when a full executable path identifies `...\Windows\System32\LogonUI.exe`
+/// (normalizing `/` -> `\`, trimming NULs/whitespace, rejecting `..` traversal components).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn is_system32_logonui_path(path: &str) -> bool {
+    let trimmed = path.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+    if trimmed.is_empty() {
+        return false;
+    }
+    let normalized = trimmed.replace('/', "\\").to_ascii_lowercase();
+    if normalized.split('\\').any(|seg| seg == "..") {
+        return false;
+    }
+    normalized.ends_with(r"\windows\system32\logonui.exe")
+}
+
 /// Returns the calibrated XAML `LogonUI.exe` focus settle delay:
 /// - `220ms` when `LogonUI.exe` was already foreground before curtain dismissal;
 /// - `600ms` when transitioning from `LockApp.exe` curtain / unknown foreground into `LogonUI.exe`.
@@ -671,15 +735,12 @@ pub fn is_session_locked() -> bool {
     }
 }
 
-/// Returns `true` when the current host process is non-elevated AND the pointer target window
-/// (at `screen_pt` or under the cursor) runs at High/System integrity (UIPI protected),
-/// such as Task Manager (`Taskmgr.exe`) or an elevated terminal/IDE.
+/// Returns `true` when the pointer target window (at `screen_pt` or under the cursor) is UIPI
+/// protected relative to the current host process token (e.g., `CredentialUIBroker.exe` at
+/// `Medium + 10`, `UIAccess` windows, Task Manager, elevated terminals, or `SYSTEM` windows).
 pub fn is_pointer_target_elevated(screen_pt: Option<(i32, i32)>) -> bool {
     #[cfg(windows)]
     {
-        if crate::control::is_process_elevated() {
-            return false;
-        }
         win_impl::is_pointer_target_elevated(screen_pt)
     }
     #[cfg(not(windows))]
@@ -689,14 +750,11 @@ pub fn is_pointer_target_elevated(screen_pt: Option<(i32, i32)>) -> bool {
     }
 }
 
-/// Returns `true` when the current host process is non-elevated AND the active foreground window
-/// (`GetForegroundWindow`) runs at High/System integrity (UIPI protected), used for keyboard/IME.
+/// Returns `true` when the active foreground window (`GetForegroundWindow`) is UIPI protected
+/// relative to the current host process token, used for keyboard/IME routing.
 pub fn is_foreground_window_elevated() -> bool {
     #[cfg(windows)]
     {
-        if crate::control::is_process_elevated() {
-            return false;
-        }
         win_impl::is_foreground_window_elevated()
     }
     #[cfg(not(windows))]
@@ -915,7 +973,7 @@ pub fn run_unlock_winlogon_worker() -> Result<(), String> {
 
 /// Strictly verifies the active input desktop is `Winlogon` and optionally attaches the calling
 /// thread — NEVER attaches to `winsta0\Default`.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) fn verify_winlogon_desktop_strict(attach_thread: bool) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -924,6 +982,47 @@ pub(crate) fn verify_winlogon_desktop_strict(attach_thread: bool) -> Result<(), 
     #[cfg(not(windows))]
     {
         let _ = attach_thread;
+        Err("unsupported platform".into())
+    }
+}
+
+/// Returns `true` strictly when `WTSSessionInfoEx` explicitly reports `WTS_SESSIONSTATE_LOCK`
+/// for the current interactive console session.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn is_explicitly_wts_locked() -> bool {
+    #[cfg(windows)]
+    {
+        win_impl::is_explicitly_wts_locked()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Queries the active input desktop's `UOI_NAME` (`"Default"`, `"Winlogon"`, `"Screen-saver"`, ...).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn query_active_input_desktop_name() -> Option<String> {
+    #[cfg(windows)]
+    {
+        win_impl::query_active_input_desktop_name()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Attaches the calling thread to the active input desktop (`Winlogon`, or `Default`/`Screen-saver`
+/// for Windows 11 `LockApp.exe`) STRICTLY while `is_explicitly_wts_locked()` is `true`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn attach_locked_input_desktop_strict() -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        win_impl::attach_locked_input_desktop_for_worker()
+    }
+    #[cfg(not(windows))]
+    {
         Err("unsupported platform".into())
     }
 }
@@ -1018,7 +1117,8 @@ mod win_impl {
     use windows::Win32::Security::{
         DuplicateTokenEx, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
         GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, SecurityImpersonation,
-        SetTokenInformation, TokenIntegrityLevel, TokenPrimary, TokenSessionId, ACL,
+        SetTokenInformation, TokenIntegrityLevel, TokenPrimary, TokenSessionId, TokenUIAccess,
+        ACL,
         DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
         PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_ALL_ACCESS, TOKEN_MANDATORY_LABEL,
         TOKEN_QUERY,
@@ -1059,8 +1159,8 @@ mod win_impl {
     use windows::Win32::System::Shutdown::LockWorkStation;
     use windows::Win32::System::StationsAndDesktops::{
         CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, SetThreadDesktop,
-        DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, DESKTOP_SWITCHDESKTOP,
-        DESKTOP_WRITEOBJECTS, UOI_NAME,
+        DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS,
+        DF_ALLOWOTHERACCOUNTHOOK, UOI_NAME,
     };
     use windows::Win32::System::Threading::{
         CreateEventW, CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, OpenProcess,
@@ -1101,7 +1201,6 @@ mod win_impl {
     use crate::winlogon_capture::{WinlogonShmHost, WINLOGON_LEASE_MS};
 
     const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
-    const HIGH_INTEGRITY_RID: u32 = 0x3000;
     const PID_ELEVATION_CACHE_TTL: Duration = Duration::from_millis(250);
     const SERVICE_STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
     const PIPE_READ_DEADLINE: Duration = Duration::from_millis(1500);
@@ -1161,10 +1260,10 @@ mod win_impl {
         }
     }
 
-    struct CapsLockRestoreGuard(bool, HKL);
+    struct CapsLockRestoreGuard(bool, HKL, bool);
     impl Drop for CapsLockRestoreGuard {
         fn drop(&mut self) {
-            if self.0 && is_session_locked(None) && is_input_desktop_winlogon() {
+            if self.0 && is_credential_target_still_safe(self.2) {
                 let mut ok = 0u32;
                 let mut fail = 0u32;
                 let mut err = 0i32;
@@ -1244,18 +1343,83 @@ mod win_impl {
             .to_owned()
     }
 
-    /// Fast single-shot check returning `true` strictly when the active input desktop is `Winlogon`.
-    fn check_input_desktop_winlogon_once() -> bool {
+    /// Queries the active input desktop's `UOI_NAME` (`"Default"`, `"Winlogon"`, etc.).
+    pub(crate) fn query_active_input_desktop_name() -> Option<String> {
         let access = DESKTOP_ACCESS_FLAGS(DESKTOP_READOBJECTS.0);
-        let Ok(hdesk) = (unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, access) })
-        else {
-            return false;
-        };
+        let hdesk = unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, access) }.ok()?;
         let name = query_desktop_name(hdesk);
         unsafe {
             let _ = CloseDesktop(hdesk);
         }
-        is_winlogon_desktop_name(&name)
+        if name.is_empty() {
+            None
+        } else {
+            Some(name)
+        }
+    }
+
+    /// Returns `true` strictly when `WTSSessionInfoEx` explicitly reports `WTS_SESSIONSTATE_LOCK`.
+    pub(crate) fn is_explicitly_wts_locked() -> bool {
+        query_wts_session_lock_state(WTS_CURRENT_SESSION) == Some(true)
+    }
+
+    /// Attaches the calling thread to the active input desktop (`Winlogon`, or `Default` /
+    /// `Screen-saver` for Windows 11 `LockApp.exe`) STRICTLY while `is_explicitly_wts_locked()`.
+    pub(crate) fn attach_locked_input_desktop_for_worker() -> Result<String, String> {
+        if !is_explicitly_wts_locked() {
+            return Err("session_unlocked".into());
+        }
+        let access = DESKTOP_ACCESS_FLAGS(DESKTOP_INPUT_ATTACH_ACCESS);
+        let hdesk = unsafe { OpenInputDesktop(DF_ALLOWOTHERACCOUNTHOOK, false, access) }
+            .map_err(|e| format!("open_input_desktop_err={:#x}", e.code().0 as u32))?;
+        let name = query_desktop_name(hdesk);
+        if !is_winlogon_desktop_name(&name) && !is_lock_curtain_desktop_name(&name) {
+            unsafe {
+                let _ = CloseDesktop(hdesk);
+            }
+            return Err(format!("desktop={name}"));
+        }
+        if !is_explicitly_wts_locked() {
+            unsafe {
+                let _ = CloseDesktop(hdesk);
+            }
+            return Err("session_unlocked".into());
+        }
+        if let Err(e) = unsafe { SetThreadDesktop(hdesk) } {
+            let code = e.code().0 as u32;
+            unsafe {
+                let _ = CloseDesktop(hdesk);
+            }
+            return Err(format!("set_thread_desktop_err={code:#x}"));
+        }
+        unsafe {
+            let _ = CloseDesktop(hdesk);
+        }
+        Ok(name)
+    }
+
+    /// Fast single-shot check returning `true` strictly when the active input desktop is `Winlogon`.
+    fn check_input_desktop_winlogon_once() -> bool {
+        query_active_input_desktop_name().is_some_and(|n| is_winlogon_desktop_name(&n))
+    }
+
+    /// Returns `true` strictly when credential injection remains safe:
+    /// - session is locked, AND
+    /// - either active input desktop is `Winlogon`, OR (only if verified during Phase 2)
+    ///   `WTS_SESSIONSTATE_LOCK` is explicitly set and foreground is System32 `LogonUI.exe`.
+    fn is_credential_target_still_safe(allow_system32_logonui_on_default: bool) -> bool {
+        if !is_session_locked(None) {
+            return false;
+        }
+        if check_input_desktop_winlogon_once() {
+            return true;
+        }
+        if allow_system32_logonui_on_default && is_explicitly_wts_locked() {
+            return foreground_full_image_path()
+                .as_deref()
+                .is_some_and(is_system32_logonui_path);
+        }
+        false
     }
 
     /// Verifies the active input desktop is `Winlogon` (retrying up to `8 x 50ms` if `Screen-saver`
@@ -1271,14 +1435,18 @@ mod win_impl {
             if !is_session_locked(None) {
                 return (Err("session_unlocked".into()), last_desktop, 0);
             }
-            let access = if attach_thread {
-                DESKTOP_ACCESS_FLAGS(
-                    DESKTOP_READOBJECTS.0 | DESKTOP_WRITEOBJECTS.0 | DESKTOP_SWITCHDESKTOP.0,
+            let (desk_flags, access) = if attach_thread {
+                (
+                    DF_ALLOWOTHERACCOUNTHOOK,
+                    DESKTOP_ACCESS_FLAGS(DESKTOP_INPUT_ATTACH_ACCESS),
                 )
             } else {
-                DESKTOP_ACCESS_FLAGS(DESKTOP_READOBJECTS.0)
+                (
+                    DESKTOP_CONTROL_FLAGS(0),
+                    DESKTOP_ACCESS_FLAGS(DESKTOP_READOBJECTS.0),
+                )
             };
-            match unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, access) } {
+            match unsafe { OpenInputDesktop(desk_flags, false, access) } {
                 Ok(hdesk) => {
                     let name = query_desktop_name(hdesk);
                     last_desktop = name.clone();
@@ -1332,13 +1500,9 @@ mod win_impl {
         (Err(last_err), last_desktop, 0)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn verify_winlogon_desktop(attach_thread: bool) -> Result<(), String> {
         attach_winlogon_desktop_diag(attach_thread).0
-    }
-
-    /// Returns `true` strictly when the active input desktop is `Winlogon` (non-sleeping).
-    fn is_input_desktop_winlogon() -> bool {
-        check_input_desktop_winlogon_once()
     }
 
     /// Queries `WTSSessionInfoEx` for `session_id`:
@@ -1484,7 +1648,67 @@ mod win_impl {
         elevated
     }
 
+    unsafe fn query_token_integrity_and_uiaccess(token: HANDLE) -> Option<(u32, bool)> {
+        let mut buf = [0u8; 128];
+        let mut needed: u32 = 0;
+        if GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            Some(buf.as_mut_ptr() as *mut _),
+            buf.len() as u32,
+            &mut needed,
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let label = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
+        if label.Label.Sid.is_invalid() {
+            return None;
+        }
+        let count = *GetSidSubAuthorityCount(label.Label.Sid);
+        if count == 0 {
+            return None;
+        }
+        let rid = *GetSidSubAuthority(label.Label.Sid, (count - 1) as u32);
+
+        let mut uiaccess_val = 0u32;
+        let mut uiaccess_needed = 0u32;
+        let uiaccess = GetTokenInformation(
+            token,
+            TokenUIAccess,
+            Some((&mut uiaccess_val as *mut u32).cast()),
+            std::mem::size_of::<u32>() as u32,
+            &mut uiaccess_needed,
+        )
+        .is_ok()
+            && uiaccess_val != 0;
+
+        Some((rid, uiaccess))
+    }
+
+    fn self_integrity_and_uiaccess() -> (u32, bool) {
+        static SELF_TOKEN_INFO: OnceLock<(u32, bool)> = OnceLock::new();
+        *SELF_TOKEN_INFO.get_or_init(|| unsafe {
+            let fallback_rid = if crate::control::is_process_elevated() {
+                HIGH_INTEGRITY_RID
+            } else {
+                MEDIUM_INTEGRITY_RID
+            };
+            let mut token = HANDLE::default();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+                return (fallback_rid, false);
+            }
+            let _tok_guard = HandleGuard(token);
+            query_token_integrity_and_uiaccess(token).unwrap_or((fallback_rid, false))
+        })
+    }
+
     unsafe fn is_pid_elevated(pid: u32) -> bool {
+        let (self_rid, self_uiaccess) = self_integrity_and_uiaccess();
+        if self_rid >= SYSTEM_INTEGRITY_RID {
+            return false;
+        }
         let proc = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
             Ok(h) => h,
             Err(e) => {
@@ -1500,30 +1724,10 @@ mod win_impl {
         }
         let _tok_guard = HandleGuard(token);
 
-        let mut buf = [0u8; 128];
-        let mut needed: u32 = 0;
-        if GetTokenInformation(
-            token,
-            TokenIntegrityLevel,
-            Some(buf.as_mut_ptr() as *mut _),
-            buf.len() as u32,
-            &mut needed,
-        )
-        .is_err()
-        {
+        let Some((target_rid, target_uiaccess)) = query_token_integrity_and_uiaccess(token) else {
             return false;
-        }
-        let label = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
-        if label.Label.Sid.is_invalid() {
-            return false;
-        }
-        let count = *GetSidSubAuthorityCount(label.Label.Sid);
-        if count > 0 {
-            let rid = *GetSidSubAuthority(label.Label.Sid, (count - 1) as u32);
-            rid >= HIGH_INTEGRITY_RID
-        } else {
-            false
-        }
+        };
+        is_target_uipi_protected(self_rid, self_uiaccess, target_rid, target_uiaccess)
     }
 
     fn query_scm_state() -> (bool, bool) {
@@ -2998,6 +3202,13 @@ mod win_impl {
                 let _ = CloseHandle(dup_tok);
                 return Err(format!("SetTokenInformation(TokenSessionId) failed: {e}"));
             }
+            let ui_access: u32 = 1;
+            let _ = SetTokenInformation(
+                dup_tok,
+                TokenUIAccess,
+                &ui_access as *const u32 as *const _,
+                std::mem::size_of::<u32>() as u32,
+            );
 
             let mut desktop_wide = to_wide_null(desktop_name);
             let mut cmd_wide = to_wide_null(&format!("\"{exe_path}\" {arg}"));
@@ -3047,7 +3258,7 @@ mod win_impl {
         }
     }
 
-    fn foreground_exe_lowercase() -> Option<String> {
+    fn foreground_full_image_path() -> Option<String> {
         unsafe {
             let hwnd = GetForegroundWindow();
             if hwnd.0.is_null() {
@@ -3060,7 +3271,7 @@ mod win_impl {
             }
             let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
             let _proc_guard = HandleGuard(proc);
-            let mut buf = [0u16; 260];
+            let mut buf = [0u16; 520];
             let mut len = buf.len() as u32;
             QueryFullProcessImageNameW(
                 proc,
@@ -3070,12 +3281,21 @@ mod win_impl {
             )
             .ok()?;
             let path = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
-            let base = path.rsplit(['\\', '/']).next()?.trim();
-            if base.is_empty() {
+            if path.is_empty() {
                 None
             } else {
-                Some(base.to_ascii_lowercase())
+                Some(path)
             }
+        }
+    }
+
+    fn foreground_exe_lowercase() -> Option<String> {
+        let path = foreground_full_image_path()?;
+        let base = path.rsplit(['\\', '/']).next()?.trim();
+        if base.is_empty() {
+            None
+        } else {
+            Some(base.to_ascii_lowercase())
         }
     }
 
@@ -3093,10 +3313,10 @@ mod win_impl {
         }
     }
 
-    fn sleep_while_winlogon_locked(duration: Duration) -> bool {
+    fn sleep_while_winlogon_locked(duration: Duration, allow_logonui_on_default: bool) -> bool {
         let deadline = Instant::now() + duration;
         loop {
-            if !is_session_locked(None) || !is_input_desktop_winlogon() {
+            if !is_credential_target_still_safe(allow_logonui_on_default) {
                 return false;
             }
             let rem = deadline.saturating_duration_since(Instant::now());
@@ -3125,10 +3345,10 @@ mod win_impl {
         }
     }
 
-    fn wait_for_foreground_gui_focus(max_wait: Duration) {
+    fn wait_for_foreground_gui_focus(max_wait: Duration, allow_logonui_on_default: bool) {
         let deadline = Instant::now() + max_wait;
         loop {
-            if !is_session_locked(None) || !is_input_desktop_winlogon() {
+            if !is_credential_target_still_safe(allow_logonui_on_default) {
                 return;
             }
             if foreground_has_gui_focus() {
@@ -3416,38 +3636,180 @@ mod win_impl {
             }
         };
 
-        // Wake display / Screen-saver desktop BEFORE strict Winlogon desktop attachment.
+        // Wake display / Screen-saver desktop BEFORE Phase 1 / Phase 2 desktop attachment.
         unsafe {
             let _ = SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
         }
         send_rel_nudge();
 
-        // SECURITY: Only ever attach to `winsta0\Winlogon` via `attach_winlogon_desktop_diag(true)`
-        // (NEVER `sync_thread_desktop()`), and verify `Winlogon` before every keystroke so
-        // plaintext credentials can NEVER leak into `winsta0\Default` if the session unlocks.
+        diag.initial_desktop = query_active_input_desktop_name().unwrap_or_default();
+        let mut send_ok = 0u32;
+        let mut send_fail = 0u32;
+        let mut last_err = 0i32;
+
+        // Phase 1 (Windows 10/11 LockApp.exe curtain dismissal):
+        // On Windows 11, `LockApp.exe` runs on `winsta0\Default` while `WTS_SESSIONSTATE_LOCK` is
+        // active; Windows switches `OpenInputDesktop()` to `Winlogon` (`LogonUI.exe`) only AFTER
+        // the curtain is dismissed. Run Phase 1 on a fresh disposable helper thread so the main
+        // thread stays clean for `SetThreadDesktop(Winlogon)` (avoids ERROR_BUSY 170), and NEVER
+        // pass or touch the credential string during Phase 1!
+        if is_explicitly_wts_locked()
+            && !is_winlogon_desktop_name(&diag.initial_desktop)
+            && is_lock_curtain_desktop_name(&diag.initial_desktop)
+        {
+            let p1 = std::thread::Builder::new()
+                .name("relay-curtain-dismiss".into())
+                .spawn(|| -> (String, u8, u32, u32, i32) {
+                    let mut p1_fg = String::new();
+                    let mut p1_steps = 0u8;
+                    let mut p1_ok = 0u32;
+                    let mut p1_fail = 0u32;
+                    let mut p1_err = 0i32;
+                    if attach_locked_input_desktop_for_worker().is_err() {
+                        return (p1_fg, p1_steps, p1_ok, p1_fail, p1_err);
+                    }
+                    p1_fg = foreground_exe_lowercase().unwrap_or_default();
+
+                    let poll_ready = |wait_ms: u64| -> bool {
+                        let deadline = Instant::now() + Duration::from_millis(wait_ms);
+                        loop {
+                            if !is_explicitly_wts_locked()
+                                || check_input_desktop_winlogon_once()
+                                || foreground_full_image_path()
+                                    .as_deref()
+                                    .is_some_and(is_system32_logonui_path)
+                            {
+                                return true;
+                            }
+                            let rem = deadline.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                return false;
+                            }
+                            std::thread::sleep(Duration::from_millis(50).min(rem));
+                        }
+                    };
+
+                    if is_explicitly_wts_locked()
+                        && !check_input_desktop_winlogon_once()
+                        && !foreground_full_image_path()
+                            .as_deref()
+                            .is_some_and(is_system32_logonui_path)
+                    {
+                        // Step 1: wake display + relative nudge + safe-area curtain click.
+                        unsafe {
+                            let _ = SetThreadExecutionState(
+                                ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED,
+                            );
+                        }
+                        p1_steps = p1_steps.saturating_add(1);
+                        send_rel_nudge();
+                        send_safe_area_curtain_click(&mut p1_ok, &mut p1_fail, &mut p1_err);
+                        if !poll_ready(750) {
+                            // Step 2: Space scancode + relative nudge if curtain still active.
+                            p1_steps = p1_steps.saturating_add(1);
+                            let hkl = foreground_hkl();
+                            tap_vk_scancode(
+                                VK_SPACE.0,
+                                hkl,
+                                &mut p1_ok,
+                                &mut p1_fail,
+                                &mut p1_err,
+                            );
+                            send_rel_nudge();
+                            if !poll_ready(950) {
+                                // Step 3: final safe-area click and wait up to 1100ms for switch.
+                                p1_steps = p1_steps.saturating_add(1);
+                                send_safe_area_curtain_click(&mut p1_ok, &mut p1_fail, &mut p1_err);
+                                let _ = poll_ready(1100);
+                            }
+                        }
+                    }
+                    (p1_fg, p1_steps, p1_ok, p1_fail, p1_err)
+                })
+                .ok()
+                .and_then(|h| h.join().ok());
+            if let Some((p1_fg, p1_steps, p1_ok, p1_fail, p1_err)) = p1 {
+                diag.phase1_fg = p1_fg;
+                diag.phase1_steps = p1_steps;
+                send_ok = send_ok.saturating_add(p1_ok);
+                send_fail = send_fail.saturating_add(p1_fail);
+                if p1_err != 0 {
+                    last_err = p1_err;
+                }
+            }
+        }
+
+        if !is_session_locked(None) {
+            diag.reason = "unlocked".into();
+            diag.send_ok = send_ok;
+            diag.send_fail = send_fail;
+            diag.last_err = last_err;
+            diag.elapsed_ms = started.elapsed().as_millis() as u64;
+            emit_unlock_diag(&diag);
+            return Ok(());
+        }
+
+        // Phase 2 (Strict Credential Entry Gate):
+        // Prefer attaching strictly to `winsta0\Winlogon`. Only fall back to `Default` if WTS
+        // explicitly reports LOCKED AND the foreground image path is strictly System32 `LogonUI.exe`.
         let (desk_res, desk_name, set_desk_err) = attach_winlogon_desktop_diag(true);
         diag.desktop = desk_name;
         diag.set_desk_err = set_desk_err;
+        let mut allow_system32_logonui_on_default = false;
         if let Err(err_tag) = desk_res {
-            diag.reason = if err_tag == "session_unlocked" {
-                "unlocked".into()
-            } else if set_desk_err != 0 {
-                "attach_failed".into()
+            if err_tag == "session_unlocked" {
+                diag.reason = "unlocked".into();
+                diag.send_ok = send_ok;
+                diag.send_fail = send_fail;
+                diag.last_err = last_err;
+                diag.elapsed_ms = started.elapsed().as_millis() as u64;
+                emit_unlock_diag(&diag);
+                return Ok(());
+            }
+            if set_desk_err == 0
+                && is_explicitly_wts_locked()
+                && is_lock_curtain_desktop_name(&diag.desktop)
+                && attach_locked_input_desktop_for_worker().is_ok()
+            {
+                let fg_path = foreground_full_image_path();
+                diag.fg_before = foreground_exe_lowercase().unwrap_or_default();
+                if fg_path.as_deref().is_some_and(is_system32_logonui_path) {
+                    allow_system32_logonui_on_default = true;
+                } else {
+                    diag.reason = if diag.phase1_steps > 0 {
+                        "curtain_not_dismissed".into()
+                    } else {
+                        "desktop_mismatch".into()
+                    };
+                    diag.send_ok = send_ok;
+                    diag.send_fail = send_fail;
+                    diag.last_err = last_err;
+                    diag.elapsed_ms = started.elapsed().as_millis() as u64;
+                    emit_unlock_diag(&diag);
+                    return Err(unlock_diag_user_message(&diag.reason, &diag.uia_blocker));
+                }
             } else {
-                "desktop_mismatch".into()
-            };
-            diag.elapsed_ms = started.elapsed().as_millis() as u64;
-            emit_unlock_diag(&diag);
-            return if err_tag == "session_unlocked" {
-                Ok(())
-            } else {
-                Err(unlock_diag_user_message(&diag.reason, &diag.uia_blocker))
-            };
+                diag.reason = if set_desk_err != 0 {
+                    "attach_failed".into()
+                } else if diag.phase1_steps > 0 {
+                    "curtain_not_dismissed".into()
+                } else {
+                    "desktop_mismatch".into()
+                };
+                diag.send_ok = send_ok;
+                diag.send_fail = send_fail;
+                diag.last_err = last_err;
+                diag.elapsed_ms = started.elapsed().as_millis() as u64;
+                emit_unlock_diag(&diag);
+                return Err(unlock_diag_user_message(&diag.reason, &diag.uia_blocker));
+            }
         }
 
-        diag.fg_before = foreground_exe_lowercase().unwrap_or_default();
+        if diag.fg_before.is_empty() {
+            diag.fg_before = foreground_exe_lowercase().unwrap_or_default();
+        }
 
-        // Initialize COM MTA + UIAutomation inside the attached Winlogon worker thread.
+        // Initialize COM MTA + UIAutomation inside the attached worker thread.
         let _com_guard = ComGuard::init_mta();
         let automation: Option<IUIAutomation> = unsafe {
             CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()
@@ -3455,9 +3817,6 @@ mod win_impl {
 
         let mut target_pwd: Option<(IUIAutomationElement, bool, RECT)> = None;
         let mut curtain_ok_fallback = false;
-        let mut send_ok = 0u32;
-        let mut send_fail = 0u32;
-        let mut last_err = 0i32;
 
         if let Some(ref auto) = automation {
             if let Ok(ins) = inspect_logonui_uia(auto) {
@@ -3526,7 +3885,7 @@ mod win_impl {
                     emit_unlock_diag(&diag);
                     return Ok(());
                 }
-                if !check_input_desktop_winlogon_once() {
+                if !is_credential_target_still_safe(allow_system32_logonui_on_default) {
                     diag.reason = "desktop_lost".into();
                     diag.send_ok = send_ok;
                     diag.send_fail = send_fail;
@@ -3594,8 +3953,14 @@ mod win_impl {
                 } else if classify_winlogon_foreground(foreground_exe_lowercase().as_deref())
                     == WinlogonForeground::LogonUi
                 {
-                    if sleep_while_winlogon_locked(logonui_focus_settle_delay(false)) {
-                        wait_for_foreground_gui_focus(LOGONUI_GUI_FOCUS_EXTRA_WAIT);
+                    if sleep_while_winlogon_locked(
+                        logonui_focus_settle_delay(false),
+                        allow_system32_logonui_on_default,
+                    ) {
+                        wait_for_foreground_gui_focus(
+                            LOGONUI_GUI_FOCUS_EXTRA_WAIT,
+                            allow_system32_logonui_on_default,
+                        );
                     }
                     curtain_ok_fallback = true;
                     break;
@@ -3644,7 +4009,8 @@ mod win_impl {
             if (!now_focused || rect_is_valid(rc)) && rect_is_valid(rc) {
                 click_rect_center(rc, &mut send_ok, &mut send_fail, &mut last_err);
             }
-            if !sleep_while_winlogon_locked(LOGONUI_PWD_FOCUS_WAIT) {
+            if !sleep_while_winlogon_locked(LOGONUI_PWD_FOCUS_WAIT, allow_system32_logonui_on_default)
+            {
                 diag.reason = "unlocked".into();
                 diag.send_ok = send_ok;
                 diag.send_fail = send_fail;
@@ -3655,7 +4021,7 @@ mod win_impl {
             }
         }
 
-        if !is_session_locked(None) || !check_input_desktop_winlogon_once() {
+        if !is_credential_target_still_safe(allow_system32_logonui_on_default) {
             diag.reason = if !is_session_locked(None) {
                 "unlocked".into()
             } else {
@@ -3673,7 +4039,7 @@ mod win_impl {
         let fg_hkl = foreground_hkl();
         send_ctrl_a_scancode(fg_hkl, &mut send_ok, &mut send_fail, &mut last_err);
         std::thread::sleep(Duration::from_millis(30));
-        if !is_session_locked(None) || !check_input_desktop_winlogon_once() {
+        if !is_credential_target_still_safe(allow_system32_logonui_on_default) {
             diag.reason = "unlocked".into();
             diag.send_ok = send_ok;
             diag.send_fail = send_fail;
@@ -3684,7 +4050,7 @@ mod win_impl {
         }
         tap_vk_scancode(VK_BACK.0, fg_hkl, &mut send_ok, &mut send_fail, &mut last_err);
         std::thread::sleep(Duration::from_millis(50));
-        if !is_session_locked(None) || !check_input_desktop_winlogon_once() {
+        if !is_credential_target_still_safe(allow_system32_logonui_on_default) {
             diag.reason = "unlocked".into();
             diag.send_ok = send_ok;
             diag.send_fail = send_fail;
@@ -3703,9 +4069,13 @@ mod win_impl {
             std::thread::sleep(Duration::from_millis(20));
         }
         {
-            let _caps_restore = CapsLockRestoreGuard(capslock_was_on, fg_hkl);
+            let _caps_restore = CapsLockRestoreGuard(
+                capslock_was_on,
+                fg_hkl,
+                allow_system32_logonui_on_default,
+            );
             for ch in credential.chars() {
-                if !is_session_locked(None) || !check_input_desktop_winlogon_once() {
+                if !is_credential_target_still_safe(allow_system32_logonui_on_default) {
                     diag.reason = "unlocked".into();
                     diag.send_ok = send_ok;
                     diag.send_fail = send_fail;
@@ -3739,7 +4109,7 @@ mod win_impl {
             return Ok(());
         }
 
-        if is_session_locked(None) && check_input_desktop_winlogon_once() {
+        if is_credential_target_still_safe(allow_system32_logonui_on_default) {
             let submit_hkl = foreground_hkl();
             tap_vk_scancode(VK_RETURN.0, submit_hkl, &mut send_ok, &mut send_fail, &mut last_err);
             diag.ret_sent = true;
@@ -3804,23 +4174,56 @@ mod win_impl {
         Ok(())
     }
 
-    /// Dedicated `winsta0\Winlogon` manual input worker: NEVER calls `sync_thread_desktop()`
-    /// and refuses to inject any event unless the active input desktop is strictly `Winlogon`.
+    /// Dedicated lock-screen manual input worker: follows active input desktop between `Default`
+    /// (Windows 11 `LockApp.exe` curtain) and `Winlogon` (`LogonUI.exe`) STRICTLY while
+    /// `is_explicitly_wts_locked()` is `true`; refuses all input immediately once unlocked.
     pub fn run_winlogon_input_worker() -> Result<(), String> {
         let stdin = std::io::stdin();
         let mut stdout = std::io::stdout();
         let mut line = String::new();
+        let mut current_desktop: Option<String> = None;
         loop {
             line.clear();
             let n = stdin.read_line(&mut line).map_err(|e| e.to_string())?;
             if n == 0 {
                 break;
             }
-            let resp = if let Err(e) = verify_winlogon_desktop(true) {
-                ServiceResponse::err(format!("winlogon desktop unavailable: {e}"))
+            let resp = if !is_explicitly_wts_locked() {
+                ServiceResponse::err("session unlocked")
             } else {
                 match serde_json::from_str::<ServiceRequest>(line.trim()) {
-                    Ok(req) => execute_uipi_input(&req),
+                    Ok(req) => {
+                        let active = query_active_input_desktop_name();
+                        let allowed = active
+                            .as_deref()
+                            .is_some_and(|n| is_winlogon_desktop_name(n) || is_lock_curtain_desktop_name(n));
+                        if !allowed {
+                            ServiceResponse::err("locked input desktop unavailable")
+                        } else if current_desktop.as_deref() == active.as_deref() {
+                            execute_uipi_input(&req)
+                        } else {
+                            match attach_locked_input_desktop_for_worker() {
+                                Ok(name) => {
+                                    current_desktop = Some(name);
+                                    execute_uipi_input(&req)
+                                }
+                                Err(_) => {
+                                    // Avoid ERROR_BUSY (170) when switching Default <-> Winlogon
+                                    // by running the input injection on a clean short-lived thread.
+                                    let req_owned = req.clone();
+                                    std::thread::spawn(move || {
+                                        if attach_locked_input_desktop_for_worker().is_ok() {
+                                            execute_uipi_input(&req_owned)
+                                        } else {
+                                            ServiceResponse::err("locked input desktop attach failed")
+                                        }
+                                    })
+                                    .join()
+                                    .unwrap_or_else(|_| ServiceResponse::err("locked input thread panicked"))
+                                }
+                            }
+                        }
+                    }
                     Err(e) => ServiceResponse::err(e.to_string()),
                 }
             };
@@ -4015,34 +4418,85 @@ mod win_impl {
                 send_input_checked(&[inp])
             }
             ServiceRequest::UnicodeText { text } => {
-                let mut inputs = Vec::with_capacity(text.len() * 2);
-                for unit in text.encode_utf16() {
-                    inputs.push(INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: VIRTUAL_KEY(0),
-                                wScan: unit,
-                                dwFlags: KEYEVENTF_UNICODE,
-                                time: 0,
-                                dwExtraInfo: 0,
-                            },
-                        },
-                    });
-                    inputs.push(INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: VIRTUAL_KEY(0),
-                                wScan: unit,
-                                dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                                time: 0,
-                                dwExtraInfo: 0,
-                            },
-                        },
-                    });
+                if text.is_empty() {
+                    return ServiceResponse::ok();
                 }
-                send_input_checked(&inputs)
+                let use_scancode = foreground_exe_lowercase()
+                    .as_deref()
+                    .is_some_and(is_secure_credential_exe_name);
+                if use_scancode {
+                    let fg_hkl = foreground_hkl();
+                    let has_alpha = text.chars().any(|c| c.is_ascii_alphabetic());
+                    let capslock_was_on = has_alpha
+                        && unsafe { should_toggle_capslock(GetKeyState(VK_CAPITAL.0 as i32)) };
+                    let mut send_ok = 0u32;
+                    let mut send_fail = 0u32;
+                    let mut last_err = 0i32;
+                    if capslock_was_on {
+                        tap_vk_scancode(
+                            VK_CAPITAL.0,
+                            fg_hkl,
+                            &mut send_ok,
+                            &mut send_fail,
+                            &mut last_err,
+                        );
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    for ch in text.chars() {
+                        type_credential_char_scancode(
+                            ch,
+                            fg_hkl,
+                            &mut send_ok,
+                            &mut send_fail,
+                            &mut last_err,
+                        );
+                    }
+                    if capslock_was_on {
+                        tap_vk_scancode(
+                            VK_CAPITAL.0,
+                            fg_hkl,
+                            &mut send_ok,
+                            &mut send_fail,
+                            &mut last_err,
+                        );
+                    }
+                    if send_ok > 0 || send_fail == 0 {
+                        ServiceResponse::ok()
+                    } else {
+                        ServiceResponse::err(format!(
+                            "SendInput failed on credential dialog: err={last_err}"
+                        ))
+                    }
+                } else {
+                    let mut inputs = Vec::with_capacity(text.len() * 2);
+                    for unit in text.encode_utf16() {
+                        inputs.push(INPUT {
+                            r#type: INPUT_KEYBOARD,
+                            Anonymous: INPUT_0 {
+                                ki: KEYBDINPUT {
+                                    wVk: VIRTUAL_KEY(0),
+                                    wScan: unit,
+                                    dwFlags: KEYEVENTF_UNICODE,
+                                    time: 0,
+                                    dwExtraInfo: 0,
+                                },
+                            },
+                        });
+                        inputs.push(INPUT {
+                            r#type: INPUT_KEYBOARD,
+                            Anonymous: INPUT_0 {
+                                ki: KEYBDINPUT {
+                                    wVk: VIRTUAL_KEY(0),
+                                    wScan: unit,
+                                    dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                                    time: 0,
+                                    dwExtraInfo: 0,
+                                },
+                            },
+                        });
+                    }
+                    send_input_checked(&inputs)
+                }
             }
             _ => ServiceResponse::err("unsupported worker command"),
         }
@@ -4531,6 +4985,9 @@ mod tests {
     #[test]
     fn unlock_diag_json_is_zero_pii_and_bounded() {
         let diag = UnlockDiag {
+            initial_desktop: "Default".into(),
+            phase1_fg: "lockapp.exe".into(),
+            phase1_steps: 1,
             desktop: "Winlogon".into(),
             set_desk_err: 0,
             fg_before: "lockapp.exe".into(),
@@ -4561,8 +5018,18 @@ mod tests {
         assert!(!line.contains("password"));
         assert!(!line.contains("credential\":"));
 
+        // Backwards compatibility: legacy JSON missing phase1 fields deserializes cleanly.
+        let legacy: UnlockDiag = serde_json::from_str(
+            r#"{"desktop":"Default","set_desk_err":0,"fg_before":"","uia_ok":false,"uia_pwd_box":false,"uia_clicked_ok":false,"uia_clicked_signin":false,"uia_blocker":"","curtain_steps":0,"fg_after":"","typed_len":0,"send_ok":0,"send_fail":0,"last_err":0,"post_auto_locked":false,"ret_sent":false,"post_ret_locked":false,"reason":"desktop_mismatch","elapsed_ms":3}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.initial_desktop, "");
+        assert_eq!(legacy.phase1_steps, 0);
+
         // Oversized diagnostic strings are truncated cleanly below pipe limit.
         let huge = UnlockDiag {
+            initial_desktop: "d".repeat(1000),
+            phase1_fg: "p".repeat(1000),
             desktop: "x".repeat(1000),
             fg_before: "y".repeat(1000),
             fg_after: "z".repeat(1000),
@@ -4578,7 +5045,60 @@ mod tests {
         assert!(unlock_diag_user_message("challenge_a1b2c3", "").contains("A1B2C3"));
         assert!(unlock_diag_user_message("", "biometric_pending").contains("人脸"));
         assert!(unlock_diag_user_message("no_password_box", "").contains("密码输入框"));
+        assert!(unlock_diag_user_message("curtain_not_dismissed", "").contains("唤醒密码框"));
         assert!(unlock_diag_user_message("credential_rejected", "").contains("校验未通过"));
+    }
+
+    #[test]
+    fn desktop_input_attach_access_includes_journal_playback_and_write_objects() {
+        assert_eq!(DESKTOP_INPUT_ATTACH_ACCESS, 0x01FF);
+        assert_ne!(DESKTOP_INPUT_ATTACH_ACCESS & 0x0001, 0); // DESKTOP_READOBJECTS
+        assert_ne!(DESKTOP_INPUT_ATTACH_ACCESS & 0x0020, 0); // DESKTOP_JOURNALPLAYBACK
+        assert_ne!(DESKTOP_INPUT_ATTACH_ACCESS & 0x0080, 0); // DESKTOP_WRITEOBJECTS
+        assert_ne!(DESKTOP_INPUT_ATTACH_ACCESS & 0x0100, 0); // DESKTOP_SWITCHDESKTOP
+    }
+
+    #[test]
+    fn uipi_protection_matrix_covers_cred_ui_medium_plus_uiaccess_and_high() {
+        // Medium (0x2000, no UIAccess)
+        assert!(!is_target_uipi_protected(MEDIUM_INTEGRITY_RID, false, MEDIUM_INTEGRITY_RID, false));
+        assert!(is_target_uipi_protected(MEDIUM_INTEGRITY_RID, false, 0x200A, false)); // CredentialUIBroker
+        assert!(is_target_uipi_protected(MEDIUM_INTEGRITY_RID, false, 0x2100, false)); // Medium+
+        assert!(is_target_uipi_protected(MEDIUM_INTEGRITY_RID, false, MEDIUM_INTEGRITY_RID, true)); // Medium+UIAccess
+        assert!(is_target_uipi_protected(MEDIUM_INTEGRITY_RID, false, HIGH_INTEGRITY_RID, false));
+
+        // High (0x3000, no UIAccess)
+        assert!(!is_target_uipi_protected(HIGH_INTEGRITY_RID, false, 0x200A, false));
+        assert!(is_target_uipi_protected(HIGH_INTEGRITY_RID, false, HIGH_INTEGRITY_RID, true)); // High+UIAccess
+        assert!(is_target_uipi_protected(HIGH_INTEGRITY_RID, false, SYSTEM_INTEGRITY_RID, false));
+
+        // System (0x4000, no UIAccess)
+        assert!(!is_target_uipi_protected(SYSTEM_INTEGRITY_RID, false, SYSTEM_INTEGRITY_RID, false));
+
+        assert!(is_secure_credential_exe_name("credentialuibroker.exe"));
+        assert!(is_secure_credential_exe_name("logonui.exe"));
+        assert!(is_secure_credential_exe_name("consent.exe"));
+        assert!(is_secure_credential_exe_name("lockapp.exe"));
+        assert!(!is_secure_credential_exe_name("chrome.exe"));
+        assert!(!is_secure_credential_exe_name("notepad.exe"));
+        assert!(!is_secure_credential_exe_name(""));
+    }
+
+    #[test]
+    fn lock_curtain_desktop_and_system32_logonui_guards_are_strict() {
+        assert!(is_lock_curtain_desktop_name("Default"));
+        assert!(is_lock_curtain_desktop_name("default\0"));
+        assert!(is_lock_curtain_desktop_name("  Screen-saver "));
+        assert!(!is_lock_curtain_desktop_name("Winlogon"));
+        assert!(!is_lock_curtain_desktop_name(""));
+        assert!(!is_lock_curtain_desktop_name("CustomDesktop"));
+
+        assert!(is_system32_logonui_path(r"C:\Windows\System32\LogonUI.exe"));
+        assert!(is_system32_logonui_path("c:/windows/system32/logonui.exe\0"));
+        assert!(!is_system32_logonui_path(r"C:\Windows\SystemApps\Microsoft.LockApp_cw5n1h2txyewy\LockApp.exe"));
+        assert!(!is_system32_logonui_path(r"C:\Temp\LogonUI.exe"));
+        assert!(!is_system32_logonui_path(r"C:\Windows\System32\..\Temp\LogonUI.exe"));
+        assert!(!is_system32_logonui_path(""));
     }
 
     #[test]

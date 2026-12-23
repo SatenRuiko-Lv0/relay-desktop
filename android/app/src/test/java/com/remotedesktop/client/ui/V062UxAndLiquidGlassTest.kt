@@ -1,7 +1,9 @@
 package com.remotedesktop.client.ui
 
 import android.content.Context
+import android.os.SystemClock
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -10,7 +12,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInteropFilter
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -23,6 +29,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.unit.dp
@@ -630,5 +637,261 @@ class V062UxAndLiquidGlassTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithText("外观与液态玻璃").assertIsDisplayed()
         composeRule.onNodeWithText("液态玻璃质感").assertIsDisplayed()
+    }
+
+    @OptIn(ExperimentalComposeUiApi::class)
+    @Test
+    fun `radial virtual mouse rapid double-click, overlapping 2-finger release, and arrow-tip guard leak zero events to DIRECT_TOUCH sibling`() {
+        val touchBatches = mutableListOf<List<FfiTouchPoint>>()
+        val mouseButtons = mutableListOf<Pair<FfiMouseButton, Boolean>>()
+        val moveDeltas = mutableListOf<Pair<Float, Float>>()
+        val cursorPos = Pair(1200f, 360f) // 400dp, 120dp at xxhdpi (3x)
+        var currentCursor = cursorPos
+
+        val engine = TouchEngine(
+            dispatcher = object : TouchInputDispatcher {
+                override fun sendMouseMoveRel(dx: Int, dy: Int) = Unit
+                override fun sendMouseMoveAbs(x: UShort, y: UShort) = Unit
+                override fun sendMouseButton(button: FfiMouseButton, pressed: Boolean) {
+                    mouseButtons.add(button to pressed)
+                }
+                override fun sendMouseWheel(dx: Short, dy: Short) = Unit
+                override fun sendTouchEvent(points: List<FfiTouchPoint>) {
+                    touchBatches.add(points)
+                }
+                override fun onLocalCursorDelta(dxNorm: Float, dyNorm: Float) = Unit
+                override fun onLocalCursorAbs(normX: Float, normY: Float) = Unit
+                override fun getLocalCursorNormalized(): Pair<Float, Float> = 0.45f to 0.30f
+                override fun onViewportTransformChanged(transform: ViewportTransform) = Unit
+                override fun onTouchFeedback(event: TouchFeedbackEvent) = Unit
+            },
+            initialTransform = ViewportTransform(viewWidth = 2673f, viewHeight = 1233f, videoWidth = 1920f, videoHeight = 1080f),
+            touchSlopPx = 24f,
+            density = 3f,
+        )
+        engine.setInputMode(InputMode.DIRECT_TOUCH)
+
+        var hostView: View? = null
+        composeRule.setContent {
+            hostView = LocalView.current
+            AppTheme(themeMode = ThemeMode.DARK, useMonet = false, enableFloatingBottomBar = false) {
+                Box(modifier = Modifier.size(891.dp, 411.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .zIndex(2f)
+                            .pointerInteropFilter { ev -> engine.onAndroidMotionEvent(ev) },
+                    )
+                    RadialVirtualMouseOverlay(
+                        containerWidthPx = 2673f,
+                        containerHeightPx = 1233f,
+                        leftBarWidthPx = 0f,
+                        rightSidebarWidthPx = 0f,
+                        showLeftMouseButtons = true,
+                        showLeftTelemetry = false,
+                        touchSettings = TouchSettings(),
+                        expanded = true,
+                        cursorUnshiftedScreenPos = currentCursor,
+                        cursorUnshiftedScreenPosProvider = { currentCursor },
+                        onCanvasEdgeShiftChange = {},
+                        onExpandedChange = {},
+                        onAnyButtonPressedChange = {},
+                        onPointerDragActiveChange = {},
+                        onLeftBarTriggersVisibleChange = {},
+                        getCursorUnliftedScreenPos = { currentCursor },
+                        onMoveCursorByScreenDeltaApplied = { dx, dy ->
+                            moveDeltas.add(dx to dy)
+                            currentCursor = (currentCursor.first + dx) to (currentCursor.second + dy)
+                            dx to dy
+                        },
+                        onSendMouseButton = { btn, pressed -> mouseButtons.add(btn to pressed) },
+                        onSendMouseWheel = { _, _ -> },
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .zIndex(7.5f),
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+        val view = hostView!!
+
+        fun dispatchSingle(downTime: Long, eventTime: Long, action: Int, x: Float, y: Float) {
+            val ev = MotionEvent.obtain(downTime, eventTime, action, x, y, 0)
+            try {
+                view.dispatchTouchEvent(ev)
+            } finally {
+                ev.recycle()
+            }
+        }
+
+        fun dispatchMulti(
+            downTime: Long,
+            eventTime: Long,
+            action: Int,
+            vararg ptrs: Triple<Int, Float, Float>,
+        ) {
+            val props = Array(ptrs.size) { i ->
+                MotionEvent.PointerProperties().apply {
+                    id = ptrs[i].first
+                    toolType = MotionEvent.TOOL_TYPE_FINGER
+                }
+            }
+            val coords = Array(ptrs.size) { i ->
+                MotionEvent.PointerCoords().apply {
+                    x = ptrs[i].second
+                    y = ptrs[i].third
+                    pressure = 1f
+                    size = 1f
+                }
+            }
+            val ev = MotionEvent.obtain(
+                downTime,
+                eventTime,
+                action,
+                ptrs.size,
+                props,
+                coords,
+                0,
+                0,
+                1f,
+                1f,
+                0,
+                0,
+                0,
+                0,
+            )
+            try {
+                view.dispatchTouchEvent(ev)
+            } finally {
+                ev.recycle()
+            }
+        }
+
+        val leftX = cursorPos.first + 60f // 1260f (center of LEFT petal)
+        val leftY = cursorPos.second + 204f // 564f
+        val t0 = SystemClock.uptimeMillis()
+
+        // 1) Rapid 2x taps on LEFT petal with 50px micro-jitter on 2nd tap (> 42px base slop, <= 69.3px repeat slop)
+        dispatchSingle(t0, t0, MotionEvent.ACTION_DOWN, leftX, leftY)
+        dispatchSingle(t0, t0 + 30L, MotionEvent.ACTION_UP, leftX, leftY)
+        dispatchSingle(t0 + 90L, t0 + 90L, MotionEvent.ACTION_DOWN, leftX, leftY)
+        dispatchSingle(t0 + 90L, t0 + 105L, MotionEvent.ACTION_MOVE, leftX + 50f, leftY)
+        dispatchSingle(t0 + 90L, t0 + 120L, MotionEvent.ACTION_UP, leftX + 50f, leftY)
+        composeRule.waitForIdle()
+
+        assertEquals(
+            listOf(
+                FfiMouseButton.LEFT to true,
+                FfiMouseButton.LEFT to false,
+                FfiMouseButton.LEFT to true,
+                FfiMouseButton.LEFT to false,
+            ),
+            mouseButtons,
+        )
+        assertTrue("Rapid 2x left click must not drift cursor/wheel: $moveDeltas", moveDeltas.isEmpty())
+        assertEquals(cursorPos, currentCursor)
+        assertTrue("Rapid 2x left click must leak ZERO events to DIRECT_TOUCH sibling", touchBatches.isEmpty())
+
+        // 2) Overlapping 2-finger sequence: DOWN(0) -> POINTER_DOWN(1) -> POINTER_UP(0) -> MOVE(1) -> UP(1)
+        // Use dispatchMulti consistently so pointer 0 keeps a uniform TOOL_TYPE_FINGER across the gesture.
+        mouseButtons.clear()
+        val t1 = t0 + 500L
+        dispatchMulti(
+            t1,
+            t1,
+            MotionEvent.ACTION_DOWN,
+            Triple(0, leftX, leftY),
+        )
+        dispatchMulti(
+            t1,
+            t1 + 15L,
+            MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            Triple(0, leftX, leftY),
+            Triple(1, leftX + 10f, leftY + 8f),
+        )
+        dispatchMulti(
+            t1,
+            t1 + 35L,
+            MotionEvent.ACTION_POINTER_UP or (0 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            Triple(0, leftX, leftY),
+            Triple(1, leftX + 10f, leftY + 8f),
+        )
+        dispatchMulti(
+            t1,
+            t1 + 55L,
+            MotionEvent.ACTION_MOVE,
+            Triple(1, leftX + 40f, leftY + 25f),
+        )
+        dispatchMulti(
+            t1,
+            t1 + 75L,
+            MotionEvent.ACTION_UP,
+            Triple(1, leftX + 40f, leftY + 25f),
+        )
+        composeRule.waitForIdle()
+
+        assertEquals(
+            listOf(FfiMouseButton.LEFT to true, FfiMouseButton.LEFT to false),
+            mouseButtons,
+        )
+        assertTrue("Overlapping 2-finger release must not drift cursor: $moveDeltas", moveDeltas.isEmpty())
+        assertTrue("Overlapping 2-finger release must leak ZERO events to DIRECT_TOUCH sibling", touchBatches.isEmpty())
+
+        // 3) Tap inside 10:30 arrow-tip guard (cursorPos + 4px, cursorPos + 4px)
+        mouseButtons.clear()
+        val t2 = t1 + 500L
+        dispatchSingle(t2, t2, MotionEvent.ACTION_DOWN, cursorPos.first + 4f, cursorPos.second + 4f)
+        dispatchSingle(t2, t2 + 25L, MotionEvent.ACTION_UP, cursorPos.first + 4f, cursorPos.second + 4f)
+        composeRule.waitForIdle()
+
+        assertTrue("Arrow-tip guard tap must not click", mouseButtons.isEmpty())
+        assertTrue("Arrow-tip guard tap must leak ZERO events to DIRECT_TOUCH sibling", touchBatches.isEmpty())
+    }
+
+    @Test
+    fun `unlock password dialog docks compactly at top in landscape to avoid floating keyboard occlusion`() {
+        var submitted: String? = null
+        var dismissed = 0
+        var cleared = 0
+
+        composeRule.setContent {
+            AppTheme(themeMode = ThemeMode.DARK, useMonet = false, enableFloatingBottomBar = false) {
+                UnlockPasswordSetupDialog(
+                    hostLabel = "TestHost",
+                    hasExisting = true,
+                    unlockImmediately = true,
+                    onDismiss = { dismissed++ },
+                    onSaveAndMaybeUnlock = { submitted = it },
+                    onClear = { cleared++ },
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        val inputNode = composeRule.onNodeWithTag("UnlockPasswordInput").assertIsDisplayed()
+        val saveNode = composeRule.onNodeWithText("保存并解锁").assertIsDisplayed()
+        val cancelNode = composeRule.onNodeWithText("取消").assertIsDisplayed()
+        val clearNode = composeRule.onNodeWithText("清除密码").assertIsDisplayed()
+
+        assertTrue(
+            "Input must sit strictly in top 180dp strip (got ${inputNode.getUnclippedBoundsInRoot()})",
+            inputNode.getUnclippedBoundsInRoot().bottom < 180.dp,
+        )
+        assertTrue(saveNode.getUnclippedBoundsInRoot().bottom < 180.dp)
+        assertTrue(cancelNode.getUnclippedBoundsInRoot().bottom < 180.dp)
+        assertTrue(clearNode.getUnclippedBoundsInRoot().bottom < 180.dp)
+
+        inputNode.performTextInput("123456")
+        composeRule.waitForIdle()
+        saveNode.performClick()
+        composeRule.waitForIdle()
+        assertEquals("123456", submitted)
+
+        clearNode.performClick()
+        cancelNode.performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, cleared)
+        assertEquals(1, dismissed)
     }
 }

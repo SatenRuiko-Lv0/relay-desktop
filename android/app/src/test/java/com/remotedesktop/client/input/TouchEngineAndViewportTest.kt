@@ -283,12 +283,12 @@ class TouchEngineAndViewportTest {
         assertEquals(2, disp.touchBatches.last().size)
         assertTrue(disp.touchBatches.last().all { it.phase == FfiTouchPhase.MOVE })
 
-        // Cap at 10 simultaneous pointers
+        // Cap at 10 simultaneous pointers (introduce pointers 2..9 via POINTER_DOWN; 11th/12th dropped)
         disp.touchBatches.clear()
         val twelvePointers = (0 until 12).map { i ->
             PointerSample(id = i, x = 100f + i * 40f, y = 960f)
         }
-        engine.onTouchFrame(TouchFrame(TouchActionType.MOVE, 0, 100L, twelvePointers))
+        engine.onTouchFrame(TouchFrame(TouchActionType.POINTER_DOWN, 9, 100L, twelvePointers))
         assertEquals(1, disp.touchBatches.size)
         assertEquals(10, disp.touchBatches[0].size)
 
@@ -670,5 +670,63 @@ class TouchEngineAndViewportTest {
         assertTrue(cx in 0f..1f && cy in 0f..1f)
         engine.setZoomScale(1.0f)
         assertEquals(1.0f, engine.viewportTransform.scale, 1e-3f)
+    }
+
+    @Test
+    fun `sendSyncedMouseButton refreshes local cursor abs on rapid double-click and direct touch ignores orphan MOVE`() {
+        val disp = RecordingDispatcher()
+        val vp = ViewportTransform(viewWidth = 2400f, viewHeight = 1080f, videoWidth = 1920f, videoHeight = 1080f)
+        val engine = TouchEngine(disp, vp, touchSlopPx = 30f)
+        engine.setInputMode(InputMode.DIRECT_TOUCH)
+
+        // Rapid 2x virtual-mouse left clicks must keep cursor pinned with zero drift and refresh onLocalCursorAbs
+        engine.setCursorNormalizedForVirtualMouse(0.42f, 0.37f)
+        disp.localCursorAbs.clear()
+        disp.absMoves.clear()
+        disp.buttons.clear()
+
+        engine.sendSyncedMouseButton(FfiMouseButton.LEFT, true)
+        engine.sendSyncedMouseButton(FfiMouseButton.LEFT, false)
+        engine.sendSyncedMouseButton(FfiMouseButton.LEFT, true)
+        engine.sendSyncedMouseButton(FfiMouseButton.LEFT, false)
+
+        assertEquals(
+            listOf(
+                FfiMouseButton.LEFT to true,
+                FfiMouseButton.LEFT to false,
+                FfiMouseButton.LEFT to true,
+                FfiMouseButton.LEFT to false,
+            ),
+            disp.buttons,
+        )
+        assertEquals(4, disp.localCursorAbs.size)
+        for ((nx, ny) in disp.localCursorAbs) {
+            assertEquals(0.42f, nx, 1e-4f)
+            assertEquals(0.37f, ny, 1e-4f)
+        }
+
+        // Orphan MOVE (without prior DOWN/POINTER_DOWN) for unknown pointer ID must emit ZERO touch DOWN events
+        disp.touchBatches.clear()
+        engine.onTouchFrame(TouchFrame(TouchActionType.MOVE, 0, 500L, listOf(PointerSample(7, 900f, 540f))))
+        assertTrue(
+            "Orphan MOVE in DIRECT_TOUCH must not synthesize FfiTouchPhase.DOWN",
+            disp.touchBatches.isEmpty(),
+        )
+
+        // Normal DOWN followed by MOVE for id=7 plus orphan id=8 -> only id=7 emits MOVE
+        engine.onTouchFrame(TouchFrame(TouchActionType.DOWN, 0, 510L, listOf(PointerSample(7, 900f, 540f))))
+        disp.touchBatches.clear()
+        engine.onTouchFrame(
+            TouchFrame(
+                TouchActionType.MOVE,
+                0,
+                526L,
+                listOf(PointerSample(7, 920f, 540f), PointerSample(8, 1200f, 540f)),
+            )
+        )
+        assertEquals(1, disp.touchBatches.size)
+        assertEquals(1, disp.touchBatches[0].size)
+        assertEquals(7u, disp.touchBatches[0][0].id)
+        assertEquals(FfiTouchPhase.MOVE, disp.touchBatches[0][0].phase)
     }
 }

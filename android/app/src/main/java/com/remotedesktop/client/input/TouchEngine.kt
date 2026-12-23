@@ -600,8 +600,9 @@ class TouchEngine(
 
     /** Syncs the exact cursor absolute coordinate before dispatching a virtual mouse button event. */
     fun sendSyncedMouseButton(button: FfiMouseButton, pressed: Boolean) {
+        val (curX, curY) = currentCursorNormalized()
+        dispatcher.onLocalCursorAbs(curX, curY)
         if (pressed) {
-            val (curX, curY) = currentCursorNormalized()
             dispatcher.sendMouseMoveAbs(normalizedToU16(curX), normalizedToU16(curY))
         }
         dispatcher.sendMouseButton(button, pressed)
@@ -1311,14 +1312,14 @@ class TouchEngine(
 
             TouchActionType.MOVE -> {
                 for (p in cappedPtrs) {
-                    val norm = viewportTransform.screenToNormalized(p.x, p.y)
-                    val phase = if (activeTouchPointers.containsKey(p.id)) {
-                        FfiTouchPhase.MOVE
-                    } else {
-                        FfiTouchPhase.DOWN
+                    // Ignore orphan MOVE frames for pointer IDs never initiated via DOWN/POINTER_DOWN
+                    // on TouchEngine (e.g., secondary pointers leaked after an overlay lifts).
+                    if (!activeTouchPointers.containsKey(p.id)) {
+                        continue
                     }
+                    val norm = viewportTransform.screenToNormalized(p.x, p.y)
                     activeTouchPointers[p.id] = norm
-                    batch.add(FfiTouchPoint(p.id.toUInt(), phase, norm.u16X, norm.u16Y))
+                    batch.add(FfiTouchPoint(p.id.toUInt(), FfiTouchPhase.MOVE, norm.u16X, norm.u16Y))
                 }
             }
 

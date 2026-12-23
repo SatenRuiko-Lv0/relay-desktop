@@ -130,6 +130,7 @@ class CursorStateModel(
     private var normY: Float = 0.5f
     private var cursorHash: ULong = 0u
     private var lastLocalMoveMs: Long = 0L
+    private var localPositionLocked: Boolean = false
 
     @Volatile
     private var ewmaRttMs: Double = 0.0
@@ -150,6 +151,19 @@ class CursorStateModel(
 
     fun updateEwmaRttMs(rttMs: Double) {
         ewmaRttMs = if (rttMs.isFinite() && rttMs > 0.0) rttMs else 0.0
+    }
+
+    /**
+     * Locks `normX`/`normY` against asynchronous host `CURSOR_STATE` echoes while the Radial
+     * Virtual Mouse is expanded so the built-in 10:30 arrow and dispatched click coordinates never
+     * split-brain during rapid clicks or edge shifts. `visible` and `cursorHash` still update.
+     */
+    @Synchronized
+    fun setLocalPositionLocked(locked: Boolean) {
+        localPositionLocked = locked
+        if (locked) {
+            lastLocalMoveMs = clockMs()
+        }
     }
 
     internal fun currentOverrideWindowMs(): Long {
@@ -174,7 +188,9 @@ class CursorStateModel(
         visible = state.visible
         cursorHash = state.cursorHash
         var jumpedTo: Pair<Float, Float>? = null
-        if (lastLocalMoveMs == 0L || (now - lastLocalMoveMs) >= currentOverrideWindowMs()) {
+        if (!localPositionLocked &&
+            (lastLocalMoveMs == 0L || (now - lastLocalMoveMs) >= currentOverrideWindowMs())
+        ) {
             val nextX = (state.x.toFloat() / 65535f).coerceIn(0f, 1f)
             val nextY = (state.y.toFloat() / 65535f).coerceIn(0f, 1f)
             if (kotlin.math.abs(nextX - normX) > 0.002f || kotlin.math.abs(nextY - normY) > 0.002f) {
@@ -210,6 +226,7 @@ class CursorStateModel(
         visible = true
         cursorHash = 0u
         lastLocalMoveMs = 0L
+        localPositionLocked = false
         ewmaRttMs = 0.0
         onInvalidate?.invoke()
     }

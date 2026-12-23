@@ -783,4 +783,56 @@ class UiHelpersTest {
         // 4. Bottom chat input (y = 1020f) -> capped at -imeH (-580f) so no blank gap below keyboard
         assertEquals(-580f, RadialMouseLayoutHelper.computeImeCanvasLiftY(1020f, viewH, imeH, clearance), 1e-3f)
     }
+
+    @Test
+    fun `arrow tip guard bounds and rapid repeat-tap drag slop hysteresis work as expected`() {
+        val haloPx = 54f // 18dp @ 3x
+        val dpPx = 3f
+        // Inside arrow tip box: 0..(haloPx + 22dp) x 0..(haloPx + 26dp)
+        assertTrue(RadialMouseHitTest.isInsideArrowTipGuard(haloPx, haloPx, haloPx, dpPx))
+        assertTrue(RadialMouseHitTest.isInsideArrowTipGuard(haloPx + 22f * dpPx, haloPx + 26f * dpPx, haloPx, dpPx))
+        assertFalse(RadialMouseHitTest.isInsideArrowTipGuard(-1f, haloPx, haloPx, dpPx))
+        assertFalse(RadialMouseHitTest.isInsideArrowTipGuard(haloPx + 23f * dpPx, haloPx, haloPx, dpPx))
+        assertFalse(RadialMouseHitTest.isInsideArrowTipGuard(haloPx, haloPx + 27f * dpPx, haloPx, dpPx))
+        assertFalse(RadialMouseHitTest.isInsideArrowTipGuard(Float.NaN, haloPx, haloPx, dpPx))
+
+        val baseSlop = 42f // 14dp @ 3x
+        // Same draggable button zone within 320ms -> 1.65x widened drag slop
+        assertEquals(
+            baseSlop * 1.65f,
+            RadialMouseHitTest.effectiveButtonDragSlopPx(
+                baseSlopPx = baseSlop,
+                zone = RadialMouseZone.LEFT_BUTTON,
+                lastUpZone = RadialMouseZone.LEFT_BUTTON,
+                elapsedSinceUpMs = 180L,
+            ),
+            1e-3f,
+        )
+        assertEquals(
+            baseSlop * 1.65f,
+            RadialMouseHitTest.effectiveButtonDragSlopPx(
+                baseSlopPx = baseSlop,
+                zone = RadialMouseZone.RIGHT_BUTTON,
+                lastUpZone = RadialMouseZone.RIGHT_BUTTON,
+                elapsedSinceUpMs = 320L,
+            ),
+            1e-3f,
+        )
+        // Expired (> 320ms), different zone, or non-button zone -> base slop
+        assertEquals(
+            baseSlop,
+            RadialMouseHitTest.effectiveButtonDragSlopPx(baseSlop, RadialMouseZone.LEFT_BUTTON, RadialMouseZone.LEFT_BUTTON, 321L),
+            1e-3f,
+        )
+        assertEquals(
+            baseSlop,
+            RadialMouseHitTest.effectiveButtonDragSlopPx(baseSlop, RadialMouseZone.LEFT_BUTTON, RadialMouseZone.RIGHT_BUTTON, 100L),
+            1e-3f,
+        )
+        assertEquals(
+            baseSlop,
+            RadialMouseHitTest.effectiveButtonDragSlopPx(baseSlop, RadialMouseZone.CENTER_MOVE, RadialMouseZone.CENTER_MOVE, 100L),
+            1e-3f,
+        )
+    }
 }

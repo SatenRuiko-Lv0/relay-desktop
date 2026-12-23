@@ -44,7 +44,9 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.hapticfeedback.HapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.RequestDisallowInterceptTouchEvent
 import androidx.compose.ui.input.pointer.pointerInteropFilter
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
@@ -81,6 +83,10 @@ internal class WheelGestureStateHolder {
     var scrollAccum: Float = 0f
     var didScrollDrag: Boolean = false
     var guardPointerId: Int = MotionEvent.INVALID_POINTER_ID
+    val absorbedPointerIds: MutableSet<Int> = mutableSetOf()
+    var lastButtonUpZone: RadialMouseZone = RadialMouseZone.OUTSIDE
+    var lastButtonUpMs: Long = 0L
+    var activeButtonDragSlopPx: Float = 0f
 }
 
 private fun polarPoint(center: Offset, radius: Float, deg: Float): Offset {
@@ -185,7 +191,10 @@ internal fun RadialMouseWheelPanel(
     val outerBoxSizeDp = wheelSizeDp + touchHaloDp * 2
     val closeBtnVisibleSizeDp = 24.dp
     val closeBtnTouchSizeDp = 38.dp
+    val closeBtnPaddingDp = (touchHaloDp - (closeBtnTouchSizeDp - closeBtnVisibleSizeDp) / 2).coerceAtLeast(0.dp)
     val centerOffsetPx = touchHaloPx + wheelRadiusPx
+    val dpPx = with(LocalDensity.current) { 1.dp.toPx() }
+    val disallowIntercept = remember { RequestDisallowInterceptTouchEvent() }
 
     Box(modifier = Modifier.size(outerBoxSizeDp)) {
         // Full halo touch capture + Wujie-calibrated 4 separate rounded annular petals + center handle
@@ -193,14 +202,21 @@ internal fun RadialMouseWheelPanel(
             modifier = Modifier
                 .fillMaxSize()
                 .alpha(idleAlpha)
-                .pointerInteropFilter { event ->
+                .pointerInteropFilter(requestDisallowInterceptTouchEvent = disallowIntercept) { event ->
                     when (event.actionMasked) {
                         MotionEvent.ACTION_DOWN,
                         MotionEvent.ACTION_POINTER_DOWN -> {
+                            val idx = event.actionIndex
+                            val pid = event.getPointerId(idx)
+                            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                                wheelGestureState.absorbedPointerIds.clear()
+                                wheelGestureState.guardPointerId = MotionEvent.INVALID_POINTER_ID
+                            }
                             if (wheelDragTracker.isActive()) {
+                                wheelGestureState.absorbedPointerIds.add(pid)
+                                disallowIntercept(true)
                                 return@pointerInteropFilter true
                             }
-                            val idx = event.actionIndex
                             val localX = event.getX(idx)
                             val localY = event.getY(idx)
                             val dx = localX - centerOffsetPx
@@ -212,35 +228,62 @@ internal fun RadialMouseWheelPanel(
                                 outerRadiusPx = wheelRadiusPx,
                             )
                             if (zone == RadialMouseZone.OUTSIDE) {
-                                if (RadialMouseHitTest.isInsideTouchHalo(
-                                        dx = dx,
-                                        dy = dy,
-                                        outerRadiusPx = wheelRadiusPx,
-                                        haloPx = touchHaloPx,
-                                    )
-                                ) {
+                                val inHalo = RadialMouseHitTest.isInsideTouchHalo(
+                                    dx = dx,
+                                    dy = dy,
+                                    outerRadiusPx = wheelRadiusPx,
+                                    haloPx = touchHaloPx,
+                                )
+                                val inArrowGuard = RadialMouseHitTest.isInsideArrowTipGuard(
+                                    localX = localX,
+                                    localY = localY,
+                                    haloPx = touchHaloPx,
+                                    dpPx = dpPx,
+                                )
+                                if (inHalo || inArrowGuard) {
                                     if (wheelGestureState.guardPointerId == MotionEvent.INVALID_POINTER_ID) {
-                                        wheelGestureState.guardPointerId = event.getPointerId(idx)
+                                        wheelGestureState.guardPointerId = pid
+                                    } else if (wheelGestureState.guardPointerId != pid) {
+                                        wheelGestureState.absorbedPointerIds.add(pid)
                                     }
+                                    disallowIntercept(true)
                                     return@pointerInteropFilter true
                                 }
                                 return@pointerInteropFilter false
                             }
+                            disallowIntercept(true)
                             if (event.actionMasked == MotionEvent.ACTION_DOWN) {
                                 hostView.requestUnbufferedDispatch(event)
                             }
                             val raw = extractRawScreenPos(event, idx)
-                            val pid = event.getPointerId(idx)
                             if (!wheelDragTracker.begin(pid, raw.x, raw.y)) {
+                                disallowIntercept(false)
                                 return@pointerInteropFilter false
                             }
 
+                            val nowMs = SystemClock.elapsedRealtime()
+                            if (wheelGestureState.guardPointerId != MotionEvent.INVALID_POINTER_ID &&
+                                wheelGestureState.guardPointerId != pid
+                            ) {
+                                wheelGestureState.absorbedPointerIds.add(wheelGestureState.guardPointerId)
+                            }
                             wheelGestureState.guardPointerId = MotionEvent.INVALID_POINTER_ID
-                            onUpdateInteractMs(SystemClock.elapsedRealtime())
+                            wheelGestureState.absorbedPointerIds.remove(pid)
+                            onUpdateInteractMs(nowMs)
                             wheelGestureState.zone = zone
                             wheelGestureState.downLocalY = localY - touchHaloPx
                             wheelGestureState.scrollAccum = 0f
                             wheelGestureState.didScrollDrag = false
+                            wheelGestureState.activeButtonDragSlopPx = if (RadialMouseHitTest.isDraggableButtonZone(zone)) {
+                                RadialMouseHitTest.effectiveButtonDragSlopPx(
+                                    baseSlopPx = buttonDragSlopPx,
+                                    zone = zone,
+                                    lastUpZone = wheelGestureState.lastButtonUpZone,
+                                    elapsedSinceUpMs = nowMs - wheelGestureState.lastButtonUpMs,
+                                )
+                            } else {
+                                buttonDragSlopPx
+                            }
                             onActiveZoneChange(zone)
                             onCenterDraggingChange(zone == RadialMouseZone.CENTER_MOVE)
                             onPetalDraggingChange(false)
@@ -261,10 +304,12 @@ internal fun RadialMouseWheelPanel(
                         MotionEvent.ACTION_MOVE -> {
                             val pid = wheelDragTracker.activePointerId
                             if (pid == MotionEvent.INVALID_POINTER_ID) {
-                                return@pointerInteropFilter wheelGestureState.guardPointerId != MotionEvent.INVALID_POINTER_ID
+                                return@pointerInteropFilter wheelGestureState.guardPointerId != MotionEvent.INVALID_POINTER_ID ||
+                                    wheelGestureState.absorbedPointerIds.isNotEmpty()
                             }
                             val idx = event.findPointerIndex(pid)
                             if (idx < 0) {
+                                disallowIntercept(false)
                                 onEndWheelGesture()
                                 return@pointerInteropFilter false
                             }
@@ -280,7 +325,8 @@ internal fun RadialMouseWheelPanel(
                                     }
 
                                     RadialMouseHitTest.isDraggableButtonZone(zone) -> {
-                                        if (wheelDragTracker.totalMovedPx > buttonDragSlopPx) {
+                                        val activeSlop = wheelGestureState.activeButtonDragSlopPx.coerceAtLeast(buttonDragSlopPx)
+                                        if (wheelDragTracker.totalMovedPx > activeSlop) {
                                             onPetalDraggingChange(true)
                                             onApplyDragMove(delta)
                                         }
@@ -307,12 +353,34 @@ internal fun RadialMouseWheelPanel(
 
                         MotionEvent.ACTION_POINTER_UP -> {
                             val pid = event.getPointerId(event.actionIndex)
+                            if (wheelGestureState.absorbedPointerIds.remove(pid)) {
+                                if (!wheelDragTracker.isActive() &&
+                                    wheelGestureState.guardPointerId == MotionEvent.INVALID_POINTER_ID &&
+                                    wheelGestureState.absorbedPointerIds.isEmpty()
+                                ) {
+                                    disallowIntercept(false)
+                                }
+                                return@pointerInteropFilter true
+                            }
                             if (pid == wheelGestureState.guardPointerId) {
                                 wheelGestureState.guardPointerId = MotionEvent.INVALID_POINTER_ID
+                                if (!wheelDragTracker.isActive() &&
+                                    wheelGestureState.absorbedPointerIds.isEmpty()
+                                ) {
+                                    disallowIntercept(false)
+                                }
                                 return@pointerInteropFilter true
                             }
                             if (pid == wheelDragTracker.activePointerId) {
-                                if (wheelGestureState.zone == RadialMouseZone.SCROLL_TOP &&
+                                val upZone = wheelGestureState.zone
+                                val activeSlop = wheelGestureState.activeButtonDragSlopPx.coerceAtLeast(buttonDragSlopPx)
+                                if (RadialMouseHitTest.isDraggableButtonZone(upZone) &&
+                                    wheelDragTracker.totalMovedPx <= activeSlop
+                                ) {
+                                    wheelGestureState.lastButtonUpZone = upZone
+                                    wheelGestureState.lastButtonUpMs = SystemClock.elapsedRealtime()
+                                }
+                                if (upZone == RadialMouseZone.SCROLL_TOP &&
                                     !wheelGestureState.didScrollDrag
                                 ) {
                                     val notch = RadialMouseHitTest.scrollTopTapDelta(
@@ -323,16 +391,31 @@ internal fun RadialMouseWheelPanel(
                                     onSendWheel(0, notch)
                                 }
                                 onEndWheelGesture()
+                                if (wheelGestureState.guardPointerId == MotionEvent.INVALID_POINTER_ID &&
+                                    wheelGestureState.absorbedPointerIds.isEmpty()
+                                ) {
+                                    disallowIntercept(false)
+                                }
                             }
                             true
                         }
 
                         MotionEvent.ACTION_UP -> {
                             val wasGuard = wheelGestureState.guardPointerId != MotionEvent.INVALID_POINTER_ID
+                            val wasAbsorbed = wheelGestureState.absorbedPointerIds.isNotEmpty()
                             wheelGestureState.guardPointerId = MotionEvent.INVALID_POINTER_ID
+                            wheelGestureState.absorbedPointerIds.clear()
                             val wasActive = wheelDragTracker.isActive()
                             if (wasActive) {
-                                if (wheelGestureState.zone == RadialMouseZone.SCROLL_TOP &&
+                                val upZone = wheelGestureState.zone
+                                val activeSlop = wheelGestureState.activeButtonDragSlopPx.coerceAtLeast(buttonDragSlopPx)
+                                if (RadialMouseHitTest.isDraggableButtonZone(upZone) &&
+                                    wheelDragTracker.totalMovedPx <= activeSlop
+                                ) {
+                                    wheelGestureState.lastButtonUpZone = upZone
+                                    wheelGestureState.lastButtonUpMs = SystemClock.elapsedRealtime()
+                                }
+                                if (upZone == RadialMouseZone.SCROLL_TOP &&
                                     !wheelGestureState.didScrollDrag
                                 ) {
                                     val notch = RadialMouseHitTest.scrollTopTapDelta(
@@ -344,19 +427,24 @@ internal fun RadialMouseWheelPanel(
                                 }
                                 onEndWheelGesture()
                             }
-                            wasActive || wasGuard
+                            disallowIntercept(false)
+                            wasActive || wasGuard || wasAbsorbed
                         }
 
                         MotionEvent.ACTION_CANCEL -> {
                             val wasGuard = wheelGestureState.guardPointerId != MotionEvent.INVALID_POINTER_ID
+                            val wasAbsorbed = wheelGestureState.absorbedPointerIds.isNotEmpty()
                             wheelGestureState.guardPointerId = MotionEvent.INVALID_POINTER_ID
+                            wheelGestureState.absorbedPointerIds.clear()
                             val wasActive = wheelDragTracker.isActive()
+                            disallowIntercept(false)
                             onEndWheelGesture()
-                            wasActive || wasGuard
+                            wasActive || wasGuard || wasAbsorbed
                         }
 
                         else -> wheelDragTracker.isActive() ||
-                            wheelGestureState.guardPointerId != MotionEvent.INVALID_POINTER_ID
+                            wheelGestureState.guardPointerId != MotionEvent.INVALID_POINTER_ID ||
+                            wheelGestureState.absorbedPointerIds.isNotEmpty()
                     }
                 }
                 .drawWithCache {
@@ -501,7 +589,7 @@ internal fun RadialMouseWheelPanel(
         Box(
             modifier = Modifier
                 .align(Alignment.TopEnd)
-                .padding(top = 7.dp, end = 7.dp)
+                .padding(top = closeBtnPaddingDp, end = closeBtnPaddingDp)
                 .size(closeBtnTouchSizeDp)
                 .alpha(idleAlpha)
                 .liquidPressScale()
@@ -577,11 +665,13 @@ internal fun LeftBarMouseTrigger(
     val pointerTracker = remember {
         object {
             var activeId: Int = MotionEvent.INVALID_POINTER_ID
+            val absorbedIds: MutableSet<Int> = mutableSetOf()
         }
     }
 
     DisposableEffect(Unit) {
         onDispose {
+            pointerTracker.absorbedIds.clear()
             if (pointerTracker.activeId != MotionEvent.INVALID_POINTER_ID) {
                 pointerTracker.activeId = MotionEvent.INVALID_POINTER_ID
                 latestOnPressedChange(false)
@@ -611,15 +701,29 @@ internal fun LeftBarMouseTrigger(
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN,
                     MotionEvent.ACTION_POINTER_DOWN -> {
+                        val pid = event.getPointerId(event.actionIndex)
+                        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                            pointerTracker.absorbedIds.clear()
+                        }
                         if (pointerTracker.activeId == MotionEvent.INVALID_POINTER_ID) {
-                            pointerTracker.activeId = event.getPointerId(event.actionIndex)
+                            pointerTracker.activeId = pid
                             latestOnPressedChange(true)
+                        } else if (pointerTracker.activeId != pid) {
+                            pointerTracker.absorbedIds.add(pid)
                         }
                         true
                     }
 
+                    MotionEvent.ACTION_MOVE -> {
+                        pointerTracker.activeId != MotionEvent.INVALID_POINTER_ID ||
+                            pointerTracker.absorbedIds.isNotEmpty()
+                    }
+
                     MotionEvent.ACTION_POINTER_UP -> {
                         val pid = event.getPointerId(event.actionIndex)
+                        if (pointerTracker.absorbedIds.remove(pid)) {
+                            return@pointerInteropFilter true
+                        }
                         if (pid == pointerTracker.activeId) {
                             pointerTracker.activeId = MotionEvent.INVALID_POINTER_ID
                             latestOnPressedChange(false)
@@ -629,14 +733,18 @@ internal fun LeftBarMouseTrigger(
 
                     MotionEvent.ACTION_UP,
                     MotionEvent.ACTION_CANCEL -> {
-                        if (pointerTracker.activeId != MotionEvent.INVALID_POINTER_ID) {
+                        val wasAbsorbed = pointerTracker.absorbedIds.isNotEmpty()
+                        pointerTracker.absorbedIds.clear()
+                        val wasActive = pointerTracker.activeId != MotionEvent.INVALID_POINTER_ID
+                        if (wasActive) {
                             pointerTracker.activeId = MotionEvent.INVALID_POINTER_ID
                             latestOnPressedChange(false)
                         }
-                        true
+                        wasActive || wasAbsorbed
                     }
 
-                    else -> pointerTracker.activeId != MotionEvent.INVALID_POINTER_ID
+                    else -> pointerTracker.activeId != MotionEvent.INVALID_POINTER_ID ||
+                        pointerTracker.absorbedIds.isNotEmpty()
                 }
             }
             .padding(vertical = 10.dp, horizontal = 4.dp),

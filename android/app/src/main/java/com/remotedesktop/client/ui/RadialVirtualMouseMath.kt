@@ -88,6 +88,45 @@ internal object RadialMouseHitTest {
     }
 
     /**
+     * Returns `true` when `(localX, localY)` inside the outer wheel box falls inside the 10:30
+     * built-in arrow tip corner guard (`0..haloPx + 22dp` x `0..haloPx + 26dp`), absorbing rapid
+     * taps near the arrow tip so they never leak through to `TouchEngine`.
+     */
+    fun isInsideArrowTipGuard(
+        localX: Float,
+        localY: Float,
+        haloPx: Float,
+        dpPx: Float,
+    ): Boolean {
+        if (!localX.isFinite() || !localY.isFinite() || !haloPx.isFinite() || !dpPx.isFinite()) {
+            return false
+        }
+        val safeHalo = haloPx.coerceAtLeast(0f)
+        val safeDp = dpPx.coerceAtLeast(0f)
+        return localX in 0f..(safeHalo + 22f * safeDp) &&
+            localY in 0f..(safeHalo + 26f * safeDp)
+    }
+
+    /**
+     * Widens button drag slop (`1.65x`) on rapid repeat taps of the same petal within `320ms`
+     * so quick double-clicks never accidentally turn into petal drags while single-press drags
+     * remain responsive.
+     */
+    fun effectiveButtonDragSlopPx(
+        baseSlopPx: Float,
+        zone: RadialMouseZone,
+        lastUpZone: RadialMouseZone,
+        elapsedSinceUpMs: Long,
+    ): Float {
+        val safeBase = if (baseSlopPx.isFinite()) baseSlopPx.coerceAtLeast(0f) else 0f
+        return if (isDraggableButtonZone(zone) && zone == lastUpZone && elapsedSinceUpMs in 0L..320L) {
+            safeBase * 1.65f
+        } else {
+            safeBase
+        }
+    }
+
+    /**
      * Accumulates vertical scroll drag on the `SCROLL_TOP` petal with consistent physical polarity:
      * - Drag DOWN (`dyPx > 0`) -> negative Windows wheel delta (scrolls page DOWN, matching lower-half tap `-120`).
      * - Drag UP (`dyPx < 0`) -> positive Windows wheel delta (scrolls page UP, matching upper-half tap `+120`).

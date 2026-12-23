@@ -158,4 +158,36 @@ class CursorCacheAndStateTest {
         model.updateEwmaRttMs(900.0)
         assertEquals(600L, model.currentOverrideWindowMs())
     }
+
+    @Test
+    fun `setLocalPositionLocked ignores host position jumps while still updating visible and hash`() {
+        var nowMs = 10_000L
+        var hostJumps = 0
+        val model = CursorStateModel(clockMs = { nowMs })
+        model.setHostJumpListener { _, _ -> hostJumps++ }
+
+        model.applyLocalAbsolute(0.40f, 0.60f)
+        model.setLocalPositionLocked(true)
+
+        // Advance well past MAX_OVERRIDE_WINDOW_MS (600ms) -> locked state must still block host position jump
+        nowMs += 5_000L
+        model.onCursorState(FfiCursorState(visible = false, x = 500u, y = 60000u, cursorHash = 999uL))
+        val lockedSnap = model.snapshot()
+        assertFalse(lockedSnap.visible)
+        assertEquals(999uL, lockedSnap.cursorHash)
+        assertEquals(0.40f, lockedSnap.normX, 1e-4f)
+        assertEquals(0.60f, lockedSnap.normY, 1e-4f)
+        assertEquals(0, hostJumps)
+
+        // Unlocking resumes normal host state synchronization (once override window elapses)
+        model.setLocalPositionLocked(false)
+        nowMs += 5_000L
+        model.onCursorState(FfiCursorState(visible = true, x = 32768u, y = 16384u, cursorHash = 1001uL))
+        val unlockedSnap = model.snapshot()
+        assertTrue(unlockedSnap.visible)
+        assertEquals(1001uL, unlockedSnap.cursorHash)
+        assertEquals(32768f / 65535f, unlockedSnap.normX, 1e-4f)
+        assertEquals(16384f / 65535f, unlockedSnap.normY, 1e-4f)
+        assertEquals(1, hostJumps)
+    }
 }

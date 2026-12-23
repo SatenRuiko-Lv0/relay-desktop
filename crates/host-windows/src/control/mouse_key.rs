@@ -191,16 +191,28 @@ impl MouseKeyHandler {
         }
         #[cfg(windows)]
         {
-            if should_route_via_service_locked()
-                && system_ops::forward_service_input(&ServiceRequest::MouseMoveRel {
+            let mut tried_service = false;
+            if should_route_pointer_via_service(
+                should_route_via_service_locked(),
+                system_ops::is_pointer_target_elevated(None),
+                false,
+            ) {
+                tried_service = true;
+                if system_ops::forward_service_input(&ServiceRequest::MouseMoveRel {
                     dx: ev.dx,
                     dy: ev.dy,
                 })
                 .is_ok()
-            {
-                return Ok(());
+                {
+                    return Ok(());
+                }
             }
-            win_impl::send_mouse_rel(ev.dx, ev.dy, &self.blocked_inputs)?;
+            if !win_impl::send_mouse_rel(ev.dx, ev.dy, &self.blocked_inputs)? && !tried_service {
+                let _ = system_ops::forward_service_input(&ServiceRequest::MouseMoveRel {
+                    dx: ev.dx,
+                    dy: ev.dy,
+                });
+            }
         }
         #[cfg(not(windows))]
         let _ = ev;
@@ -214,7 +226,14 @@ impl MouseKeyHandler {
         #[cfg(windows)]
         {
             let bounds = *self.capture_bounds.read().unwrap();
-            if should_route_via_service_locked() {
+            let (px, py) = bounds.normalized_to_pixel(ev.x, ev.y);
+            let mut tried_service = false;
+            if should_route_pointer_via_service(
+                should_route_via_service_locked(),
+                system_ops::is_pointer_target_elevated(None),
+                system_ops::is_pointer_target_elevated(Some((px, py))),
+            ) {
+                tried_service = true;
                 let (vx, vy, vw, vh) = cached_virtual_screen_rect(bounds);
                 let (vdx, vdy) =
                     bounds.normalized_to_virtual_desktop_abs(ev.x, ev.y, vx, vy, vw, vh);
@@ -224,7 +243,15 @@ impl MouseKeyHandler {
                     return Ok(());
                 }
             }
-            win_impl::send_mouse_abs(ev.x, ev.y, bounds, &self.blocked_inputs)?;
+            if !win_impl::send_mouse_abs(ev.x, ev.y, bounds, &self.blocked_inputs)?
+                && !tried_service
+            {
+                let (vx, vy, vw, vh) = cached_virtual_screen_rect(bounds);
+                let (vdx, vdy) =
+                    bounds.normalized_to_virtual_desktop_abs(ev.x, ev.y, vx, vy, vw, vh);
+                let _ =
+                    system_ops::forward_service_input(&ServiceRequest::MouseMoveAbs { vdx, vdy });
+            }
         }
         #[cfg(not(windows))]
         let _ = ev;
@@ -243,7 +270,9 @@ impl MouseKeyHandler {
         }
         #[cfg(windows)]
         {
+            let mut tried_service = false;
             if should_route_via_service_locked() || system_ops::is_pointer_target_elevated(None) {
+                tried_service = true;
                 let req = ServiceRequest::MouseButton {
                     button: ev.button as u8,
                     pressed: ev.pressed,
@@ -256,7 +285,18 @@ impl MouseKeyHandler {
                     self.uipi_blocked_seq.fetch_add(1, Ordering::AcqRel);
                 }
             }
-            win_impl::send_mouse_button(ev.button, ev.pressed, &self.blocked_inputs)?;
+            if !win_impl::send_mouse_button(ev.button, ev.pressed, &self.blocked_inputs)? {
+                let req = ServiceRequest::MouseButton {
+                    button: ev.button as u8,
+                    pressed: ev.pressed,
+                };
+                if !tried_service && system_ops::forward_service_input(&req).is_ok() {
+                    return Ok(());
+                }
+                if ev.pressed {
+                    self.uipi_blocked_seq.fetch_add(1, Ordering::AcqRel);
+                }
+            }
         }
         #[cfg(not(windows))]
         let _ = ev;
@@ -269,7 +309,9 @@ impl MouseKeyHandler {
         }
         #[cfg(windows)]
         {
+            let mut tried_service = false;
             if should_route_via_service_locked() || system_ops::is_pointer_target_elevated(None) {
+                tried_service = true;
                 if system_ops::forward_service_input(&ServiceRequest::MouseWheel {
                     dx: ev.dx,
                     dy: ev.dy,
@@ -281,7 +323,18 @@ impl MouseKeyHandler {
                 self.blocked_inputs.fetch_add(1, Ordering::AcqRel);
                 self.uipi_blocked_seq.fetch_add(1, Ordering::AcqRel);
             }
-            win_impl::send_mouse_wheel(ev.dx, ev.dy, &self.blocked_inputs)?;
+            if !win_impl::send_mouse_wheel(ev.dx, ev.dy, &self.blocked_inputs)? {
+                if !tried_service
+                    && system_ops::forward_service_input(&ServiceRequest::MouseWheel {
+                        dx: ev.dx,
+                        dy: ev.dy,
+                    })
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+                self.uipi_blocked_seq.fetch_add(1, Ordering::AcqRel);
+            }
         }
         #[cfg(not(windows))]
         let _ = ev;
@@ -302,7 +355,9 @@ impl MouseKeyHandler {
         }
         #[cfg(windows)]
         {
+            let mut tried_service = false;
             if should_route_via_service_locked() || system_ops::is_foreground_window_elevated() {
+                tried_service = true;
                 let req = ServiceRequest::KeyEvent {
                     scancode: ev.scancode,
                     vk: ev.vk,
@@ -316,12 +371,36 @@ impl MouseKeyHandler {
                     self.uipi_blocked_seq.fetch_add(1, Ordering::AcqRel);
                 }
             }
-            win_impl::send_key(ev, &self.blocked_inputs)?;
+            if !win_impl::send_key(ev, &self.blocked_inputs)? {
+                let req = ServiceRequest::KeyEvent {
+                    scancode: ev.scancode,
+                    vk: ev.vk,
+                    pressed: ev.pressed,
+                };
+                if !tried_service && system_ops::forward_service_input(&req).is_ok() {
+                    return Ok(());
+                }
+                if ev.pressed {
+                    self.uipi_blocked_seq.fetch_add(1, Ordering::AcqRel);
+                }
+            }
         }
         #[cfg(not(windows))]
         let _ = ev;
         Ok(())
     }
+}
+
+/// Returns `true` when pointer injection should be forwarded through the elevated
+/// `RelayDesktopService` pipe (session locked with pipe ready, or current/destination
+/// window running at a higher integrity level under UIPI).
+#[cfg(any(windows, test))]
+pub(crate) fn should_route_pointer_via_service(
+    locked_ready: bool,
+    current_elevated: bool,
+    dest_elevated: bool,
+) -> bool {
+    locked_ready || current_elevated || dest_elevated
 }
 
 #[cfg(windows)]
@@ -396,9 +475,9 @@ mod win_impl {
     const XBUTTON1: u32 = 0x0001;
     const XBUTTON2: u32 = 0x0002;
 
-    fn send_inputs(inputs: &[INPUT], blocked_counter: &AtomicU64) -> Result<(), HostError> {
+    fn send_inputs(inputs: &[INPUT], blocked_counter: &AtomicU64) -> Result<bool, HostError> {
         if inputs.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
         let mut sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
         if sent == 0 && sync_thread_desktop() {
@@ -412,14 +491,15 @@ mod win_impl {
                     %err,
                     blocked_total = count,
                     elevated = is_process_elevated(),
-                    "SendInput blocked (likely Windows UIPI: foreground window is elevated; run host as Administrator)"
+                    "SendInput blocked (likely Windows UIPI: target window has higher integrity/UIAccess)"
                 );
             }
+            return Ok(false);
         }
-        Ok(())
+        Ok(true)
     }
 
-    pub fn send_mouse_rel(dx: i32, dy: i32, blocked: &AtomicU64) -> Result<(), HostError> {
+    pub fn send_mouse_rel(dx: i32, dy: i32, blocked: &AtomicU64) -> Result<bool, HostError> {
         let input = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
@@ -441,7 +521,7 @@ mod win_impl {
         y: u16,
         bounds: CaptureBounds,
         blocked: &AtomicU64,
-    ) -> Result<(), HostError> {
+    ) -> Result<bool, HostError> {
         let (vx, vy, vw, vh) = cached_virtual_screen_rect(bounds);
         let (vdx, vdy) = bounds.normalized_to_virtual_desktop_abs(x, y, vx, vy, vw, vh);
         let input = INPUT {
@@ -464,7 +544,7 @@ mod win_impl {
         button: MouseButton,
         pressed: bool,
         blocked: &AtomicU64,
-    ) -> Result<(), HostError> {
+    ) -> Result<bool, HostError> {
         let (flags, data): (MOUSE_EVENT_FLAGS, u32) = match (button, pressed) {
             (MouseButton::Left, true) => (MOUSEEVENTF_LEFTDOWN, 0),
             (MouseButton::Left, false) => (MOUSEEVENTF_LEFTUP, 0),
@@ -493,7 +573,7 @@ mod win_impl {
         send_inputs(&[input], blocked)
     }
 
-    pub fn send_mouse_wheel(dx: i16, dy: i16, blocked: &AtomicU64) -> Result<(), HostError> {
+    pub fn send_mouse_wheel(dx: i16, dy: i16, blocked: &AtomicU64) -> Result<bool, HostError> {
         let mut inputs = Vec::with_capacity(2);
         if dy != 0 {
             inputs.push(INPUT {
@@ -528,7 +608,7 @@ mod win_impl {
         send_inputs(&inputs, blocked)
     }
 
-    pub fn send_key(ev: KeyEvent, blocked: &AtomicU64) -> Result<(), HostError> {
+    pub fn send_key(ev: KeyEvent, blocked: &AtomicU64) -> Result<bool, HostError> {
         let (scan, is_ext) = split_extended_scancode(ev.scancode);
         let mut flags: KEYBD_EVENT_FLAGS = if scan != 0 {
             KEYEVENTF_SCANCODE
@@ -570,5 +650,14 @@ mod tests {
         assert_eq!(split_extended_scancode(0xE048), (0x48, true));
         assert_eq!(split_extended_scancode(0xE11D), (0x1D, true));
         assert_eq!(split_extended_scancode(0x001E), (0x1E, false));
+    }
+
+    #[test]
+    fn pointer_service_routing_covers_lock_and_uipi_targets() {
+        assert!(!should_route_pointer_via_service(false, false, false));
+        assert!(should_route_pointer_via_service(true, false, false));
+        assert!(should_route_pointer_via_service(false, true, false));
+        assert!(should_route_pointer_via_service(false, false, true));
+        assert!(should_route_pointer_via_service(true, true, true));
     }
 }

@@ -44,6 +44,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
@@ -443,6 +444,85 @@ fun UnlockPasswordSetupDialog(
     onClear: () -> Unit,
 ) {
     var password by remember { mutableStateOf("") }
+    val isCompactLandscape = LocalConfiguration.current.screenHeightDp < 500
+    if (isCompactLandscape) {
+        LiquidGlassDialog(
+            onDismissRequest = onDismiss,
+            title = if (hasExisting) "更新本地解锁密码" else "设置解锁密码",
+            darkSurface = true,
+            compactTopAligned = true,
+            maxWidthDp = 580.dp,
+            headerTrailing = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = "仅本机硬件加密存储",
+                        fontSize = 11.sp,
+                        color = Color(0xFFA1A1AA),
+                    )
+                    if (hasExisting) {
+                        Text(
+                            text = "清除密码",
+                            color = Color(0xFFF87171),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier
+                                .clip(ContinuousCapsule)
+                                .clickable(onClick = onClear)
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+            },
+            confirmButton = null,
+            dismissButton = null,
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                LiquidGlassTextField(
+                    value = password,
+                    onValueChange = { if (it.length <= 128) password = it },
+                    placeholder = "输入「$hostLabel」密码或 PIN",
+                    singleLine = true,
+                    darkSurface = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Password,
+                        imeAction = ImeAction.Done,
+                    ),
+                    keyboardActions = KeyboardActions(
+                        onDone = {
+                            if (password.isNotEmpty()) {
+                                onSaveAndMaybeUnlock(password)
+                            }
+                        },
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("UnlockPasswordInput"),
+                )
+                LiquidGlassActionButton(
+                    label = "取消",
+                    darkSurface = true,
+                    onClick = onDismiss,
+                )
+                LiquidGlassActionButton(
+                    label = if (unlockImmediately) "保存并解锁" else "保存",
+                    enabled = password.isNotEmpty(),
+                    primary = true,
+                    darkSurface = true,
+                    onClick = { onSaveAndMaybeUnlock(password) },
+                )
+            }
+        }
+        return
+    }
+
     LiquidGlassDialog(
         onDismissRequest = onDismiss,
         title = if (hasExisting) "更新本地解锁密码" else "设置 Windows 一键解锁密码",

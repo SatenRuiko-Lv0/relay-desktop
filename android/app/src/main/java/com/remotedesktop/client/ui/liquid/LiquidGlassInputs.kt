@@ -1,5 +1,6 @@
 package com.remotedesktop.client.ui.liquid
 
+import android.view.WindowManager
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -39,6 +40,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -55,6 +57,9 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -62,10 +67,12 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import com.kyant.capsule.ContinuousCapsule
 import com.kyant.capsule.ContinuousRoundedRectangle
 import com.remotedesktop.client.ui.icons.GlassIcons
@@ -279,6 +286,9 @@ fun LiquidGlassDialog(
     title: String,
     modifier: Modifier = Modifier,
     darkSurface: Boolean = true,
+    compactTopAligned: Boolean = false,
+    maxWidthDp: Dp = 420.dp,
+    headerTrailing: (@Composable () -> Unit)? = null,
     confirmButton: @Composable (() -> Unit)? = null,
     dismissButton: @Composable (() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
@@ -330,6 +340,15 @@ fun LiquidGlassDialog(
             decorFitsSystemWindows = false,
         ),
     ) {
+        val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+        @Suppress("DEPRECATION")
+        SideEffect {
+            dialogWindow?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        }
+        val imeBottomPx = WindowInsets.ime.getBottom(LocalDensity.current)
+        val isCompactHeight = LocalConfiguration.current.screenHeightDp < 500
+        val alignTop = compactTopAligned || (isCompactHeight && imeBottomPx > 0)
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -340,12 +359,15 @@ fun LiquidGlassDialog(
                     onClick = onDismissRequest,
                 )
                 .windowInsetsPadding(WindowInsets.safeDrawing.union(WindowInsets.ime))
-                .padding(horizontal = 20.dp, vertical = 12.dp),
-            contentAlignment = Alignment.Center,
+                .padding(
+                    horizontal = if (alignTop) 16.dp else 20.dp,
+                    vertical = if (alignTop) 8.dp else 12.dp,
+                ),
+            contentAlignment = if (alignTop) Alignment.TopCenter else Alignment.Center,
         ) {
             Column(
                 modifier = modifier
-                    .widthIn(min = 280.dp, max = 420.dp)
+                    .widthIn(min = 280.dp, max = maxWidthDp)
                     .fillMaxWidth(0.92f)
                     .shadow(
                         elevation = 24.dp,
@@ -379,15 +401,37 @@ fun LiquidGlassDialog(
                         indication = null,
                         onClick = {},
                     )
-                    .padding(horizontal = 20.dp, vertical = 18.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                    .padding(
+                        horizontal = if (compactTopAligned) 16.dp else 20.dp,
+                        vertical = if (compactTopAligned) 12.dp else 18.dp,
+                    ),
+                verticalArrangement = Arrangement.spacedBy(if (compactTopAligned) 8.dp else 12.dp),
             ) {
-                Text(
-                    text = title,
-                    color = if (darkSurface) Color.White else Color(0xFF111827),
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.Bold,
-                )
+                if (headerTrailing != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = title,
+                            color = if (darkSurface) Color.White else Color(0xFF111827),
+                            fontSize = if (compactTopAligned) 15.sp else 17.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        headerTrailing()
+                    }
+                } else {
+                    Text(
+                        text = title,
+                        color = if (darkSurface) Color.White else Color(0xFF111827),
+                        fontSize = if (compactTopAligned) 15.sp else 17.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
 
                 Column(
                     modifier = Modifier

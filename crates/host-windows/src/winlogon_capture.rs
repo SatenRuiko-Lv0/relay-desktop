@@ -510,7 +510,11 @@ mod win_impl {
 
     use super::*;
     use crate::capture::{DxgiCapturer, ScreenCapturer};
-    use crate::system_ops::{is_session_locked, verify_winlogon_desktop_strict, PIPE_SDDL};
+    use crate::system_ops::{
+        attach_locked_input_desktop_strict, is_explicitly_wts_locked,
+        is_lock_curtain_desktop_name, is_session_locked, is_winlogon_desktop_name,
+        query_active_input_desktop_name, PIPE_SDDL,
+    };
 
     const STOP_EVENT_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)S:(ML;;NW;;;ME)";
     const MAX_DXGI_EMPTY_TICKS: u32 = 10;
@@ -843,77 +847,129 @@ mod win_impl {
     }
 
     pub(crate) fn run_worker() -> Result<(), String> {
-        if verify_winlogon_desktop_strict(true).is_err() {
-            return Ok(());
-        }
         let shm = ShmMapping::open_rw()?;
         let stop_ev = open_stop_event_readonly();
         let _stop_guard = stop_ev.map(HandleGuard);
-
-        let mut dxgi = DxgiCapturer::new_for_monitor(0, 15).ok();
-        let mut dxgi_empty_ticks: u32 = 0;
-        let mut dxgi_has_frame = false;
-        let mut gdi: Option<GdiCapturer> = None;
+        let shm_addr = shm.ptr as usize;
+        let stop_ev_addr = stop_ev.map(|h| h.0 as usize).unwrap_or(0);
 
         let frame_interval = Duration::from_millis(WINLOGON_FRAME_INTERVAL_MS);
-        while !should_stop(shm.ptr, stop_ev) {
-            let tick_start = Instant::now();
-            let mut captured = false;
 
-            if let Some(ref mut d) = dxgi {
-                match d.capture_next() {
-                    Ok(Some(frame)) => {
-                        dxgi_has_frame = true;
-                        dxgi_empty_ticks = 0;
-                        captured = true;
-                        unsafe {
-                            let _ = write_shm_frame(
-                                shm.ptr,
-                                WINLOGON_SHM_TOTAL_BYTES,
-                                &frame.bgra,
-                                frame.width as u32,
-                                frame.height as u32,
-                                frame.stride,
-                                d.capture_bounds(),
-                            );
-                        }
+        // Outer supervisor follows Windows 11 lock-screen desktop transitions (`Default` for
+        // `LockApp.exe` curtain <-> `Winlogon` for `LogonUI.exe`) strictly while WTS is locked,
+        // spawning a clean thread per desktop so `SetThreadDesktop` never hits `ERROR_BUSY (170)`.
+        while !should_stop(shm.ptr, stop_ev) {
+            if !is_explicitly_wts_locked() {
+                break;
+            }
+            let Some(target_desktop) = query_active_input_desktop_name() else {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            };
+            if !is_winlogon_desktop_name(&target_desktop)
+                && !is_lock_curtain_desktop_name(&target_desktop)
+            {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            if target_desktop.eq_ignore_ascii_case("screen-saver") {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+
+            let target_cmp = target_desktop;
+            let handle = std::thread::Builder::new()
+                .name("relay-wl-cap-desk".into())
+                .spawn(move || {
+                    let shm_ptr = shm_addr as *mut u8;
+                    let stop_ev_opt = if stop_ev_addr != 0 {
+                        Some(HANDLE(stop_ev_addr as *mut _))
+                    } else {
+                        None
+                    };
+                    if attach_locked_input_desktop_strict().is_err() {
+                        std::thread::sleep(Duration::from_millis(100));
+                        return;
                     }
-                    Ok(None) => {
-                        if !dxgi_has_frame {
-                            dxgi_empty_ticks = dxgi_empty_ticks.saturating_add(1);
-                            if dxgi_empty_ticks >= MAX_DXGI_EMPTY_TICKS {
-                                dxgi = None;
+
+                    let mut dxgi = DxgiCapturer::new_for_monitor(0, 15).ok();
+                    let mut dxgi_empty_ticks: u32 = 0;
+                    let mut dxgi_has_frame = false;
+                    let mut gdi: Option<GdiCapturer> = None;
+
+                    while !should_stop(shm_ptr, stop_ev_opt) {
+                        if let Some(cur_desk) = query_active_input_desktop_name() {
+                            if !cur_desk.eq_ignore_ascii_case(&target_cmp) {
+                                break;
+                            }
+                        }
+                        let tick_start = Instant::now();
+                        let mut captured = false;
+
+                        if let Some(ref mut d) = dxgi {
+                            match d.capture_next() {
+                                Ok(Some(frame)) => {
+                                    dxgi_has_frame = true;
+                                    dxgi_empty_ticks = 0;
+                                    captured = true;
+                                    unsafe {
+                                        let _ = write_shm_frame(
+                                            shm_ptr,
+                                            WINLOGON_SHM_TOTAL_BYTES,
+                                            &frame.bgra,
+                                            frame.width as u32,
+                                            frame.height as u32,
+                                            frame.stride,
+                                            d.capture_bounds(),
+                                        );
+                                    }
+                                }
+                                Ok(None) => {
+                                    if !dxgi_has_frame {
+                                        dxgi_empty_ticks = dxgi_empty_ticks.saturating_add(1);
+                                        if dxgi_empty_ticks >= MAX_DXGI_EMPTY_TICKS {
+                                            dxgi = None;
+                                        }
+                                    }
+                                }
+                                Err(_) => {
+                                    dxgi = None;
+                                }
+                            }
+                        }
+
+                        if dxgi.is_none() && !captured {
+                            if gdi.is_none() {
+                                let w = unsafe { GetSystemMetrics(SM_CXSCREEN).max(2) };
+                                let h = unsafe { GetSystemMetrics(SM_CYSCREEN).max(2) };
+                                gdi = GdiCapturer::new(w, h).ok();
+                            }
+                            if let Some(ref mut g) = gdi {
+                                if g.capture_and_write(shm_ptr).is_err() {
+                                    gdi = None;
+                                }
+                            }
+                        }
+
+                        let elapsed = tick_start.elapsed();
+                        if elapsed < frame_interval {
+                            let wait_ms = (frame_interval - elapsed).as_millis() as u32;
+                            if let Some(ev) = stop_ev_opt {
+                                if unsafe { WaitForSingleObject(ev, wait_ms) } == WAIT_OBJECT_0 {
+                                    break;
+                                }
+                            } else {
+                                std::thread::sleep(Duration::from_millis(wait_ms as u64));
                             }
                         }
                     }
-                    Err(_) => {
-                        dxgi = None;
-                    }
+                });
+            match handle {
+                Ok(jh) => {
+                    let _ = jh.join();
                 }
-            }
-
-            if dxgi.is_none() && !captured {
-                if gdi.is_none() {
-                    let w = unsafe { GetSystemMetrics(SM_CXSCREEN).max(2) };
-                    let h = unsafe { GetSystemMetrics(SM_CYSCREEN).max(2) };
-                    gdi = GdiCapturer::new(w, h).ok();
-                }
-                if let Some(ref mut g) = gdi {
-                    if g.capture_and_write(shm.ptr).is_err() {
-                        gdi = None;
-                    }
-                }
-            }
-
-            let elapsed = tick_start.elapsed();
-            if elapsed < frame_interval {
-                let wait_ms = (frame_interval - elapsed).as_millis() as u32;
-                if let Some(ev) = stop_ev {
-                    if unsafe { WaitForSingleObject(ev, wait_ms) } == WAIT_OBJECT_0 {
-                        break;
-                    }
-                } else {
-                    std::thread::sleep(Duration::from_millis(wait_ms as u64));
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(100));
                 }
             }
         }

@@ -45,7 +45,9 @@ impl UnicodeImeHandler {
         {
             let route_locked = crate::system_ops::is_session_locked()
                 && crate::system_ops::cached_service_status().pipe_ready;
+            let mut tried_service = false;
             if route_locked || crate::system_ops::is_foreground_window_elevated() {
+                tried_service = true;
                 if crate::system_ops::forward_service_input(
                     &crate::system_ops::ServiceRequest::UnicodeText {
                         text: text.to_owned(),
@@ -58,7 +60,20 @@ impl UnicodeImeHandler {
                 self.blocked_inputs.fetch_add(1, Ordering::AcqRel);
                 self.uipi_blocked_seq.fetch_add(1, Ordering::AcqRel);
             }
-            win_impl::send_unicode_utf16(text)?;
+            if !win_impl::send_unicode_utf16(text)? {
+                if !tried_service
+                    && crate::system_ops::forward_service_input(
+                        &crate::system_ops::ServiceRequest::UnicodeText {
+                            text: text.to_owned(),
+                        },
+                    )
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+                self.blocked_inputs.fetch_add(1, Ordering::AcqRel);
+                self.uipi_blocked_seq.fetch_add(1, Ordering::AcqRel);
+            }
         }
         Ok(())
     }
@@ -73,7 +88,7 @@ mod win_impl {
 
     use super::*;
 
-    pub fn send_unicode_utf16(text: &str) -> Result<(), HostError> {
+    pub fn send_unicode_utf16(text: &str) -> Result<bool, HostError> {
         let mut inputs = Vec::with_capacity(text.len() * 2);
         for code_unit in text.encode_utf16() {
             inputs.push(INPUT {
@@ -102,14 +117,18 @@ mod win_impl {
             });
         }
         if inputs.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
-        let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+        let mut sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+        if sent == 0 && crate::control::mouse_key::sync_thread_desktop() {
+            sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+        }
         if sent == 0 {
             let err = std::io::Error::last_os_error();
             tracing::debug!(%err, "KEYEVENTF_UNICODE SendInput returned 0");
+            return Ok(false);
         }
-        Ok(())
+        Ok(true)
     }
 }
 
