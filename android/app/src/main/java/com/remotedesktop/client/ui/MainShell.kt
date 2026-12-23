@@ -125,6 +125,7 @@ fun MainShell(
     livePreviewDualAtlas: Boolean = false,
     livePreviewFirstFrame: Boolean = false,
     livePreviewVideoSize: Pair<Int, Int>? = null,
+    knownHostMonitors: Map<String, List<Pair<Int, Int>>> = emptyMap(),
     onStartLivePreviewStream: (FfiOnlineHost, String, Boolean) -> Unit = { _, _, _ -> },
     onStopLivePreviewStream: () -> Unit = {},
     onPreparePreviewHandoff: (ImageBitmap?) -> Unit = {},
@@ -297,6 +298,7 @@ fun MainShell(
                             livePreviewDualAtlas = livePreviewDualAtlas,
                             livePreviewFirstFrame = livePreviewFirstFrame,
                             livePreviewVideoSize = livePreviewVideoSize,
+                            knownHostMonitors = knownHostMonitors,
                             onPreparePreviewHandoff = onPreparePreviewHandoff,
                         )
 

@@ -114,6 +114,7 @@ internal fun HostsTabScreen(
     livePreviewDualAtlas: Boolean = false,
     livePreviewFirstFrame: Boolean = false,
     livePreviewVideoSize: Pair<Int, Int>? = null,
+    knownHostMonitors: Map<String, List<Pair<Int, Int>>> = emptyMap(),
     onPreparePreviewHandoff: (ImageBitmap?) -> Unit = {},
 ) {
     val context = LocalContext.current
@@ -455,6 +456,7 @@ internal fun HostsTabScreen(
                         livePreviewDualAtlas = livePreviewDualAtlas,
                         livePreviewFirstFrame = livePreviewFirstFrame,
                         livePreviewVideoSize = livePreviewVideoSize,
+                        knownMonitorSizes = knownHostMonitors[host.roomId].orEmpty(),
                         onPreparePreviewHandoff = onPreparePreviewHandoff,
                     )
                 }
@@ -747,7 +749,7 @@ private fun WindowsLogoGlyph(
     }
 }
 
-private fun applyTextureCenterCrop(
+private fun applyTextureAspectFit(
     tv: TextureView,
     viewW: Int,
     viewH: Int,
@@ -759,12 +761,17 @@ private fun applyTextureCenterCrop(
     val videoRatio = videoW.toFloat() / videoH.toFloat()
     val scaleX: Float
     val scaleY: Float
-    if (videoRatio > viewRatio) {
-        scaleX = videoRatio / viewRatio
+    if (kotlin.math.abs(videoRatio - viewRatio) < 0.004f) {
+        scaleX = 1f
         scaleY = 1f
-    } else {
+    } else if (videoRatio > viewRatio) {
+        // Video is wider than view: fit full width, shrink Y so zero pixels are cropped.
         scaleX = 1f
         scaleY = viewRatio / videoRatio
+    } else {
+        // Video is taller than view: fit full height, shrink X so zero pixels are cropped.
+        scaleX = videoRatio / viewRatio
+        scaleY = 1f
     }
     val matrix = Matrix().apply {
         setScale(scaleX, scaleY, viewW / 2f, viewH / 2f)
@@ -776,16 +783,66 @@ private fun captureTextureSnapshot(
     tv: TextureView?,
     dualAtlas: Boolean,
     monitorIndex: Int?,
+    splitFraction: Float = 0.5f,
 ): ImageBitmap? {
     val bmp = runCatching { tv?.bitmap }.getOrNull() ?: return null
     if (!dualAtlas || monitorIndex == null || bmp.height < 4) {
         return bmp.asImageBitmap()
     }
-    val halfH = bmp.height / 2
-    val topY = if (monitorIndex == 1) halfH else 0
+    val splitY = (bmp.height * splitFraction).toInt().coerceIn(1, bmp.height - 1)
+    val topY = if (monitorIndex == 1) splitY else 0
+    val cropH = if (monitorIndex == 1) bmp.height - splitY else splitY
     return runCatching {
-        Bitmap.createBitmap(bmp, 0, topY, bmp.width, halfH).asImageBitmap()
+        Bitmap.createBitmap(bmp, 0, topY, bmp.width, cropH).asImageBitmap()
     }.getOrElse { bmp.asImageBitmap() }
+}
+
+@Composable
+private fun PreviewCornerPill(
+    text: String,
+    dotColor: Color? = null,
+    showWindowsGlyph: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    val baseDensity = LocalDensity.current
+    CompositionLocalProvider(
+        LocalDensity provides Density(
+            density = baseDensity.density,
+            fontScale = baseDensity.fontScale.coerceIn(0.85f, 1.0f),
+        ),
+    ) {
+        Row(
+            modifier = modifier
+                .clip(CircleShape)
+                .background(Color(0x66101624))
+                .border(0.5.dp, Color.White.copy(alpha = 0.20f), CircleShape)
+                .padding(horizontal = 5.5.dp, vertical = 1.5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.5.dp),
+        ) {
+            if (dotColor != null) {
+                Box(
+                    modifier = Modifier
+                        .size(4.dp)
+                        .clip(CircleShape)
+                        .background(dotColor),
+                )
+            } else if (showWindowsGlyph) {
+                WindowsLogoGlyph(
+                    color = Color(0xFF38BDF8),
+                    modifier = Modifier.size(8.dp),
+                )
+            }
+            Text(
+                text = text,
+                color = Color.White.copy(alpha = 0.94f),
+                fontSize = 8.5.sp,
+                lineHeight = 10.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+            )
+        }
+    }
 }
 
 @Composable
@@ -805,6 +862,7 @@ internal fun OnlineHostCard(
     livePreviewDualAtlas: Boolean = false,
     livePreviewFirstFrame: Boolean = false,
     livePreviewVideoSize: Pair<Int, Int>? = null,
+    knownMonitorSizes: List<Pair<Int, Int>> = emptyList(),
     onPreparePreviewHandoff: (ImageBitmap?) -> Unit = {},
 ) {
     val visual = resolveHostCardVisualState(
@@ -835,15 +893,38 @@ internal fun OnlineHostCard(
     } else {
         emptyList()
     }
+    val effectiveMonitorSizes: List<Pair<Int, Int>> = when {
+        multiTiles.size >= 2 -> multiTiles.take(2).map { tile ->
+            (if (tile.width > 0) tile.width else tile.bitmap.width) to
+                (if (tile.height > 0) tile.height else tile.bitmap.height)
+        }
+        knownMonitorSizes.size >= 2 -> knownMonitorSizes.take(2)
+        else -> emptyList()
+    }
+    val expectDualWhileConnecting = !livePreviewFirstFrame && effectiveMonitorSizes.size >= 2
+    val showDualLayout = !visual.isLocked && (liveDualStream || expectDualWhileConnecting)
+    val predictedDualLayout = if (effectiveMonitorSizes.size >= 2) {
+        computeDualAtlasLayout(
+            effectiveMonitorSizes[0].first,
+            effectiveMonitorSizes[0].second,
+            effectiveMonitorSizes[1].first,
+            effectiveMonitorSizes[1].second,
+        )
+    } else {
+        null
+    }
+    val splitFraction = resolveDualAtlasSplitFraction(
+        videoSize = if (livePreviewFirstFrame && livePreviewDualAtlas) livePreviewVideoSize else null,
+        monitorSizes = effectiveMonitorSizes,
+    )
     val colors = MaterialTheme.colorScheme
-    val baseDensity = LocalDensity.current
     val previewShape = RoundedCornerShape(15.dp)
     val previewRimColor = if (isDark) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.08f)
     val subText = if (visual.isScreenOff) {
         "已息屏 · 点击唤醒 · E2EE"
     } else if (visual.isLocked) {
         "已锁屏 · 点击解锁 · E2EE"
-    } else if (liveDualStream) {
+    } else if (liveStreamForCard && showDualLayout) {
         "双屏实时视频流 · 点击任意屏秒进 · E2EE"
     } else if (multiTiles.isNotEmpty()) {
         "${multiTiles.size} 屏实时 · 点击任意屏直连 · ${host.fps}Hz · E2EE"
@@ -877,14 +958,37 @@ internal fun OnlineHostCard(
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             if (activeLivePipeline != null) {
-                val aspect = if (liveDualStream) 832f / 1024f else 16f / 10f
-                val vSize = livePreviewVideoSize ?: (if (liveDualStream) 832 to 1024 else 960 to 600)
+                val aspect = if (showDualLayout) {
+                    if (livePreviewFirstFrame && livePreviewDualAtlas && livePreviewVideoSize != null) {
+                        livePreviewVideoSize.first.toFloat() / livePreviewVideoSize.second.coerceAtLeast(1).toFloat()
+                    } else {
+                        predictedDualLayout?.aspectRatio ?: (832f / 1024f)
+                    }
+                } else {
+                    when {
+                        livePreviewFirstFrame && livePreviewVideoSize != null ->
+                            computeMonitorPreviewAspect(livePreviewVideoSize.first, livePreviewVideoSize.second)
+                        host.width.toInt() > 0 && host.height.toInt() > 0 ->
+                            computeMonitorPreviewAspect(host.width.toInt(), host.height.toInt())
+                        liveBitmap != null ->
+                            computeMonitorPreviewAspect(liveBitmap.width, liveBitmap.height)
+                        else -> 16f / 10f
+                    }
+                }
+                val vSize = livePreviewVideoSize ?: (
+                    if (showDualLayout) {
+                        predictedDualLayout?.let { it.atlasW to it.atlasH } ?: (832 to 1024)
+                    } else {
+                        960 to 600
+                    }
+                )
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(start = 5.dp, end = 5.dp, top = 5.dp)
                         .aspectRatio(aspect)
                         .clip(previewShape)
+                        .background(Color(0xFF10141C))
                         .border(0.75.dp, previewRimColor, previewShape),
                 ) {
                     AndroidView(
@@ -898,7 +1002,7 @@ internal fun OnlineHostCard(
                                     val dims = tv.tag as? Pair<*, *>
                                     val vw = (dims?.first as? Int) ?: 0
                                     val vh = (dims?.second as? Int) ?: 0
-                                    applyTextureCenterCrop(tv, right - left, bottom - top, vw, vh)
+                                    applyTextureAspectFit(tv, right - left, bottom - top, vw, vh)
                                 }
                                 textureViewRef = this
                             }
@@ -909,7 +1013,7 @@ internal fun OnlineHostCard(
                             if (tv.surfaceTextureListener !== activeLivePipeline) {
                                 tv.surfaceTextureListener = activeLivePipeline
                             }
-                            applyTextureCenterCrop(tv, tv.width, tv.height, vSize.first, vSize.second)
+                            applyTextureAspectFit(tv, tv.width, tv.height, vSize.first, vSize.second)
                         },
                         modifier = Modifier.fillMaxSize(),
                     )
@@ -919,25 +1023,66 @@ internal fun OnlineHostCard(
                         exit = fadeOut(tween(140)),
                         modifier = Modifier.fillMaxSize(),
                     ) {
-                        if (liveDualStream && multiTiles.isNotEmpty()) {
+                        if (showDualLayout && multiTiles.size >= 2) {
                             Column(modifier = Modifier.fillMaxSize()) {
-                                multiTiles.take(2).forEach { tile ->
-                                    Image(
-                                        bitmap = tile.bitmap,
-                                        contentDescription = null,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .fillMaxWidth(),
-                                    )
+                                Image(
+                                    bitmap = multiTiles[0].bitmap,
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier
+                                        .weight(splitFraction)
+                                        .fillMaxWidth()
+                                        .background(Color(0xFF10141C)),
+                                )
+                                Image(
+                                    bitmap = multiTiles[1].bitmap,
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier
+                                        .weight(1f - splitFraction)
+                                        .fillMaxWidth()
+                                        .background(Color(0xFF10141C)),
+                                )
+                            }
+                        } else if (showDualLayout) {
+                            Column(modifier = Modifier.fillMaxSize()) {
+                                Box(
+                                    modifier = Modifier
+                                        .weight(splitFraction)
+                                        .fillMaxWidth()
+                                        .background(Color(0xFF10141C)),
+                                ) {
+                                    if (liveBitmap != null) {
+                                        Image(
+                                            bitmap = liveBitmap,
+                                            contentDescription = null,
+                                            contentScale = ContentScale.Fit,
+                                            modifier = Modifier.fillMaxSize(),
+                                        )
+                                    } else {
+                                        HostPreviewFallbackWallpaper(
+                                            isScreenOff = false,
+                                            isPrivacy = false,
+                                            modifier = Modifier.fillMaxSize(),
+                                        )
+                                    }
                                 }
+                                HostPreviewFallbackWallpaper(
+                                    isScreenOff = false,
+                                    isPrivacy = false,
+                                    modifier = Modifier
+                                        .weight(1f - splitFraction)
+                                        .fillMaxWidth(),
+                                )
                             }
                         } else if (liveBitmap != null) {
                             Image(
                                 bitmap = liveBitmap,
                                 contentDescription = null,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize(),
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(Color(0xFF10141C)),
                             )
                         } else {
                             HostPreviewFallbackWallpaper(
@@ -948,12 +1093,12 @@ internal fun OnlineHostCard(
                         }
                     }
 
-                    if (liveDualStream) {
+                    if (showDualLayout) {
                         Column(modifier = Modifier.fillMaxSize()) {
                             listOf(
-                                0 to "屏1 · 主屏 · 实时流",
-                                1 to "屏2 · 副屏 · 实时流",
-                            ).forEachIndexed { idx, (monIdx, label) ->
+                                Triple(0, "屏1", splitFraction),
+                                Triple(1, "屏2", 1f - splitFraction),
+                            ).forEachIndexed { idx, (monIdx, label, tileWeight) ->
                                 if (idx > 0) {
                                     Box(
                                         modifier = Modifier
@@ -964,13 +1109,13 @@ internal fun OnlineHostCard(
                                 }
                                 Box(
                                     modifier = Modifier
-                                        .weight(1f)
+                                        .weight(tileWeight)
                                         .fillMaxWidth()
                                         .testTag("HostPreviewMonitor_$monIdx")
                                         .clickable {
                                             onPreparePreviewHandoff(
                                                 if (livePreviewFirstFrame) {
-                                                    captureTextureSnapshot(textureViewRef, true, monIdx)
+                                                    captureTextureSnapshot(textureViewRef, true, monIdx, splitFraction)
                                                 } else {
                                                     null
                                                 },
@@ -978,31 +1123,13 @@ internal fun OnlineHostCard(
                                             onConnectMonitor(monIdx)
                                         },
                                 ) {
-                                    Row(
+                                    PreviewCornerPill(
+                                        text = label,
+                                        dotColor = if (monIdx == 0) okGreen else Color(0xFF38BDF8),
                                         modifier = Modifier
                                             .align(Alignment.TopStart)
-                                            .padding(7.dp)
-                                            .clip(CircleShape)
-                                            .background(Color(0x78101624))
-                                            .border(0.5.dp, Color.White.copy(alpha = 0.22f), CircleShape)
-                                            .padding(horizontal = 8.dp, vertical = 3.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(5.5.dp)
-                                                .clip(CircleShape)
-                                                .background(if (monIdx == 0) okGreen else Color(0xFF38BDF8)),
-                                        )
-                                        Text(
-                                            text = label,
-                                            color = Color.White,
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            maxLines = 1,
-                                        )
-                                    }
+                                            .padding(5.dp),
+                                    )
                                 }
                             }
                         }
@@ -1021,71 +1148,28 @@ internal fun OnlineHostCard(
                                     onConnect()
                                 },
                         ) {
-                            CompositionLocalProvider(
-                                LocalDensity provides Density(
-                                    density = baseDensity.density,
-                                    fontScale = baseDensity.fontScale.coerceIn(0.90f, 1.04f),
-                                ),
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .align(Alignment.TopCenter)
+                                    .padding(5.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .align(Alignment.TopCenter)
-                                        .padding(7.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Row(
-                                        modifier = Modifier
-                                            .clip(CircleShape)
-                                            .background(Color(0x78101624))
-                                            .border(0.5.dp, Color.White.copy(alpha = 0.22f), CircleShape)
-                                            .padding(horizontal = 8.dp, vertical = 3.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(5.5.dp)
-                                                .clip(CircleShape)
-                                                .background(if (visual.isLocked) warnAmber else okGreen),
-                                        )
-                                        Text(
-                                            text = if (visual.isLocked) "已锁屏 · 实时流" else "实时视频流",
-                                            color = Color.White,
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            maxLines = 1,
-                                        )
-                                    }
-                                    Row(
-                                        modifier = Modifier
-                                            .clip(CircleShape)
-                                            .background(Color(0x78101624))
-                                            .border(0.5.dp, Color.White.copy(alpha = 0.22f), CircleShape)
-                                            .padding(horizontal = 7.dp, vertical = 3.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                    ) {
-                                        WindowsLogoGlyph(
-                                            color = Color(0xFF38BDF8),
-                                            modifier = Modifier.size(9.5.dp),
-                                        )
-                                        Text(
-                                            text = "Windows",
-                                            color = Color.White,
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            maxLines = 1,
-                                        )
-                                    }
-                                }
+                                PreviewCornerPill(
+                                    text = if (visual.isLocked) "已锁屏" else "实时",
+                                    dotColor = if (visual.isLocked) warnAmber else okGreen,
+                                )
+                                PreviewCornerPill(
+                                    text = "Windows",
+                                    showWindowsGlyph = true,
+                                )
                             }
                         }
                     }
                 }
             } else if (multiTiles.isNotEmpty()) {
-                // Unlocked dual/multi-monitor vertically stacked full-width 16:10 viewports
+                // Unlocked dual/multi-monitor vertically stacked equal-width proportional viewports
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1093,22 +1177,25 @@ internal fun OnlineHostCard(
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     multiTiles.forEach { tile ->
-                        val monLabel = "屏${tile.monitorIndex + 1} · " + when {
-                            visual.isCachedFallback -> "缓存"
-                            tile.isPrimary -> "主屏"
-                            else -> "副屏"
+                        val tileW = if (tile.width > 0) tile.width else tile.bitmap.width
+                        val tileH = if (tile.height > 0) tile.height else tile.bitmap.height
+                        val monLabel = if (visual.isCachedFallback) {
+                            "屏${tile.monitorIndex + 1} · 缓存"
+                        } else {
+                            "屏${tile.monitorIndex + 1}"
                         }
-                        val rightLabel = if (tile.width > 0 && tile.height > 0) {
-                            "${tile.width}×${tile.height}"
+                        val rightLabel = if (tileW > 0 && tileH > 0) {
+                            "${tileW}×${tileH}"
                         } else {
                             "Windows"
                         }
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .aspectRatio(16f / 10f)
+                                .aspectRatio(computeMonitorPreviewAspect(tileW, tileH))
                                 .liquidPressScale(pressedScale = 0.985f)
                                 .clip(previewShape)
+                                .background(Color(0xFF10141C))
                                 .border(0.75.dp, previewRimColor, previewShape)
                                 .testTag("HostPreviewMonitor_${tile.monitorIndex}")
                                 .clickable { onConnectMonitor(tile.monitorIndex) },
@@ -1116,7 +1203,7 @@ internal fun OnlineHostCard(
                             Image(
                                 bitmap = tile.bitmap,
                                 contentDescription = "$displayName $monLabel",
-                                contentScale = ContentScale.Crop,
+                                contentScale = ContentScale.Fit,
                                 modifier = Modifier.fillMaxSize(),
                             )
                             Box(
@@ -1124,89 +1211,53 @@ internal fun OnlineHostCard(
                                     .fillMaxSize()
                                     .background(
                                         Brush.verticalGradient(
-                                            0f to Color.Black.copy(alpha = 0.24f),
-                                            0.30f to Color.Transparent,
+                                            0f to Color.Black.copy(alpha = 0.22f),
+                                            0.28f to Color.Transparent,
                                         ),
                                     ),
                             )
-                            CompositionLocalProvider(
-                                LocalDensity provides Density(
-                                    density = baseDensity.density,
-                                    fontScale = baseDensity.fontScale.coerceIn(0.90f, 1.04f),
-                                ),
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .align(Alignment.TopCenter)
+                                    .padding(5.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .align(Alignment.TopCenter)
-                                        .padding(7.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Row(
-                                        modifier = Modifier
-                                            .clip(CircleShape)
-                                            .background(Color(0x78101624))
-                                            .border(0.5.dp, Color.White.copy(alpha = 0.22f), CircleShape)
-                                            .padding(horizontal = 8.dp, vertical = 3.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(5.5.dp)
-                                                .clip(CircleShape)
-                                                .background(if (tile.isPrimary) okGreen else Color(0xFF38BDF8)),
-                                        )
-                                        Text(
-                                            text = monLabel,
-                                            color = Color.White,
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            maxLines = 1,
-                                        )
-                                    }
-                                    Row(
-                                        modifier = Modifier
-                                            .clip(CircleShape)
-                                            .background(Color(0x78101624))
-                                            .border(0.5.dp, Color.White.copy(alpha = 0.22f), CircleShape)
-                                            .padding(horizontal = 7.dp, vertical = 3.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                    ) {
-                                        WindowsLogoGlyph(
-                                            color = Color(0xFF38BDF8),
-                                            modifier = Modifier.size(9.5.dp),
-                                        )
-                                        Text(
-                                            text = rightLabel,
-                                            color = Color.White,
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            maxLines = 1,
-                                        )
-                                    }
-                                }
+                                PreviewCornerPill(
+                                    text = monLabel,
+                                    dotColor = if (tile.isPrimary) okGreen else Color(0xFF38BDF8),
+                                )
+                                PreviewCornerPill(
+                                    text = rightLabel,
+                                    showWindowsGlyph = true,
+                                )
                             }
                         }
                     }
                 }
             } else {
-                // Unobstructed 16:10 live preview viewport (tighter 5.dp inset)
+                // Single-monitor zero-crop aspect-fit viewport (tight 5.dp inset)
+                val singleAspect = when {
+                    liveBitmap != null -> computeMonitorPreviewAspect(liveBitmap.width, liveBitmap.height)
+                    host.width.toInt() > 0 && host.height.toInt() > 0 ->
+                        computeMonitorPreviewAspect(host.width.toInt(), host.height.toInt())
+                    else -> 16f / 10f
+                }
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(start = 5.dp, end = 5.dp, top = 5.dp)
-                        .aspectRatio(16f / 10f)
+                        .aspectRatio(singleAspect)
                         .clip(previewShape)
+                        .background(Color(0xFF10141C))
                         .border(0.75.dp, previewRimColor, previewShape),
                 ) {
                 if (showLive) {
                     Image(
                         bitmap = liveBitmap,
                         contentDescription = "$displayName 实时预览",
-                        contentScale = ContentScale.Crop,
+                        contentScale = ContentScale.Fit,
                         modifier = Modifier.fillMaxSize(),
                     )
                     // Whisper-light top scrim solely for micro-pill legibility; zero bottom bar!
@@ -1215,8 +1266,8 @@ internal fun OnlineHostCard(
                             .fillMaxSize()
                             .background(
                                 Brush.verticalGradient(
-                                    0f to Color.Black.copy(alpha = 0.24f),
-                                    0.30f to Color.Transparent,
+                                    0f to Color.Black.copy(alpha = 0.22f),
+                                    0.28f to Color.Transparent,
                                 ),
                             ),
                     )
@@ -1275,66 +1326,22 @@ internal fun OnlineHostCard(
                 }
 
                 // Ultra-slim frosted micro-pills with clamped font scale
-                CompositionLocalProvider(
-                    LocalDensity provides Density(
-                        density = baseDensity.density,
-                        fontScale = baseDensity.fontScale.coerceIn(0.90f, 1.04f),
-                    ),
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.TopCenter)
+                        .padding(5.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .align(Alignment.TopCenter)
-                            .padding(7.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(Color(0x78101624))
-                                .border(0.5.dp, Color.White.copy(alpha = 0.22f), CircleShape)
-                                .padding(horizontal = 8.dp, vertical = 3.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(5.5.dp)
-                                    .clip(CircleShape)
-                                    .background(visual.badgeDotColor),
-                            )
-                            Text(
-                                text = visual.badgeLabel,
-                                color = Color.White,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                            )
-                        }
-
-                        Row(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(Color(0x78101624))
-                                .border(0.5.dp, Color.White.copy(alpha = 0.22f), CircleShape)
-                                .padding(horizontal = 7.dp, vertical = 3.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            WindowsLogoGlyph(
-                                color = Color(0xFF38BDF8),
-                                modifier = Modifier.size(9.5.dp),
-                            )
-                            Text(
-                                text = "Windows",
-                                color = Color.White,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                            )
-                        }
-                    }
+                    PreviewCornerPill(
+                        text = visual.badgeLabel,
+                        dotColor = visual.badgeDotColor,
+                    )
+                    PreviewCornerPill(
+                        text = "Windows",
+                        showWindowsGlyph = true,
+                    )
                 }
             }
             }
@@ -1344,11 +1351,11 @@ internal fun OnlineHostCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .then(
-                        if (liveDualStream) {
+                        if (showDualLayout) {
                             Modifier.clickable {
                                 onPreparePreviewHandoff(
-                                    if (livePreviewFirstFrame) {
-                                        captureTextureSnapshot(textureViewRef, true, 0)
+                                    if (livePreviewFirstFrame && liveDualStream) {
+                                        captureTextureSnapshot(textureViewRef, true, 0, splitFraction)
                                     } else {
                                         null
                                     },

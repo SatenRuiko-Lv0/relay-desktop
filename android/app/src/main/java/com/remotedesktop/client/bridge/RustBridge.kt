@@ -530,6 +530,18 @@ class RustBridge internal constructor(
     private val _monitors = MutableStateFlow<List<RemoteDisplayInfo>>(emptyList())
     val monitors: StateFlow<List<RemoteDisplayInfo>> = _monitors.asStateFlow()
 
+    private val _knownHostMonitors = MutableStateFlow<Map<String, List<Pair<Int, Int>>>>(emptyMap())
+    val knownHostMonitors: StateFlow<Map<String, List<Pair<Int, Int>>>> = _knownHostMonitors.asStateFlow()
+
+    private fun recordKnownHostMonitors(roomId: String, sizes: List<Pair<Int, Int>>) {
+        val valid = sizes.filter { (w, h) -> w > 0 && h > 0 }
+        if (roomId.isBlank() || valid.isEmpty()) return
+        val current = _knownHostMonitors.value
+        if (current[roomId] != valid) {
+            _knownHostMonitors.value = current + (roomId to valid)
+        }
+    }
+
     private val _activeMonitorIndex = MutableStateFlow(0)
     val activeMonitorIndex: StateFlow<Int> = _activeMonitorIndex.asStateFlow()
     private val pendingConnectMonitorIndex = AtomicReference<Int?>(null)
@@ -749,6 +761,10 @@ class RustBridge internal constructor(
                     )
                 }
                 updateMonitorList(mapped, list.activeIndex.toInt())
+                val activeRoom = _activeRoomId.value
+                if (!activeRoom.isNullOrBlank() && !_hostLockState.value.locked && mapped.isNotEmpty()) {
+                    recordKnownHostMonitors(activeRoom, mapped.map { it.width to it.height })
+                }
                 val wanted = pendingConnectMonitorIndex.getAndSet(null)
                 if (wanted != null &&
                     !_hostLockState.value.locked &&
@@ -1391,6 +1407,7 @@ class RustBridge internal constructor(
                 )
             }
             val firstTile = tiles.firstOrNull() ?: continue
+            recordKnownHostMonitors(roomId, tiles.map { it.width to it.height })
             current[roomId] = HostPreviewUiState(
                 roomId = roomId,
                 screenState = FfiHostScreenState.UNKNOWN,
@@ -1487,6 +1504,9 @@ class RustBridge internal constructor(
             isCachedFallback = false,
             monitorPreviews = tiles,
         )
+        if (!preview.locked && preview.screenState != FfiHostScreenState.LOCKED && tiles.isNotEmpty()) {
+            recordKnownHostMonitors(preview.roomId, tiles.map { it.width to it.height })
+        }
         _hostPreviews.value = _hostPreviews.value + (preview.roomId to next)
     }
 
@@ -1771,6 +1791,8 @@ class RustBridge internal constructor(
                 val ctrl = controller ?: return@withLock
                 val cfg = _importedRelayConfig.value ?: return@withLock
                 try {
+                    synchronized(videoSinkLock) { videoSink }
+                        ?.onSessionStateTransition(FfiSessionState.Disconnected)
                     _isPreviewSession.value = true
                     _previewRoomId.value = host.roomId
                     _activeRoomId.value = host.roomId
@@ -1812,6 +1834,8 @@ class RustBridge internal constructor(
                 synchronized(audioSinkLock) {
                     _audioConfig.value = null
                 }
+                synchronized(videoSinkLock) { videoSink }
+                    ?.onSessionStateTransition(FfiSessionState.Disconnected)
                 runCatching { controller?.disconnect() }
             }
         }

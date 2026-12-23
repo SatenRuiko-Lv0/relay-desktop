@@ -708,6 +708,7 @@ mod win_impl {
                                     gpu_surface: Some(gpu_slot),
                                     dirty: true,
                                     frame_hash,
+                                    is_dual_atlas: false,
                                 };
                                 frame.validate()?;
                                 return Ok(Some(frame));
@@ -871,6 +872,7 @@ mod win_impl {
                             gpu_surface: None,
                             dirty,
                             frame_hash,
+                            is_dual_atlas: false,
                         };
                         frame.validate()?;
                         Ok(Some(frame))

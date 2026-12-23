@@ -127,6 +127,7 @@ fun RemoteDesktopApp(
     val activeHostName by rustBridge.activeHostName.collectAsState()
     val activeRoomId by rustBridge.activeRoomId.collectAsState()
     val reportedMonitors by rustBridge.monitors.collectAsState()
+    val knownHostMonitors by rustBridge.knownHostMonitors.collectAsState()
     val activeMonitorIndex by rustBridge.activeMonitorIndex.collectAsState()
     val decodedVideoSize by decodedVideoSizeFlow.collectAsState()
     val p2pEnabled by rustBridge.p2pEnabled.collectAsState()
@@ -344,6 +345,7 @@ fun RemoteDesktopApp(
                 livePreviewDualAtlas = isPreviewSession && videoDualAtlas,
                 livePreviewFirstFrame = isPreviewSession && firstFrameRendered,
                 livePreviewVideoSize = decodedVideoSize ?: videoConfig?.let { it.width.toInt() to it.height.toInt() },
+                knownHostMonitors = knownHostMonitors,
                 onStartLivePreviewStream = { host, quality, preferDual ->
                     rustBridge.startLivePreviewStream(host, quality, preferDual)
                 },

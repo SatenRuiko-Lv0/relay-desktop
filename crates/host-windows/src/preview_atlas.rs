@@ -1,8 +1,10 @@
 //! Single-stream vertical composite atlas builder for live multi-monitor home preview.
 //!
-//! Uses CTU-aligned dimensions (`832 = 13 * 64`, `512 = 8 * 64`, `1024 = 16 * 64`) so one
-//! hardware H.264/HEVC encoder session serves dual-monitor home preview cards seamlessly and
-//! avoids exhausting hardware encoder contexts or Android `MediaCodec` instances.
+//! Stacks both monitors at equal CTU-aligned width (`832 = 13 * 64`) with per-monitor proportional
+//! even heights so heterogeneous aspect ratios (e.g. `2560×1600` 16:10 + `1920×1080` 16:9) render
+//! completely with zero cropping and zero distortion. Extreme aspect ratios whose height would
+//! exceed `[PREVIEW_DUAL_MIN_TILE_H, PREVIEW_DUAL_MAX_TILE_H]` fall back to aspect-fit inside
+//! the clamped tile so every pixel remains visible.
 
 use std::sync::Arc;
 
@@ -12,16 +14,57 @@ use crate::capture::CapturedFrame;
 pub const PREVIEW_SINGLE_MAX_W: u16 = 960;
 pub const PREVIEW_SINGLE_MAX_H: u16 = 600;
 
-/// Per-tile dimensions for a vertically stacked dual-monitor preview atlas (both CTU-aligned).
-pub const PREVIEW_DUAL_TILE_W: u16 = 832;
-pub const PREVIEW_DUAL_TILE_H: u16 = 512;
-
-/// Combined vertical atlas dimensions (`832 × 1024`, both divisible by 64).
+/// Fixed CTU-aligned width for dual-monitor stacked preview atlases (`13 * 64`).
 pub const PREVIEW_DUAL_ATLAS_W: u16 = 832;
+
+/// Minimum/maximum per-tile height bounds (caps combined atlas height at `1536` for HW encoders).
+pub const PREVIEW_DUAL_MIN_TILE_H: u16 = 128;
+pub const PREVIEW_DUAL_MAX_TILE_H: u16 = 768;
+
+/// Legacy fallback constants kept for compatibility with fixed-height references.
+pub const PREVIEW_DUAL_TILE_W: u16 = PREVIEW_DUAL_ATLAS_W;
+pub const PREVIEW_DUAL_TILE_H: u16 = 512;
 pub const PREVIEW_DUAL_ATLAS_H: u16 = 1024;
 
-/// Dark fallback BGRA color (`#10141C`) used when a tile source frame is missing/invalid.
+/// Dark fallback BGRA color (`#10141C`) used for missing frames or extreme-aspect letterboxing.
 const FALLBACK_BGRA: [u8; 4] = [0x1C, 0x14, 0x10, 0xFF];
+
+/// Equal-width, proportional-height vertical stacking layout for two preview monitors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DualAtlasLayout {
+    pub atlas_w: u16,
+    pub atlas_h: u16,
+    pub top_h: u16,
+    pub bottom_h: u16,
+}
+
+/// Computes an even tile height for a monitor scaled to [`PREVIEW_DUAL_ATLAS_W`], clamped to
+/// `[PREVIEW_DUAL_MIN_TILE_H, PREVIEW_DUAL_MAX_TILE_H]`.
+pub fn compute_dual_tile_height(src_w: u16, src_h: u16) -> u16 {
+    let sw = src_w.max(2) as u64;
+    let sh = src_h.max(2) as u64;
+    let aw = PREVIEW_DUAL_ATLAS_W as u64;
+    let raw = (aw.saturating_mul(sh) + sw / 2) / sw;
+    let even = ((raw + 1) & !1) as u16;
+    even.clamp(PREVIEW_DUAL_MIN_TILE_H, PREVIEW_DUAL_MAX_TILE_H)
+}
+
+/// Computes the combined vertical dual-monitor atlas dimensions at equal width `832`.
+pub fn compute_dual_atlas_layout(
+    top_w: u16,
+    top_h: u16,
+    bot_w: u16,
+    bot_h: u16,
+) -> DualAtlasLayout {
+    let th = compute_dual_tile_height(top_w, top_h);
+    let bh = compute_dual_tile_height(bot_w, bot_h);
+    DualAtlasLayout {
+        atlas_w: PREVIEW_DUAL_ATLAS_W,
+        atlas_h: th.saturating_add(bh),
+        top_h: th,
+        bottom_h: bh,
+    }
+}
 
 /// Computes aspect-preserving even preview stream dimensions bounded by `(max_w, max_h)`
 /// without upscaling smaller sources.
@@ -58,35 +101,48 @@ fn splitmix64(mut x: u64) -> u64 {
 fn combine_dual_hash(top: &CapturedFrame, bottom: &CapturedFrame) -> u64 {
     let mut h = splitmix64(top.frame_hash ^ ((top.width as u64) << 16) ^ (top.height as u64));
     h = splitmix64(
-        h ^ bottom
-            .frame_hash
-            .rotate_left(17)
+        h ^ bottom.frame_hash.rotate_left(17)
             ^ ((bottom.width as u64) << 32)
             ^ ((bottom.height as u64) << 48),
     );
     h
 }
 
-/// Computes `(crop_x, crop_y, crop_w, crop_h)` for center-crop aspect-fill into `dst_w:dst_h`.
+/// Computes `(fit_x, fit_y, fit_w, fit_h)` for zero-crop aspect-fit inside `dst_w × dst_h`.
 #[inline]
-fn center_crop_rect(src_w: usize, src_h: usize, dst_w: usize, dst_h: usize) -> (usize, usize, usize, usize) {
-    let lhs = src_w.saturating_mul(dst_h);
-    let rhs = dst_w.saturating_mul(src_h);
-    if lhs > rhs {
-        // Source is wider than tile aspect: crop left/right evenly.
-        let crop_w = (src_h.saturating_mul(dst_w) / dst_h).clamp(1, src_w);
-        let crop_x = (src_w - crop_w) / 2;
-        (crop_x, 0, crop_w, src_h)
+fn compute_fit_rect(src_w: usize, src_h: usize, dst_w: usize, dst_h: usize) -> (usize, usize, usize, usize) {
+    let raw_h = ((dst_w as u64).saturating_mul(src_h as u64) + (src_w as u64) / 2) / (src_w as u64);
+    let dst_h64 = dst_h as u64;
+    if raw_h >= dst_h64.saturating_sub(2) && raw_h <= dst_h64.saturating_add(2) {
+        return (0, 0, dst_w, dst_h);
+    }
+    if (src_w as u64).saturating_mul(dst_h64) >= (dst_w as u64).saturating_mul(src_h as u64) {
+        let fit_h = (raw_h as usize).clamp(1, dst_h);
+        let fit_y = (dst_h - fit_h) / 2;
+        (0, fit_y, dst_w, fit_h)
     } else {
-        // Source is taller than or equal to tile aspect: crop top/bottom evenly.
-        let crop_h = (src_w.saturating_mul(dst_h) / dst_w).clamp(1, src_h);
-        let crop_y = (src_h - crop_h) / 2;
-        (0, crop_y, src_w, crop_h)
+        let fit_w = (((dst_h64).saturating_mul(src_w as u64) + (src_h as u64) / 2)
+            / (src_h as u64)) as usize;
+        let fit_w = fit_w.clamp(1, dst_w);
+        let fit_x = (dst_w - fit_w) / 2;
+        (fit_x, 0, fit_w, dst_h)
     }
 }
 
-/// Writes one center-cropped bilinearly scaled tile into `dst[dst_y_off..]`.
-fn blit_tile_center_crop_bgra(
+/// Fills a tile rectangle with [`FALLBACK_BGRA`].
+#[inline]
+fn fill_tile_fallback(dst: &mut [u8], dst_stride: usize, dst_y_off: usize, dst_w: usize, dst_h: usize) {
+    for dy in 0..dst_h {
+        let row_start = (dst_y_off + dy) * dst_stride;
+        let row = &mut dst[row_start..row_start + dst_w * 4];
+        for px in row.chunks_exact_mut(4) {
+            px.copy_from_slice(&FALLBACK_BGRA);
+        }
+    }
+}
+
+/// Writes one full-frame bilinearly scaled tile into `dst[dst_y_off..]` with zero cropping.
+fn blit_tile_fit_bgra(
     src: &CapturedFrame,
     dst: &mut [u8],
     dst_stride: usize,
@@ -102,63 +158,60 @@ fn blit_tile_center_crop_bgra(
         || src.stride < min_src_stride
         || src.bgra.len() < required_src
     {
-        for dy in 0..dst_h {
-            let row_start = (dst_y_off + dy) * dst_stride;
-            let row = &mut dst[row_start..row_start + dst_w * 4];
-            for px in row.chunks_exact_mut(4) {
-                px.copy_from_slice(&FALLBACK_BGRA);
-            }
-        }
+        fill_tile_fallback(dst, dst_stride, dst_y_off, dst_w, dst_h);
         return;
     }
 
     let sw = src.width as usize;
     let sh = src.height as usize;
-    let (crop_x, crop_y, crop_w, crop_h) = center_crop_rect(sw, sh, dst_w, dst_h);
+    let (fit_x, fit_y, fit_w, fit_h) = compute_fit_rect(sw, sh, dst_w, dst_h);
+    if fit_x > 0 || fit_y > 0 || fit_w < dst_w || fit_h < dst_h {
+        fill_tile_fallback(dst, dst_stride, dst_y_off, dst_w, dst_h);
+    }
 
     // Precompute horizontal bilinear spans in Q16.16 using a single reciprocal (no inner-loop div).
-    let max_sx_q16 = ((crop_w.saturating_sub(1)) as u64) << 16;
-    let x_step_q16 = if dst_w > 1 {
-        let x_recip = (1u64 << 32) / ((dst_w - 1) as u64);
+    let max_sx_q16 = ((sw.saturating_sub(1)) as u64) << 16;
+    let x_step_q16 = if fit_w > 1 {
+        let x_recip = (1u64 << 32) / ((fit_w - 1) as u64);
         (max_sx_q16.saturating_mul(x_recip)) >> 32
     } else {
         0
     };
     x_spans.clear();
-    x_spans.reserve(dst_w);
-    let crop_x_max = (crop_x + crop_w - 1).min(sw - 1);
-    for dx in 0..dst_w {
+    x_spans.reserve(fit_w);
+    let max_x = sw - 1;
+    for dx in 0..fit_w {
         let pos_q16 = ((dx as u64).saturating_mul(x_step_q16)).min(max_sx_q16);
-        let ix = crop_x + (pos_q16 >> 16) as usize;
-        let x0 = ix.min(crop_x_max);
-        let x1 = (x0 + 1).min(crop_x_max);
+        let ix = (pos_q16 >> 16) as usize;
+        let x0 = ix.min(max_x);
+        let x1 = (x0 + 1).min(max_x);
         let fx_q8 = ((pos_q16 & 0xFFFF) >> 8) as u32;
         x_spans.push((x0 * 4, x1 * 4, fx_q8));
     }
 
-    let max_sy_q16 = ((crop_h.saturating_sub(1)) as u64) << 16;
-    let y_step_q16 = if dst_h > 1 {
-        let y_recip = (1u64 << 32) / ((dst_h - 1) as u64);
+    let max_sy_q16 = ((sh.saturating_sub(1)) as u64) << 16;
+    let y_step_q16 = if fit_h > 1 {
+        let y_recip = (1u64 << 32) / ((fit_h - 1) as u64);
         (max_sy_q16.saturating_mul(y_recip)) >> 32
     } else {
         0
     };
-    let crop_y_max = (crop_y + crop_h - 1).min(sh - 1);
+    let max_y = sh - 1;
     let src_bytes = src.bgra.as_slice();
     let src_stride = src.stride;
 
-    for dy in 0..dst_h {
+    for dy in 0..fit_h {
         let py_q16 = ((dy as u64).saturating_mul(y_step_q16)).min(max_sy_q16);
-        let iy = crop_y + (py_q16 >> 16) as usize;
-        let y0 = iy.min(crop_y_max);
-        let y1 = (y0 + 1).min(crop_y_max);
+        let iy = (py_q16 >> 16) as usize;
+        let y0 = iy.min(max_y);
+        let y1 = (y0 + 1).min(max_y);
         let fy = ((py_q16 & 0xFFFF) >> 8) as u32;
         let inv_fy = 256 - fy;
 
         let row0 = &src_bytes[y0 * src_stride..(y0 + 1) * src_stride];
         let row1 = &src_bytes[y1 * src_stride..(y1 + 1) * src_stride];
-        let dst_row_start = (dst_y_off + dy) * dst_stride;
-        let dst_row = &mut dst[dst_row_start..dst_row_start + dst_w * 4];
+        let dst_row_start = (dst_y_off + fit_y + dy) * dst_stride + fit_x * 4;
+        let dst_row = &mut dst[dst_row_start..dst_row_start + fit_w * 4];
 
         for (dx, &(x0_off, x1_off, fx)) in x_spans.iter().enumerate() {
             let inv_fx = 256 - fx;
@@ -195,57 +248,52 @@ fn blit_tile_center_crop_bgra(
     }
 }
 
-/// Composes `top` (monitor 0) and `bottom` (monitor 1) into an `832 × 1024` BGRA buffer in-place,
-/// reusing `out_bgra`'s allocation and returning the combined content hash.
+/// Composes `top` (monitor 0) and `bottom` (monitor 1) into an equal-width proportional-height
+/// vertical BGRA buffer in-place, reusing `out_bgra`'s allocation and returning `(layout, hash)`.
 pub fn compose_dual_vertical_atlas_into(
     top: &CapturedFrame,
     bottom: &CapturedFrame,
     out_bgra: &mut Vec<u8>,
     x_spans_scratch: &mut Vec<(usize, usize, u32)>,
-) -> u64 {
-    let atlas_w = PREVIEW_DUAL_ATLAS_W as usize;
-    let atlas_h = PREVIEW_DUAL_ATLAS_H as usize;
-    let tile_h = PREVIEW_DUAL_TILE_H as usize;
+) -> (DualAtlasLayout, u64) {
+    let layout = compute_dual_atlas_layout(top.width, top.height, bottom.width, bottom.height);
+    let atlas_w = layout.atlas_w as usize;
+    let atlas_h = layout.atlas_h as usize;
+    let top_h = layout.top_h as usize;
+    let bot_h = layout.bottom_h as usize;
     let dst_stride = atlas_w * 4;
     let required = dst_stride * atlas_h;
     if out_bgra.len() != required {
         out_bgra.resize(required, 0);
     }
 
-    blit_tile_center_crop_bgra(top, out_bgra, dst_stride, 0, atlas_w, tile_h, x_spans_scratch);
-    blit_tile_center_crop_bgra(
-        bottom,
-        out_bgra,
-        dst_stride,
-        tile_h,
-        atlas_w,
-        tile_h,
-        x_spans_scratch,
-    );
+    blit_tile_fit_bgra(top, out_bgra, dst_stride, 0, atlas_w, top_h, x_spans_scratch);
+    blit_tile_fit_bgra(bottom, out_bgra, dst_stride, top_h, atlas_w, bot_h, x_spans_scratch);
 
-    combine_dual_hash(top, bottom)
+    (layout, combine_dual_hash(top, bottom))
 }
 
-/// Composes `top` and `bottom` into a fresh `CapturedFrame` at `832 × 1024` using `scratch`
-/// to avoid per-call allocation overhead inside the caller loop.
+/// Composes `top` and `bottom` into a fresh `CapturedFrame` at equal width `832` and proportional
+/// per-monitor heights using `scratch` to avoid per-call allocation overhead inside caller loops.
 pub fn compose_dual_vertical_atlas_bgra(
     top: &CapturedFrame,
     bottom: &CapturedFrame,
     scratch: &mut Vec<u8>,
 ) -> CapturedFrame {
     let mut x_spans = Vec::with_capacity(PREVIEW_DUAL_ATLAS_W as usize);
-    let hash = compose_dual_vertical_atlas_into(top, bottom, scratch, &mut x_spans);
+    let (layout, hash) = compose_dual_vertical_atlas_into(top, bottom, scratch, &mut x_spans);
     CapturedFrame {
         seq: top.seq.max(bottom.seq),
         timestamp_us: top.timestamp_us.max(bottom.timestamp_us),
-        width: PREVIEW_DUAL_ATLAS_W,
-        height: PREVIEW_DUAL_ATLAS_H,
-        stride: (PREVIEW_DUAL_ATLAS_W as usize) * 4,
+        width: layout.atlas_w,
+        height: layout.atlas_h,
+        stride: (layout.atlas_w as usize) * 4,
         bgra: Arc::new(scratch.clone()),
         #[cfg(windows)]
         gpu_surface: None,
         dirty: top.dirty || bottom.dirty,
         frame_hash: hash,
+        is_dual_atlas: true,
     }
 }
 
@@ -271,17 +319,63 @@ mod tests {
             gpu_surface: None,
             dirty: true,
             frame_hash: hash,
+            is_dual_atlas: false,
+        }
+    }
+
+    fn make_bordered_frame(
+        w: u16,
+        h: u16,
+        edge_bgra: [u8; 4],
+        center_bgra: [u8; 4],
+        seq: u64,
+    ) -> CapturedFrame {
+        let sw = w as usize;
+        let sh = h as usize;
+        let stride = sw * 4;
+        let mut buf = vec![0u8; stride * sh];
+        for y in 0..sh {
+            for x in 0..sw {
+                let is_edge = x < 4 || x >= sw - 4 || y < 4 || y >= sh - 4;
+                let color = if is_edge { edge_bgra } else { center_bgra };
+                let off = y * stride + x * 4;
+                buf[off..off + 4].copy_from_slice(&color);
+            }
+        }
+        let hash = CapturedFrame::compute_hash(&buf);
+        CapturedFrame {
+            seq,
+            timestamp_us: seq * 16_666,
+            width: w,
+            height: h,
+            stride,
+            bgra: Arc::new(buf),
+            #[cfg(windows)]
+            gpu_surface: None,
+            dirty: true,
+            frame_hash: hash,
+            is_dual_atlas: false,
         }
     }
 
     #[test]
-    fn atlas_constants_are_ctu_aligned() {
+    fn atlas_constants_and_heterogeneous_layout() {
         assert_eq!(PREVIEW_SINGLE_MAX_W % 64, 0);
-        assert_eq!(PREVIEW_DUAL_TILE_W % 64, 0);
-        assert_eq!(PREVIEW_DUAL_TILE_H % 64, 0);
         assert_eq!(PREVIEW_DUAL_ATLAS_W % 64, 0);
-        assert_eq!(PREVIEW_DUAL_ATLAS_H % 64, 0);
-        assert_eq!(PREVIEW_DUAL_ATLAS_H, PREVIEW_DUAL_TILE_H * 2);
+        assert_eq!(PREVIEW_DUAL_MIN_TILE_H % 2, 0);
+        assert_eq!(PREVIEW_DUAL_MAX_TILE_H % 2, 0);
+
+        assert_eq!(
+            compute_dual_atlas_layout(2560, 1600, 1920, 1080),
+            DualAtlasLayout {
+                atlas_w: 832,
+                atlas_h: 988,
+                top_h: 520,
+                bottom_h: 468,
+            }
+        );
+        assert_eq!(compute_dual_tile_height(1080, 1920), PREVIEW_DUAL_MAX_TILE_H);
+        assert_eq!(compute_dual_tile_height(5120, 640), PREVIEW_DUAL_MIN_TILE_H);
     }
 
     #[test]
@@ -305,64 +399,65 @@ mod tests {
     }
 
     #[test]
-    fn dual_atlas_separates_top_and_bottom_tiles_across_y512() {
-        let top = make_solid_frame(320, 200, [0x00, 0x00, 0xFF, 0xFF], 1); // pure red
-        let bottom = make_solid_frame(320, 180, [0xFF, 0x00, 0x00, 0xFF], 2); // pure blue
+    fn dual_atlas_separates_proportional_tiles_across_seam() {
+        let top = make_solid_frame(2560, 1600, [0x00, 0x00, 0xFF, 0xFF], 1); // pure red (520 px)
+        let bottom = make_solid_frame(1920, 1080, [0xFF, 0x00, 0x00, 0xFF], 2); // pure blue (468 px)
         let mut scratch = Vec::new();
         let atlas = compose_dual_vertical_atlas_bgra(&top, &bottom, &mut scratch);
 
+        assert!(atlas.is_dual_atlas);
         assert_eq!(atlas.width, PREVIEW_DUAL_ATLAS_W);
-        assert_eq!(atlas.height, PREVIEW_DUAL_ATLAS_H);
+        assert_eq!(atlas.height, 988);
         assert_eq!(atlas.stride, PREVIEW_DUAL_ATLAS_W as usize * 4);
         assert_eq!(atlas.bgra.len(), atlas.stride * atlas.height as usize);
 
-        // Top tile last row (y = 511) must be pure red.
-        let top_px_off = 511 * atlas.stride + 416 * 4;
+        // Top tile last row (y = 519) must be pure red.
+        let top_px_off = 519 * atlas.stride + 416 * 4;
         assert_eq!(&atlas.bgra[top_px_off..top_px_off + 4], &[0x00, 0x00, 0xFF, 0xFF]);
 
-        // Bottom tile first row (y = 512) must be pure blue.
-        let bot_px_off = 512 * atlas.stride + 416 * 4;
+        // Bottom tile first row (y = 520) must be pure blue.
+        let bot_px_off = 520 * atlas.stride + 416 * 4;
         assert_eq!(&atlas.bgra[bot_px_off..bot_px_off + 4], &[0xFF, 0x00, 0x00, 0xFF]);
     }
 
     #[test]
-    fn dual_atlas_center_crops_wider_and_taller_sources() {
-        // Wide source (400x100): outer 25% left/right is green, center is red.
-        let w = 400usize;
-        let h = 100usize;
-        let mut wide = vec![0u8; w * h * 4];
-        for y in 0..h {
-            for x in 0..w {
-                let off = (y * w + x) * 4;
-                let color = if !(100..300).contains(&x) {
-                    [0x00, 0xFF, 0x00, 0xFF] // green edges (cropped out)
-                } else {
-                    [0x00, 0x00, 0xFF, 0xFF] // red center (kept)
-                };
-                wide[off..off + 4].copy_from_slice(&color);
-            }
-        }
-        let top = CapturedFrame {
-            seq: 1,
-            timestamp_us: 1,
-            width: w as u16,
-            height: h as u16,
-            stride: w * 4,
-            frame_hash: CapturedFrame::compute_hash(&wide),
-            bgra: Arc::new(wide),
-            #[cfg(windows)]
-            gpu_surface: None,
-            dirty: true,
-        };
-        let bottom = make_solid_frame(100, 200, [0xFF, 0x00, 0x00, 0xFF], 2);
+    fn dual_atlas_preserves_full_frame_for_wide_and_portrait_without_cropping() {
+        let edge_green = [0x00, 0xFF, 0x00, 0xFF];
+        let center_red = [0x00, 0x00, 0xFF, 0xFF];
+        let wide_top = make_bordered_frame(400, 180, edge_green, center_red, 1); // 20:9 landscape
+        let portrait_bot = make_bordered_frame(180, 320, edge_green, center_red, 2); // 9:16 portrait (clamped to 768)
+        let layout = compute_dual_atlas_layout(wide_top.width, wide_top.height, portrait_bot.width, portrait_bot.height);
         let mut scratch = Vec::new();
-        let atlas = compose_dual_vertical_atlas_bgra(&top, &bottom, &mut scratch);
+        let atlas = compose_dual_vertical_atlas_bgra(&wide_top, &portrait_bot, &mut scratch);
 
-        // Even edge pixels of the top tile should be red (green left/right margins cropped out).
-        let left_edge = 256 * atlas.stride;
-        let right_edge = 256 * atlas.stride + (PREVIEW_DUAL_ATLAS_W as usize - 1) * 4;
-        assert_eq!(&atlas.bgra[left_edge..left_edge + 4], &[0x00, 0x00, 0xFF, 0xFF]);
-        assert_eq!(&atlas.bgra[right_edge..right_edge + 4], &[0x00, 0x00, 0xFF, 0xFF]);
+        assert!(atlas.is_dual_atlas);
+        assert_eq!((atlas.width, atlas.height), (layout.atlas_w, layout.atlas_h));
+
+        // Top landscape tile must preserve left/right green borders at dx = 0 and dx = atlas_w - 1.
+        let top_mid_y = (layout.top_h / 2) as usize;
+        let top_left = top_mid_y * atlas.stride;
+        let top_right = top_mid_y * atlas.stride + (layout.atlas_w as usize - 1) * 4;
+        assert_eq!(&atlas.bgra[top_left..top_left + 4], &edge_green);
+        assert_eq!(&atlas.bgra[top_right..top_right + 4], &edge_green);
+
+        // Bottom portrait tile is clamped to 768 px high -> fit_w = 432 centered at x = 200.
+        let bot_mid_y = layout.top_h as usize + (layout.bottom_h / 2) as usize;
+        let pillar_px = bot_mid_y * atlas.stride;
+        assert_eq!(&atlas.bgra[pillar_px..pillar_px + 4], &FALLBACK_BGRA);
+
+        let fit_w = (((layout.bottom_h as u64) * 180 + 160) / 320) as usize;
+        let fit_x = (layout.atlas_w as usize - fit_w) / 2;
+        let bot_fit_left = bot_mid_y * atlas.stride + fit_x * 4;
+        let bot_fit_right = bot_mid_y * atlas.stride + (fit_x + fit_w - 1) * 4;
+        assert_eq!(&atlas.bgra[bot_fit_left..bot_fit_left + 4], &edge_green);
+        assert_eq!(&atlas.bgra[bot_fit_right..bot_fit_right + 4], &edge_green);
+
+        // Top and bottom edges of portrait tile must also remain green (zero vertical crop).
+        let bot_top_edge = layout.top_h as usize * atlas.stride + (fit_x + fit_w / 2) * 4;
+        let bot_bot_edge =
+            (layout.top_h as usize + layout.bottom_h as usize - 1) * atlas.stride + (fit_x + fit_w / 2) * 4;
+        assert_eq!(&atlas.bgra[bot_top_edge..bot_top_edge + 4], &edge_green);
+        assert_eq!(&atlas.bgra[bot_bot_edge..bot_bot_edge + 4], &edge_green);
     }
 
     #[test]

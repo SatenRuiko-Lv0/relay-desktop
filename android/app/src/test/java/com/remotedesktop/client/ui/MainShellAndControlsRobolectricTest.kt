@@ -35,8 +35,11 @@ import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.unit.dp
 import com.remotedesktop.client.input.InputMode
 import com.remotedesktop.client.input.TouchSettings
+import com.remotedesktop.client.media.MediaPipeline
 import com.remotedesktop.client.ui.theme.AppTheme
 import com.remotedesktop.client.ui.theme.ThemeMode
+import io.mockk.mockk
+import kotlin.math.abs
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -569,6 +572,8 @@ class MainShellAndControlsRobolectricTest {
         val b0 = mon0.fetchSemanticsNode().boundsInRoot
         val b1 = mon1.fetchSemanticsNode().boundsInRoot
         assertTrue("Monitor 1 must stack vertically below Monitor 0 (b0=$b0 b1=$b1)", b1.top >= b0.bottom)
+        assertTrue("Both monitors must share equal width (b0=$b0 b1=$b1)", abs(b0.width - b1.width) <= 1f)
+        assertTrue("16:10 monitor 0 must be taller than 16:9 monitor 1 at equal width (b0=$b0 b1=$b1)", b0.height > b1.height)
 
         mon0.performClick()
         mon1.performClick()
@@ -577,6 +582,58 @@ class MainShellAndControlsRobolectricTest {
         isLocked = true
         composeRule.waitForIdle()
         assertTrue(composeRule.onAllNodesWithTag("HostPreviewMonitor_1").fetchSemanticsNodes().isEmpty())
+    }
+
+    @Test
+    fun `online host card keeps proportional dual-monitor slots while live preview connects`() {
+        val fakePipeline = mockk<MediaPipeline>(relaxed = true)
+        val host = FfiOnlineHost(
+            roomId = "room-live-dual-01",
+            hostName = "LiveDualPC",
+            hostIdPubHex = "b".repeat(64),
+            width = 2560u,
+            height = 1600u,
+            fps = 60u,
+            inSession = false,
+            activeClientName = null,
+            onlineSinceMs = 1_000uL,
+            locked = false,
+            screenState = FfiHostScreenState.ACTIVE,
+        )
+
+        composeRule.setContent {
+            AppTheme(themeMode = ThemeMode.DARK, useMonet = false, enableFloatingBottomBar = false) {
+                Box(modifier = Modifier.width(340.dp)) {
+                    OnlineHostCard(
+                        host = host,
+                        preview = null,
+                        accent = androidx.compose.ui.graphics.Color(0xFF0A84FF),
+                        okGreen = androidx.compose.ui.graphics.Color(0xFF30D158),
+                        warnAmber = androidx.compose.ui.graphics.Color(0xFFFF9F0A),
+                        isDark = true,
+                        onConnect = {},
+                        onConnectMonitor = {},
+                        mediaPipeline = fakePipeline,
+                        livePreviewRoomId = host.roomId,
+                        livePreviewDualAtlas = false,
+                        livePreviewFirstFrame = false,
+                        livePreviewVideoSize = null,
+                        knownMonitorSizes = listOf(2560 to 1600, 1920 to 1080),
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        val mon0 = composeRule.onNodeWithTag("HostPreviewMonitor_0")
+        val mon1 = composeRule.onNodeWithTag("HostPreviewMonitor_1")
+        mon0.assertIsDisplayed()
+        mon1.assertIsDisplayed()
+        val b0 = mon0.fetchSemanticsNode().boundsInRoot
+        val b1 = mon1.fetchSemanticsNode().boundsInRoot
+        assertTrue("Monitor 1 must stack below Monitor 0 while connecting (b0=$b0 b1=$b1)", b1.top >= b0.bottom)
+        assertTrue("Both monitors must share equal width while connecting (b0=$b0 b1=$b1)", abs(b0.width - b1.width) <= 1f)
+        assertTrue("16:10 monitor 0 must be taller than 16:9 monitor 1 while connecting (b0=$b0 b1=$b1)", b0.height > b1.height)
     }
 
     @Test

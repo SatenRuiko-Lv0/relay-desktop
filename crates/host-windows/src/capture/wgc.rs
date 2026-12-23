@@ -498,6 +498,7 @@ mod win_impl {
                     gpu_surface: None,
                     dirty,
                     frame_hash,
+                    is_dual_atlas: false,
                 };
                 cap.validate()?;
                 Ok(Some(cap))

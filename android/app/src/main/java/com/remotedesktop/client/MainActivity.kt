@@ -471,6 +471,7 @@ class MainActivity : ComponentActivity() {
                 ) {
                     mediaPipeline.resetSession()
                     audioPipeline.resetSession()
+                    decodedVideoSizeFlow.value = null
                 }
             }
 

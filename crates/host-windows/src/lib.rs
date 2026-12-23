@@ -1810,7 +1810,10 @@ impl HostRuntime {
                             last_auth_device_id = device_id.clone();
                             last_auth_device_name = device_name.clone();
                             preview_mode_ev.store(is_preview, Ordering::Release);
-                            preview_dual_atlas_ev.store(false, Ordering::Release);
+                            let start_dual = is_preview
+                                && !host_locked_ev.load(Ordering::Acquire)
+                                && ipc.current_monitor_list().monitors.len() >= 2;
+                            preview_dual_atlas_ev.store(start_dual, Ordering::Release);
                             // Prefer HEVC/H.265 when both sides support hardware acceleration (40-50% sharper
                             // per bit on WAN/P2P); `mf_h264` falls back cleanly to H.264 if HW HEVC reports reorder > 0.
                             let negotiated_codec = if hevc_ok && allow_hevc_pref {
@@ -4038,7 +4041,56 @@ fn run_capture_thread(
                         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
                         ^ bottom.frame_hash.rotate_left(17)
                         ^ ((top.width as u64) << 16)
-                        ^ ((bottom.height as u64) << 32);
+                        ^ ((top.height as u64) << 28)
+                        ^ ((bottom.width as u64) << 40)
+                        ^ ((bottom.height as u64) << 52);
+                    if watch_on
+                        && last_preview_sent_at.is_none_or(|t| t.elapsed() >= PREVIEW_INTERVAL)
+                    {
+                        if disp_mgr.current().privacy_screen {
+                            let _ = preview_enc_tx.try_send(PreviewEncodeJob::MetadataOnly {
+                                screen_state: HostScreenState::PrivacyBlackout,
+                                locked: false,
+                                width: top.width,
+                                height: top.height,
+                            });
+                            last_preview_state = HostScreenState::PrivacyBlackout;
+                            last_preview_hash = pair_hash;
+                            last_preview_locked = false;
+                            last_preview_sent_at = Some(Instant::now());
+                        } else if pair_hash != last_preview_hash
+                            || last_preview_state != HostScreenState::Active
+                            || last_preview_locked
+                        {
+                            let inputs: Vec<preview::MonitorPreviewInput> = collected
+                                .iter()
+                                .filter_map(|(idx, f)| {
+                                    if f.bgra.is_empty() {
+                                        return None;
+                                    }
+                                    let meta = preview_monitors.iter().find(|m| m.index == *idx)?;
+                                    Some(preview::MonitorPreviewInput {
+                                        monitor_index: meta.index,
+                                        is_primary: meta.is_primary,
+                                        orig_width: meta.width,
+                                        orig_height: meta.height,
+                                        frame: f.clone(),
+                                    })
+                                })
+                                .collect();
+                            if inputs.len() >= 2 {
+                                let _ = preview_enc_tx.try_send(PreviewEncodeJob::MultiFrame {
+                                    frames: inputs,
+                                    screen_state: HostScreenState::Active,
+                                    locked: false,
+                                });
+                                last_preview_state = HostScreenState::Active;
+                                last_preview_hash = pair_hash;
+                                last_preview_locked = false;
+                                last_preview_sent_at = Some(Instant::now());
+                            }
+                        }
+                    }
                     let content_changed = pair_hash != last_atlas_hash;
                     let cooldown_ok = boundary_changed
                         || last_resend_at.is_none_or(|t| {
@@ -4057,12 +4109,13 @@ fn run_capture_thread(
                             });
                         let buf = Arc::get_mut(&mut atlas_buf_pool[slot_idx])
                             .expect("pool slot refcount == 1");
-                        let atlas_hash = preview_atlas::compose_dual_vertical_atlas_into(
-                            top,
-                            bottom,
-                            buf,
-                            &mut atlas_x_spans,
-                        );
+                        let (atlas_layout, atlas_hash) =
+                            preview_atlas::compose_dual_vertical_atlas_into(
+                                top,
+                                bottom,
+                                buf,
+                                &mut atlas_x_spans,
+                            );
                         resend_seq = resend_seq.saturating_add(1);
                         let atlas_frame = CapturedFrame {
                             seq: resend_seq,
@@ -4070,14 +4123,15 @@ fn run_capture_thread(
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .unwrap_or_default()
                                 .as_micros() as u64,
-                            width: preview_atlas::PREVIEW_DUAL_ATLAS_W,
-                            height: preview_atlas::PREVIEW_DUAL_ATLAS_H,
-                            stride: (preview_atlas::PREVIEW_DUAL_ATLAS_W as usize) * 4,
+                            width: atlas_layout.atlas_w,
+                            height: atlas_layout.atlas_h,
+                            stride: (atlas_layout.atlas_w as usize) * 4,
                             bgra: Arc::clone(&atlas_buf_pool[slot_idx]),
                             #[cfg(windows)]
                             gpu_surface: None,
                             dirty: true,
                             frame_hash: atlas_hash,
+                            is_dual_atlas: true,
                         };
                         last_atlas_hash = pair_hash;
                         seen_gen = cur_gen;
@@ -4103,7 +4157,7 @@ fn run_capture_thread(
                     }
                     sleeper.sleep_until(tick_start + frame_period);
                     continue;
-                } else if atlas_partial_ticks < 6 {
+                } else if atlas_partial_ticks < 20 {
                     atlas_partial_ticks += 1;
                     sleeper.sleep_until(Instant::now() + Duration::from_millis(40));
                     continue;
@@ -4187,17 +4241,27 @@ fn run_capture_thread(
                                 height: frame.height,
                             });
                             last_preview_state = HostScreenState::PrivacyBlackout;
+                            last_preview_hash = frame.frame_hash;
+                            last_preview_locked = false;
+                            last_preview_sent_at = Some(Instant::now());
                         } else if !frame.bgra.is_empty() {
-                            let _ = preview_enc_tx.try_send(PreviewEncodeJob::Frame {
-                                frame: frame.clone(),
-                                screen_state: HostScreenState::Active,
-                                locked: false,
-                            });
-                            last_preview_state = HostScreenState::Active;
+                            let has_multi = if mode == crate::config::CaptureMode::Mock {
+                                mock_monitors.len() >= 2
+                            } else {
+                                crate::capture::enumerate_monitors().len() >= 2
+                            };
+                            if !has_multi {
+                                let _ = preview_enc_tx.try_send(PreviewEncodeJob::Frame {
+                                    frame: frame.clone(),
+                                    screen_state: HostScreenState::Active,
+                                    locked: false,
+                                });
+                                last_preview_state = HostScreenState::Active;
+                                last_preview_hash = frame.frame_hash;
+                                last_preview_locked = false;
+                            }
+                            last_preview_sent_at = Some(Instant::now());
                         }
-                        last_preview_hash = frame.frame_hash;
-                        last_preview_locked = false;
-                        last_preview_sent_at = Some(Instant::now());
                     }
                     drain_ipc_vcfg(&ipc_need_vcfg, &vcfg_req_gen, &sender_need_vcfg);
                     seen_gen = session_gen.load(Ordering::Acquire);
@@ -4336,7 +4400,7 @@ fn run_encode_thread(
     pacing_interval_us: Arc<AtomicU64>,
     preview_mode: Arc<AtomicBool>,
     preview_target_fps: Arc<AtomicU8>,
-    dual_atlas_active: Arc<AtomicBool>,
+    _dual_atlas_active: Arc<AtomicBool>,
     zero_copy_accepted: Arc<AtomicBool>,
     desired_codec: Arc<AtomicU8>,
     encoded_frames: Arc<AtomicU64>,
@@ -4433,17 +4497,11 @@ fn run_encode_thread(
         let lan_direct = is_lan_direct.load(Ordering::Acquire);
         let manual_disp = user_display_override.load(Ordering::Acquire);
         let is_preview = preview_mode.load(Ordering::Acquire);
-        let is_dual_atlas = is_preview
-            && dual_atlas_active.load(Ordering::Acquire)
-            && frame.width == preview_atlas::PREVIEW_DUAL_ATLAS_W
-            && frame.height == preview_atlas::PREVIEW_DUAL_ATLAS_H;
+        let is_dual_atlas = is_preview && frame.is_dual_atlas;
         let (enc_w, enc_h, nominal_fps, pacing, paced_fps) = if is_preview {
             let p_fps = preview_target_fps.load(Ordering::Acquire).clamp(5, 24);
             let (pw, ph) = if is_dual_atlas {
-                (
-                    preview_atlas::PREVIEW_DUAL_ATLAS_W,
-                    preview_atlas::PREVIEW_DUAL_ATLAS_H,
-                )
+                (frame.width, frame.height)
             } else {
                 preview_atlas::compute_preview_stream_dims(
                     frame.width,

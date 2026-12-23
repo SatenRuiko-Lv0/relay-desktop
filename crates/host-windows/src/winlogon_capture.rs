@@ -379,6 +379,7 @@ pub(crate) unsafe fn read_shm_frame(
         gpu_surface: None,
         dirty: true,
         frame_hash: hash,
+        is_dual_atlas: false,
     };
     Some((frame, bounds))
 }

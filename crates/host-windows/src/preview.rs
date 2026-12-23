@@ -1157,6 +1157,7 @@ mod tests {
                 gpu_surface: None,
                 dirty: true,
                 frame_hash: hash,
+                is_dual_atlas: false,
             }
         };
 
@@ -1246,6 +1247,7 @@ mod tests {
                 gpu_surface: None,
                 dirty: true,
                 frame_hash: hash,
+                is_dual_atlas: false,
             }
         };
 

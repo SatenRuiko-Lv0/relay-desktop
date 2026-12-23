@@ -188,6 +188,7 @@ pub struct CapturedFrame {
     pub gpu_surface: Option<Arc<GpuCapturedSurface>>,
     pub dirty: bool,
     pub frame_hash: u64,
+    pub is_dual_atlas: bool,
 }
 
 impl CapturedFrame {
