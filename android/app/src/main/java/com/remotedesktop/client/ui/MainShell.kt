@@ -126,6 +126,7 @@ fun MainShell(
     livePreviewFirstFrame: Boolean = false,
     livePreviewVideoSize: Pair<Int, Int>? = null,
     knownHostMonitors: Map<String, List<Pair<Int, Int>>> = emptyMap(),
+    livePreviewIsDirect: Boolean? = null,
     onStartLivePreviewStream: (FfiOnlineHost, String, Boolean) -> Unit = { _, _, _ -> },
     onStopLivePreviewStream: () -> Unit = {},
     onPreparePreviewHandoff: (ImageBitmap?) -> Unit = {},
@@ -299,6 +300,8 @@ fun MainShell(
                             livePreviewFirstFrame = livePreviewFirstFrame,
                             livePreviewVideoSize = livePreviewVideoSize,
                             knownHostMonitors = knownHostMonitors,
+                            p2pEnabled = p2pEnabled,
+                            livePreviewIsDirect = livePreviewIsDirect,
                             onPreparePreviewHandoff = onPreparePreviewHandoff,
                         )
 

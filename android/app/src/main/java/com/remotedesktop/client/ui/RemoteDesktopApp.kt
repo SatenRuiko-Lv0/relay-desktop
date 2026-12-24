@@ -83,6 +83,8 @@ import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import uniffi.core_client_ffi.FfiDirectPathKind
 import uniffi.core_client_ffi.FfiDisplayConfig
 import uniffi.core_client_ffi.FfiHostLockState
@@ -140,6 +142,21 @@ fun RemoteDesktopApp(
     val previewRoomId by rustBridge.previewRoomId.collectAsState()
     val videoDualAtlas by rustBridge.videoDualAtlas.collectAsState()
     val firstFrameRendered by mediaPipeline.firstFrameRenderedFlow.collectAsState()
+    val livePreviewIsDirect by remember(rustBridge, isPreviewSession, sessionState) {
+        rustBridge.stats
+            .map { st ->
+                if (!isPreviewSession || sessionState !is FfiSessionState.Connected) {
+                    null
+                } else {
+                    when {
+                        st.directPath != FfiDirectPathKind.NONE || isLanDirectTransport(st.activeTransport) -> true
+                        st.activeTransport != null -> false
+                        else -> null
+                    }
+                }
+            }
+            .distinctUntilChanged()
+    }.collectAsState(initial = null)
     val context = LocalContext.current
     val unlockStore = remember(context) { SecureUnlockCredentialStore(context) }
     var unlockStoreVersion by remember { mutableIntStateOf(0) }
@@ -346,6 +363,7 @@ fun RemoteDesktopApp(
                 livePreviewFirstFrame = isPreviewSession && firstFrameRendered,
                 livePreviewVideoSize = decodedVideoSize ?: videoConfig?.let { it.width.toInt() to it.height.toInt() },
                 knownHostMonitors = knownHostMonitors,
+                livePreviewIsDirect = if (isPreviewSession && sessionState is FfiSessionState.Connected) livePreviewIsDirect else null,
                 onStartLivePreviewStream = { host, quality, preferDual ->
                     rustBridge.startLivePreviewStream(host, quality, preferDual)
                 },

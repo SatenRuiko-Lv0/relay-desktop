@@ -97,6 +97,7 @@ internal fun SectionHeader(text: String) {
 internal fun HeaderIconButton(
     onClick: () -> Unit,
     contentDescription: String,
+    size: Dp = 44.dp,
     content: @Composable () -> Unit,
 ) {
     val isDark = isInDarkTheme()
@@ -107,7 +108,7 @@ internal fun HeaderIconButton(
         onClick = onClick,
         backdrop = safeBackdrop,
         contentDescription = contentDescription,
-        size = 44.dp,
+        size = size,
         darkSurface = isDark,
     ) {
         content()

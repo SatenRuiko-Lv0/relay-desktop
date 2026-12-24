@@ -637,6 +637,79 @@ class MainShellAndControlsRobolectricTest {
     }
 
     @Test
+    fun `HostsTabScreen compact header shows direct or relay mode without redundant VPS card`() {
+        val relayCfg = FfiRelayConfig(
+            wssUrl = "wss://198.51.100.42:9443/ws",
+            quicAddr = "198.51.100.42:9444",
+            relayToken = "0".repeat(32),
+            tlsSha256 = ByteArray(32) { 0x0A },
+            allowInsecureLocal = false,
+        )
+        val host = FfiOnlineHost(
+            roomId = "room-compact-01",
+            hostName = "WorkPC",
+            hostIdPubHex = "c".repeat(64),
+            width = 2560u,
+            height = 1600u,
+            fps = 60u,
+            inSession = false,
+            activeClientName = null,
+            onlineSinceMs = 1_000uL,
+            locked = false,
+            screenState = FfiHostScreenState.ACTIVE,
+        )
+        var p2pMode by mutableStateOf(true)
+
+        composeRule.setContent {
+            AppTheme(themeMode = ThemeMode.LIGHT, useMonet = false, enableFloatingBottomBar = false) {
+                Box(modifier = Modifier.width(360.dp).height(760.dp)) {
+                    HostsTabScreen(
+                        topInset = 0.dp,
+                        startInset = 0.dp,
+                        endInset = 0.dp,
+                        bottomBarClearance = 80.dp,
+                        importedRelayConfig = relayCfg,
+                        onlineHosts = listOf(host),
+                        isDiscoveringHosts = false,
+                        pairedHosts = emptyList(),
+                        sessionState = FfiSessionState.Disconnected,
+                        statusMessage = "发现 1 台在线电脑",
+                        lastError = null,
+                        onOpenVpsConfig = {},
+                        onPasteVpsKey = {},
+                        onRefreshOnlineHosts = {},
+                        onConnectOnlineHost = {},
+                        onConnectPairedHost = {},
+                        onRemovePairedHost = {},
+                        onDismissError = {},
+                        p2pEnabled = p2pMode,
+                        livePreviewIsDirect = null,
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        val titleNode = composeRule.onNodeWithText("我的电脑", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNodeWithText("1 在线", useUnmergedTree = true).assertIsDisplayed()
+        val directNode = composeRule.onNodeWithText("直连 ·", useUnmergedTree = true).assertIsDisplayed()
+        assertTrue(composeRule.onAllNodesWithText("个人 VPS 已连接").fetchSemanticsNodes().isEmpty())
+        assertTrue(composeRule.onAllNodesWithText("切换节点").fetchSemanticsNodes().isEmpty())
+        assertTrue(composeRule.onAllNodesWithText("私有节点 · ").fetchSemanticsNodes().isEmpty())
+
+        val titleBounds = titleNode.fetchSemanticsNode().boundsInRoot
+        val directBounds = directNode.fetchSemanticsNode().boundsInRoot
+        assertTrue(
+            "Direct link row must sit cleanly below title row (title=$titleBounds direct=$directBounds)",
+            directBounds.top >= titleBounds.bottom,
+        )
+
+        p2pMode = false
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("中继 ·", useUnmergedTree = true).assertIsDisplayed()
+    }
+
+    @Test
     fun `LeftMoreQuickPill stacks below LeftMonitorSwitchPill and locked monitor pill blocks switch`() {
         val displays = listOf(
             RemoteDisplayInfo(0, "主屏", 0, 0, 2560, 1600, true),

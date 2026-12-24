@@ -95,7 +95,7 @@ internal fun HostsTabScreen(
     isDiscoveringHosts: Boolean,
     pairedHosts: List<FfiPairedHost>,
     sessionState: FfiSessionState,
-    statusMessage: String?,
+    @Suppress("UNUSED_PARAMETER") statusMessage: String?,
     lastError: String?,
     onOpenVpsConfig: () -> Unit,
     onPasteVpsKey: (String) -> Unit,
@@ -115,6 +115,8 @@ internal fun HostsTabScreen(
     livePreviewFirstFrame: Boolean = false,
     livePreviewVideoSize: Pair<Int, Int>? = null,
     knownHostMonitors: Map<String, List<Pair<Int, Int>>> = emptyMap(),
+    p2pEnabled: Boolean = true,
+    livePreviewIsDirect: Boolean? = null,
     onPreparePreviewHandoff: (ImageBitmap?) -> Unit = {},
 ) {
     val context = LocalContext.current
@@ -124,6 +126,7 @@ internal fun HostsTabScreen(
     val warnAmber = if (isDark) Color(0xFFFF9F0A) else Color(0xFFD97706)
     val errRed = MaterialTheme.colorScheme.error
     val colors = MaterialTheme.colorScheme
+    val baseDensity = LocalDensity.current
     var settingsTargetHost by remember { mutableStateOf<FfiOnlineHost?>(null) }
 
     val onlineRoomIds = remember(onlineHosts) { onlineHosts.map { it.roomId }.toSet() }
@@ -135,82 +138,146 @@ internal fun HostsTabScreen(
         contentPadding = PaddingValues(
             start = startInset + 16.dp,
             end = endInset + 16.dp,
-            top = topInset + 12.dp,
+            top = topInset + 6.dp,
             bottom = bottomBarClearance + 16.dp,
         ),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
         modifier = Modifier.fillMaxSize(),
     ) {
         item {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 2.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+            CompositionLocalProvider(
+                LocalDensity provides Density(
+                    density = baseDensity.density,
+                    fontScale = baseDensity.fontScale.coerceIn(0.90f, 1.05f),
+                ),
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "我的电脑",
-                        color = colors.onBackground,
-                        fontSize = 28.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (importedRelayConfig != null) {
-                        BlurredSecretChip(
-                            prefixLabel = "私有节点 · ",
-                            secretText = extractRelayHost(importedRelayConfig.wssUrl),
-                            revealDurationSec = 5,
-                            accent = accent,
-                            textColor = colors.onSurfaceVariant,
-                            fontSize = 12.sp,
-                        )
-                    } else {
-                        Text(
-                            text = "Relay Desktop · 端到端加密远控",
-                            color = colors.onSurfaceVariant,
-                            fontSize = 12.5.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-
-                Spacer(Modifier.width(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (importedRelayConfig != null) {
-                        HeaderIconButton(
-                            onClick = onRefreshOnlineHosts,
-                            contentDescription = "刷新在线电脑",
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 2.dp, vertical = 2.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f),
                         ) {
-                            if (isDiscoveringHosts) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    strokeWidth = 2.dp,
-                                    color = accent,
+                            Text(
+                                text = "我的电脑",
+                                color = colors.onBackground,
+                                fontSize = 22.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (importedRelayConfig != null) {
+                                val hasOnline = onlineHosts.isNotEmpty()
+                                val badgeText = if (isDiscoveringHosts && !hasOnline) "扫描中" else "${onlineHosts.size} 在线"
+                                val badgeBg = if (hasOnline) {
+                                    okGreen.copy(alpha = if (isDark) 0.16f else 0.11f)
+                                } else {
+                                    if (isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.055f)
+                                }
+                                val badgeFg = if (hasOnline) okGreen else colors.onSurfaceVariant
+                                val badgeBorder = if (hasOnline) {
+                                    okGreen.copy(alpha = if (isDark) 0.28f else 0.22f)
+                                } else {
+                                    if (isDark) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.08f)
+                                }
+                                Text(
+                                    text = badgeText,
+                                    color = badgeFg,
+                                    fontSize = 10.5.sp,
+                                    lineHeight = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(badgeBg)
+                                        .border(0.6.dp, badgeBorder, CircleShape)
+                                        .padding(horizontal = 7.dp, vertical = 2.dp),
                                 )
-                            } else {
+                            }
+                        }
+
+                        Spacer(Modifier.width(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (importedRelayConfig != null) {
+                                HeaderIconButton(
+                                    onClick = onRefreshOnlineHosts,
+                                    contentDescription = "刷新在线电脑",
+                                    size = 36.dp,
+                                ) {
+                                    if (isDiscoveringHosts) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(15.dp),
+                                            strokeWidth = 1.8.dp,
+                                            color = accent,
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = GlassIcons.Refresh,
+                                            contentDescription = "刷新",
+                                            tint = colors.onSurface,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                }
+                            }
+
+                            HeaderIconButton(
+                                onClick = onOpenVpsConfig,
+                                contentDescription = "配置 VPS 接入码",
+                                size = 36.dp,
+                            ) {
                                 Icon(
-                                    imageVector = GlassIcons.Refresh,
-                                    contentDescription = "刷新",
-                                    tint = colors.onSurface,
-                                    modifier = Modifier.size(19.dp),
+                                    imageVector = GlassIcons.Key,
+                                    contentDescription = "VPS 接入码",
+                                    tint = accent,
+                                    modifier = Modifier.size(16.dp),
                                 )
                             }
                         }
                     }
 
-                    HeaderIconButton(
-                        onClick = onOpenVpsConfig,
-                        contentDescription = "配置 VPS 接入码",
-                    ) {
-                        Icon(
-                            imageVector = GlassIcons.Key,
-                            contentDescription = "VPS 接入码",
-                            tint = accent,
-                            modifier = Modifier.size(19.dp),
+                    if (importedRelayConfig != null) {
+                        val isDirect = livePreviewIsDirect ?: p2pEnabled
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(if (isDirect) okGreen else warnAmber),
+                            )
+                            BlurredSecretChip(
+                                prefixLabel = if (isDirect) "直连 ·" else "中继 ·",
+                                secretText = extractRelayHost(importedRelayConfig.wssUrl),
+                                revealDurationSec = 5,
+                                accent = accent,
+                                textColor = colors.onSurfaceVariant,
+                                fontSize = 11.5.sp,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = "Relay Desktop · 端到端加密远控",
+                            color = colors.onSurfaceVariant,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
@@ -333,71 +400,6 @@ internal fun HostsTabScreen(
                 }
             }
         } else {
-            item {
-                ShellCard {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(10.dp)
-                                    .clip(CircleShape)
-                                    .background(okGreen),
-                            )
-                            Column {
-                                Text(
-                                    text = "个人 VPS 已连接",
-                                    color = colors.onSurface,
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                                Text(
-                                    text = statusMessage ?: "私有节点在线 · 点击顶部地址可查看",
-                                    color = colors.onSurfaceVariant,
-                                    fontSize = 12.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                        SmallActionPill(
-                            label = "切换节点",
-                            color = accent,
-                            onClick = onOpenVpsConfig,
-                        )
-                    }
-                }
-            }
-
-            item {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = "在线电脑 (${onlineHosts.size})",
-                        color = colors.onSurfaceVariant,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    if (isDiscoveringHosts) {
-                        Text(text = "扫描中...", color = accent, fontSize = 12.sp)
-                    }
-                }
-            }
-
             if (onlineHosts.isEmpty()) {
                 item {
                     ShellCard {
@@ -918,32 +920,16 @@ internal fun OnlineHostCard(
         monitorSizes = effectiveMonitorSizes,
     )
     val colors = MaterialTheme.colorScheme
+    val baseDensity = LocalDensity.current
     val previewShape = RoundedCornerShape(15.dp)
     val previewRimColor = if (isDark) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.08f)
-    val subText = if (visual.isScreenOff) {
-        "已息屏 · 点击唤醒 · E2EE"
-    } else if (visual.isLocked) {
-        "已锁屏 · 点击解锁 · E2EE"
-    } else if (liveStreamForCard && showDualLayout) {
-        "双屏实时视频流 · 点击任意屏秒进 · E2EE"
-    } else if (multiTiles.isNotEmpty()) {
-        "${multiTiles.size} 屏实时 · 点击任意屏直连 · ${host.fps}Hz · E2EE"
-    } else if (liveStreamForCard && livePreviewFirstFrame) {
-        buildString {
-            if (host.width.toInt() > 0 && host.height.toInt() > 0) {
-                append("${host.width}×${host.height} · ")
-            }
-            append("实时视频流 · E2EE")
-        }
-    } else {
-        buildString {
-            if (host.width.toInt() > 0 && host.height.toInt() > 0) {
-                append("${host.width}×${host.height} · ${host.fps}Hz")
-            } else {
-                append("Windows 远程桌面")
-            }
-            append(" · E2EE")
-        }
+    val compactStatus = when {
+        visual.isScreenOff -> "已息屏"
+        visual.isLocked -> "已锁屏"
+        liveStreamForCard && showDualLayout -> "双屏实时"
+        multiTiles.isNotEmpty() -> "${multiTiles.size} 屏实时"
+        liveStreamForCard && livePreviewFirstFrame -> "实时流"
+        else -> "在线"
     }
 
     ShellCard(
@@ -1379,33 +1365,43 @@ internal fun OnlineHostCard(
                             Modifier
                         }
                     )
-                    .padding(start = 12.dp, end = 5.dp, top = 4.dp, bottom = 5.dp),
+                    .padding(start = 10.dp, end = 5.dp, top = 3.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(1.dp),
+                CompositionLocalProvider(
+                    LocalDensity provides Density(
+                        density = baseDensity.density,
+                        fontScale = baseDensity.fontScale.coerceIn(0.90f, 1.05f),
+                    ),
                 ) {
-                    Text(
-                        text = displayName,
-                        color = colors.onSurface,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = subText,
-                        color = colors.onSurfaceVariant,
-                        fontSize = 11.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Text(
+                            text = displayName,
+                            color = colors.onSurface,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        Text(
+                            text = "· $compactStatus",
+                            color = colors.onSurfaceVariant,
+                            fontSize = 10.5.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
                 }
                 Box(
                     modifier = Modifier
-                        .size(40.dp)
+                        .size(34.dp)
                         .liquidPressScale(pressedScale = 0.90f)
                         .clip(CircleShape)
                         .clickable(onClick = onOpenSettings),
@@ -1413,7 +1409,7 @@ internal fun OnlineHostCard(
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(32.dp)
+                            .size(26.dp)
                             .clip(CircleShape)
                             .background(if (isDark) Color.White.copy(alpha = 0.10f) else Color.Black.copy(alpha = 0.055f))
                             .border(
@@ -1427,7 +1423,7 @@ internal fun OnlineHostCard(
                             imageVector = GlassIcons.Settings,
                             contentDescription = "单机设置",
                             tint = colors.onSurfaceVariant,
-                            modifier = Modifier.size(16.dp),
+                            modifier = Modifier.size(13.5.dp),
                         )
                     }
                 }
