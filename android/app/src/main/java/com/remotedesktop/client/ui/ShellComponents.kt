@@ -401,22 +401,25 @@ internal fun VpsKeyConfigDialog(
     var addrText by remember(defaultAddr) { mutableStateOf(defaultAddr) }
     var keyText by remember(defaultKey) { mutableStateOf(defaultKey) }
     val hasSavedConfig = initialAddr.isNotBlank() || initialUri.isNotBlank()
-    val canConfirm = addrText.trim().isNotBlank() && (keyText.trim().isNotBlank() || hasSavedConfig) ||
-        keyText.trim().startsWith("rp-udp://") || keyText.trim().startsWith("rp-cfg://")
+    val canConfirm = addrText.replace(Regex("\\s+"), "").isNotBlank() &&
+        (keyText.replace(Regex("\\s+"), "").isNotBlank() || hasSavedConfig) ||
+        keyText.replace(Regex("\\s+"), "").let {
+            it.startsWith("rp-udp://") || it.startsWith("rp-cfg://")
+        }
 
     fun applySmartPaste(raw: String) {
-        val trimmed = raw.trim()
+        val compact = raw.replace(Regex("\\s+"), "")
         when {
-            trimmed.startsWith("rp-udp://v1/") && trimmed.contains('#') -> {
-                val body = trimmed.removePrefix("rp-udp://v1/")
-                addrText = body.substringBefore('#').trim()
-                keyText = "rp-key://v1/${body.substringAfter('#').trim()}"
+            compact.startsWith("rp-udp://v1/") && compact.contains('#') -> {
+                val body = compact.removePrefix("rp-udp://v1/")
+                addrText = body.substringBefore('#')
+                keyText = "rp-key://v1/${body.substringAfter('#')}"
             }
-            trimmed.startsWith("rp-key://") || trimmed.startsWith("rp-cfg://") -> {
-                keyText = trimmed
+            compact.startsWith("rp-key://") || compact.startsWith("rp-cfg://") -> {
+                keyText = compact
             }
-            trimmed.isNotBlank() -> {
-                addrText = trimmed
+            compact.isNotBlank() -> {
+                addrText = compact
             }
         }
     }
@@ -432,8 +435,8 @@ internal fun VpsKeyConfigDialog(
                 primary = true,
                 darkSurface = isDark,
                 onClick = {
-                    val a = addrText.trim()
-                    val k = keyText.trim()
+                    val a = addrText.replace(Regex("\\s+"), "")
+                    val k = keyText.replace(Regex("\\s+"), "")
                     if (onSaveAddrAndKey != null) {
                         onSaveAddrAndKey(a, k)
                     } else if (k.startsWith("rp-udp://") || k.startsWith("rp-cfg://")) {

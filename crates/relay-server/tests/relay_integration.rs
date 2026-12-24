@@ -4084,6 +4084,29 @@ async fn noise_only_single_port_0rtt_silent_drop_dir_preview_migration_and_dgram
     }
     assert!(got_dgram, "roamed Host media datagram must reach Client");
 
+    // Keepalive echo: relay-server MUST reply to NOISE_INNER_KEEPALIVE so idle standby peers
+    // refresh `last_rx` indefinitely instead of hitting client `NOISE_IDLE_TIMEOUT`.
+    let ka_pkt = h_cipher
+        .encrypt_packet(core_proto::NOISE_INNER_KEEPALIVE, &[])
+        .unwrap();
+    roamed_host_sock.send_to(&ka_pkt, srv_v4).await.unwrap();
+    let mut got_ka = false;
+    let ka_deadline = Instant::now() + Duration::from_secs(2);
+    while !got_ka && Instant::now() < ka_deadline {
+        if let Ok(Ok((len, _))) =
+            tokio::time::timeout(Duration::from_millis(100), roamed_host_sock.recv_from(&mut buf))
+                .await
+        {
+            if let Ok((core_proto::NOISE_INNER_KEEPALIVE, body)) =
+                h_cipher.decrypt_packet(&buf[..len], Instant::now())
+            {
+                assert!(body.is_empty());
+                got_ka = true;
+            }
+        }
+    }
+    assert!(got_ka, "relay-server must echo NOISE_INNER_KEEPALIVE to refresh idle standby last_rx");
+
     let _ = running.shutdown_tx.send(true);
     let _ = running.join_handle.await;
 }

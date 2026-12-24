@@ -1,5 +1,6 @@
 package com.remotedesktop.client.ui
 
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
@@ -166,6 +167,12 @@ fun MainShell(
     val tabs = remember { RootTab.entries.map { PillNavTab(it.label, it.icon) } }
 
     var showVpsDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(lastError, pagerState.currentPage) {
+        if (!lastError.isNullOrBlank() && pagerState.currentPage != 0) {
+            Toast.makeText(context, lastError, Toast.LENGTH_LONG).show()
+        }
+    }
 
     LaunchedEffect(lifecycleOwner, importedRelayConfig, pagerState.currentPage) {
         if (importedRelayConfig != null && pagerState.currentPage == 0) {

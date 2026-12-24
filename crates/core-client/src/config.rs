@@ -41,6 +41,75 @@ struct PersistedCredentialState {
     credentials: Vec<ClientCredential>,
 }
 
+/// Legacy v1.0.0 `RelayEndpointConfig` wire/disk layout (5 fields, before `noise_pub` was added).
+#[derive(Serialize, Deserialize)]
+struct LegacyRelayEndpointConfigV1 {
+    wss_url: String,
+    quic_addr: Option<String>,
+    relay_token: String,
+    tls_sha256: Option<[u8; 32]>,
+    allow_insecure_local: bool,
+}
+
+impl From<LegacyRelayEndpointConfigV1> for RelayEndpointConfig {
+    fn from(old: LegacyRelayEndpointConfigV1) -> Self {
+        Self {
+            wss_url: old.wss_url,
+            quic_addr: old.quic_addr,
+            relay_token: old.relay_token,
+            tls_sha256: old.tls_sha256,
+            allow_insecure_local: old.allow_insecure_local,
+            noise_pub: None,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+struct LegacyClientCredentialV1 {
+    #[zeroize(skip)]
+    room_id: String,
+    #[zeroize(skip)]
+    host_id_pub: [u8; 32],
+    trust_secret: [u8; 32],
+    #[zeroize(skip)]
+    relay_config: LegacyRelayEndpointConfigV1,
+    #[zeroize(skip)]
+    paired_at_sec: u64,
+}
+
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+struct LegacyPersistedCredentialStateV1 {
+    identity_secret: Option<[u8; 32]>,
+    credentials: Vec<LegacyClientCredentialV1>,
+}
+
+impl From<LegacyPersistedCredentialStateV1> for PersistedCredentialState {
+    fn from(mut old: LegacyPersistedCredentialStateV1) -> Self {
+        let identity_secret = old.identity_secret.take();
+        let credentials = std::mem::take(&mut old.credentials)
+            .into_iter()
+            .map(|mut c| ClientCredential {
+                room_id: std::mem::take(&mut c.room_id),
+                host_id_pub: c.host_id_pub,
+                trust_secret: c.trust_secret,
+                relay_config: RelayEndpointConfig {
+                    wss_url: std::mem::take(&mut c.relay_config.wss_url),
+                    quic_addr: c.relay_config.quic_addr.take(),
+                    relay_token: std::mem::take(&mut c.relay_config.relay_token),
+                    tls_sha256: c.relay_config.tls_sha256,
+                    allow_insecure_local: c.relay_config.allow_insecure_local,
+                    noise_pub: None,
+                },
+                paired_at_sec: c.paired_at_sec,
+            })
+            .collect();
+        Self {
+            identity_secret,
+            credentials,
+        }
+    }
+}
+
 /// Persistent client storage interface for Ed25519 identity and paired host credentials.
 pub trait CredentialStore: Send + Sync {
     fn load_identity(&self) -> Result<Option<IdentityKeypair>, ClientError>;
@@ -139,14 +208,26 @@ impl FileCredentialStore {
         }
         let bytes = fs::read(&self.path)
             .map_err(|e| ClientError::Storage(format!("failed to read {}: {e}", self.path.display())))?;
-        let (state, rest) = postcard::take_from_bytes::<PersistedCredentialState>(&bytes)
-            .map_err(|e| ClientError::Storage(format!("corrupt credential store: {e}")))?;
-        if !rest.is_empty() {
-            return Err(ClientError::Storage(
-                "trailing bytes in credential store".into(),
-            ));
+        match postcard::take_from_bytes::<PersistedCredentialState>(&bytes) {
+            Ok((state, [])) => Ok(state),
+            primary => {
+                // Seamless upgrade from v1.0.0 credential stores whose RelayEndpointConfig lacked `noise_pub`.
+                if let Ok((legacy, [])) =
+                    postcard::take_from_bytes::<LegacyPersistedCredentialStateV1>(&bytes)
+                {
+                    return Ok(legacy.into());
+                }
+                match primary {
+                    Ok((_, rest)) if !rest.is_empty() => Err(ClientError::Storage(
+                        "trailing bytes in credential store".into(),
+                    )),
+                    Err(e) => Err(ClientError::Storage(format!(
+                        "corrupt credential store: {e}"
+                    ))),
+                    Ok((state, _)) => Ok(state),
+                }
+            }
         }
-        Ok(state)
     }
 
     fn write_state(&self, state: &PersistedCredentialState) -> Result<(), ClientError> {
@@ -489,5 +570,67 @@ impl Default for SessionConfig {
             initial_session_mode: None,
             fec_mode: FecMode::Auto,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_credential_store_migrates_legacy_v1_state_without_data_loss() {
+        let dir = std::env::temp_dir().join(format!(
+            "relay_cred_legacy_test_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("credentials.postcard");
+
+        let legacy_id = IdentityKeypair::generate();
+        let legacy_state = LegacyPersistedCredentialStateV1 {
+            identity_secret: Some(legacy_id.secret_bytes()),
+            credentials: vec![LegacyClientCredentialV1 {
+                room_id: "legacy-room-01".into(),
+                host_id_pub: [0x11u8; 32],
+                trust_secret: [0x22u8; 32],
+                relay_config: LegacyRelayEndpointConfigV1 {
+                    wss_url: "wss://relay.example.com:9443/v1/connect".into(),
+                    quic_addr: Some("relay.example.com:9444".into()),
+                    relay_token: "legacy-tok".into(),
+                    tls_sha256: Some([0x33u8; 32]),
+                    allow_insecure_local: false,
+                },
+                paired_at_sec: 1_700_000_000,
+            }],
+        };
+        let encoded = postcard::to_allocvec(&legacy_state).unwrap();
+        fs::write(&path, &encoded).unwrap();
+
+        let store = FileCredentialStore::new(&path);
+        let loaded_id = store.load_or_create_identity().unwrap();
+        assert_eq!(loaded_id.public_bytes(), legacy_id.public_bytes());
+
+        let creds = store.list_credentials().unwrap();
+        assert_eq!(creds.len(), 1);
+        assert_eq!(creds[0].room_id, "legacy-room-01");
+        assert_eq!(creds[0].host_id_pub, [0x11u8; 32]);
+        assert_eq!(creds[0].trust_secret, [0x22u8; 32]);
+        assert_eq!(creds[0].relay_config.noise_pub, None);
+        assert_eq!(creds[0].relay_config.tls_sha256, Some([0x33u8; 32]));
+        assert_eq!(creds[0].paired_at_sec, 1_700_000_000);
+
+        // Saving a new credential rewrites in the v1.1.0 schema preserving the migrated record.
+        let mut second = creds[0].clone();
+        second.room_id = "new-noise-room".into();
+        second.relay_config.noise_pub = Some([0x44u8; 32]);
+        store.save_credential(&second).unwrap();
+
+        let reloaded = FileCredentialStore::new(&path).list_credentials().unwrap();
+        assert_eq!(reloaded.len(), 2);
+        assert!(reloaded.iter().any(|c| c.room_id == "legacy-room-01" && c.relay_config.noise_pub.is_none()));
+        assert!(reloaded.iter().any(|c| c.room_id == "new-noise-room" && c.relay_config.noise_pub == Some([0x44u8; 32])));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

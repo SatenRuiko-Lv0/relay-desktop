@@ -44,7 +44,7 @@ const NOISE_ADDR_STAGGER: Duration = Duration::from_millis(120);
 const NOISE_WARM_FALLBACK_DELAY: Duration = Duration::from_millis(400);
 const NOISE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const NOISE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
-const NOISE_IDLE_TIMEOUT: Duration = Duration::from_secs(25);
+const NOISE_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 const NOISE_ACTOR_TICK: Duration = Duration::from_millis(15);
 const NOISE_MAX_DATAGRAM_RX: usize = 2048;
 
@@ -360,6 +360,7 @@ enum NoiseCmd {
         done: Option<oneshot::Sender<Result<(), TransportError>>>,
     },
     ResetMediaStream,
+    Keepalive,
     Close,
 }
 
@@ -376,7 +377,7 @@ fn spawn_noise_session_actor(
     ctrl_in_tx: mpsc::Sender<Vec<u8>>,
     media_in_tx: Option<mpsc::Sender<Vec<u8>>>,
 ) -> (NoiseSessionShared, tokio::task::JoinHandle<()>) {
-    let (cmd_tx, mut cmd_rx) = mpsc::channel::<NoiseCmd>(256);
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<NoiseCmd>(512);
     let (closed_tx, closed_rx) = watch::channel(false);
     let closed_tx_task = closed_tx.clone();
 
@@ -486,6 +487,13 @@ fn spawn_noise_session_actor(
                             media_stream = ReliableStreamEndpoint::new(NOISE_STREAM_RELIABLE_MEDIA);
                             fec_rx = FecReassembler::new();
                         }
+                        Some(NoiseCmd::Keepalive) => {
+                            let now = Instant::now();
+                            if let Ok(pkt) = send_encrypted(&socket, &mut cipher, NOISE_INNER_KEEPALIVE, &[]) {
+                                let _ = socket.send_to(&pkt, remote).await;
+                                last_tx = now;
+                            }
+                        }
                         Some(NoiseCmd::Close) | None => {
                             closing = true;
                             if let Ok(pkt) = send_encrypted(&socket, &mut cipher, NOISE_INNER_CLOSE, &[]) {
@@ -592,6 +600,9 @@ fn spawn_noise_session_actor(
                 _ = tick.tick() => {
                     let now = Instant::now();
                     if now.saturating_duration_since(last_rx) >= NOISE_IDLE_TIMEOUT {
+                        if let Ok(pkt) = send_encrypted(&socket, &mut cipher, NOISE_INNER_CLOSE, &[]) {
+                            let _ = socket.send_to(&pkt, remote).await;
+                        }
                         break;
                     }
                     // Drain queued chunks + RTO retransmits.
@@ -697,8 +708,8 @@ impl NoiseUdpTransport {
         .await?;
         let early_resp = outcome.early_resp.clone();
 
-        let (ctrl_in_tx, mut ctrl_in_rx) = mpsc::channel::<Vec<u8>>(256);
-        let (media_in_tx, media_in_rx) = mpsc::channel::<Vec<u8>>(128);
+        let (ctrl_in_tx, mut ctrl_in_rx) = mpsc::channel::<Vec<u8>>(512);
+        let (media_in_tx, media_in_rx) = mpsc::channel::<Vec<u8>>(256);
         let (shared, actor) = spawn_noise_session_actor(
             outcome,
             config.fec_mode,
@@ -991,6 +1002,14 @@ impl Transport for NoiseUdpTransport {
 
     fn take_media_peak_stall_ms(&self) -> u64 {
         self.media_stall.take_peak_ms()
+    }
+
+    async fn send_keepalive(&self) -> Result<(), TransportError> {
+        self.shared
+            .cmd_tx
+            .send(NoiseCmd::Keepalive)
+            .await
+            .map_err(|_| TransportError::Closed)
     }
 
     async fn close(&self) -> Result<(), TransportError> {

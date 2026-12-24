@@ -428,7 +428,7 @@ async fn handle_accepted_session(
     }
 
     // Register session in dispatch table for subsequent `0x12` packets.
-    let (pkt_tx, mut pkt_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(256);
+    let (pkt_tx, mut pkt_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(1024);
     sessions.lock().unwrap().insert(server_sid, pkt_tx);
     let _sess_guard = SessionTableGuard {
         sessions: Arc::clone(&sessions),
@@ -439,7 +439,7 @@ async fn handle_accepted_session(
     let mut initial_ctrl_peer = None;
     let mut early_resp_bytes = Vec::new();
     let dgram_conn_id_opt;
-    let (dgram_out_tx, mut dgram_out_rx) = mpsc::channel::<Bytes>(128);
+    let (dgram_out_tx, mut dgram_out_rx) = mpsc::channel::<Bytes>(512);
     let _dgram_guard;
 
     if early_payload.len() >= 7 && &early_payload[..2] == b"RP" {
@@ -771,7 +771,11 @@ async fn handle_accepted_session(
                             }
                         }
                     }
-                    NOISE_INNER_KEEPALIVE => {}
+                    NOISE_INNER_KEEPALIVE => {
+                        if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_KEEPALIVE, &[]) {
+                            let _ = socket.send_to(&pkt, peer).await;
+                        }
+                    }
                     NOISE_INNER_CLOSE => {
                         closing = true;
                         break;
@@ -1095,7 +1099,11 @@ async fn run_persistent_dir_loop_with_stream(
                             }
                         }
                     }
-                    NOISE_INNER_KEEPALIVE => {}
+                    NOISE_INNER_KEEPALIVE => {
+                        if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_KEEPALIVE, &[]) {
+                            let _ = socket.send_to(&pkt, *peer).await;
+                        }
+                    }
                     NOISE_INNER_CLOSE => break,
                     _ => {}
                 }
