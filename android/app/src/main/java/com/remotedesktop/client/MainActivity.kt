@@ -159,13 +159,10 @@ internal class SessionOrientationController {
         if (!active) {
             sessionActive = false
             userOverriddenOrientation = null
-            return ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            return ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         }
         val wasActive = sessionActive
         sessionActive = true
-        if (isMultiWindow) {
-            return ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-        }
         if (!wasActive) {
             userOverriddenOrientation = null
             return if (autoLandscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else null
@@ -178,11 +175,8 @@ internal class SessionOrientationController {
 
     fun onMultiWindowModeChanged(inMultiWindow: Boolean, autoLandscape: Boolean): Int? {
         this.isMultiWindow = inMultiWindow
-        if (inMultiWindow) {
-            return ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-        }
         if (!sessionActive) {
-            return null
+            return ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         }
         return userOverriddenOrientation
             ?: if (autoLandscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else null

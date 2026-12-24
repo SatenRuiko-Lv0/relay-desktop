@@ -402,7 +402,7 @@ impl SessionController {
         let connector: Arc<dyn TransportConnector> =
             Arc::new(DefaultTransportConnector::new(Arc::new(NetworkRouteCache::default())));
         let cfg = SessionConfig {
-            transport_mode: core_transport::TransportMode::TcpRelay,
+            transport_mode: core_transport::TransportMode::ForceQuic,
             ..SessionConfig::default()
         };
         Self::new_with_storage_and_connector(

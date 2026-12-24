@@ -1,5 +1,6 @@
-use std::net::{IpAddr, Ipv4Addr};
-use std::sync::{Arc, OnceLock};
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::WebPkiServerVerifier;
@@ -14,6 +15,40 @@ use crate::error::TransportError;
 /// Computes the canonical `tls_sha256` fingerprint: `Sha256(end_entity_cert_der)`.
 pub fn leaf_cert_sha256(end_entity_der: &[u8]) -> [u8; 32] {
     Sha256::digest(end_entity_der).into()
+}
+
+/// Deduplicates resolved socket addresses and interleaves IPv6 and IPv4 candidates per
+/// RFC 8305 (Happy Eyeballs), always starting with IPv6:
+/// `[v6_0, v4_0, v6_1, v4_1, ...]`.
+pub fn interleave_happy_eyeballs_addrs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let mut seen = HashSet::with_capacity(addrs.len());
+    let mut v6 = Vec::new();
+    let mut v4 = Vec::new();
+    for addr in addrs {
+        if !seen.insert(addr) {
+            continue;
+        }
+        if addr.is_ipv6() {
+            v6.push(addr);
+        } else {
+            v4.push(addr);
+        }
+    }
+    let mut out = Vec::with_capacity(v6.len() + v4.len());
+    let mut i6 = v6.into_iter();
+    let mut i4 = v4.into_iter();
+    loop {
+        match (i6.next(), i4.next()) {
+            (Some(a), Some(b)) => {
+                out.push(a);
+                out.push(b);
+            }
+            (Some(a), None) => out.push(a),
+            (None, Some(b)) => out.push(b),
+            (None, None) => break,
+        }
+    }
+    out
 }
 
 /// Returns `true` iff `ip` is strictly a permitted local/emulator address:
@@ -203,6 +238,15 @@ pub fn build_rustls_client_config(
     allow_insecure_local: bool,
     alpn: Option<&[u8]>,
 ) -> Result<Arc<rustls::ClientConfig>, TransportError> {
+    build_rustls_client_config_inner(tls_sha256, allow_insecure_local, alpn, false)
+}
+
+fn build_rustls_client_config_inner(
+    tls_sha256: Option<[u8; 32]>,
+    allow_insecure_local: bool,
+    alpn: Option<&[u8]>,
+    enable_0rtt: bool,
+) -> Result<Arc<rustls::ClientConfig>, TransportError> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = Arc::new(PinnedOrLocalVerifier::new(
         tls_sha256,
@@ -219,8 +263,35 @@ pub fn build_rustls_client_config(
     if let Some(proto) = alpn {
         cfg.alpn_protocols = vec![proto.to_vec()];
     }
+    if enable_0rtt {
+        cfg.enable_early_data = true;
+        cfg.resumption = rustls::client::Resumption::in_memory_sessions(64);
+    }
 
     Ok(Arc::new(cfg))
+}
+
+type QuicTlsCacheKey = (Option<[u8; 32]>, bool, Option<Vec<u8>>);
+
+/// Returns a cached `ring`-backed `rustls::ClientConfig` with TLS 1.3 session resumption and
+/// `enable_early_data = true` so subsequent QUIC connections to the same pinned relay complete
+/// with **0-RTT**.
+pub fn build_cached_quic_rustls_client_config(
+    tls_sha256: Option<[u8; 32]>,
+    allow_insecure_local: bool,
+    alpn: Option<&[u8]>,
+) -> Result<Arc<rustls::ClientConfig>, TransportError> {
+    static CACHE: OnceLock<Mutex<HashMap<QuicTlsCacheKey, Arc<rustls::ClientConfig>>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (tls_sha256, allow_insecure_local, alpn.map(|p| p.to_vec()));
+    if let Some(existing) = cache.lock().unwrap().get(&key).cloned() {
+        return Ok(existing);
+    }
+    let created = build_rustls_client_config_inner(tls_sha256, allow_insecure_local, alpn, true)?;
+    let mut guard = cache.lock().unwrap();
+    let entry = guard.entry(key).or_insert_with(|| Arc::clone(&created));
+    Ok(Arc::clone(entry))
 }
 
 /// Certificate verifier used ONLY for direct private-LAN QUIC upgrades whose payload is already
@@ -316,5 +387,27 @@ mod tests {
             webpki_a.webpki_verifier.as_ref().unwrap(),
             webpki_b.webpki_verifier.as_ref().unwrap(),
         ));
+    }
+
+    #[test]
+    fn happy_eyeballs_interleaves_v6_first_and_deduplicates() {
+        let v4_a: SocketAddr = "203.0.113.1:9443".parse().unwrap();
+        let v4_b: SocketAddr = "203.0.113.2:9443".parse().unwrap();
+        let v6_a: SocketAddr = "[2001:db8::1]:9443".parse().unwrap();
+        let v6_b: SocketAddr = "[2001:db8::2]:9443".parse().unwrap();
+        let v6_c: SocketAddr = "[2001:db8::3]:9443".parse().unwrap();
+
+        let mixed = interleave_happy_eyeballs_addrs(vec![v4_a, v4_b, v6_a, v4_a, v6_b, v6_c, v6_a]);
+        assert_eq!(mixed, vec![v6_a, v4_a, v6_b, v4_b, v6_c]);
+
+        assert_eq!(
+            interleave_happy_eyeballs_addrs(vec![v4_a, v4_b, v4_a]),
+            vec![v4_a, v4_b]
+        );
+        assert_eq!(
+            interleave_happy_eyeballs_addrs(vec![v6_a, v6_b]),
+            vec![v6_a, v6_b]
+        );
+        assert!(interleave_happy_eyeballs_addrs(vec![]).is_empty());
     }
 }

@@ -63,9 +63,12 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.LineHeightStyle
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -442,7 +445,15 @@ fun LiquidGlassDialog(
                     content = content,
                 )
 
-                if (dismissButton != null || confirmButton != null) {
+                if (dismissButton != null && confirmButton == null) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
+                    ) {
+                        dismissButton()
+                    }
+                } else if (dismissButton != null || confirmButton != null) {
                     FlowRow(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -523,6 +534,15 @@ fun LiquidGlassActionButton(
             fontSize = 13.sp,
             fontWeight = if (primary || destructive) FontWeight.SemiBold else FontWeight.Medium,
             maxLines = 1,
+            textAlign = TextAlign.Center,
+            style = TextStyle(
+                lineHeight = 16.sp,
+                platformStyle = PlatformTextStyle(includeFontPadding = false),
+                lineHeightStyle = LineHeightStyle(
+                    alignment = LineHeightStyle.Alignment.Center,
+                    trim = LineHeightStyle.Trim.Both,
+                ),
+            ),
         )
     }
 }

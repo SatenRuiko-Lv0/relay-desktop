@@ -223,9 +223,9 @@ class AuditUiAndLifecycleFixesTest {
             controller.onSessionActiveChanged(active = true, autoLandscape = true),
         )
 
-        // Exiting session resets manual override and returns UNSPECIFIED
+        // Exiting session resets manual override and snaps back to portrait
         assertEquals(
-            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED,
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,
             controller.onSessionActiveChanged(active = false, autoLandscape = true),
         )
         assertFalse(controller.sessionActive)
@@ -237,18 +237,63 @@ class AuditUiAndLifecycleFixesTest {
             controller.onSessionActiveChanged(active = true, autoLandscape = true),
         )
 
-        // Entering freeform/multi-window clears orientation lock and stops re-hiding system bars
+        // Entering freeform/multi-window keeps landscape orientation when autoLandscape is enabled
+        // while stopping immersive system-bar re-hiding.
         assertEquals(
-            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED,
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
             controller.onMultiWindowModeChanged(inMultiWindow = true, autoLandscape = true),
         )
         assertFalse(controller.shouldReapplyImmersiveSystemBarsOnFocus())
         assertEquals(
-            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED,
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
             controller.onSessionActiveChanged(active = true, autoLandscape = true, isMultiWindow = true),
         )
 
-        // Leaving multi-window restores autoLandscape and immersive bar policy
+        // Exiting session while still inside floating mini-window snaps orientation to portrait
+        assertEquals(
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,
+            controller.onSessionActiveChanged(active = false, autoLandscape = true, isMultiWindow = true),
+        )
+        // Leaving mini-window back to fullscreen while on MainShell stays portrait
+        assertEquals(
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,
+            controller.onMultiWindowModeChanged(inMultiWindow = false, autoLandscape = true),
+        )
+        // Entering a new session from a portrait floating mini-window auto-rotates to landscape
+        assertEquals(
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
+            controller.onSessionActiveChanged(active = true, autoLandscape = true, isMultiWindow = true),
+        )
+        assertFalse(controller.shouldReapplyImmersiveSystemBarsOnFocus())
+
+        // Manual orientation toggle inside floating mini-window overrides to portrait and is preserved
+        assertEquals(
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,
+            controller.onUserToggleOrientation(isCurrentlyLandscape = true),
+        )
+        assertNull(
+            "Re-invoking onSessionActiveChanged inside mini-window must preserve manual portrait override",
+            controller.onSessionActiveChanged(active = true, autoLandscape = true, isMultiWindow = true),
+        )
+        assertEquals(
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,
+            controller.onMultiWindowModeChanged(inMultiWindow = false, autoLandscape = true),
+        )
+        assertTrue(controller.shouldReapplyImmersiveSystemBarsOnFocus())
+
+        // Exit and re-enter fullscreen, then enter/leave multi-window without override -> landscape restored
+        assertEquals(
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,
+            controller.onSessionActiveChanged(active = false, autoLandscape = true, isMultiWindow = false),
+        )
+        assertEquals(
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
+            controller.onSessionActiveChanged(active = true, autoLandscape = true, isMultiWindow = false),
+        )
+        assertEquals(
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
+            controller.onMultiWindowModeChanged(inMultiWindow = true, autoLandscape = true),
+        )
         assertEquals(
             ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
             controller.onMultiWindowModeChanged(inMultiWindow = false, autoLandscape = true),

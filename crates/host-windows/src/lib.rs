@@ -70,7 +70,8 @@ fn format_audit_transport(
                 | TransportKind::QuicLanDirect
                 | TransportKind::WssLanDirect,
             ) => "LanDirect",
-            Some(TransportKind::TcpRelay | TransportKind::Quic | TransportKind::Wss) => "TcpRelay",
+            Some(TransportKind::Quic) => "UdpRelay",
+            Some(TransportKind::TcpRelay | TransportKind::Wss) => "TcpRelay",
             Some(TransportKind::Mock) | None => "",
         },
     }
@@ -519,6 +520,23 @@ pub(crate) fn should_reject_monitor_switch_while_locked(
     host_locked && requested_index != primary_index
 }
 
+/// Resolves the effective host lock state from an OS poll against the short post-`LockWorkStation`
+/// transition guard (`lock_guard_until_ms`, monotonic ms from `session_clock_epoch`).
+/// Returns `(effective_locked, should_clear_guard)`.
+fn resolve_polled_lock_state(
+    os_locked: bool,
+    now_ms: u64,
+    lock_guard_until_ms: u64,
+) -> (bool, bool) {
+    if os_locked {
+        (true, lock_guard_until_ms != 0)
+    } else if lock_guard_until_ms != 0 && now_ms < lock_guard_until_ms {
+        (true, false)
+    } else {
+        (false, lock_guard_until_ms != 0)
+    }
+}
+
 fn primary_monitor_index(list: &core_proto::MonitorList) -> u32 {
     list.monitors
         .iter()
@@ -865,6 +883,7 @@ impl HostRuntime {
         let client_supports_monitors = Arc::new(AtomicBool::new(false));
         let client_supports_lock_state = Arc::new(AtomicBool::new(false));
         let host_locked_flag = Arc::new(AtomicBool::new(false));
+        let lock_transition_guard_until_ms = Arc::new(AtomicU64::new(0));
         let last_lock_hint: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let cap_clear_ref = Arc::clone(&cap_to_enc);
         let enc_clear_ref = Arc::clone(&enc_to_tx);
@@ -1634,6 +1653,7 @@ impl HostRuntime {
             let supports_monitors_ev = Arc::clone(&client_supports_monitors);
             let supports_lock_ev = Arc::clone(&client_supports_lock_state);
             let host_locked_ev = Arc::clone(&host_locked_flag);
+            let lock_guard_ev = Arc::clone(&lock_transition_guard_until_ms);
             let last_lock_hint_ev = Arc::clone(&last_lock_hint);
             let clear_queues_ev = Arc::clone(&clear_media_queues);
             let ipc = Arc::clone(&ipc_state);
@@ -1706,6 +1726,7 @@ impl HostRuntime {
                             }
                             preview_mode_ev.store(false, Ordering::Release);
                             preview_dual_atlas_ev.store(false, Ordering::Release);
+                            lock_guard_ev.store(0, Ordering::Release);
                             ctrl.reset_session_caches();
                             *pending_cursor_tx.lock().unwrap() = None;
                             supports_monitors_ev.store(false, Ordering::Release);
@@ -1835,7 +1856,8 @@ impl HostRuntime {
                             connected.store(false, Ordering::Release);
                             *pending_cursor_tx.lock().unwrap() = None;
                             supports_monitors_ev.store(false, Ordering::Release);
-                            supports_lock_ev.store(false, Ordering::Release);
+                            supports_lock_ev.store(true, Ordering::Release);
+                            lock_guard_ev.store(0, Ordering::Release);
                             manual_disp_ev.store(false, Ordering::Release);
                             let st = handle.stats();
                             last_connected_transport = st.active_transport;
@@ -2120,6 +2142,7 @@ impl HostRuntime {
                             }
                             preview_mode_ev.store(false, Ordering::Release);
                             preview_dual_atlas_ev.store(false, Ordering::Release);
+                            lock_guard_ev.store(0, Ordering::Release);
                             ctrl.reset_session_caches();
                             *pending_cursor_tx.lock().unwrap() = None;
                             supports_monitors_ev.store(false, Ordering::Release);
@@ -2233,7 +2256,14 @@ impl HostRuntime {
                         SessionEvent::SystemAction(action) => {
                             supports_lock_ev.store(true, Ordering::Release);
                             if preview_mode_ev.load(Ordering::Acquire)
-                                && !matches!(action, SystemAction::QueryLockState)
+                                && !matches!(
+                                    action,
+                                    SystemAction::QueryLockState
+                                        | SystemAction::LockScreen
+                                        | SystemAction::Restart
+                                        | SystemAction::Shutdown
+                                        | SystemAction::UnlockScreen { .. }
+                                )
                             {
                                 debug!(?action, "ignored SystemAction while in preview mode");
                                 continue;
@@ -2270,6 +2300,26 @@ impl HostRuntime {
                                         .await
                                         .unwrap_or(false);
                                         let hint = res.err().map(|e| format!("锁屏失败: {e}"));
+                                        if hint.is_none() {
+                                            lock_guard_ev.store(
+                                                (start_instant.elapsed().as_millis() as u64)
+                                                    .saturating_add(1_200),
+                                                Ordering::Release,
+                                            );
+                                            host_locked_ev.store(true, Ordering::Release);
+                                            preview_dual_atlas_ev.store(false, Ordering::Release);
+                                            update_announce_screen_state(
+                                                &ipc.announce_status_tx,
+                                                true,
+                                                HostScreenState::Locked,
+                                            );
+                                            bump_vcfg_and_idr(
+                                                &ev_vcfg_gen,
+                                                &need_vcfg,
+                                                &idr_flag,
+                                            );
+                                            wake_ev.notify();
+                                        }
                                         let _ = sess
                                             .send_host_lock_state(HostLockState {
                                                 locked: hint.is_none(),
@@ -2296,6 +2346,7 @@ impl HostRuntime {
                                 }
                                 SystemAction::UnlockScreen { mut credential } => {
                                     info!("remote client requested UnlockScreen");
+                                    lock_guard_ev.store(0, Ordering::Release);
                                     if dry {
                                         system_ops::zeroize_string(&mut credential);
                                         let _ = sess
@@ -2313,7 +2364,13 @@ impl HostRuntime {
                                         let idr_unlock = Arc::clone(&idr_flag);
                                         let dxgi_recovery_unlock = Arc::clone(&dxgi_recovery_ev);
                                         let locked_unlock = Arc::clone(&host_locked_ev);
+                                        let lock_guard_unlock = Arc::clone(&lock_guard_ev);
                                         let hint_unlock = Arc::clone(&last_lock_hint_ev);
+                                        let ipc_unlock = Arc::clone(&ipc);
+                                        let preview_mode_unlock = Arc::clone(&preview_mode_ev);
+                                        let preview_dual_atlas_unlock =
+                                            Arc::clone(&preview_dual_atlas_ev);
+                                        let wake_unlock = Arc::clone(&wake_ev);
                                         tokio::spawn(async move {
                                             let res = tokio::task::spawn_blocking(move || {
                                                 let r = system_ops::request_service_unlock(&credential);
@@ -2334,9 +2391,27 @@ impl HostRuntime {
                                             .await;
                                             let next_state = match res {
                                                 Ok((Ok(()), locked, svc)) => {
+                                                    if !locked {
+                                                        lock_guard_unlock.store(0, Ordering::Release);
+                                                    }
                                                     locked_unlock.store(locked, Ordering::Release);
                                                     if !locked {
                                                         *hint_unlock.lock().unwrap() = None;
+                                                        update_announce_screen_state(
+                                                            &ipc_unlock.announce_status_tx,
+                                                            false,
+                                                            HostScreenState::Active,
+                                                        );
+                                                        if preview_mode_unlock.load(Ordering::Acquire)
+                                                            && ipc_unlock
+                                                                .current_monitor_list()
+                                                                .monitors
+                                                                .len()
+                                                                >= 2
+                                                        {
+                                                            preview_dual_atlas_unlock
+                                                                .store(true, Ordering::Release);
+                                                        }
                                                         bump_vcfg_and_idr(
                                                             &vcfg_gen_unlock,
                                                             &need_vcfg_unlock,
@@ -2344,6 +2419,7 @@ impl HostRuntime {
                                                         );
                                                         dxgi_recovery_unlock
                                                             .store(true, Ordering::Release);
+                                                        wake_unlock.notify();
                                                     }
                                                     HostLockState {
                                                         locked,
@@ -2353,9 +2429,27 @@ impl HostRuntime {
                                                     }
                                                 }
                                                 Ok((Err(msg), locked, svc)) => {
+                                                    if !locked {
+                                                        lock_guard_unlock.store(0, Ordering::Release);
+                                                    }
                                                     locked_unlock.store(locked, Ordering::Release);
                                                     if !locked {
                                                         *hint_unlock.lock().unwrap() = None;
+                                                        update_announce_screen_state(
+                                                            &ipc_unlock.announce_status_tx,
+                                                            false,
+                                                            HostScreenState::Active,
+                                                        );
+                                                        if preview_mode_unlock.load(Ordering::Acquire)
+                                                            && ipc_unlock
+                                                                .current_monitor_list()
+                                                                .monitors
+                                                                .len()
+                                                                >= 2
+                                                        {
+                                                            preview_dual_atlas_unlock
+                                                                .store(true, Ordering::Release);
+                                                        }
                                                         bump_vcfg_and_idr(
                                                             &vcfg_gen_unlock,
                                                             &need_vcfg_unlock,
@@ -2363,6 +2457,7 @@ impl HostRuntime {
                                                         );
                                                         dxgi_recovery_unlock
                                                             .store(true, Ordering::Release);
+                                                        wake_unlock.notify();
                                                     } else {
                                                         *hint_unlock.lock().unwrap() =
                                                             Some(msg.clone());
@@ -2725,6 +2820,10 @@ impl HostRuntime {
             let supports_monitors_poll = Arc::clone(&client_supports_monitors);
             let supports_lock_poll = Arc::clone(&client_supports_lock_state);
             let host_locked_poll = Arc::clone(&host_locked_flag);
+            let lock_guard_poll = Arc::clone(&lock_transition_guard_until_ms);
+            let clock_poll = session_clock_epoch;
+            let preview_dual_atlas_poll = Arc::clone(&preview_dual_atlas_req);
+            let wake_poll = Arc::clone(&capture_wake);
             let last_lock_hint_poll = Arc::clone(&last_lock_hint);
             let dxgi_recovery_poll = Arc::clone(&force_dxgi_recovery_flag);
             let mon_notify_poll = Arc::clone(&monitor_list_notify);
@@ -2785,7 +2884,7 @@ impl HostRuntime {
                                 }
                             }
                             lock_div = lock_div.wrapping_add(1);
-                            if lock_div.is_multiple_of(4) {
+                            if lock_div.is_multiple_of(3) {
                                 // Offload lock-state query so Tokio's event loop is never stalled,
                                 // and always keep `host_locked_flag` fresh even before QueryLockState.
                                 if !dry_poll
@@ -2801,8 +2900,20 @@ impl HostRuntime {
                                     let busy_done = Arc::clone(&lock_poll_busy);
                                     let out_cell = Arc::clone(&lock_poll_state);
                                     let locked_flag_bg = Arc::clone(&host_locked_poll);
+                                    let lock_guard_bg = Arc::clone(&lock_guard_poll);
+                                    let clock_bg = clock_poll;
                                     tokio::task::spawn_blocking(move || {
-                                        let locked = system_ops::is_session_locked();
+                                        let os_locked = system_ops::is_session_locked();
+                                        let now_ms = clock_bg.elapsed().as_millis() as u64;
+                                        let guard_until = lock_guard_bg.load(Ordering::Acquire);
+                                        let (locked, clear_guard) = resolve_polled_lock_state(
+                                            os_locked,
+                                            now_ms,
+                                            guard_until,
+                                        );
+                                        if clear_guard {
+                                            lock_guard_bg.store(0, Ordering::Release);
+                                        }
                                         let svc_ready =
                                             system_ops::cached_service_status().pipe_ready;
                                         let prev_locked =
@@ -2811,12 +2922,28 @@ impl HostRuntime {
                                         busy_done.store(false, Ordering::Release);
                                     });
                                 } else if dry_poll {
+                                    lock_guard_poll.store(0, Ordering::Release);
                                     let prev_locked = host_locked_poll.swap(false, Ordering::AcqRel);
                                     *lock_poll_state.lock().unwrap() = Some((false, false, prev_locked));
                                 }
                                 let polled = lock_poll_state.lock().unwrap().take();
                                 if let Some((locked, svc_ready, prev_locked_global)) = polled {
                                     if locked {
+                                        if !prev_locked_global {
+                                            preview_dual_atlas_poll.store(false, Ordering::Release);
+                                            update_announce_screen_state(
+                                                &ipc_poll.announce_status_tx,
+                                                true,
+                                                HostScreenState::Locked,
+                                            );
+                                            ipc_poll
+                                                .need_video_config_flag
+                                                .store(true, Ordering::Release);
+                                            ipc_poll
+                                                .force_idr_flag
+                                                .store(true, Ordering::Release);
+                                            wake_poll.notify();
+                                        }
                                         let list_now = ipc_poll.current_monitor_list();
                                         let primary_idx = primary_monitor_index(&list_now);
                                         if list_now.active_index != primary_idx {
@@ -2841,6 +2968,16 @@ impl HostRuntime {
                                         // Desktop just unlocked: stay on primary monitor, always
                                         // trigger fresh VideoConfig + IDR and immediate WGC -> DXGI
                                         // capture recovery even if client never polled QueryLockState.
+                                        update_announce_screen_state(
+                                            &ipc_poll.announce_status_tx,
+                                            false,
+                                            HostScreenState::Active,
+                                        );
+                                        if preview_mode_poll.load(Ordering::Acquire)
+                                            && ipc_poll.current_monitor_list().monitors.len() >= 2
+                                        {
+                                            preview_dual_atlas_poll.store(true, Ordering::Release);
+                                        }
                                         ipc_poll
                                             .need_video_config_flag
                                             .store(true, Ordering::Release);
@@ -2848,6 +2985,7 @@ impl HostRuntime {
                                             .force_idr_flag
                                             .store(true, Ordering::Release);
                                         dxgi_recovery_poll.store(true, Ordering::Release);
+                                        wake_poll.notify();
                                         if supports_monitors_poll.load(Ordering::Acquire) {
                                             let list = ipc_poll.current_monitor_list();
                                             let _ = sess_poll.send_monitor_list(list).await;
@@ -3716,7 +3854,14 @@ fn run_capture_thread(
                 no_frame_since = None;
                 last_winlogon_ping = None;
             }
-            if last_winlogon_ping.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
+            let ping_interval = if last_frame.is_some() {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_millis(250)
+            };
+            if last_winlogon_ping.is_none_or(|t| t.elapsed() >= ping_interval)
+                && (last_frame.is_some() || system_ops::is_session_locked())
+            {
                 let _ = system_ops::ensure_winlogon_capture_active();
                 last_winlogon_ping = Some(Instant::now());
             }
@@ -3734,7 +3879,9 @@ fn run_capture_thread(
                     last_frame = Some(frame.clone());
                     last_resend_at = None;
                     if watch_on
-                        && last_preview_sent_at.is_none_or(|t| t.elapsed() >= PREVIEW_INTERVAL)
+                        && (last_preview_sent_at.is_none_or(|t| t.elapsed() >= PREVIEW_INTERVAL)
+                            || last_preview_state != HostScreenState::Locked
+                            || !last_preview_locked)
                         && (frame.frame_hash != last_preview_hash
                             || last_preview_state != HostScreenState::Locked
                             || !last_preview_locked)
@@ -3805,7 +3952,12 @@ fn run_capture_thread(
                     }
                 }
             }
-            sleeper.sleep_until(Instant::now() + Duration::from_millis(50));
+            let lock_wait = if last_frame.is_some() {
+                Duration::from_millis(50)
+            } else {
+                Duration::from_millis(35)
+            };
+            sleeper.sleep_until(Instant::now() + lock_wait);
             continue;
         } else if was_host_locked {
             // Desktop just unlocked: tear down Winlogon bridge and re-acquire DXGI cleanly.
@@ -3908,22 +4060,30 @@ fn run_capture_thread(
                 let mut target_frame_out: Option<CapturedFrame> = None;
                 if let Some(ref mut c) = capturer {
                     c.set_zero_copy_gpu(false);
-                    match c.capture_next() {
-                        Ok(Some(frame)) => {
-                            last_frame = Some(frame.clone());
-                            target_frame_out = Some(frame);
+                    let primary_warmup = if last_frame.is_none() { 4 } else { 1 };
+                    for attempt in 0..primary_warmup {
+                        if attempt > 0 {
+                            std::thread::sleep(Duration::from_millis(16));
                         }
-                        Ok(None) => {
-                            target_frame_out = last_frame
-                                .as_ref()
-                                .and_then(materialize_cpu_frame);
-                        }
-                        Err(err) => {
-                            debug!(%err, monitor_index = target.monitor_index, "live preview atlas primary capture error");
-                            capturer = None;
-                            target_frame_out = last_frame
-                                .as_ref()
-                                .and_then(materialize_cpu_frame);
+                        match c.capture_next() {
+                            Ok(Some(frame)) => {
+                                last_frame = Some(frame.clone());
+                                target_frame_out = Some(frame);
+                                break;
+                            }
+                            Ok(None) => {
+                                target_frame_out = last_frame
+                                    .as_ref()
+                                    .and_then(materialize_cpu_frame);
+                            }
+                            Err(err) => {
+                                debug!(%err, monitor_index = target.monitor_index, "live preview atlas primary capture error");
+                                capturer = None;
+                                target_frame_out = last_frame
+                                    .as_ref()
+                                    .and_then(materialize_cpu_frame);
+                                break;
+                            }
                         }
                     }
                 }
@@ -4045,7 +4205,9 @@ fn run_capture_thread(
                         ^ ((bottom.width as u64) << 40)
                         ^ ((bottom.height as u64) << 52);
                     if watch_on
-                        && last_preview_sent_at.is_none_or(|t| t.elapsed() >= PREVIEW_INTERVAL)
+                        && (last_preview_sent_at.is_none_or(|t| t.elapsed() >= PREVIEW_INTERVAL)
+                            || last_preview_state != HostScreenState::Active
+                            || last_preview_locked)
                     {
                         if disp_mgr.current().privacy_screen {
                             let _ = preview_enc_tx.try_send(PreviewEncodeJob::MetadataOnly {
@@ -4207,8 +4369,10 @@ fn run_capture_thread(
                 last_static = cur_static;
                 c.set_static_mode(cur_static);
             }
-            let preview_jpeg_due =
-                watch_on && last_preview_sent_at.is_none_or(|t| t.elapsed() >= PREVIEW_INTERVAL);
+            let preview_jpeg_due = watch_on
+                && (last_preview_sent_at.is_none_or(|t| t.elapsed() >= PREVIEW_INTERVAL)
+                    || last_preview_state != HostScreenState::Active
+                    || last_preview_locked);
             c.set_zero_copy_gpu(
                 allow_zero_copy_gpu
                     && !preview_jpeg_due
@@ -4228,7 +4392,9 @@ fn run_capture_thread(
                     last_resend_at = None;
                     no_frame_since = None;
                     if watch_on
-                        && last_preview_sent_at.is_none_or(|t| t.elapsed() >= PREVIEW_INTERVAL)
+                        && (last_preview_sent_at.is_none_or(|t| t.elapsed() >= PREVIEW_INTERVAL)
+                            || last_preview_state != HostScreenState::Active
+                            || last_preview_locked)
                         && (frame.frame_hash != last_preview_hash
                             || last_preview_state != HostScreenState::Active
                             || last_preview_locked)
@@ -5052,5 +5218,19 @@ mod pacing_tests {
         assert!(!should_reject_monitor_switch_while_locked(false, 1, 0));
         assert!(!should_reject_monitor_switch_while_locked(true, 1, 1));
         assert!(should_reject_monitor_switch_while_locked(true, 0, 1));
+    }
+
+    #[test]
+    fn polled_lock_state_guard_prevents_transition_bounce() {
+        // Active guard holds locked=true while OS async transition finishes
+        assert_eq!(resolve_polled_lock_state(false, 500, 1_200), (true, false));
+        // Once OS reports locked=true, guard is cleared immediately
+        assert_eq!(resolve_polled_lock_state(true, 600, 1_200), (true, true));
+        // Expired guard releases back to unlocked and clears guard
+        assert_eq!(resolve_polled_lock_state(false, 1_200, 1_200), (false, true));
+        assert_eq!(resolve_polled_lock_state(false, 1_500, 1_200), (false, true));
+        // No guard passes OS state straight through
+        assert_eq!(resolve_polled_lock_state(false, 500, 0), (false, false));
+        assert_eq!(resolve_polled_lock_state(true, 500, 0), (true, false));
     }
 }

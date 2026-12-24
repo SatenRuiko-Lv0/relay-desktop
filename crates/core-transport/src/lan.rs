@@ -31,7 +31,9 @@ use core_proto::{
 };
 
 use crate::error::TransportError;
-use crate::quic::QuicRecvState;
+use crate::quic::{
+    send_fec_datagrams_on_conn, spawn_datagram_fec_reader, QuicMediaReceiver, QuicRecvState,
+};
 use crate::stun::{
     default_stun_servers, discover_stun_parallel, looks_like_rfc5389_binding_response, NatType,
     StunDiscovery, StunTransport, DEFAULT_STUN_DISCOVERY_BUDGET,
@@ -1884,6 +1886,8 @@ impl LanDirectListener {
         tcfg.stream_receive_window((4 * 1024 * 1024u32).into());
         tcfg.receive_window((8 * 1024 * 1024u32).into());
         tcfg.send_window(8 * 1024 * 1024);
+        tcfg.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
+        tcfg.datagram_send_buffer_size(4 * 1024 * 1024);
         tcfg.keep_alive_interval(Some(LAN_MEDIA_KEEPALIVE));
         if let Ok(idle) = LAN_MEDIA_IDLE_TIMEOUT.try_into() {
             tcfg.max_idle_timeout(Some(idle));
@@ -2431,8 +2435,10 @@ pub struct QuicDirectMedia {
     endpoint: Option<quinn::Endpoint>,
     connection: quinn::Connection,
     remote_addr: SocketAddr,
+    dgram_msg_seq: AtomicU32,
+    dgram_task: Mutex<Option<JoinHandle<()>>>,
     tx: Mutex<Option<quinn::SendStream>>,
-    rx: Mutex<Option<QuicRecvState>>,
+    rx: Mutex<Option<QuicMediaReceiver>>,
     ctrl_tx: Mutex<Option<quinn::SendStream>>,
     ctrl_rx: Mutex<Option<QuicRecvState>>,
     ctrl_active: AtomicBool,
@@ -2495,6 +2501,8 @@ impl QuicDirectMedia {
         tcfg.stream_receive_window((4 * 1024 * 1024u32).into());
         tcfg.receive_window((8 * 1024 * 1024u32).into());
         tcfg.send_window(8 * 1024 * 1024);
+        tcfg.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
+        tcfg.datagram_send_buffer_size(4 * 1024 * 1024);
         tcfg.keep_alive_interval(Some(LAN_MEDIA_KEEPALIVE));
         if let Ok(idle) = LAN_MEDIA_IDLE_TIMEOUT.try_into() {
             tcfg.max_idle_timeout(Some(idle));
@@ -2546,12 +2554,20 @@ impl QuicDirectMedia {
     ) -> Self {
         let remote_addr = conn.remote_address();
         let (closed_tx, _closed_rx) = watch::channel(false);
+        let (dgram_rx, dgram_task) = if conn.max_datagram_size().is_some() {
+            let (rx, task) = spawn_datagram_fec_reader(conn.clone(), closed_tx.subscribe());
+            (Some(rx), Some(task))
+        } else {
+            (None, None)
+        };
         Self {
             endpoint,
             connection: conn,
             remote_addr,
+            dgram_msg_seq: AtomicU32::new(1),
+            dgram_task: Mutex::new(dgram_task),
             tx: Mutex::new(Some(send)),
-            rx: Mutex::new(Some(QuicRecvState::new(recv))),
+            rx: Mutex::new(Some(QuicMediaReceiver::new(recv, dgram_rx))),
             ctrl_tx: Mutex::new(None),
             ctrl_rx: Mutex::new(None),
             ctrl_active: AtomicBool::new(false),
@@ -2713,12 +2729,23 @@ impl QuicDirectMedia {
             Some((s, r)) => (Some(s), Some(r)),
             None => (None, None),
         };
+        let (dgram_rx, dgram_task) = if connection.max_datagram_size().is_some() {
+            let (rx, task) = spawn_datagram_fec_reader(connection.clone(), closed_tx.subscribe());
+            (Some(rx), Some(task))
+        } else {
+            (None, None)
+        };
         Self {
             endpoint: None,
             connection,
             remote_addr,
+            dgram_msg_seq: AtomicU32::new(1),
+            dgram_task: Mutex::new(dgram_task),
             tx: Mutex::new(Some(send)),
-            rx: Mutex::new(Some(recv)),
+            rx: Mutex::new(Some(QuicMediaReceiver {
+                stream: recv,
+                dgram_rx,
+            })),
             ctrl_tx: Mutex::new(ctrl_send),
             ctrl_rx: Mutex::new(ctrl_recv),
             ctrl_active: AtomicBool::new(has_ctrl),
@@ -2943,6 +2970,19 @@ impl QuicDirectMedia {
         })
     }
 
+    pub async fn send_unreliable(
+        &self,
+        record: &[u8],
+        high_redundancy: bool,
+    ) -> Result<SendMetrics, TransportError> {
+        let msg_id = self.dgram_msg_seq.fetch_add(1, Ordering::Relaxed);
+        if send_fec_datagrams_on_conn(&self.connection, msg_id, record, high_redundancy)? {
+            self.stall.record(0);
+            return Ok(SendMetrics { send_stall_ms: 0 });
+        }
+        self.send(record).await
+    }
+
     pub async fn recv(&self) -> Result<TransportMessage, TransportError> {
         let mut closed_rx = self.closed_tx.subscribe();
         if *closed_rx.borrow() {
@@ -2959,7 +2999,7 @@ impl QuicDirectMedia {
                     }
                     continue;
                 }
-                r = recv.read_record() => break r?,
+                r = recv.read_next() => break r?,
             }
         };
         if buf.len() > MAX_WIRE_RECORD_LEN {
@@ -2985,6 +3025,13 @@ impl QuicDirectMedia {
 
     pub async fn close(&self) {
         let _ = self.closed_tx.send(true);
+        if let Ok(mut dg) =
+            tokio::time::timeout(Duration::from_millis(50), self.dgram_task.lock()).await
+        {
+            if let Some(task) = dg.take() {
+                task.abort();
+            }
+        }
         let contended = self.tx.try_lock().is_err();
         if let Ok(mut guard) =
             tokio::time::timeout(Duration::from_millis(100), self.tx.lock()).await
@@ -3677,6 +3724,30 @@ impl Transport for LanTransport {
             }
         }
         self.inner.send(channel, record).await
+    }
+
+    async fn send_media_unreliable(
+        &self,
+        record: &[u8],
+        high_redundancy: bool,
+    ) -> Result<SendMetrics, TransportError> {
+        let maybe_direct = self.state.direct_media.read().await.clone();
+        if let Some(direct) = maybe_direct {
+            match direct.send_unreliable(record, high_redundancy).await {
+                Ok(metrics) => return Ok(metrics),
+                Err(err) => {
+                    self.revert_to_relay_media().await;
+                    if self.inner.is_media_open() {
+                        return self.inner.send_media_unreliable(record, high_redundancy).await;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        if self.state.media_reopening.load(Ordering::Acquire) {
+            let _wait_reopen = self.state.media_reopen_lock.lock().await;
+        }
+        self.inner.send_media_unreliable(record, high_redundancy).await
     }
 
     async fn recv(&self, channel: Channel) -> Result<TransportMessage, TransportError> {

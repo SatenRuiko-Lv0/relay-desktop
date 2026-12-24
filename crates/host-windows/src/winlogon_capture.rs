@@ -560,7 +560,8 @@ mod win_impl {
     };
 
     const STOP_EVENT_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)S:(ML;;NW;;;ME)";
-    const MAX_DXGI_EMPTY_TICKS: u32 = 10;
+    const MAX_DXGI_EMPTY_TICKS: u32 = 2;
+    const WINLOGON_STARTUP_GRACE: Duration = Duration::from_millis(600);
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(Some(0)).collect()
@@ -873,8 +874,12 @@ mod win_impl {
         }
     }
 
-    fn should_stop(shm_ptr: *mut u8, stop_event: Option<HANDLE>) -> bool {
-        if !is_session_locked() {
+    fn should_stop(
+        shm_ptr: *mut u8,
+        stop_event: Option<HANDLE>,
+        startup_grace_until: Instant,
+    ) -> bool {
+        if Instant::now() >= startup_grace_until && !is_session_locked() {
             return true;
         }
         if let Some(ev) = stop_event {
@@ -895,14 +900,19 @@ mod win_impl {
         let _stop_guard = stop_ev.map(HandleGuard);
         let shm_addr = shm.ptr as usize;
         let stop_ev_addr = stop_ev.map(|h| h.0 as usize).unwrap_or(0);
+        let startup_grace_until = Instant::now() + WINLOGON_STARTUP_GRACE;
 
         let frame_interval = Duration::from_millis(WINLOGON_FRAME_INTERVAL_MS);
 
         // Outer supervisor follows Windows 11 lock-screen desktop transitions (`Default` for
         // `LockApp.exe` curtain <-> `Winlogon` for `LogonUI.exe`) strictly while WTS is locked,
         // spawning a clean thread per desktop so `SetThreadDesktop` never hits `ERROR_BUSY (170)`.
-        while !should_stop(shm.ptr, stop_ev) {
+        while !should_stop(shm.ptr, stop_ev, startup_grace_until) {
             if !is_explicitly_wts_locked() {
+                if Instant::now() < startup_grace_until {
+                    std::thread::sleep(Duration::from_millis(30));
+                    continue;
+                }
                 break;
             }
             let Some(target_desktop) = query_active_input_desktop_name() else {
@@ -940,7 +950,7 @@ mod win_impl {
                     let mut dxgi_has_frame = false;
                     let mut gdi: Option<GdiCapturer> = None;
 
-                    while !should_stop(shm_ptr, stop_ev_opt) {
+                    while !should_stop(shm_ptr, stop_ev_opt, startup_grace_until) {
                         if let Some(cur_desk) = query_active_input_desktop_name() {
                             if !cur_desk.eq_ignore_ascii_case(&target_cmp) {
                                 break;

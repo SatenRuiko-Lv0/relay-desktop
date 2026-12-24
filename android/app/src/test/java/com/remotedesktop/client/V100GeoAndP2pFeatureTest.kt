@@ -140,7 +140,7 @@ class V100GeoAndP2pFeatureTest {
 
         every { controller1.deviceId() } returns "dev-1"
         every { controller1.listPairedHosts() } returns emptyList()
-        every { controller1.transportMode() } returns FfiTransportMode.TCP_RELAY
+        every { controller1.transportMode() } returns FfiTransportMode.FORCE_QUIC
         every { controller1.state() } returns FfiSessionState.Disconnected
         every { controller1.saveRelayConfigUri("rp-cfg://v1/relay") } returns relayCfg
         every { controller1.fetchRelayGeoPolicy(relayCfg) } returns overseasStatus andThenThrows FfiException.Transport("unknown action")
@@ -189,11 +189,11 @@ class V100GeoAndP2pFeatureTest {
         assertFalse(bridge1.relayGeoPolicy.value.supported)
         assertNull(bridge1.relayGeoPolicy.value.error)
 
-        // Simplified 2-mode toggle when ALREADY on TCP_RELAY skips setTransportMode() to preserve in-flight handshake
+        // Simplified 2-mode toggle when ALREADY on FORCE_QUIC skips setTransportMode() to preserve in-flight handshake
         bridge1.selectSimplifiedNetworkMode(p2pDirect = false)
         advanceUntilIdle()
         assertFalse(bridge1.p2pEnabled.value)
-        assertEquals(FfiTransportMode.TCP_RELAY, bridge1.transportMode.value)
+        assertEquals(FfiTransportMode.FORCE_QUIC, bridge1.transportMode.value)
         verify(exactly = 0) { controller1.setTransportMode(any()) }
         verify(exactly = 1) { controller1.setP2pEnabled(false) }
 
@@ -210,14 +210,13 @@ class V100GeoAndP2pFeatureTest {
         advanceUntilIdle()
 
         // New RustBridge reads persisted p2pEnabled=false and syncs it on initialize(),
-        // and switches transportMode -> TCP_RELAY only when controller wasn't already on TCP_RELAY
+        // and enforces FORCE_QUIC on initialize() if controller wasn't already on FORCE_QUIC.
         val controller2 = mockk<CloseableController>(relaxed = true)
         every { controller2.deviceId() } returns "dev-2"
         every { controller2.listPairedHosts() } returns emptyList()
         every { controller2.transportMode() } returnsMany listOf(
             FfiTransportMode.FORCE_WSS,
-            FfiTransportMode.FORCE_WSS,
-            FfiTransportMode.TCP_RELAY,
+            FfiTransportMode.FORCE_QUIC,
         )
         every { controller2.state() } returns FfiSessionState.Disconnected
 
@@ -231,12 +230,13 @@ class V100GeoAndP2pFeatureTest {
         bridge2.initialize("/tmp/test-geo-2")
         advanceUntilIdle()
         verify(exactly = 1) { controller2.setP2pEnabled(false) }
+        verify(exactly = 1) { controller2.setTransportMode(FfiTransportMode.FORCE_QUIC) }
 
         bridge2.selectSimplifiedNetworkMode(p2pDirect = true)
         advanceUntilIdle()
-        verify(exactly = 1) { controller2.setTransportMode(FfiTransportMode.TCP_RELAY) }
+        verify(exactly = 1) { controller2.setTransportMode(FfiTransportMode.FORCE_QUIC) }
         verify(exactly = 1) { controller2.setP2pEnabled(true) }
-        assertEquals(FfiTransportMode.TCP_RELAY, bridge2.transportMode.value)
+        assertEquals(FfiTransportMode.FORCE_QUIC, bridge2.transportMode.value)
         bridge2.close()
         advanceUntilIdle()
     }
@@ -463,12 +463,12 @@ class V100GeoAndP2pFeatureTest {
 
     @Test
     fun `HUD, sidebar, and drawer render distinct P2P, LAN, and Relay transport badges cleanly`() {
-        assertEquals("LAN 直连", formatTransportLabel(FfiTransportKind.TCP_RELAY, FfiDirectPathKind.LAN_DIRECT))
-        assertEquals("P2P IPv6", formatTransportLabel(FfiTransportKind.TCP_RELAY, FfiDirectPathKind.P2P_IPV6))
-        assertEquals("P2P IPv4", formatTransportLabel(FfiTransportKind.TCP_RELAY, FfiDirectPathKind.P2P_IPV4))
-        assertEquals("极速中继", formatTransportLabel(FfiTransportKind.TCP_RELAY, FfiDirectPathKind.NONE))
+        assertEquals("LAN 直连", formatTransportLabel(FfiTransportKind.QUIC, FfiDirectPathKind.LAN_DIRECT))
+        assertEquals("P2P IPv6", formatTransportLabel(FfiTransportKind.QUIC, FfiDirectPathKind.P2P_IPV6))
+        assertEquals("P2P IPv4", formatTransportLabel(FfiTransportKind.QUIC, FfiDirectPathKind.P2P_IPV4))
+        assertEquals("UDP 中继", formatTransportLabel(FfiTransportKind.QUIC, FfiDirectPathKind.NONE))
+        assertEquals("TCP 中继", formatTransportLabel(FfiTransportKind.TCP_RELAY, FfiDirectPathKind.NONE))
         assertEquals("WSS 中继", formatTransportLabel(FfiTransportKind.WSS, FfiDirectPathKind.NONE))
-        assertEquals("QUIC 中继", formatTransportLabel(FfiTransportKind.QUIC, FfiDirectPathKind.NONE))
 
         var stats by mutableStateOf(
             makeStats(
@@ -568,13 +568,13 @@ class V100GeoAndP2pFeatureTest {
         composeRule.onNodeWithText("LAN").assertIsDisplayed()
 
         stats = makeStats(
-            activeTransport = FfiTransportKind.TCP_RELAY,
+            activeTransport = FfiTransportKind.QUIC,
             directPath = FfiDirectPathKind.NONE,
             directControlActive = false,
             ewmaRttMs = 145.0,
         )
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("极速中继").assertIsDisplayed()
+        composeRule.onNodeWithText("UDP 中继").assertIsDisplayed()
         assertEquals(2, composeRule.onAllNodesWithText("145ms").fetchSemanticsNodes().size)
         composeRule.onAllNodesWithText("145ms").onFirst().assertIsDisplayed()
     }

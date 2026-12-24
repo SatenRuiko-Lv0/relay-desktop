@@ -4854,3 +4854,101 @@ async fn lan_transport_revert_to_relay_media_blocks_recv_and_send_until_slow_reo
     lan.close().await.unwrap();
     listener.close();
 }
+
+#[tokio::test]
+async fn quic_happy_eyeballs_multi_addr_skips_0rtt_short_circuit() {
+    let cert = generate_test_cert();
+    let tls_cfg = {
+        let mut cfg = (*build_server_tls(&cert, vec![RP_QUIC_ALPN.to_vec()])).clone();
+        cfg.max_early_data_size = u32::MAX;
+        cfg.send_half_rtt_data = true;
+        Arc::new(cfg)
+    };
+    let quic_crypto = QuicServerConfig::try_from(tls_cfg).unwrap();
+    let server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
+    let ep = quinn::Endpoint::server(
+        server_cfg,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+    )
+    .unwrap();
+    let live_v4 = ep.local_addr().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        while let Some(incoming) = ep.accept().await {
+            tokio::spawn(async move {
+                let Ok(connecting) = incoming.accept() else {
+                    return;
+                };
+                let Ok(conn) = connecting.await else {
+                    return;
+                };
+                if let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let mut hdr = [0u8; RELAY_REGISTER_HEADER_LEN];
+                    if recv.read_exact(&mut hdr).await.is_err() {
+                        return;
+                    }
+                    let plen = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
+                    let mut body = vec![0u8; plen];
+                    if recv.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    let reply = RelayReply {
+                        status: RelayStatus::RegisteredWaiting,
+                        reason: "ok".into(),
+                    };
+                    let _ = send.write_all(&reply.encode().unwrap()).await;
+                    let _ = conn.closed().await;
+                }
+            });
+        }
+    });
+
+    let endpoint_cfg = RelayEndpointConfig {
+        wss_url: format!("wss://localhost:{}/v1/connect", live_v4.port()),
+        quic_addr: Some(format!("localhost:{}", live_v4.port())),
+        relay_token: "happy-eyeballs-tok".into(),
+        tls_sha256: Some(cert.sha256),
+        allow_insecure_local: false,
+    };
+
+    // 1. Warm TLS 1.3 0-RTT session ticket cache on the live IPv4 endpoint.
+    let warm = QuicTransport::connect_control_with_addrs(
+        TransportConnectConfig::new(Role::Host, "room-he-warm", 1, endpoint_cfg.clone()),
+        vec![live_v4],
+    )
+    .await
+    .expect("warmup QUIC connect succeeds");
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    warm.close().await.unwrap();
+
+    // 2. Bind and immediately drop a UDP socket on IPv6 loopback to pick an unused port
+    //    (simulating an unreachable/blackholed IPv6 candidate ahead of the live IPv4 address).
+    let dead_v6 = match std::net::UdpSocket::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0))
+    {
+        Ok(sock) => {
+            let addr = sock.local_addr().unwrap();
+            drop(sock);
+            addr
+        }
+        Err(_) => {
+            // IPv6-less test box: fall back to an unused IPv4 loopback port.
+            let sock = std::net::UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                .unwrap();
+            let addr = sock.local_addr().unwrap();
+            drop(sock);
+            addr
+        }
+    };
+
+    // 3. Multi-addr connect MUST NOT short-circuit on the cached 0-RTT ticket against `dead_v6`,
+    //    and MUST seamlessly connect to `live_v4`.
+    let raced = QuicTransport::connect_control_with_addrs(
+        TransportConnectConfig::new(Role::Host, "room-he-race", 2, endpoint_cfg),
+        vec![dead_v6, live_v4],
+    )
+    .await
+    .expect("multi-addr Happy Eyeballs connect must fall over to live_v4 despite cached 0-RTT ticket");
+    assert_eq!(raced.connection().remote_address(), live_v4);
+    raced.close().await.unwrap();
+    server_task.abort();
+}

@@ -64,8 +64,12 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.LineHeightStyle
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -116,6 +120,7 @@ internal fun HostsTabScreen(
     onUpdateHostPrefs: (String, (HostDevicePrefs) -> HostDevicePrefs) -> Unit = { _, _ -> },
     onSaveHostUnlockPassword: (String, String) -> Boolean = { _, _ -> false },
     onClearHostUnlockPassword: (String) -> Unit = {},
+    onLoadHostUnlockPassword: (String) -> String? = { null },
     onExecuteHostPowerAction: (FfiOnlineHost, FfiSystemAction, (Boolean, String) -> Unit) -> Unit = { _, _, cb -> cb(false, "未就绪") },
     onDismissError: () -> Unit,
     mediaPipeline: MediaPipeline? = null,
@@ -125,6 +130,7 @@ internal fun HostsTabScreen(
     livePreviewVideoSize: Pair<Int, Int>? = null,
     knownHostMonitors: Map<String, List<Pair<Int, Int>>> = emptyMap(),
     p2pEnabled: Boolean = true,
+    livePreviewHostLocked: Boolean? = null,
     livePreviewIsDirect: Boolean? = null,
     onPreparePreviewHandoff: (ImageBitmap?) -> Unit = {},
 ) {
@@ -137,6 +143,8 @@ internal fun HostsTabScreen(
     val colors = MaterialTheme.colorScheme
     val baseDensity = LocalDensity.current
     var settingsTargetHost by remember { mutableStateOf<FfiOnlineHost?>(null) }
+    var unlockTargetHost by remember { mutableStateOf<FfiOnlineHost?>(null) }
+    var unlockPasswordInput by remember { mutableStateOf("") }
 
     val onlineRoomIds = remember(onlineHosts) { onlineHosts.map { it.roomId }.toSet() }
     val offlinePaired = remember(pairedHosts, onlineRoomIds) {
@@ -468,6 +476,24 @@ internal fun HostsTabScreen(
                         livePreviewFirstFrame = livePreviewFirstFrame,
                         livePreviewVideoSize = livePreviewVideoSize,
                         knownMonitorSizes = knownHostMonitors[host.roomId].orEmpty(),
+                        livePreviewHostLocked = livePreviewHostLocked,
+                        silentActionInProgress = silentActionInProgress,
+                        onQuickLock = {
+                            onExecuteHostPowerAction(host, FfiSystemAction.LockScreen) { _, msg ->
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        onQuickUnlock = {
+                            val savedPwd = onLoadHostUnlockPassword(host.roomId)
+                            if (!savedPwd.isNullOrEmpty()) {
+                                onExecuteHostPowerAction(host, FfiSystemAction.UnlockScreen(savedPwd)) { _, msg ->
+                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                }
+                            } else {
+                                unlockPasswordInput = ""
+                                unlockTargetHost = host
+                            }
+                        },
                         onPreparePreviewHandoff = onPreparePreviewHandoff,
                     )
                 }
@@ -580,6 +606,63 @@ internal fun HostsTabScreen(
             },
             onRefreshPreview = onRefreshOnlineHosts,
         )
+    }
+
+    val activeUnlockHost = unlockTargetHost
+    if (activeUnlockHost != null) {
+        val unlockDisplayName = (hostPrefs[activeUnlockHost.roomId]?.alias).orEmpty().ifBlank { activeUnlockHost.hostName }
+        LiquidGlassDialog(
+            onDismissRequest = {
+                unlockPasswordInput = ""
+                unlockTargetHost = null
+            },
+            title = "单机解锁密码",
+            darkSurface = isDark,
+            maxWidthDp = 340.dp,
+            confirmButton = {
+                LiquidGlassActionButton(
+                    label = "保存并解锁",
+                    enabled = unlockPasswordInput.isNotEmpty() && !silentActionInProgress,
+                    primary = true,
+                    darkSurface = isDark,
+                    onClick = {
+                        val pwd = unlockPasswordInput
+                        unlockPasswordInput = ""
+                        unlockTargetHost = null
+                        onSaveHostUnlockPassword(activeUnlockHost.roomId, pwd)
+                        onExecuteHostPowerAction(activeUnlockHost, FfiSystemAction.UnlockScreen(pwd)) { _, msg ->
+                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                )
+            },
+            dismissButton = {
+                LiquidGlassActionButton(
+                    label = "取消",
+                    darkSurface = isDark,
+                    onClick = {
+                        unlockPasswordInput = ""
+                        unlockTargetHost = null
+                    },
+                )
+            },
+        ) {
+            Text(
+                text = "输入「$unlockDisplayName」的 Windows 密码或 PIN，将加密保存至本机 Keystore 并立即解锁。",
+                color = colors.onSurfaceVariant,
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
+            )
+            LiquidGlassTextField(
+                value = unlockPasswordInput,
+                onValueChange = { unlockPasswordInput = it.take(128) },
+                placeholder = "Windows 密码或 PIN",
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                darkSurface = isDark,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
     }
 }
 
@@ -922,6 +1005,10 @@ internal fun OnlineHostCard(
     livePreviewFirstFrame: Boolean = false,
     livePreviewVideoSize: Pair<Int, Int>? = null,
     knownMonitorSizes: List<Pair<Int, Int>> = emptyList(),
+    livePreviewHostLocked: Boolean? = null,
+    silentActionInProgress: Boolean = false,
+    onQuickLock: (() -> Unit)? = null,
+    onQuickUnlock: (() -> Unit)? = null,
     onPreparePreviewHandoff: (ImageBitmap?) -> Unit = {},
 ) {
     val visual = resolveHostCardVisualState(
@@ -945,9 +1032,10 @@ internal fun OnlineHostCard(
         null
     }
     val liveStreamForCard = activeLivePipeline != null
-    val liveDualStream = liveStreamForCard && livePreviewDualAtlas && !visual.isLocked
+    val effectiveLocked = if (liveStreamForCard && livePreviewHostLocked != null) livePreviewHostLocked else visual.isLocked
+    val liveDualStream = liveStreamForCard && livePreviewDualAtlas && !effectiveLocked
     var textureViewRef by remember(host.roomId) { mutableStateOf<TextureView?>(null) }
-    val multiTiles = if (showLive && !visual.isLocked && hostPref.showLivePreview && preview.monitorPreviews.size >= 2) {
+    val multiTiles = if (showLive && !effectiveLocked && hostPref.showLivePreview && preview.monitorPreviews.size >= 2) {
         preview.monitorPreviews
     } else {
         emptyList()
@@ -961,7 +1049,7 @@ internal fun OnlineHostCard(
         else -> emptyList()
     }
     val expectDualWhileConnecting = !livePreviewFirstFrame && effectiveMonitorSizes.size >= 2
-    val showDualLayout = !visual.isLocked && (liveDualStream || expectDualWhileConnecting)
+    val showDualLayout = !effectiveLocked && (liveDualStream || expectDualWhileConnecting)
     val predictedDualLayout = if (effectiveMonitorSizes.size >= 2) {
         computeDualAtlasLayout(
             effectiveMonitorSizes[0].first,
@@ -975,6 +1063,11 @@ internal fun OnlineHostCard(
     val dualBounds = resolveDualAtlasBounds(
         videoSize = if (livePreviewFirstFrame && livePreviewDualAtlas) livePreviewVideoSize else null,
         monitorSizes = effectiveMonitorSizes,
+        primaryHostSize = if (host.width.toInt() > 0 && host.height.toInt() > 0) {
+            host.width.toInt() to host.height.toInt()
+        } else {
+            null
+        },
     )
     val colors = MaterialTheme.colorScheme
     val baseDensity = LocalDensity.current
@@ -983,17 +1076,9 @@ internal fun OnlineHostCard(
     val cardSeamColor = if (!LocalEnableLiquidGlass.current) {
         if (isDark) Color(0xFF141518) else Color.White
     } else if (isDark) {
-        Color(0xFF15171C)
+        Color(0xFF1B1B20)
     } else {
         Color(0xFFF6F7FA)
-    }
-    val compactStatus = when {
-        visual.isScreenOff -> "已息屏"
-        visual.isLocked -> "已锁屏"
-        liveStreamForCard && showDualLayout -> "双屏实时"
-        multiTiles.isNotEmpty() -> "${multiTiles.size} 屏实时"
-        liveStreamForCard && livePreviewFirstFrame -> "实时流"
-        else -> "在线"
     }
 
     ShellCard(
@@ -1253,8 +1338,8 @@ internal fun OnlineHostCard(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 PreviewCornerPill(
-                                    text = if (visual.isLocked) "已锁屏" else "实时",
-                                    dotColor = if (visual.isLocked) warnAmber else okGreen,
+                                    text = if (effectiveLocked) "已锁屏" else "实时",
+                                    dotColor = if (effectiveLocked) warnAmber else okGreen,
                                 )
                                 PreviewCornerPill(
                                     text = "Windows",
@@ -1442,59 +1527,61 @@ internal fun OnlineHostCard(
             }
             }
 
-            // Slim Liquid Glass footer strip BELOW preview + single-host settings gear button
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .then(
-                        if (showDualLayout) {
-                            Modifier.clickable {
-                                onPreparePreviewHandoff(
-                                    if (livePreviewFirstFrame && liveDualStream) {
-                                        captureTextureSnapshot(
-                                            textureViewRef,
-                                            true,
-                                            0,
-                                            dualBounds.topEndFraction,
-                                            dualBounds.bottomStartFraction,
-                                        )
-                                    } else {
-                                        null
-                                    },
-                                )
-                                onConnectMonitor(0)
-                            }
-                        } else if (liveStreamForCard) {
-                            Modifier.clickable {
-                                onPreparePreviewHandoff(
-                                    if (livePreviewFirstFrame) {
-                                        captureTextureSnapshot(textureViewRef, false, null)
-                                    } else {
-                                        null
-                                    },
-                                )
-                                onConnect()
-                            }
-                        } else if (multiTiles.isNotEmpty()) {
-                            Modifier.clickable { onConnectMonitor(0) }
-                        } else {
-                            Modifier
-                        }
-                    )
-                    .padding(start = 10.dp, end = 5.dp, top = 3.dp, bottom = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+            // Slim Liquid Glass footer strip BELOW preview + centered quick lock/unlock pill + settings gear button
+            val showQuickAction = !visual.isScreenOff && (onQuickLock != null || onQuickUnlock != null)
+            CompositionLocalProvider(
+                LocalDensity provides Density(
+                    density = baseDensity.density,
+                    fontScale = baseDensity.fontScale.coerceIn(0.90f, 1.05f),
+                ),
             ) {
-                CompositionLocalProvider(
-                    LocalDensity provides Density(
-                        density = baseDensity.density,
-                        fontScale = baseDensity.fontScale.coerceIn(0.90f, 1.05f),
-                    ),
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(
+                            if (showDualLayout) {
+                                Modifier.clickable {
+                                    onPreparePreviewHandoff(
+                                        if (livePreviewFirstFrame && liveDualStream) {
+                                            captureTextureSnapshot(
+                                                textureViewRef,
+                                                true,
+                                                0,
+                                                dualBounds.topEndFraction,
+                                                dualBounds.bottomStartFraction,
+                                            )
+                                        } else {
+                                            null
+                                        },
+                                    )
+                                    onConnectMonitor(0)
+                                }
+                            } else if (liveStreamForCard) {
+                                Modifier.clickable {
+                                    onPreparePreviewHandoff(
+                                        if (livePreviewFirstFrame) {
+                                            captureTextureSnapshot(textureViewRef, false, null)
+                                        } else {
+                                            null
+                                        },
+                                    )
+                                    onConnect()
+                                }
+                            } else if (multiTiles.isNotEmpty()) {
+                                Modifier.clickable { onConnectMonitor(0) }
+                            } else {
+                                Modifier
+                            }
+                        )
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Row(
-                        modifier = Modifier.weight(1f),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(start = 2.dp),
+                        contentAlignment = Alignment.CenterStart,
                     ) {
                         Text(
                             text = displayName,
@@ -1504,43 +1591,129 @@ internal fun OnlineHostCard(
                             maxLines = 1,
                             softWrap = false,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
-                        )
-                        Text(
-                            text = "· $compactStatus",
-                            color = colors.onSurfaceVariant,
-                            fontSize = 10.5.sp,
-                            maxLines = 1,
-                            softWrap = false,
+                            style = TextStyle(
+                                lineHeight = 16.sp,
+                                platformStyle = PlatformTextStyle(includeFontPadding = false),
+                                lineHeightStyle = LineHeightStyle(
+                                    alignment = LineHeightStyle.Alignment.Center,
+                                    trim = LineHeightStyle.Trim.Both,
+                                ),
+                            ),
                         )
                     }
-                }
-                Box(
-                    modifier = Modifier
-                        .size(34.dp)
-                        .liquidPressScale(pressedScale = 0.90f)
-                        .clip(CircleShape)
-                        .clickable(onClick = onOpenSettings),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(26.dp)
-                            .clip(CircleShape)
-                            .background(if (isDark) Color.White.copy(alpha = 0.10f) else Color.Black.copy(alpha = 0.055f))
-                            .border(
-                                0.65.dp,
-                                if (isDark) Color.White.copy(alpha = 0.22f) else Color.Black.copy(alpha = 0.08f),
-                                CircleShape,
-                            ),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = GlassIcons.Settings,
-                            contentDescription = "单机设置",
-                            tint = colors.onSurfaceVariant,
-                            modifier = Modifier.size(13.5.dp),
-                        )
+                    if (showQuickAction) {
+                        val actionBg = if (effectiveLocked) {
+                            accent.copy(alpha = if (isDark) 0.22f else 0.12f)
+                        } else if (isDark) {
+                            Color.White.copy(alpha = 0.09f)
+                        } else {
+                            Color.Black.copy(alpha = 0.05f)
+                        }
+                        val actionRim = if (effectiveLocked) {
+                            accent.copy(alpha = if (isDark) 0.45f else 0.30f)
+                        } else if (isDark) {
+                            Color.White.copy(alpha = 0.18f)
+                        } else {
+                            Color.Black.copy(alpha = 0.08f)
+                        }
+                        val actionFg = if (effectiveLocked) accent else colors.onSurfaceVariant
+                        val actionLabel = when {
+                            silentActionInProgress && effectiveLocked -> "解锁中"
+                            silentActionInProgress -> "锁屏中"
+                            effectiveLocked -> "解锁"
+                            else -> "锁屏"
+                        }
+                        Row(
+                            modifier = Modifier
+                                .height(28.dp)
+                                .liquidPressScale(enabled = !silentActionInProgress, pressedScale = 0.94f)
+                                .clip(ContinuousCapsule)
+                                .background(actionBg)
+                                .border(0.65.dp, actionRim, ContinuousCapsule)
+                                .testTag("HostQuickLockButton_${host.roomId}")
+                                .clickable(enabled = !silentActionInProgress) {
+                                    if (effectiveLocked) {
+                                        onQuickUnlock?.invoke()
+                                    } else {
+                                        onQuickLock?.invoke()
+                                    }
+                                }
+                                .padding(horizontal = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+                        ) {
+                            if (silentActionInProgress) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(11.dp),
+                                    strokeWidth = 1.5.dp,
+                                    color = actionFg,
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = if (effectiveLocked) GlassIcons.Unlock else GlassIcons.Lock,
+                                    contentDescription = actionLabel,
+                                    tint = actionFg,
+                                    modifier = Modifier.size(12.dp),
+                                )
+                            }
+                            Text(
+                                text = actionLabel,
+                                color = actionFg,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false,
+                                textAlign = TextAlign.Center,
+                                style = TextStyle(
+                                    lineHeight = 12.sp,
+                                    platformStyle = PlatformTextStyle(includeFontPadding = false),
+                                    lineHeightStyle = LineHeightStyle(
+                                        alignment = LineHeightStyle.Alignment.Center,
+                                        trim = LineHeightStyle.Trim.Both,
+                                    ),
+                                ),
+                            )
+                        }
+                    }
+                    val settingsButton: @Composable () -> Unit = {
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .liquidPressScale(pressedScale = 0.90f)
+                                .clip(CircleShape)
+                                .clickable(onClick = onOpenSettings),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(26.dp)
+                                    .clip(CircleShape)
+                                    .background(if (isDark) Color.White.copy(alpha = 0.10f) else Color.Black.copy(alpha = 0.055f))
+                                    .border(
+                                        0.65.dp,
+                                        if (isDark) Color.White.copy(alpha = 0.22f) else Color.Black.copy(alpha = 0.08f),
+                                        CircleShape,
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = GlassIcons.Settings,
+                                    contentDescription = "单机设置",
+                                    tint = colors.onSurfaceVariant,
+                                    modifier = Modifier.size(13.5.dp),
+                                )
+                            }
+                        }
+                    }
+                    if (showQuickAction) {
+                        Box(
+                            modifier = Modifier.weight(1f),
+                            contentAlignment = Alignment.CenterEnd,
+                        ) {
+                            settingsButton()
+                        }
+                    } else {
+                        settingsButton()
                     }
                 }
             }
@@ -1612,6 +1785,9 @@ private fun HostSettingsDialog(
                 label = "关闭",
                 darkSurface = isDark,
                 onClick = onDismiss,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = 44.dp),
             )
         },
     ) {
@@ -2133,6 +2309,15 @@ private fun PowerActionTile(
             fontSize = 11.5.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
+            textAlign = TextAlign.Center,
+            style = TextStyle(
+                lineHeight = 13.sp,
+                platformStyle = PlatformTextStyle(includeFontPadding = false),
+                lineHeightStyle = LineHeightStyle(
+                    alignment = LineHeightStyle.Alignment.Center,
+                    trim = LineHeightStyle.Trim.Both,
+                ),
+            ),
         )
     }
 }

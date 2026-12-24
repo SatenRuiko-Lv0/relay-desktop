@@ -3409,3 +3409,374 @@ async fn directory_negotiates_256k_preview_cap_and_highest_watcher_quality() {
     let _ = running.shutdown_tx.send(true);
     let _ = running.join_handle.await;
 }
+
+#[tokio::test]
+async fn quic_0rtt_resumption_and_unreliable_datagram_media_forwarding() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, running, _) = spawn_test_relay(dir.path()).await;
+    let sha = cfg.tls_sha256_bytes().unwrap();
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(PinnedSha256Verifier { expected: sha }))
+        .with_no_client_auth();
+    tls_cfg.alpn_protocols = vec![b"rp-quic-v1".to_vec()];
+    tls_cfg.enable_early_data = true;
+    tls_cfg.resumption = rustls::client::Resumption::in_memory_sessions(16);
+    let mut client_cfg = quinn::ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(tls_cfg)).unwrap(),
+    ));
+    let mut tcfg = quinn::TransportConfig::default();
+    tcfg.datagram_receive_buffer_size(Some(1024 * 1024));
+    tcfg.datagram_send_buffer_size(1024 * 1024);
+    client_cfg.transport_config(Arc::new(tcfg));
+
+    let mut host_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    host_ep.set_default_client_config(client_cfg.clone());
+    let mut client_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    client_ep.set_default_client_config(client_cfg);
+
+    // 1. Initial connection warms TLS 1.3 session ticket cache on `client_ep`.
+    let warm_conn = client_ep
+        .connect(running.quic_addr, "127.0.0.1")
+        .unwrap()
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    warm_conn.close(0u32.into(), b"warmup_done");
+    drop(warm_conn);
+
+    // 2. Host pairs Control + Media on QUIC.
+    let host_conn = host_ep
+        .connect(running.quic_addr, "127.0.0.1")
+        .unwrap()
+        .await
+        .unwrap();
+    let (mut h_cs, mut h_cr) = host_conn.open_bi().await.unwrap();
+    h_cs.write_all(
+        &RelayRegisterPacket {
+            role: Role::Host,
+            channel: Channel::Control,
+            payload: RelayRegisterPayload {
+                room_id: "room-0rtt-dg".into(),
+                relay_token: cfg.relay_token.clone(),
+                conn_id: 77,
+            },
+        }
+        .encode()
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let mut hdr = [0u8; RELAY_REPLY_HEADER_LEN];
+    h_cr.read_exact(&mut hdr).await.unwrap();
+    let msg_len = u16::from_be_bytes([hdr[4], hdr[5]]) as usize;
+    let mut tail = vec![0u8; msg_len];
+    if msg_len > 0 {
+        h_cr.read_exact(&mut tail).await.unwrap();
+    }
+    let mut full = hdr.to_vec();
+    full.extend_from_slice(&tail);
+    assert_eq!(RelayReply::decode(&full).unwrap().status, RelayStatus::RegisteredWaiting);
+
+    // 3. Client reconnects using 0-RTT early data!
+    let connecting = client_ep.connect(running.quic_addr, "127.0.0.1").unwrap();
+    let (client_conn, zero_rtt_accepted) = connecting
+        .into_0rtt()
+        .expect("expected 0-RTT session ticket resumption after warmup");
+    let (mut c_cs, mut c_cr) = client_conn.open_bi().await.unwrap();
+    c_cs.write_all(
+        &RelayRegisterPacket {
+            role: Role::Client,
+            channel: Channel::Control,
+            payload: RelayRegisterPayload {
+                room_id: "room-0rtt-dg".into(),
+                relay_token: cfg.relay_token.clone(),
+                conn_id: 77,
+            },
+        }
+        .encode()
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let mut hdr = [0u8; RELAY_REPLY_HEADER_LEN];
+    c_cr.read_exact(&mut hdr).await.unwrap();
+    let msg_len = u16::from_be_bytes([hdr[4], hdr[5]]) as usize;
+    let mut tail = vec![0u8; msg_len];
+    if msg_len > 0 {
+        c_cr.read_exact(&mut tail).await.unwrap();
+    }
+    let mut full = hdr.to_vec();
+    full.extend_from_slice(&tail);
+    assert_eq!(RelayReply::decode(&full).unwrap().status, RelayStatus::PeerPaired);
+    assert!(zero_rtt_accepted.await, "server must accept 0-RTT early data");
+
+    // 4. Bind Media streams on both sides so relay links `quic_media_peers`.
+    let (mut h_ms, mut h_mr) = host_conn.open_bi().await.unwrap();
+    h_ms.write_all(
+        &RelayRegisterPacket {
+            role: Role::Host,
+            channel: Channel::Media,
+            payload: RelayRegisterPayload {
+                room_id: "room-0rtt-dg".into(),
+                relay_token: cfg.relay_token.clone(),
+                conn_id: 77,
+            },
+        }
+        .encode()
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let mut hdr = [0u8; RELAY_REPLY_HEADER_LEN];
+    h_mr.read_exact(&mut hdr).await.unwrap();
+    let msg_len = u16::from_be_bytes([hdr[4], hdr[5]]) as usize;
+    if msg_len > 0 {
+        let mut t = vec![0u8; msg_len];
+        h_mr.read_exact(&mut t).await.unwrap();
+    }
+
+    let (mut c_ms, mut c_mr) = client_conn.open_bi().await.unwrap();
+    c_ms.write_all(
+        &RelayRegisterPacket {
+            role: Role::Client,
+            channel: Channel::Media,
+            payload: RelayRegisterPayload {
+                room_id: "room-0rtt-dg".into(),
+                relay_token: cfg.relay_token.clone(),
+                conn_id: 77,
+            },
+        }
+        .encode()
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let mut hdr = [0u8; RELAY_REPLY_HEADER_LEN];
+    c_mr.read_exact(&mut hdr).await.unwrap();
+    let msg_len = u16::from_be_bytes([hdr[4], hdr[5]]) as usize;
+    if msg_len > 0 {
+        let mut t = vec![0u8; msg_len];
+        c_mr.read_exact(&mut t).await.unwrap();
+    }
+
+    // 5. Host sends an unreliable RFC 9221 datagram -> client receives it unmodified!
+    let sample = bytes::Bytes::from_static(b"RD\x00\x01\x00\x00\x00\x00\x00\x01\x00\x00\x00\x05hello");
+    host_conn.send_datagram(sample.clone()).unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(2), client_conn.read_datagram())
+        .await
+        .expect("datagram relay timeout")
+        .unwrap();
+    assert_eq!(received, sample);
+
+    host_ep.wait_idle().await;
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+}
+
+#[tokio::test]
+async fn dual_stack_ipv6_wss_directory_and_quic_cross_family_pairing() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("relay.toml");
+    let init_args = InitArgs {
+        out: cfg_path.clone(),
+        listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        quic_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)),
+        admin_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+        public_host: Some("127.0.0.1".to_string()),
+        san: vec!["::1".to_string()],
+        allow_insecure_local: false,
+        force: true,
+    };
+    let mut cfg = run_init(&init_args).expect("run_init succeeds");
+    cfg.geo_policy = relay_server::geo::GeoPolicyMode::AllowAll;
+    let running = start_relay_server(cfg.clone(), Some(cfg_path.clone()))
+        .await
+        .expect("start_relay_server dual-stack succeeds");
+
+    let (Some(wss_v6), Some(quic_v6)) = (running.wss_v6_addr, running.quic_v6_addr) else {
+        eprintln!("skipping IPv6 assertions: host lacks IPv6 dual-stack loopback");
+        let _ = running.shutdown_tx.send(true);
+        let _ = running.join_handle.await;
+        return;
+    };
+    assert_eq!(wss_v6.port(), running.wss_addr.port());
+    assert_eq!(quic_v6.port(), running.quic_addr.port());
+
+    let sha256 = cfg.tls_sha256_bytes().unwrap();
+
+    // 1. Verify `/v1/directory` works over IPv6 `[::1]:wss_port`.
+    let wss_v6_loopback = SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), wss_v6.port());
+    let mut dir_ws = connect_wss_path(wss_v6_loopback, sha256, "/v1/directory")
+        .await
+        .expect("IPv6 WSS /v1/directory connect");
+    let watch_msg = serde_json::json!({
+        "action": "watch_directory",
+        "relay_token": cfg.relay_token,
+        "room_id": "room-dual-stack"
+    });
+    dir_ws
+        .send(Message::Text(watch_msg.to_string().into()))
+        .await
+        .unwrap();
+    let reply_raw = tokio::time::timeout(Duration::from_secs(2), dir_ws.next())
+        .await
+        .expect("directory IPv6 reply timeout")
+        .expect("directory stream open")
+        .expect("directory frame ok");
+    let reply_text = match reply_raw {
+        Message::Text(t) => t.to_string(),
+        other => panic!("expected text directory reply, got {other:?}"),
+    };
+    let reply_json: serde_json::Value = serde_json::from_str(&reply_text).unwrap();
+    assert_eq!(reply_json["ok"], true, "unexpected reply: {reply_json}");
+    let _ = dir_ws.close(None).await;
+
+    // 2. Verify cross-family QUIC pairing: Host on IPv4 `127.0.0.1` <-> Client on IPv6 `[::1]`.
+    let tls_cfg = build_tls_client_config(sha256, vec![b"rp-quic-v1".to_vec()]);
+    let mut transport_cfg = quinn::TransportConfig::default();
+    transport_cfg.datagram_receive_buffer_size(Some(1024 * 1024));
+    transport_cfg.datagram_send_buffer_size(1024 * 1024);
+    let mut client_cfg = quinn::ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(tls_cfg).unwrap(),
+    ));
+    client_cfg.transport_config(Arc::new(transport_cfg));
+
+    let mut host_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    host_ep.set_default_client_config(client_cfg.clone());
+    let mut client_ep = quinn::Endpoint::client("[::]:0".parse().unwrap()).unwrap();
+    client_ep.set_default_client_config(client_cfg);
+
+    let quic_v4_loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), running.quic_addr.port());
+    let quic_v6_loopback =
+        SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), quic_v6.port());
+
+    let host_conn = host_ep.connect(quic_v4_loopback, "localhost").unwrap().await.unwrap();
+    let client_conn = client_ep.connect(quic_v6_loopback, "localhost").unwrap().await.unwrap();
+
+    async fn reg_quic(
+        conn: &quinn::Connection,
+        role: Role,
+        channel: Channel,
+        token: &str,
+        room: &str,
+        conn_id: u64,
+    ) -> (quinn::SendStream, quinn::RecvStream, RelayReply) {
+        let (mut s, mut r) = conn.open_bi().await.unwrap();
+        s.write_all(
+            &RelayRegisterPacket {
+                role,
+                channel,
+                payload: RelayRegisterPayload {
+                    room_id: room.into(),
+                    relay_token: token.into(),
+                    conn_id,
+                },
+            }
+            .encode()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut hdr = [0u8; RELAY_REPLY_HEADER_LEN];
+        r.read_exact(&mut hdr).await.unwrap();
+        let msg_len = u16::from_be_bytes([hdr[4], hdr[5]]) as usize;
+        let mut full = hdr.to_vec();
+        if msg_len > 0 {
+            let mut tail = vec![0u8; msg_len];
+            r.read_exact(&mut tail).await.unwrap();
+            full.extend_from_slice(&tail);
+        }
+        (s, r, RelayReply::decode(&full).unwrap())
+    }
+
+    let (mut h_cs, mut h_cr, h_rep) = reg_quic(
+        &host_conn,
+        Role::Host,
+        Channel::Control,
+        &cfg.relay_token,
+        "room-dual-stack",
+        88,
+    )
+    .await;
+    assert_eq!(h_rep.status, RelayStatus::RegisteredWaiting);
+
+    let (mut c_cs, mut c_cr, c_rep) = reg_quic(
+        &client_conn,
+        Role::Client,
+        Channel::Control,
+        &cfg.relay_token,
+        "room-dual-stack",
+        88,
+    )
+    .await;
+    assert_eq!(c_rep.status, RelayStatus::PeerPaired);
+
+    // Drain Host's length-prefixed PeerPaired control notice.
+    let mut len_buf = [0u8; 4];
+    h_cr.read_exact(&mut len_buf).await.unwrap();
+    let notice_len = u32::from_be_bytes(len_buf) as usize;
+    let mut notice = vec![0u8; notice_len];
+    h_cr.read_exact(&mut notice).await.unwrap();
+    assert_eq!(RelayReply::decode(&notice).unwrap().status, RelayStatus::PeerPaired);
+
+    // Exchange reliable Control payload across IPv4 Host <-> IPv6 Client.
+    let ctrl_payload = b"v4-to-v6-ctrl";
+    h_cs.write_all(&encode_quic_record(ctrl_payload).unwrap())
+        .await
+        .unwrap();
+    let mut c_len = [0u8; 4];
+    c_cr.read_exact(&mut c_len).await.unwrap();
+    let mut c_buf = vec![0u8; u32::from_be_bytes(c_len) as usize];
+    c_cr.read_exact(&mut c_buf).await.unwrap();
+    assert_eq!(c_buf.as_slice(), ctrl_payload);
+
+    let ctrl_back = b"v6-to-v4-ctrl";
+    c_cs.write_all(&encode_quic_record(ctrl_back).unwrap())
+        .await
+        .unwrap();
+    let mut h_len = [0u8; 4];
+    h_cr.read_exact(&mut h_len).await.unwrap();
+    let mut h_buf = vec![0u8; u32::from_be_bytes(h_len) as usize];
+    h_cr.read_exact(&mut h_buf).await.unwrap();
+    assert_eq!(h_buf.as_slice(), ctrl_back);
+
+    // Bind Media streams and exchange unreliable RFC 9221 Datagram across IPv4 <-> IPv6!
+    let (_h_ms, _h_mr, h_mrep) = reg_quic(
+        &host_conn,
+        Role::Host,
+        Channel::Media,
+        &cfg.relay_token,
+        "room-dual-stack",
+        88,
+    )
+    .await;
+    assert_eq!(h_mrep.status, RelayStatus::RegisteredWaiting);
+    let (_c_ms, _c_mr, c_mrep) = reg_quic(
+        &client_conn,
+        Role::Client,
+        Channel::Media,
+        &cfg.relay_token,
+        "room-dual-stack",
+        88,
+    )
+    .await;
+    assert_eq!(c_mrep.status, RelayStatus::MediaBound);
+
+    let sample = bytes::Bytes::from_static(b"RD\x00\x01\x00\x00\x00\x00\x00\x01\x00\x00\x00\x05v4-v6");
+    host_conn.send_datagram(sample.clone()).unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(2), client_conn.read_datagram())
+        .await
+        .expect("cross-family datagram relay timeout")
+        .unwrap();
+    assert_eq!(received, sample);
+
+    host_ep.close(0u32.into(), b"done");
+    client_ep.close(0u32.into(), b"done");
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+}

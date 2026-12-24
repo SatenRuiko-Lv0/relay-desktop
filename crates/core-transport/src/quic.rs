@@ -1,12 +1,12 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use quinn::crypto::rustls::QuicClientConfig;
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use url::Url;
@@ -18,7 +18,10 @@ use core_proto::{
 };
 
 use crate::error::TransportError;
-use crate::tls::{build_rustls_client_config, is_local_host_str, is_local_ip};
+use crate::tls::{
+    build_cached_quic_rustls_client_config, interleave_happy_eyeballs_addrs, is_local_host_str,
+    is_local_ip,
+};
 use crate::traits::{
     wait_epoch_changed, wait_watch_true, ActiveWriteGuard, SendMetrics, StallMetrics, StallTracker,
     Transport, TransportConnectConfig, TransportKind, TransportMessage, RP_QUIC_ALPN,
@@ -57,7 +60,7 @@ async fn resolve_quic_addrs(addr_str: &str) -> Result<Vec<SocketAddr>, Transport
             "quic_addr '{addr_str}' resolved to no addresses"
         )));
     }
-    Ok(resolved)
+    Ok(interleave_happy_eyeballs_addrs(resolved))
 }
 
 fn resolve_quic_server_name(config: &TransportConnectConfig, remote: SocketAddr) -> String {
@@ -80,7 +83,7 @@ pub(crate) fn build_quic_endpoint(
     allow_insecure_local: bool,
 ) -> Result<quinn::Endpoint, TransportError> {
     let rustls_cfg =
-        build_rustls_client_config(tls_sha256, allow_insecure_local, Some(RP_QUIC_ALPN))?;
+        build_cached_quic_rustls_client_config(tls_sha256, allow_insecure_local, Some(RP_QUIC_ALPN))?;
     let quic_crypto = QuicClientConfig::try_from(rustls_cfg)
         .map_err(|e| TransportError::TlsVerification(format!("QUIC TLS config error: {e}")))?;
 
@@ -91,6 +94,8 @@ pub(crate) fn build_quic_endpoint(
     transport_cfg.stream_receive_window((4 * 1024 * 1024u32).into());
     transport_cfg.receive_window((8 * 1024 * 1024u32).into());
     transport_cfg.send_window(8 * 1024 * 1024);
+    transport_cfg.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
+    transport_cfg.datagram_send_buffer_size(4 * 1024 * 1024);
     transport_cfg.keep_alive_interval(Some(Duration::from_secs(5)));
     transport_cfg.max_idle_timeout(Some(
         Duration::from_secs(20)
@@ -232,8 +237,111 @@ impl QuicRecvState {
     }
 }
 
+pub(crate) fn spawn_datagram_fec_reader(
+    connection: quinn::Connection,
+    mut closed_rx: watch::Receiver<bool>,
+) -> (mpsc::Receiver<Bytes>, tokio::task::JoinHandle<()>) {
+    let (tx, rx) = mpsc::channel(64);
+    let handle = tokio::spawn(async move {
+        let mut reasm = crate::udp_fec::FecReassembler::new();
+        loop {
+            if *closed_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = wait_watch_true(&mut closed_rx) => break,
+                res = connection.read_datagram() => {
+                    match res {
+                        Ok(pkt) => {
+                            if let Some(msg) = reasm.push_datagram(&pkt, std::time::Instant::now()) {
+                                if tx.try_send(msg).is_err() {
+                                    tracing::trace!("dropped reassembled datagram due to full queue");
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+    });
+    (rx, handle)
+}
+
+pub(crate) fn send_fec_datagrams_on_conn(
+    connection: &quinn::Connection,
+    msg_id: u32,
+    record: &[u8],
+    high_redundancy: bool,
+) -> Result<bool, TransportError> {
+    let Some(max_dgram) = connection.max_datagram_size() else {
+        return Ok(false);
+    };
+    let Some(shards) =
+        crate::udp_fec::encode_fec_datagrams(msg_id, record, max_dgram, high_redundancy)
+    else {
+        return Ok(false);
+    };
+    for (idx, shard) in shards.into_iter().enumerate() {
+        match connection.send_datagram(Bytes::from(shard)) {
+            Ok(()) => {}
+            Err(quinn::SendDatagramError::TooLarge)
+            | Err(quinn::SendDatagramError::Disabled)
+            | Err(quinn::SendDatagramError::UnsupportedByPeer) => {
+                if idx == 0 {
+                    return Ok(false);
+                }
+                return Ok(true);
+            }
+            Err(quinn::SendDatagramError::ConnectionLost(e)) => {
+                return Err(TransportError::Quic(e.to_string()));
+            }
+        }
+    }
+    Ok(true)
+}
+
+pub(crate) struct QuicMediaReceiver {
+    pub(crate) stream: QuicRecvState,
+    pub(crate) dgram_rx: Option<mpsc::Receiver<Bytes>>,
+}
+
+impl QuicMediaReceiver {
+    pub(crate) fn new(stream: quinn::RecvStream, dgram_rx: Option<mpsc::Receiver<Bytes>>) -> Self {
+        Self {
+            stream: QuicRecvState::new(stream),
+            dgram_rx,
+        }
+    }
+
+    pub(crate) async fn read_next(&mut self) -> Result<Vec<u8>, TransportError> {
+        if let Some(ref mut rx) = self.dgram_rx {
+            tokio::select! {
+                biased;
+                msg = rx.recv() => {
+                    if let Some(bytes) = msg {
+                        return Ok(bytes.to_vec());
+                    }
+                    self.dgram_rx = None;
+                    self.stream.read_record().await
+                }
+                rec = self.stream.read_record() => rec,
+            }
+        } else {
+            self.stream.read_record().await
+        }
+    }
+
+    pub(crate) fn stop(&mut self, code: quinn::VarInt) {
+        self.dgram_rx = None;
+        self.stream.stop(code);
+    }
+}
+
 /// Single-connection QUIC transport (`quinn` + `ring`, ALPN `b"rp-quic-v1"`)
-/// multiplexing `Channel::Control` and `Channel::Media` over two bidirectional streams.
+/// multiplexing `Channel::Control` and `Channel::Media` over two bidirectional streams,
+/// plus optional RFC 9221 unreliable UDP datagrams with Cauchy RS-FEC for Media frames.
 pub struct QuicTransport {
     endpoint: quinn::Endpoint,
     connection: quinn::Connection,
@@ -241,10 +349,12 @@ pub struct QuicTransport {
     initial_control_status: RelayStatus,
     initial_peer_conn_id: Option<u64>,
     media_conn_id_override: AtomicU64,
+    dgram_msg_seq: AtomicU32,
     ctrl_tx: Mutex<Option<quinn::SendStream>>,
     ctrl_rx: Mutex<Option<QuicRecvState>>,
     media_tx: Mutex<Option<quinn::SendStream>>,
-    media_rx: Mutex<Option<QuicRecvState>>,
+    media_rx: Mutex<Option<QuicMediaReceiver>>,
+    dgram_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     media_init_lock: Mutex<()>,
     media_open: AtomicBool,
     media_epoch: AtomicU64,
@@ -262,27 +372,52 @@ pub(crate) struct DialedQuicControl {
     config: TransportConnectConfig,
     endpoint: quinn::Endpoint,
     pub(crate) connection: quinn::Connection,
+    zero_rtt_accepted: Option<quinn::ZeroRttAccepted>,
     send: quinn::SendStream,
     recv: quinn::RecvStream,
 }
+
+type QuicConnectOutcome =
+    Result<(quinn::Endpoint, quinn::Connection, Option<quinn::ZeroRttAccepted>), TransportError>;
 
 async fn connect_single_quic_addr(
     remote: SocketAddr,
     server_name: String,
     tls_sha256: Option<[u8; 32]>,
     allow_insecure_local: bool,
-) -> Result<(quinn::Endpoint, quinn::Connection), TransportError> {
+    allow_0rtt: bool,
+) -> QuicConnectOutcome {
     let endpoint = build_quic_endpoint(remote, tls_sha256, allow_insecure_local)?;
     let connecting = endpoint
         .connect(remote, &server_name)
         .map_err(|e| TransportError::Quic(e.to_string()))?;
-    let connection = tokio::time::timeout(QUIC_HANDSHAKE_TIMEOUT, connecting)
-        .await
-        .map_err(|_| TransportError::Timeout {
-            stage: "quic_connect",
-            timeout_ms: QUIC_HANDSHAKE_TIMEOUT.as_millis() as u64,
-        })?
-        .map_err(|e| TransportError::Quic(e.to_string()))?;
+    let (connection, zero_rtt_accepted) = if allow_0rtt {
+        match connecting.into_0rtt() {
+            Ok((conn, z)) => (conn, Some(z)),
+            Err(connecting) => {
+                let conn = tokio::time::timeout(QUIC_HANDSHAKE_TIMEOUT, connecting)
+                    .await
+                    .map_err(|_| TransportError::Timeout {
+                        stage: "quic_connect",
+                        timeout_ms: QUIC_HANDSHAKE_TIMEOUT.as_millis() as u64,
+                    })?
+                    .map_err(|e| TransportError::Quic(e.to_string()))?;
+                (conn, None)
+            }
+        }
+    } else {
+        // Multi-address Happy Eyeballs racing must confirm real reachability before declaring
+        // a winner; otherwise a cached TLS 1.3 ticket would let `into_0rtt()` return locally at
+        // t=0ms on a blackholed IPv6 path and abort IPv4 fallback.
+        let conn = tokio::time::timeout(QUIC_HANDSHAKE_TIMEOUT, connecting)
+            .await
+            .map_err(|_| TransportError::Timeout {
+                stage: "quic_connect",
+                timeout_ms: QUIC_HANDSHAKE_TIMEOUT.as_millis() as u64,
+            })?
+            .map_err(|e| TransportError::Quic(e.to_string()))?;
+        (conn, None)
+    };
 
     if tls_sha256.is_none()
         && allow_insecure_local
@@ -294,13 +429,13 @@ async fn connect_single_quic_addr(
         ));
     }
 
-    Ok((endpoint, connection))
+    Ok((endpoint, connection, zero_rtt_accepted))
 }
 
 async fn connect_across_addrs(
     addrs: &[SocketAddr],
     config: &TransportConnectConfig,
-) -> Result<(quinn::Endpoint, quinn::Connection), TransportError> {
+) -> QuicConnectOutcome {
     if addrs.len() == 1 {
         let remote = addrs[0];
         let server_name = resolve_quic_server_name(config, remote);
@@ -309,12 +444,12 @@ async fn connect_across_addrs(
             server_name,
             config.endpoint.tls_sha256,
             config.endpoint.allow_insecure_local,
+            true,
         )
         .await;
     }
 
-    let mut join_set: JoinSet<Result<(quinn::Endpoint, quinn::Connection), TransportError>> =
-        JoinSet::new();
+    let mut join_set: JoinSet<QuicConnectOutcome> = JoinSet::new();
     let mut last_err: Option<TransportError> = None;
 
     for (idx, &remote) in addrs.iter().enumerate() {
@@ -322,7 +457,7 @@ async fn connect_across_addrs(
         let tls_sha256 = config.endpoint.tls_sha256;
         let allow_insecure = config.endpoint.allow_insecure_local;
         join_set.spawn(async move {
-            connect_single_quic_addr(remote, server_name, tls_sha256, allow_insecure).await
+            connect_single_quic_addr(remote, server_name, tls_sha256, allow_insecure, false).await
         });
 
         if idx + 1 < addrs.len() {
@@ -423,7 +558,7 @@ impl QuicTransport {
             }
         }
 
-        let (endpoint, connection) = connect_across_addrs(&addrs, &config).await?;
+        let (endpoint, connection, zero_rtt_accepted) = connect_across_addrs(&addrs, &config).await?;
 
         let (send, recv) = tokio::time::timeout(QUIC_HANDSHAKE_TIMEOUT, connection.open_bi())
             .await
@@ -440,12 +575,14 @@ impl QuicTransport {
             config,
             endpoint,
             connection,
+            zero_rtt_accepted,
             send,
             recv,
         })
     }
 
-    /// Phase B: sends `"RP"` and reads initial `"RR"` on an already-connected QUIC Control stream.
+    /// Phase B: sends `"RP"` and reads initial `"RR"` on an already-connected QUIC Control stream,
+    /// seamlessly retrying on a fresh 1-RTT stream if a 0-RTT attempt was rejected by the server.
     pub(crate) async fn finish_control_registration(
         dialed: DialedQuicControl,
     ) -> Result<Self, TransportError> {
@@ -453,6 +590,7 @@ impl QuicTransport {
             config,
             endpoint,
             connection,
+            zero_rtt_accepted,
             mut send,
             mut recv,
         } = dialed;
@@ -468,20 +606,83 @@ impl QuicTransport {
         };
         let reg_bytes = reg.encode()?;
 
-        let reply = tokio::time::timeout(QUIC_HANDSHAKE_TIMEOUT, async {
+        let first_attempt = tokio::time::timeout(QUIC_HANDSHAKE_TIMEOUT, async {
             send.write_all(&reg_bytes)
                 .await
                 .map_err(|e| TransportError::Quic(e.to_string()))?;
             read_raw_relay_reply(&mut recv).await
         })
-        .await
-        .map_err(|_| {
-            connection.close(0u32.into(), b"quic_register_timeout");
-            TransportError::Timeout {
-                stage: "quic_register_reply",
-                timeout_ms: QUIC_HANDSHAKE_TIMEOUT.as_millis() as u64,
+        .await;
+
+        let reply = match first_attempt {
+            Ok(Ok(r)) => r,
+            other => {
+                if let Some(z) = zero_rtt_accepted {
+                    // Server rejected 0-RTT early data; wait for 1-RTT handshake completion and
+                    // re-send `"RP"` once on a fresh bidirectional stream.
+                    let accepted = tokio::time::timeout(QUIC_HANDSHAKE_TIMEOUT, z)
+                        .await
+                        .map_err(|_| {
+                            connection.close(0u32.into(), b"quic_1rtt_fallback_timeout");
+                            TransportError::Timeout {
+                                stage: "quic_1rtt_fallback",
+                                timeout_ms: QUIC_HANDSHAKE_TIMEOUT.as_millis() as u64,
+                            }
+                        })?;
+                    tracing::debug!(zero_rtt_accepted = accepted, "retrying QUIC Control registration on 1-RTT stream");
+                    if connection.close_reason().is_some() {
+                        return Err(match other {
+                            Ok(Err(e)) => e,
+                            Err(_) => TransportError::Timeout {
+                                stage: "quic_register_reply",
+                                timeout_ms: QUIC_HANDSHAKE_TIMEOUT.as_millis() as u64,
+                            },
+                            Ok(Ok(_)) => unreachable!(),
+                        });
+                    }
+                    let (mut s2, mut r2) =
+                        tokio::time::timeout(QUIC_HANDSHAKE_TIMEOUT, connection.open_bi())
+                            .await
+                            .map_err(|_| {
+                                connection.close(0u32.into(), b"quic_open_bi_retry_timeout");
+                                TransportError::Timeout {
+                                    stage: "quic_open_bi_retry",
+                                    timeout_ms: QUIC_HANDSHAKE_TIMEOUT.as_millis() as u64,
+                                }
+                            })?
+                            .map_err(|e| TransportError::Quic(e.to_string()))?;
+                    let r = tokio::time::timeout(QUIC_HANDSHAKE_TIMEOUT, async {
+                        s2.write_all(&reg_bytes)
+                            .await
+                            .map_err(|e| TransportError::Quic(e.to_string()))?;
+                        read_raw_relay_reply(&mut r2).await
+                    })
+                    .await
+                    .map_err(|_| {
+                        connection.close(0u32.into(), b"quic_register_retry_timeout");
+                        TransportError::Timeout {
+                            stage: "quic_register_retry_reply",
+                            timeout_ms: QUIC_HANDSHAKE_TIMEOUT.as_millis() as u64,
+                        }
+                    })??;
+                    send = s2;
+                    recv = r2;
+                    r
+                } else {
+                    match other {
+                        Ok(Err(e)) => return Err(e),
+                        Err(_) => {
+                            connection.close(0u32.into(), b"quic_register_timeout");
+                            return Err(TransportError::Timeout {
+                                stage: "quic_register_reply",
+                                timeout_ms: QUIC_HANDSHAKE_TIMEOUT.as_millis() as u64,
+                            });
+                        }
+                        Ok(Ok(_)) => unreachable!(),
+                    }
+                }
             }
-        })??;
+        };
 
         match reply.status {
             RelayStatus::AuthRejected => {
@@ -512,6 +713,7 @@ impl QuicTransport {
             initial_control_status: reply.status,
             initial_peer_conn_id,
             media_conn_id_override: AtomicU64::new(initial_peer_conn_id.unwrap_or(0)),
+            dgram_msg_seq: AtomicU32::new(1),
             ctrl_tx: Mutex::new(Some(send)),
             ctrl_rx: Mutex::new(Some(QuicRecvState::new_with_max(
                 recv,
@@ -519,6 +721,7 @@ impl QuicTransport {
             ))),
             media_tx: Mutex::new(None),
             media_rx: Mutex::new(None),
+            dgram_task: Mutex::new(None),
             media_init_lock: Mutex::new(()),
             media_open: AtomicBool::new(false),
             media_epoch: AtomicU64::new(0),
@@ -689,54 +892,77 @@ impl Transport for QuicTransport {
         })
     }
 
+    async fn send_media_unreliable(
+        &self,
+        record: &[u8],
+        high_redundancy: bool,
+    ) -> Result<SendMetrics, TransportError> {
+        if !self.is_media_open() {
+            return Err(TransportError::MediaNotOpen);
+        }
+        let msg_id = self.dgram_msg_seq.fetch_add(1, Ordering::Relaxed);
+        if send_fec_datagrams_on_conn(&self.connection, msg_id, record, high_redundancy)? {
+            self.media_stall.record(0);
+            return Ok(SendMetrics { send_stall_ms: 0 });
+        }
+        self.send(Channel::Media, record).await
+    }
+
     async fn recv(&self, channel: Channel) -> Result<TransportMessage, TransportError> {
-        let (rx_lock, mut closed_rx) = match channel {
-            Channel::Control => (&self.ctrl_rx, self.ctrl_closed_tx.subscribe()),
-            Channel::Media => {
-                if !self.is_media_open() {
-                    return Err(TransportError::MediaNotOpen);
-                }
-                (&self.media_rx, self.media_closed_tx.subscribe())
+        let buf = if channel == Channel::Media {
+            if !self.is_media_open() {
+                return Err(TransportError::MediaNotOpen);
             }
-        };
-        let closed_err = || match channel {
-            Channel::Control => TransportError::Closed,
-            Channel::Media => TransportError::MediaNotOpen,
-        };
-
-        if *closed_rx.borrow() {
-            return Err(closed_err());
-        }
-
-        let mut guard = tokio::select! {
-            biased;
-            _ = wait_watch_true(&mut closed_rx) => return Err(closed_err()),
-            g = rx_lock.lock() => g,
-        };
-        if *closed_rx.borrow() {
-            return Err(closed_err());
-        }
-        let recv = guard.as_mut().ok_or_else(closed_err)?;
-
-        let buf = tokio::select! {
-            biased;
-            _ = wait_watch_true(&mut closed_rx) => return Err(closed_err()),
-            r = recv.read_record() => match r {
-                Ok(rec) => rec,
-                Err(err) => {
-                    if channel == Channel::Media {
+            let mut closed_rx = self.media_closed_tx.subscribe();
+            if *closed_rx.borrow() {
+                return Err(TransportError::MediaNotOpen);
+            }
+            let mut guard = tokio::select! {
+                biased;
+                _ = wait_watch_true(&mut closed_rx) => return Err(TransportError::MediaNotOpen),
+                g = self.media_rx.lock() => g,
+            };
+            if *closed_rx.borrow() {
+                return Err(TransportError::MediaNotOpen);
+            }
+            let recv = guard.as_mut().ok_or(TransportError::MediaNotOpen)?;
+            tokio::select! {
+                biased;
+                _ = wait_watch_true(&mut closed_rx) => return Err(TransportError::MediaNotOpen),
+                r = recv.read_next() => match r {
+                    Ok(rec) => rec,
+                    Err(err) => {
                         *guard = None;
                         self.media_open.store(false, Ordering::Release);
                         let _ = self.media_closed_tx.send(true);
+                        return Err(err);
                     }
-                    return Err(err);
-                }
-            },
+                },
+            }
+        } else {
+            let mut closed_rx = self.ctrl_closed_tx.subscribe();
+            if *closed_rx.borrow() {
+                return Err(TransportError::Closed);
+            }
+            let mut guard = tokio::select! {
+                biased;
+                _ = wait_watch_true(&mut closed_rx) => return Err(TransportError::Closed),
+                g = self.ctrl_rx.lock() => g,
+            };
+            if *closed_rx.borrow() {
+                return Err(TransportError::Closed);
+            }
+            let recv = guard.as_mut().ok_or(TransportError::Closed)?;
+            tokio::select! {
+                biased;
+                _ = wait_watch_true(&mut closed_rx) => return Err(TransportError::Closed),
+                r = recv.read_record() => r?,
+            }
         };
 
         if buf.starts_with(&RELAY_REPLY_MAGIC) {
             if channel != Channel::Control {
-                *guard = None;
+                *self.media_rx.lock().await = None;
                 self.media_open.store(false, Ordering::Release);
                 let _ = self.media_closed_tx.send(true);
                 return Err(core_proto::ProtoError::InvalidMagic.into());
@@ -854,8 +1080,18 @@ impl Transport for QuicTransport {
         }
 
         let _ = self.media_closed_tx.send(false);
+        let dgram_rx = if self.connection.max_datagram_size().is_some() {
+            let (rx, task) =
+                spawn_datagram_fec_reader(self.connection.clone(), self.media_closed_tx.subscribe());
+            if let Some(prev) = self.dgram_task.lock().await.replace(task) {
+                prev.abort();
+            }
+            Some(rx)
+        } else {
+            None
+        };
         *self.media_tx.lock().await = Some(send);
-        *self.media_rx.lock().await = Some(QuicRecvState::new(recv));
+        *self.media_rx.lock().await = Some(QuicMediaReceiver::new(recv, dgram_rx));
         self.media_open.store(true, Ordering::Release);
         Ok(())
     }
@@ -865,6 +1101,13 @@ impl Transport for QuicTransport {
         let _ = self.media_closed_tx.send(true);
         let next_epoch = self.media_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let _ = self.media_cancel_tx.send(next_epoch);
+        if let Ok(mut dg) =
+            tokio::time::timeout(Duration::from_millis(50), self.dgram_task.lock()).await
+        {
+            if let Some(task) = dg.take() {
+                task.abort();
+            }
+        }
         let contended = self.media_tx.try_lock().is_err();
         let _init_guard =
             tokio::time::timeout(Duration::from_millis(100), self.media_init_lock.lock()).await;

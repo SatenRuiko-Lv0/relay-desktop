@@ -300,6 +300,18 @@ pub trait Transport: Send + Sync {
     /// Sends an outer wire record on `channel`, returning `SendMetrics` (`send_stall_ms`).
     async fn send(&self, channel: Channel, record: &[u8]) -> Result<SendMetrics, TransportError>;
 
+    /// Sends a latency-sensitive `Channel::Media` record over unreliable UDP datagrams with
+    /// Cauchy RS-FEC when supported by the underlying QUIC transport; falls back to reliable
+    /// `send(Channel::Media, record)` otherwise.
+    async fn send_media_unreliable(
+        &self,
+        record: &[u8],
+        high_redundancy: bool,
+    ) -> Result<SendMetrics, TransportError> {
+        let _ = high_redundancy;
+        self.send(Channel::Media, record).await
+    }
+
     /// Receives the next wire record or mid-session relay notice on `channel`.
     async fn recv(&self, channel: Channel) -> Result<TransportMessage, TransportError>;
 

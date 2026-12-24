@@ -20,19 +20,20 @@ flowchart LR
     VPS["自建 Linux VPS 中继<br/>splice(2) 零拷贝 · BBR · GeoIP 握手前静默拦截"]
 
     Phone <-->|"优先自动直连（双通道 QUIC E2EE）<br/>LAN 直连 > P2P IPv6 > P2P IPv4 (RFC 5389 STUN)"| Host
-    Phone <-->|"失败或切网 2.5~4s 无感回退<br/>极速中继 (RPT1 / WSS / QUIC)"| VPS
-    VPS <-->|"双通道分离：Control 优先 + Media 流"| Host
+    Phone <-->|"失败或切网 2.5~4s 无感回退<br/>0-RTT QUIC UDP 中继 (9444/UDP + RS-FEC)"| VPS
+    VPS <-->|"双栈 IPv6/IPv4 (9443/TCP 目录 + 9444/UDP 媒体)"| Host
 ```
 
 ---
 
 ## 核心特性（v1.0.0）
 
-### 1. 智能 P2P 自动直连（LAN / IPv6 / IPv4）与极速中继
-- **多层级自动择优**：`LAN 局域网直连（RFC1918/ULA）` > `公网 IPv6 直连` > `公网 IPv4 双向打洞` > `极速中继`。
+### 1. 智能 P2P 自动直连（LAN / IPv6 / IPv4）与 0-RTT QUIC UDP 中继
+- **多层级自动择优**：`LAN 局域网直连（RFC1918/ULA）` > `公网 IPv6 直连` > `公网 IPv4 双向打洞` > `0-RTT QUIC UDP 中继`。
+- **真双栈与 Happy Eyeballs 竞速**：VPS `relay-server` 同时监听 **IPv4 与 IPv6（`[::]` `IPV6_V6ONLY`）** 的 **`9443/TCP`（`/v1/directory` 在线列表与心跳）** 与 **`9444/UDP`（QUIC + 私有 STUN）**；客户端按 **RFC 8305 Happy Eyeballs** 交错排序（IPv6 先起跑、120ms 并发 IPv4），多地址竞速自动规避 0-RTT 黑洞假成功。
+- **低延迟 Datagram 媒体与 RS-FEC 抗丢包**：4 端 QUIC 启用 **TLS 1.3 0-RTT 恢复** 与 **BBR**（初始窗口 512 KiB，4 MiB Datagram 缓冲），`VideoConfig`/`AudioConfig`/首帧 IDR 走可靠流，稳态音视频帧走 **RFC 9221 Unreliable Datagram + GF(256) Cauchy Reed-Solomon FEC**，跨境弱网丢包免重传队头阻塞；`9443/TCP` 仅承担 `/v1/directory` 目录发现。
 - **内置零依赖 RFC 5389 STUN 引擎**：并行探测自建 RPS STUN 与公共 IPv4/IPv6 STUN 节点，自动识别 Cone / Symmetric NAT 类型；复用持久化 UDP Demux Socket 保留 NAT 洞口，候选地址多轮回退不丢端口。
-- **控制 + 媒体双通道分离与内核零拷贝转发**：4 端 QUIC 启用 **BBR** 拥塞控制，VPS 部署内置 `fq`/`bbr`/8 MiB 缓冲区 `sysctl` 调优；Raw TCP 媒体通道在 Linux 上启用 **`splice(2)` 内核零拷贝管道转发**（含 `EINTR` 重试与 seccomp 自动回退）。
-- **无感容灾与极简双模式**：Wi-Fi ↔ 5G 切网自动刷新候选，P2P 断流 2.5–4s 内无感回退至极速中继；双端统一精简为 **`智能直连（推荐）`** 与 **`仅走中继`**。
+- **无感容灾与极简双模式**：Wi-Fi ↔ 5G 切网自动刷新候选，P2P 断流 2.5–4s 内无感回退至 UDP 中继；双端统一精简为 **`智能直连（推荐）`** 与 **`仅走中继`**。
 
 ### 2. 零信任双层端到端加密（E2EE）
 - **第一层（中继准入）**：256-bit `relay_token` 常量时间鉴权 + TLS 证书 SHA-256 指纹锁定（打包为一条 `rp-cfg://v1/...` 个人密钥 URI，随时支持在线热轮换）。
@@ -79,7 +80,14 @@ curl -fsSL https://raw.githubusercontent.com/SatenRuiko-Lv0/relay-desktop/main/s
   | sudo bash -s -- --update
 ```
 
-**防火墙放行**：放行 **TCP `9443`**（Raw TCP + WSS）与 **UDP `9444`**（QUIC + STUN）；**TCP `9445`** 仅监听 `127.0.0.1` 供本机运维使用。
+**迁移现有纯 IP VPS 至双栈域名**（确保域名已同时配置 `A + AAAA` 且为仅 DNS / 关闭代理，完成后将新输出的 `rp-cfg://v1/...` 粘贴至电脑端与手机端）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/SatenRuiko-Lv0/relay-desktop/main/scripts/install-relay-vps.sh \
+  | sudo bash -s -- --force-init --public-host <YOUR_DOMAIN>
+```
+
+**防火墙放行（同时放行 IPv4 & IPv6）**：放行 **TCP `9443`**（`/v1/directory` 在线目录与心跳）与 **UDP `9444`**（0-RTT QUIC 中继 + STUN）；**TCP `9445`** 仅监听 `127.0.0.1` 供本机运维使用。
 
 **随时在线轮换中继密钥**：
 

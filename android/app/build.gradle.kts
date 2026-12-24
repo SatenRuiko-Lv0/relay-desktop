@@ -11,7 +11,7 @@ android {
         applicationId = "com.remotedesktop.client"
         minSdk = 26
         targetSdk = 36
-        versionCode = 33
+        versionCode = 39
         versionName = "1.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

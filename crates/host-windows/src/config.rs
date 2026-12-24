@@ -84,7 +84,7 @@ impl Default for HostConfig {
             capture_mode: CaptureMode::Auto,
             encoder_preference: EncoderPreference::Auto,
             input_mode: InputMode::Auto,
-            transport_mode: TransportMode::TcpRelay,
+            transport_mode: TransportMode::ForceQuic,
             lan_probe: true,
             lan_listen: None,
             lan_include_loopback: false,

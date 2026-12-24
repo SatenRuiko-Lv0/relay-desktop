@@ -1466,11 +1466,29 @@ async fn run_active_client_loop(
                     let mut s = stats.write().unwrap();
                     s.rx_bytes = s.rx_bytes.saturating_add(bytes.len() as u64);
                 }
+                let wire_nonce = (bytes.len() >= 9
+                    && bytes[0] == core_proto::EnvelopeKind::Aead as u8)
+                    .then(|| {
+                        let mut nb = [0u8; 8];
+                        nb.copy_from_slice(&bytes[1..9]);
+                        u64::from_be_bytes(nb)
+                    });
                 let frame = match aead.decrypt_and_validate(Channel::Media, &bytes) {
                     Ok(f) => {
                         *saw_host_mode_b = true;
-                        // FIFO relay stream delivered a fresh post-fallback nonce; close grace window.
-                        if fallback_replay_floor.is_some() {
+                        // With sliding-window media replay guard, explicitly filter authenticated
+                        // stale pre-upgrade packets (nonce <= floor) during the fallback grace window.
+                        if let Some((floor, deadline)) = fallback_replay_floor {
+                            if Instant::now() <= deadline
+                                && wire_nonce.is_some_and(|n| n <= floor)
+                            {
+                                tracing::debug!(
+                                    nonce = ?wire_nonce,
+                                    floor,
+                                    "discarded stale pre-upgrade relay media packet after LAN fallback"
+                                );
+                                continue;
+                            }
                             fallback_replay_floor = None;
                         }
                         f

@@ -257,9 +257,9 @@ internal fun formatTransportLabel(
     FfiDirectPathKind.P2P_IPV6 -> "P2P IPv6"
     FfiDirectPathKind.P2P_IPV4 -> "P2P IPv4"
     FfiDirectPathKind.NONE -> when (kind) {
-        FfiTransportKind.TCP_RELAY -> "极速中继"
+        FfiTransportKind.QUIC -> "UDP 中继"
+        FfiTransportKind.TCP_RELAY -> "TCP 中继"
         FfiTransportKind.WSS -> "WSS 中继"
-        FfiTransportKind.QUIC -> "QUIC 中继"
         FfiTransportKind.TCP_LAN_DIRECT,
         FfiTransportKind.WSS_LAN_DIRECT,
         FfiTransportKind.QUIC_LAN_DIRECT -> "LAN 直连"

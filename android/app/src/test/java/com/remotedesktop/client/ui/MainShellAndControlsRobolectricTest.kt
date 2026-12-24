@@ -82,7 +82,7 @@ class MainShellAndControlsRobolectricTest {
         ewmaRttMs = ewmaRttMs,
         lastRttMs = lastRttMs,
         minRttMs = 152uL,
-        activeTransport = FfiTransportKind.TCP_RELAY,
+        activeTransport = FfiTransportKind.QUIC,
         directPath = FfiDirectPathKind.NONE,
         directControlActive = false,
         rxBitrateKbps = 8000u,
@@ -238,7 +238,7 @@ class MainShellAndControlsRobolectricTest {
                         .height(420.dp),
                 ) {
                     FloatingOrbAndControls(
-                        sessionState = FfiSessionState.Connected(FfiTransportKind.TCP_RELAY),
+                        sessionState = FfiSessionState.Connected(FfiTransportKind.QUIC),
                         stats = sampleStats(lastRttMs = 520uL, ewmaRttMs = 168.4),
                         inputMode = inputMode,
                         touchSettings = touchSettings,
@@ -290,7 +290,7 @@ class MainShellAndControlsRobolectricTest {
         composeRule.waitForIdle()
 
         // Drawer HOME shows smoothed EWMA RTT & explicit pinch-zoom switch (manual clipboard absent)
-        composeRule.onNodeWithText("极速中继 · 168ms · 60fps").assertIsDisplayed()
+        composeRule.onNodeWithText("UDP 中继 · 168ms · 60fps").assertIsDisplayed()
         assertTrue(composeRule.onAllNodesWithText("剪贴板").fetchSemanticsNodes().isEmpty())
         assertTrue(composeRule.onAllNodesWithText("上下调整与停靠位置").fetchSemanticsNodes().isEmpty())
 
@@ -309,7 +309,7 @@ class MainShellAndControlsRobolectricTest {
         composeRule.onNodeWithText("指针灵敏度").assertIsDisplayed()
         composeRule.onNodeWithText("传统触控板指针模式").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("锁屏一键解锁密码").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("当前链路：极速中继").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("当前链路：UDP 中继").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("连接模式（免断线即时切换）").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("DrawerNetworkModeDirect").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("DrawerNetworkModeRelay").performScrollTo().performClick()
@@ -465,11 +465,19 @@ class MainShellAndControlsRobolectricTest {
         composeRule.waitForIdle()
 
         composeRule.onNodeWithText("场外快捷电源").assertIsDisplayed()
-        composeRule.onNodeWithText("锁屏").assertIsDisplayed()
+        composeRule.onNode(
+            androidx.compose.ui.test.hasText("锁屏") and
+                androidx.compose.ui.test.hasAnyAncestor(androidx.compose.ui.test.isDialog()),
+        ).assertIsDisplayed()
         composeRule.onNodeWithText("重启").assertIsDisplayed()
         composeRule.onNodeWithText("关机").assertIsDisplayed()
         composeRule.onNodeWithText("解锁密码").assertIsDisplayed()
         composeRule.onNodeWithText("默认启动帧率").assertIsDisplayed()
+
+        // Full-width bottom close button inside HostSettingsDialog
+        val closeBounds = composeRule.onNodeWithText("关闭").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        val minFullWidthPx = with(composeRule.density) { 200.dp.toPx() }
+        assertTrue("Dialog close button should span full width (bounds=$closeBounds min=$minFullWidthPx)", closeBounds.width >= minFullWidthPx)
 
         // Inline reboot confirmation appears cleanly
         composeRule.onNodeWithText("重启").performClick()
@@ -637,6 +645,56 @@ class MainShellAndControlsRobolectricTest {
     }
 
     @Test
+    fun `online host card renders DualAtlasG2MaskOverlay cleanly when live dual first frame is ready`() {
+        val fakePipeline = mockk<MediaPipeline>(relaxed = true)
+        val host = FfiOnlineHost(
+            roomId = "room-live-dual-ready",
+            hostName = "LiveDualReadyPC",
+            hostIdPubHex = "d".repeat(64),
+            width = 2560u,
+            height = 1600u,
+            fps = 60u,
+            inSession = false,
+            activeClientName = null,
+            onlineSinceMs = 1_000uL,
+            locked = false,
+            screenState = FfiHostScreenState.ACTIVE,
+        )
+
+        composeRule.setContent {
+            AppTheme(themeMode = ThemeMode.DARK, useMonet = false, enableFloatingBottomBar = false) {
+                Box(modifier = Modifier.width(340.dp)) {
+                    OnlineHostCard(
+                        host = host,
+                        preview = null,
+                        accent = androidx.compose.ui.graphics.Color(0xFF0A84FF),
+                        okGreen = androidx.compose.ui.graphics.Color(0xFF30D158),
+                        warnAmber = androidx.compose.ui.graphics.Color(0xFFFF9F0A),
+                        isDark = true,
+                        onConnect = {},
+                        onConnectMonitor = {},
+                        mediaPipeline = fakePipeline,
+                        livePreviewRoomId = host.roomId,
+                        livePreviewDualAtlas = true,
+                        livePreviewFirstFrame = true,
+                        livePreviewVideoSize = 832 to 1004,
+                        knownMonitorSizes = listOf(2560 to 1600, 1920 to 1080),
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        val mon0 = composeRule.onNodeWithTag("HostPreviewMonitor_0").assertIsDisplayed()
+        val mon1 = composeRule.onNodeWithTag("HostPreviewMonitor_1").assertIsDisplayed()
+        val b0 = mon0.fetchSemanticsNode().boundsInRoot
+        val b1 = mon1.fetchSemanticsNode().boundsInRoot
+        assertTrue("Monitor 1 must stack below Monitor 0 with atlas gap (b0=$b0 b1=$b1)", b1.top > b0.bottom + 2f)
+        assertEquals(b0.width, b1.width, 1f)
+        assertTrue("16:10 monitor 0 must remain taller than 16:9 monitor 1", b0.height > b1.height)
+    }
+
+    @Test
     fun `HostsTabScreen compact header shows direct or relay mode without redundant VPS card`() {
         val relayCfg = FfiRelayConfig(
             wssUrl = "wss://198.51.100.42:9443/ws",
@@ -787,5 +845,71 @@ class MainShellAndControlsRobolectricTest {
             "Rightmost tab must stay strictly inside 260.dp floating window (bounds=$bounds max=$paddingPx)",
             bounds.right <= paddingPx + 1f,
         )
+    }
+
+    @Test
+    fun `online host card footer quick lock and unlock button reflects lock state and dispatches callbacks`() {
+        val host = FfiOnlineHost(
+            roomId = "room-quick-lock-01",
+            hostName = "QuickLockPC",
+            hostIdPubHex = "e".repeat(64),
+            width = 2560u,
+            height = 1600u,
+            fps = 60u,
+            inSession = false,
+            activeClientName = null,
+            onlineSinceMs = 1_000uL,
+            locked = false,
+            screenState = FfiHostScreenState.ACTIVE,
+        )
+        var lockClicks = 0
+        var unlockClicks = 0
+        var isLocked by mutableStateOf(false)
+
+        composeRule.setContent {
+            AppTheme(themeMode = ThemeMode.DARK, useMonet = false, enableFloatingBottomBar = false) {
+                Box(modifier = Modifier.width(340.dp)) {
+                    OnlineHostCard(
+                        host = host.copy(
+                            locked = isLocked,
+                            screenState = if (isLocked) FfiHostScreenState.LOCKED else FfiHostScreenState.ACTIVE,
+                        ),
+                        accent = androidx.compose.ui.graphics.Color(0xFF0A84FF),
+                        okGreen = androidx.compose.ui.graphics.Color(0xFF30D158),
+                        warnAmber = androidx.compose.ui.graphics.Color(0xFFFF9F0A),
+                        isDark = true,
+                        onConnect = {},
+                        onQuickLock = { lockClicks++ },
+                        onQuickUnlock = { unlockClicks++ },
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        val btn = composeRule.onNodeWithTag("HostQuickLockButton_${host.roomId}").assertIsDisplayed()
+        composeRule.onNodeWithText("QuickLockPC", useUnmergedTree = true).assertIsDisplayed()
+        assertTrue(composeRule.onAllNodesWithText("双屏实时", substring = true, useUnmergedTree = true).fetchSemanticsNodes().isEmpty())
+        assertTrue(composeRule.onAllNodesWithText("· 在线", substring = true, useUnmergedTree = true).fetchSemanticsNodes().isEmpty())
+        assertTrue(composeRule.onAllNodesWithText("· 已锁屏", substring = true, useUnmergedTree = true).fetchSemanticsNodes().isEmpty())
+        val cardWidthPx = with(composeRule.density) { 340.dp.toPx() }
+        val maxCenterDeltaPx = with(composeRule.density) { 2.dp.toPx() }
+        val btnBounds = btn.fetchSemanticsNode().boundsInRoot
+        val btnCenterX = (btnBounds.left + btnBounds.right) / 2f
+        assertTrue(
+            "Quick lock pill must be horizontally centered (btnCenterX=$btnCenterX cardCenter=${cardWidthPx / 2f})",
+            abs(btnCenterX - cardWidthPx / 2f) <= maxCenterDeltaPx,
+        )
+        composeRule.onNodeWithText("锁屏", useUnmergedTree = true).assertIsDisplayed()
+        btn.performClick()
+        assertEquals(1, lockClicks)
+        assertEquals(0, unlockClicks)
+
+        isLocked = true
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("解锁", useUnmergedTree = true).assertIsDisplayed()
+        btn.performClick()
+        assertEquals(1, lockClicks)
+        assertEquals(1, unlockClicks)
     }
 }

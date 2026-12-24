@@ -117,6 +117,7 @@ fun MainShell(
     onUpdateHostPrefs: (String, (HostDevicePrefs) -> HostDevicePrefs) -> Unit = { _, _ -> },
     onSaveHostUnlockPassword: (String, String) -> Boolean = { _, _ -> false },
     onClearHostUnlockPassword: (String) -> Unit = {},
+    onLoadHostUnlockPassword: (String) -> String? = { null },
     onExecuteHostPowerAction: (FfiOnlineHost, FfiSystemAction, (Boolean, String) -> Unit) -> Unit = { _, _, cb -> cb(false, "未就绪") },
     onStartDirectoryWatch: () -> Unit = {},
     onStopDirectoryWatch: () -> Unit = {},
@@ -126,6 +127,7 @@ fun MainShell(
     livePreviewFirstFrame: Boolean = false,
     livePreviewVideoSize: Pair<Int, Int>? = null,
     knownHostMonitors: Map<String, List<Pair<Int, Int>>> = emptyMap(),
+    livePreviewHostLocked: Boolean? = null,
     livePreviewIsDirect: Boolean? = null,
     onStartLivePreviewStream: (FfiOnlineHost, String, Boolean) -> Unit = { _, _, _ -> },
     onStopLivePreviewStream: () -> Unit = {},
@@ -149,6 +151,7 @@ fun MainShell(
     val latestPreviewQuality by rememberUpdatedState(uiSettings.previewQuality)
     val latestOnStartLivePreviewStream by rememberUpdatedState(onStartLivePreviewStream)
     val latestOnStopLivePreviewStream by rememberUpdatedState(onStopLivePreviewStream)
+    val latestSilentActionInProgress by rememberUpdatedState(silentActionInProgress)
     val tabs = remember { RootTab.entries.map { PillNavTab(it.label, it.icon) } }
 
     var showVpsDialog by remember { mutableStateOf(false) }
@@ -175,6 +178,9 @@ fun MainShell(
         if (importedRelayConfig != null && pagerState.currentPage == 0) {
             lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 fun evaluateLivePreview() {
+                    if (latestSilentActionInProgress) {
+                        return
+                    }
                     val allowed = queryDeviceAllowsHomeLiveVideoStream(context, latestEnableLiveStream)
                     val target = if (allowed) {
                         selectEligibleLivePreviewHost(latestOnlineHosts, latestHostPrefs)
@@ -194,6 +200,7 @@ fun MainShell(
                             latestHostPrefs,
                             latestEnableLiveStream,
                             latestPreviewQuality,
+                            latestSilentActionInProgress,
                         )
                     }.collect {
                         evaluateLivePreview()
@@ -292,6 +299,7 @@ fun MainShell(
                             onUpdateHostPrefs = onUpdateHostPrefs,
                             onSaveHostUnlockPassword = onSaveHostUnlockPassword,
                             onClearHostUnlockPassword = onClearHostUnlockPassword,
+                            onLoadHostUnlockPassword = onLoadHostUnlockPassword,
                             onExecuteHostPowerAction = onExecuteHostPowerAction,
                             onDismissError = onDismissError,
                             mediaPipeline = mediaPipeline,
@@ -301,6 +309,7 @@ fun MainShell(
                             livePreviewVideoSize = livePreviewVideoSize,
                             knownHostMonitors = knownHostMonitors,
                             p2pEnabled = p2pEnabled,
+                            livePreviewHostLocked = livePreviewHostLocked,
                             livePreviewIsDirect = livePreviewIsDirect,
                             onPreparePreviewHandoff = onPreparePreviewHandoff,
                         )

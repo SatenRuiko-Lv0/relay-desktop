@@ -83,6 +83,14 @@ impl Transport for PairedHostTransport {
         self.inner.send(channel, record).await
     }
 
+    async fn send_media_unreliable(
+        &self,
+        record: &[u8],
+        high_redundancy: bool,
+    ) -> Result<SendMetrics, TransportError> {
+        self.inner.send_media_unreliable(record, high_redundancy).await
+    }
+
     async fn recv(&self, channel: Channel) -> Result<TransportMessage, TransportError> {
         self.inner.recv(channel).await
     }
@@ -1734,6 +1742,7 @@ async fn run_active_host_loop(
     let media_lan_notify = Arc::clone(&lan_notify);
     let mut media_last_kind = last_kind;
     let media_writer_task = tokio::spawn(async move {
+        let mut force_reliable_next_idr = false;
         loop {
             let item = tokio::select! {
                 biased;
@@ -1745,6 +1754,23 @@ async fn run_active_host_loop(
             };
             let (payload, reply) = item;
             let is_video = matches!(payload, FramePayload::VideoFrame(_));
+            let (use_unreliable, high_redundancy) = match &payload {
+                FramePayload::VideoConfig(_) => {
+                    force_reliable_next_idr = true;
+                    (false, false)
+                }
+                FramePayload::AudioConfig(_) => (false, false),
+                FramePayload::VideoFrame(vf) => {
+                    if vf.is_idr && force_reliable_next_idr {
+                        force_reliable_next_idr = false;
+                        (false, false)
+                    } else {
+                        (true, vf.is_idr)
+                    }
+                }
+                FramePayload::AudioFrame(_) => (true, true),
+                _ => (false, false),
+            };
             let (wire_seq, enc) = match media_cipher.build_and_encrypt(payload) {
                 Ok(e) => e,
                 Err(e) if matches!(e, ClientError::Proto(core_proto::ProtoError::NonceOverflow)) => {
@@ -1763,7 +1789,15 @@ async fn run_active_host_loop(
                     let _ = reply.send(Err(ClientError::Closed));
                     break;
                 }
-                r = media_transport.send(Channel::Media, &enc) => r,
+                r = async {
+                    if use_unreliable {
+                        media_transport
+                            .send_media_unreliable(&enc, high_redundancy)
+                            .await
+                    } else {
+                        media_transport.send(Channel::Media, &enc).await
+                    }
+                } => r,
             };
             let cur_kind = media_transport.kind();
             if cur_kind != media_last_kind {

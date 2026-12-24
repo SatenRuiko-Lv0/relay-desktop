@@ -1011,7 +1011,7 @@ private fun SettingsNetworkNodeSubPage(
                     }
                     SimplifiedNetworkModeOption(
                         title = "智能直连 (推荐)",
-                        subtitle = "自动探测局域网 / IPv6 / IPv4 直连，失败无感回退极速中继",
+                        subtitle = "自动探测局域网 / IPv6 / IPv4 直连，失败无感回退 UDP 0-RTT 中继",
                         selected = p2pEnabled,
                         accent = accent,
                         isDark = isDark,
@@ -1019,8 +1019,8 @@ private fun SettingsNetworkNodeSubPage(
                         onClick = { onSelectNetworkMode(true) },
                     )
                     SimplifiedNetworkModeOption(
-                        title = "仅走中继",
-                        subtitle = "跳过 P2P 探测，全程走稳定极速中继（适合严格代理/校园网）",
+                        title = "仅走 UDP 中继",
+                        subtitle = "跳过 P2P 探测，全程走 UDP 0-RTT 中继（9444/UDP）",
                         selected = !p2pEnabled,
                         accent = accent,
                         isDark = isDark,

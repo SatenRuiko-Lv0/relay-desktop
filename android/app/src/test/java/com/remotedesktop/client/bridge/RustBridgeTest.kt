@@ -4,12 +4,16 @@ import com.remotedesktop.client.ui.RemoteDisplayInfo
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -26,6 +30,8 @@ import uniffi.core_client_ffi.FfiAuthRejectCode
 import uniffi.core_client_ffi.FfiDirectPathKind
 import uniffi.core_client_ffi.FfiDisplayConfig
 import uniffi.core_client_ffi.FfiException
+import uniffi.core_client_ffi.FfiHostLockState
+import uniffi.core_client_ffi.FfiHostScreenState
 import uniffi.core_client_ffi.FfiIdrReason
 import uniffi.core_client_ffi.FfiMonitorInfo
 import uniffi.core_client_ffi.FfiMonitorList
@@ -34,8 +40,11 @@ import uniffi.core_client_ffi.FfiOnlineHost
 import uniffi.core_client_ffi.FfiPairedHost
 import uniffi.core_client_ffi.FfiPairingBundle
 import uniffi.core_client_ffi.FfiRelayConfig
+import uniffi.core_client_ffi.FfiSessionMode
+import uniffi.core_client_ffi.FfiSessionModeConfig
 import uniffi.core_client_ffi.FfiSessionState
 import uniffi.core_client_ffi.FfiSessionStats
+import uniffi.core_client_ffi.FfiSystemAction
 import uniffi.core_client_ffi.FfiTransportKind
 import uniffi.core_client_ffi.FfiTransportMode
 import uniffi.core_client_ffi.FfiVideoCodec
@@ -156,7 +165,7 @@ class RustBridgeTest {
 
         every { controller.deviceId() } returns "abcdef0123456789"
         every { controller.listPairedHosts() } returns emptyList() andThen listOf(pairedHost)
-        every { controller.transportMode() } returns FfiTransportMode.AUTO andThen FfiTransportMode.FORCE_QUIC
+        every { controller.transportMode() } returns FfiTransportMode.FORCE_QUIC
         every { controller.state() } returns FfiSessionState.Disconnected
         every { controller.pairWithCode(relayCfg, "room-99", "CODE99", null, "Phone") } returns pairedHost
 
@@ -1287,5 +1296,293 @@ class RustBridgeTest {
         bridge.stopDirectoryWatch()
         verify(atLeast = 1) { controller.stopDirectoryWatch() }
         bridge.close()
+    }
+
+    @Test
+    fun `executeOutOfSessionSystemAction reuses active live preview via in-place upgrade and refreshes directory`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val mainDispatcher = UnconfinedTestDispatcher(testScheduler)
+        Dispatchers.setMain(mainDispatcher)
+        try {
+            val controller = mockk<CloseableController>(relaxed = true)
+            val relayCfg = FfiRelayConfig("wss://198.51.100.10:9443/v1/connect", null, "tok", null, false)
+            val host = FfiOnlineHost(
+                roomId = "room-lock-preview",
+                hostName = "WorkPC",
+                hostIdPubHex = "aa".repeat(32),
+                width = 2560u,
+                height = 1600u,
+                fps = 60u,
+                inSession = false,
+                activeClientName = null,
+                onlineSinceMs = 1_000uL,
+                locked = false,
+                screenState = FfiHostScreenState.ACTIVE,
+            )
+            every { controller.deviceId() } returns "dev-lock-prev"
+            every { controller.listPairedHosts() } returns emptyList()
+            every { controller.transportMode() } returns FfiTransportMode.AUTO
+            every { controller.state() } returns FfiSessionState.Disconnected
+            every { controller.saveRelayConfigUri("rp-cfg://v1/relay") } returns relayCfg
+            every { controller.discoverOnlineHosts(relayCfg) } returns listOf(host)
+
+            val parser = object : UriParser {
+                override fun parseRelayConfig(uri: String): FfiRelayConfig = relayCfg
+                override fun parsePairingBundle(uri: String): FfiPairingBundle =
+                    FfiPairingBundle("room-lock-preview", "CODE", ByteArray(32), relayCfg)
+                override fun parseTransportMode(raw: Int): FfiTransportMode = FfiTransportMode.AUTO
+            }
+            val bridge = RustBridge(
+                controllerFactory = SessionControllerFactory { _, _ -> controller },
+                uriParser = parser,
+                ioDispatcher = dispatcher,
+            )
+            bridge.initialize("/tmp/test-lock-prev")
+            advanceUntilIdle()
+            bridge.saveRelayConfigUri("rp-cfg://v1/relay")
+            advanceUntilIdle()
+
+            // Start active live preview on the same host
+            bridge.refreshOnlineHosts()
+            advanceUntilIdle()
+            bridge.startLivePreviewStream(host, "hd", true)
+            advanceUntilIdle()
+            bridge.listener.onStateChanged(FfiSessionState.Connected(FfiTransportKind.TCP_RELAY))
+            advanceUntilIdle()
+            assertTrue(bridge.isPreviewSession.value)
+
+            every { controller.sendSystemAction(FfiSystemAction.LockScreen) } answers {
+                bridge.listener.onHostLockState(
+                    FfiHostLockState(locked = true, serviceReady = true, statusHint = null, uipiBlockedSeq = 0u)
+                )
+            }
+            var resultOk: Boolean? = null
+            var resultMsg = ""
+            bridge.executeOutOfSessionSystemAction(host, FfiSystemAction.LockScreen) { ok, msg ->
+                resultOk = ok
+                resultMsg = msg
+            }
+            advanceTimeBy(1_000L)
+            advanceUntilIdle()
+
+            assertEquals("Expected LockScreen fast-path to succeed ($resultMsg)", true, resultOk)
+            verify(exactly = 1) { controller.sendSystemAction(FfiSystemAction.LockScreen) }
+            verify(exactly = 0) {
+                controller.connectOnlineHost(any(), any(), any(), any(), any())
+            }
+            verify(exactly = 0) { controller.disconnect() }
+            assertTrue("Live preview session must remain connected for instant locked thumbnail", bridge.isPreviewSession.value)
+            assertFalse(bridge.videoDualAtlas.value)
+            assertTrue(bridge.onlineHosts.value.first { it.roomId == host.roomId }.locked)
+            assertEquals(FfiHostScreenState.LOCKED, bridge.onlineHosts.value.first { it.roomId == host.roomId }.screenState)
+            assertFalse(bridge.silentActionInProgress.value)
+
+            // Unlock directly over the same live preview connection
+            every { controller.sendSystemAction(FfiSystemAction.UnlockScreen("1234")) } answers {
+                bridge.listener.onHostLockState(
+                    FfiHostLockState(locked = false, serviceReady = true, statusHint = null, uipiBlockedSeq = 0u)
+                )
+            }
+            var unlockOk: Boolean? = null
+            bridge.executeOutOfSessionSystemAction(host, FfiSystemAction.UnlockScreen("1234")) { ok, _ ->
+                unlockOk = ok
+            }
+            advanceTimeBy(1_000L)
+            advanceUntilIdle()
+
+            assertEquals(true, unlockOk)
+            verify(exactly = 1) { controller.sendSystemAction(FfiSystemAction.UnlockScreen("1234")) }
+            verify(exactly = 0) { controller.disconnect() }
+            assertFalse(bridge.onlineHosts.value.first { it.roomId == host.roomId }.locked)
+            assertEquals(FfiHostScreenState.ACTIVE, bridge.onlineHosts.value.first { it.roomId == host.roomId }.screenState)
+            bridge.close()
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun `executeOutOfSessionSystemAction tears down stale session before cold-connecting for lock screen`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val mainDispatcher = UnconfinedTestDispatcher(testScheduler)
+        Dispatchers.setMain(mainDispatcher)
+        try {
+            val controller = mockk<CloseableController>(relaxed = true)
+            val relayCfg = FfiRelayConfig("wss://198.51.100.10:9443/v1/connect", null, "tok", null, false)
+            val hostA = FfiOnlineHost(
+                "room-other",
+                "OtherPC",
+                "bb".repeat(32),
+                1920u,
+                1080u,
+                60u,
+                false,
+                null,
+                1_000uL,
+                false,
+                FfiHostScreenState.ACTIVE,
+            )
+            val hostB = FfiOnlineHost(
+                "room-target",
+                "TargetPC",
+                "cc".repeat(32),
+                2560u,
+                1600u,
+                60u,
+                false,
+                null,
+                1_000uL,
+                false,
+                FfiHostScreenState.ACTIVE,
+            )
+            every { controller.deviceId() } returns "dev-lock-cold"
+            every { controller.listPairedHosts() } returns emptyList()
+            every { controller.transportMode() } returns FfiTransportMode.AUTO
+            every { controller.state() } returns FfiSessionState.Disconnected
+            every { controller.saveRelayConfigUri("rp-cfg://v1/relay") } returns relayCfg
+            every { controller.discoverOnlineHosts(relayCfg) } returns listOf(hostA, hostB)
+
+            val parser = object : UriParser {
+                override fun parseRelayConfig(uri: String): FfiRelayConfig = relayCfg
+                override fun parsePairingBundle(uri: String): FfiPairingBundle =
+                    FfiPairingBundle("room-target", "CODE", ByteArray(32), relayCfg)
+                override fun parseTransportMode(raw: Int): FfiTransportMode = FfiTransportMode.AUTO
+            }
+            val bridge = RustBridge(
+                controllerFactory = SessionControllerFactory { _, _ -> controller },
+                uriParser = parser,
+                ioDispatcher = dispatcher,
+            )
+            bridge.initialize("/tmp/test-lock-cold")
+            advanceUntilIdle()
+            bridge.saveRelayConfigUri("rp-cfg://v1/relay")
+            advanceUntilIdle()
+
+            // Active live preview is on hostA (different from hostB!)
+            bridge.startLivePreviewStream(hostA, "hd", false)
+            advanceUntilIdle()
+            bridge.listener.onStateChanged(FfiSessionState.Connected(FfiTransportKind.TCP_RELAY))
+            advanceUntilIdle()
+
+            every { controller.disconnect() } answers {
+                bridge.listener.onStateChanged(FfiSessionState.Disconnected)
+            }
+            every {
+                controller.connectOnlineHost(relayCfg, hostB.roomId, hostB.hostIdPubHex, any(), false)
+            } answers {
+                bridge.listener.onStateChanged(FfiSessionState.Connecting)
+                bridge.listener.onStateChanged(FfiSessionState.Connected(FfiTransportKind.TCP_RELAY))
+                FfiPairedHost(hostB.roomId, ByteArray(32), relayCfg, 1_000uL)
+            }
+
+            var resultOk: Boolean? = null
+            var resultMsg = ""
+            bridge.executeOutOfSessionSystemAction(hostB, FfiSystemAction.LockScreen) { ok, msg ->
+                resultOk = ok
+                resultMsg = msg
+            }
+            advanceTimeBy(1_500L)
+            advanceUntilIdle()
+
+            assertEquals(
+                "Expected cold-connect LockScreen to succeed (msg=$resultMsg err=${bridge.lastError.value} state=${bridge.sessionState.value} preview=${bridge.isPreviewSession.value})",
+                true,
+                resultOk,
+            )
+            verify(exactly = 1) {
+                controller.connectOnlineHost(relayCfg, hostB.roomId, hostB.hostIdPubHex, any(), false)
+            }
+            verify(exactly = 1) { controller.sendSystemAction(FfiSystemAction.LockScreen) }
+            bridge.close()
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun `unsolicited onHostLockState during live preview updates onlineHosts lock state and clears dual atlas immediately`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val mainDispatcher = UnconfinedTestDispatcher(testScheduler)
+        Dispatchers.setMain(mainDispatcher)
+        try {
+            val controller = mockk<CloseableController>(relaxed = true)
+            val relayCfg = FfiRelayConfig("wss://198.51.100.10:9443/v1/connect", null, "tok", null, false)
+            val host = FfiOnlineHost(
+                "room-unsolicited-lock",
+                "LocalPC",
+                "dd".repeat(32),
+                2560u,
+                1600u,
+                60u,
+                false,
+                null,
+                1_000uL,
+                false,
+                FfiHostScreenState.ACTIVE,
+            )
+            every { controller.deviceId() } returns "dev-unsolicited-lock"
+            every { controller.listPairedHosts() } returns emptyList()
+            every { controller.transportMode() } returns FfiTransportMode.AUTO
+            every { controller.state() } returns FfiSessionState.Disconnected
+            every { controller.saveRelayConfigUri("rp-cfg://v1/relay") } returns relayCfg
+            every { controller.discoverOnlineHosts(relayCfg) } returns listOf(host)
+            every { controller.isVideoDualAtlas() } returns true
+
+            val parser = object : UriParser {
+                override fun parseRelayConfig(uri: String): FfiRelayConfig = relayCfg
+                override fun parsePairingBundle(uri: String): FfiPairingBundle =
+                    FfiPairingBundle(host.roomId, "CODE", ByteArray(32), relayCfg)
+                override fun parseTransportMode(raw: Int): FfiTransportMode = FfiTransportMode.AUTO
+            }
+            val bridge = RustBridge(
+                controllerFactory = SessionControllerFactory { _, _ -> controller },
+                uriParser = parser,
+                ioDispatcher = dispatcher,
+            )
+            bridge.initialize("/tmp/test-unsolicited-lock")
+            advanceUntilIdle()
+            bridge.saveRelayConfigUri("rp-cfg://v1/relay")
+            advanceUntilIdle()
+            bridge.refreshOnlineHosts()
+            advanceUntilIdle()
+
+            bridge.startLivePreviewStream(host, "hd", true)
+            advanceUntilIdle()
+            bridge.listener.onStateChanged(FfiSessionState.Connected(FfiTransportKind.TCP_RELAY))
+            bridge.listener.onVideoConfig(
+                FfiVideoConfig(
+                    codec = FfiVideoCodec.H264,
+                    width = 832u,
+                    height = 1004u,
+                    fps = 12u,
+                    extradata = ByteArray(0),
+                )
+            )
+            advanceUntilIdle()
+            assertTrue(bridge.videoDualAtlas.value)
+            assertFalse(bridge.onlineHosts.value.first { it.roomId == host.roomId }.locked)
+
+            // Host pushes LockScreen transition locally without phone calling executeOutOfSessionSystemAction
+            bridge.listener.onHostLockState(
+                FfiHostLockState(locked = true, serviceReady = true, statusHint = null, uipiBlockedSeq = 0u)
+            )
+            advanceUntilIdle()
+            assertTrue(bridge.hostLockState.value.locked)
+            assertFalse(bridge.videoDualAtlas.value)
+            assertTrue(bridge.onlineHosts.value.first { it.roomId == host.roomId }.locked)
+            assertEquals(FfiHostScreenState.LOCKED, bridge.onlineHosts.value.first { it.roomId == host.roomId }.screenState)
+
+            // Host unlocks locally -> onlineHosts immediately returns to ACTIVE
+            bridge.listener.onHostLockState(
+                FfiHostLockState(locked = false, serviceReady = true, statusHint = null, uipiBlockedSeq = 0u)
+            )
+            advanceUntilIdle()
+            assertFalse(bridge.hostLockState.value.locked)
+            assertFalse(bridge.onlineHosts.value.first { it.roomId == host.roomId }.locked)
+            assertEquals(FfiHostScreenState.ACTIVE, bridge.onlineHosts.value.first { it.roomId == host.roomId }.screenState)
+            bridge.close()
+        } finally {
+            Dispatchers.resetMain()
+        }
     }
 }

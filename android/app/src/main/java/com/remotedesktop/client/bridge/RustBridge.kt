@@ -431,7 +431,7 @@ class RustBridge internal constructor(
     private val _deviceId = MutableStateFlow("")
     val deviceId: StateFlow<String> = _deviceId.asStateFlow()
 
-    private val _transportMode = MutableStateFlow(FfiTransportMode.TCP_RELAY)
+    private val _transportMode = MutableStateFlow(FfiTransportMode.FORCE_QUIC)
     val transportMode: StateFlow<FfiTransportMode> = _transportMode.asStateFlow()
 
     private val _p2pEnabled = MutableStateFlow(prefs?.getBoolean(KEY_P2P_ENABLED, true) ?: true)
@@ -779,6 +779,13 @@ class RustBridge internal constructor(
         override fun onHostLockState(state: FfiHostLockState) {
             safeCallback("onHostLockState") {
                 emitHostLockState(state)
+                if (_isPreviewSession.value && state.locked) {
+                    _videoDualAtlas.value = false
+                }
+                val roomId = _previewRoomId.value ?: _activeRoomId.value
+                if (!roomId.isNullOrBlank()) {
+                    patchOnlineHostLockState(roomId, state.locked)
+                }
             }
         }
 
@@ -1012,7 +1019,10 @@ class RustBridge internal constructor(
                         }
                         _deviceId.value = created.deviceId()
                         _pairedHosts.value = created.listPairedHosts()
-                        _transportMode.value = created.transportMode()
+                        if (created.transportMode() != FfiTransportMode.FORCE_QUIC) {
+                            runCatching { created.setTransportMode(FfiTransportMode.FORCE_QUIC) }
+                        }
+                        _transportMode.value = FfiTransportMode.FORCE_QUIC
                         _sessionState.value = created.state()
                         val saved = runCatching { created.loadSavedRelayConfig() }.getOrNull()
                         if (saved != null && saved.uri.startsWith("rp-cfg://")) {
@@ -1669,6 +1679,23 @@ class RustBridge internal constructor(
         }
     }
 
+    private fun patchOnlineHostLockState(roomId: String, locked: Boolean) {
+        val current = _onlineHosts.value
+        val updated = current.map { h ->
+            if (h.roomId == roomId) {
+                h.copy(
+                    locked = locked,
+                    screenState = if (locked) FfiHostScreenState.LOCKED else FfiHostScreenState.ACTIVE,
+                )
+            } else {
+                h
+            }
+        }
+        if (updated != current) {
+            _onlineHosts.value = updated
+        }
+    }
+
     fun executeOutOfSessionSystemAction(
         host: FfiOnlineHost,
         action: FfiSystemAction,
@@ -1684,15 +1711,19 @@ class RustBridge internal constructor(
         }
         val actionLabel = when (action) {
             is FfiSystemAction.LockScreen -> "锁屏"
+            is FfiSystemAction.UnlockScreen -> "解锁"
             is FfiSystemAction.Restart -> "重启"
             is FfiSystemAction.Shutdown -> "关机"
             else -> "指令"
         }
+        val isLockAction = action is FfiSystemAction.LockScreen
+        val isUnlockAction = action is FfiSystemAction.UnlockScreen
         _silentActionInProgress.value = true
         sessionOpGen.incrementAndGet()
         scope.launch {
             var ok = false
             var msg = "发送${actionLabel}指令失败，请稍后重试"
+            var keptLivePreview = false
             try {
                 sessionOpMutex.withLock {
                     if (closed.get()) return@withLock
@@ -1702,43 +1733,138 @@ class RustBridge internal constructor(
                         msg = "请先配置个人 VPS 接入码"
                         return@withLock
                     }
-                    _isPreviewSession.value = false
-                    _previewRoomId.value = null
-                    _videoDualAtlas.value = false
-                    executeConnectOnlineHostLocked(ctrl, cfg, host, defaultDeviceName, forceEnroll = false)
-                    val outcome = withTimeoutOrNull(8_000L) {
-                        _sessionState.first {
-                            it is FfiSessionState.Connected ||
-                                it is FfiSessionState.Failed ||
-                                it is FfiSessionState.AuthRejected ||
-                                it is FfiSessionState.Disconnected
+                    val canReuseActivePreview = _isPreviewSession.value &&
+                        _previewRoomId.value == host.roomId &&
+                        _sessionState.value is FfiSessionState.Connected
+                    if (canReuseActivePreview && (isLockAction || isUnlockAction)) {
+                        keptLivePreview = true
+                        ctrl.sendSystemAction(action)
+                        if (isLockAction) {
+                            val ack = withTimeoutOrNull(1_800L) {
+                                _hostLockState.first { it.locked || !it.statusHint.isNullOrBlank() }
+                            }
+                            if (ack?.statusHint.isNullOrBlank()) {
+                                _videoDualAtlas.value = false
+                                patchOnlineHostLockState(host.roomId, locked = true)
+                                ok = true
+                                msg = "已锁定「${host.hostName}」"
+                            } else {
+                                ok = false
+                                msg = ack.statusHint!!
+                            }
+                        } else {
+                            val ack = withTimeoutOrNull(8_000L) {
+                                _hostLockState.first { !it.locked || !it.statusHint.isNullOrBlank() }
+                            }
+                            if (ack != null && !ack.locked && ack.statusHint.isNullOrBlank()) {
+                                patchOnlineHostLockState(host.roomId, locked = false)
+                                ok = true
+                                msg = "已解锁「${host.hostName}」"
+                            } else {
+                                ok = false
+                                msg = ack?.statusHint?.takeIf { it.isNotBlank() }
+                                    ?: "解锁超时，请检查密码或主机服务"
+                            }
                         }
+                        return@withLock
                     }
-                    if (outcome is FfiSessionState.Connected) {
+                    if (canReuseActivePreview) {
+                        val upgraded = runCatching {
+                            ctrl.setSessionMode(
+                                FfiSessionModeConfig(
+                                    mode = FfiSessionMode.INTERACTIVE,
+                                    maxBitrateKbps = 0u,
+                                    targetFps = 0u.toUByte(),
+                                    compositeDualMonitor = false,
+                                    targetMonitorIndex = UInt.MAX_VALUE,
+                                )
+                            )
+                        }.isSuccess
+                        if (upgraded) {
+                            delay(120L)
+                        }
                         ctrl.sendSystemAction(action)
                         delay(450L)
                         ok = true
                         msg = "已向「${host.hostName}」发送${actionLabel}指令"
-                    } else if (outcome is FfiSessionState.AuthRejected) {
-                        msg = "主机拒绝了本次请求，请先正常连接确认授权"
                     } else {
-                        msg = "连接「${host.hostName}」超时，${actionLabel}未送达"
+                        clearPreviewSessionState()
+                        if (isActiveSessionState(_sessionState.value)) {
+                            runCatching { ctrl.disconnect() }
+                            withTimeoutOrNull(1_500L) {
+                                _sessionState.first { !isActiveSessionState(it) }
+                            }
+                        }
+                        executeConnectOnlineHostLocked(ctrl, cfg, host, defaultDeviceName, forceEnroll = false)
+                        var sawHandshake = _sessionState.value !is FfiSessionState.Disconnected
+                        val outcome = withTimeoutOrNull(8_000L) {
+                            _sessionState.first { st ->
+                                if (st !is FfiSessionState.Disconnected) {
+                                    sawHandshake = true
+                                }
+                                st is FfiSessionState.Connected ||
+                                    st is FfiSessionState.Failed ||
+                                    st is FfiSessionState.AuthRejected ||
+                                    (sawHandshake && st is FfiSessionState.Disconnected)
+                            }
+                        }
+                        if (outcome is FfiSessionState.Connected) {
+                            ctrl.sendSystemAction(action)
+                            if (isLockAction) {
+                                val ack = withTimeoutOrNull(1_800L) {
+                                    _hostLockState.first { it.locked || !it.statusHint.isNullOrBlank() }
+                                }
+                                if (ack?.statusHint.isNullOrBlank()) {
+                                    patchOnlineHostLockState(host.roomId, locked = true)
+                                    ok = true
+                                    msg = "已锁定「${host.hostName}」"
+                                } else {
+                                    msg = ack.statusHint!!
+                                }
+                            } else if (isUnlockAction) {
+                                val ack = withTimeoutOrNull(8_000L) {
+                                    _hostLockState.first { !it.locked || !it.statusHint.isNullOrBlank() }
+                                }
+                                if (ack != null && !ack.locked && ack.statusHint.isNullOrBlank()) {
+                                    patchOnlineHostLockState(host.roomId, locked = false)
+                                    ok = true
+                                    msg = "已解锁「${host.hostName}」"
+                                } else {
+                                    msg = ack?.statusHint?.takeIf { it.isNotBlank() }
+                                        ?: "解锁超时，请检查密码或主机服务"
+                                }
+                            } else {
+                                delay(450L)
+                                ok = true
+                                msg = "已向「${host.hostName}」发送${actionLabel}指令"
+                            }
+                        } else if (outcome is FfiSessionState.AuthRejected) {
+                            msg = "主机拒绝了本次请求，请先正常连接确认授权"
+                        } else {
+                            msg = "连接「${host.hostName}」超时，${actionLabel}未送达"
+                        }
                     }
                     runCatching { ctrl.disconnect() }
+                    clearPreviewSessionState()
                     _videoConfig.value = null
                     _transitionSnapshot.value = null
                     _monitors.value = emptyList()
                     _activeMonitorIndex.value = 0
+                    if (ok) {
+                        discoverOnlineHostsInternal(ctrl, cfg)
+                    }
                 }
             } catch (t: CancellationException) {
                 throw t
             } catch (t: Throwable) {
                 msg = t.message?.takeIf { it.isNotBlank() }?.let { "${actionLabel}失败：$it" }
                     ?: "发送${actionLabel}指令失败"
-                runCatching { controller?.disconnect() }
+                if (!keptLivePreview) {
+                    runCatching { controller?.disconnect() }
+                }
             } finally {
                 _silentActionInProgress.value = false
-                if (!closed.get() && _importedRelayConfig.value != null) {
+                if (!keptLivePreview && !closed.get() && _importedRelayConfig.value != null) {
                     startDirectoryWatch()
                 }
                 withContext(Dispatchers.Main) {
@@ -2098,13 +2224,13 @@ class RustBridge internal constructor(
     fun selectSimplifiedNetworkMode(p2pDirect: Boolean) {
         _p2pEnabled.value = p2pDirect
         prefs?.edit()?.putBoolean(KEY_P2P_ENABLED, p2pDirect)?.apply()
-        _transportMode.value = FfiTransportMode.TCP_RELAY
+        _transportMode.value = FfiTransportMode.FORCE_QUIC
         if (closed.get()) return
         scope.launch {
             val ctrl = controller ?: return@launch
             try {
-                if (ctrl.transportMode() != FfiTransportMode.TCP_RELAY) {
-                    ctrl.setTransportMode(FfiTransportMode.TCP_RELAY)
+                if (ctrl.transportMode() != FfiTransportMode.FORCE_QUIC) {
+                    ctrl.setTransportMode(FfiTransportMode.FORCE_QUIC)
                 }
                 _transportMode.value = ctrl.transportMode()
                 ctrl.setP2pEnabled(p2pDirect)

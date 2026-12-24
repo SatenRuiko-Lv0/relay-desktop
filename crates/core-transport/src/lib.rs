@@ -10,6 +10,7 @@ pub mod stun;
 pub mod tcp_relay;
 pub mod tls;
 pub mod traits;
+pub mod udp_fec;
 pub mod wss;
 
 pub use auto::{AutoTransport, DefaultTransportConnector, NetworkRouteCache, RouteCacheKey};
@@ -28,8 +29,9 @@ pub use stun::{
 };
 pub use tcp_relay::RawTcpTransport;
 pub use tls::{
-    build_private_lan_rustls_client_config, build_rustls_client_config, is_local_host_str,
-    is_local_ip, is_local_server_name, is_private_lan_ip, leaf_cert_sha256, PinnedOrLocalVerifier,
+    build_private_lan_rustls_client_config, build_rustls_client_config,
+    interleave_happy_eyeballs_addrs, is_local_host_str, is_local_ip, is_local_server_name,
+    is_private_lan_ip, leaf_cert_sha256, PinnedOrLocalVerifier,
 };
 pub use traits::{
     DirectPathKind, SendMetrics, StallMetrics, StallTracker, Transport, TransportConnectConfig,
@@ -37,5 +39,9 @@ pub use traits::{
     DEFAULT_LAN_PROBE_TIMEOUT_MS, DEFAULT_LAN_RTT_THRESHOLD_MS, DEFAULT_QUIC_FALLBACK_BUDGET_MS,
     DEFAULT_QUIC_HARD_CUTOFF_MS, DEFAULT_QUIC_HEDGE_DELAY_MS, DEFAULT_ROUTE_CACHE_TTL_SECS,
     DEFAULT_WSS_CONNECT_TIMEOUT_MS, DEFAULT_WSS_PATH, RP_QUIC_ALPN,
+};
+pub use udp_fec::{
+    encode_fec_datagrams, FecReassembler, UDP_FEC_HEADER_LEN, UDP_FEC_MAGIC,
+    UDP_FEC_MAX_DATA_SHARDS, UDP_FEC_MAX_MSG_BYTES, UDP_FEC_MAX_PARITY_SHARDS,
 };
 pub use wss::{normalize_and_validate_ws_url, WssTextChannel, WssTransport};

@@ -130,8 +130,24 @@ internal fun computeMonitorPreviewAspect(width: Int, height: Int): Float {
 internal fun resolveDualAtlasBounds(
     videoSize: Pair<Int, Int>?,
     monitorSizes: List<Pair<Int, Int>>,
+    primaryHostSize: Pair<Int, Int>? = null,
 ): DualAtlasTileBounds {
     if (monitorSizes.size < 2) {
+        if (videoSize != null &&
+            videoSize.first == PREVIEW_DUAL_ATLAS_W &&
+            primaryHostSize != null &&
+            primaryHostSize.first > 0 &&
+            primaryHostSize.second > 0 &&
+            kotlin.math.abs(videoSize.second - 1024) > 4
+        ) {
+            val topH = computeDualTileHeight(primaryHostSize.first, primaryHostSize.second)
+            if (videoSize.second >= topH + PREVIEW_DUAL_GAP_H + PREVIEW_DUAL_MIN_TILE_H) {
+                return DualAtlasTileBounds(
+                    topEndFraction = (topH.toFloat() / videoSize.second).coerceIn(0.15f, 0.85f),
+                    bottomStartFraction = ((topH + PREVIEW_DUAL_GAP_H).toFloat() / videoSize.second).coerceIn(0.15f, 0.88f),
+                )
+            }
+        }
         return if (videoSize != null &&
             videoSize.first == PREVIEW_DUAL_ATLAS_W &&
             kotlin.math.abs(videoSize.second - 1024) <= 4

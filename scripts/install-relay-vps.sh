@@ -713,5 +713,5 @@ fi
 if [[ "$NEEDS_INIT" -eq 0 ]]; then
   echo "Update complete (existing relay.toml, TLS certificate, and rp-cfg://v1/... URI preserved)."
 fi
-echo "Firewall reminder: open TCP ${WSS_PORT} (Raw TCP + WSS) and UDP ${QUIC_PORT} (QUIC); keep TCP ${ADMIN_PORT} localhost-only."
+echo "Firewall reminder (IPv4 & IPv6 dual-stack): open TCP ${WSS_PORT} (Directory/WSS) and UDP ${QUIC_PORT} (QUIC + STUN); keep TCP ${ADMIN_PORT} localhost-only."
 echo "Rotate token anytime: sudo -u ${RELAY_USER} ${TARGET_BIN} rotate-token --config ${TARGET_CONFIG_FILE} --kick-existing"

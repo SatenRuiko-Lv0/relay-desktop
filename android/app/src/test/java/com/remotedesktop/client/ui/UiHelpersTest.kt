@@ -1039,7 +1039,8 @@ class UiHelpersTest {
         assertEquals("P2P IPv6", formatHistoryTransportLabel(FfiTransportKind.TCP_RELAY, FfiDirectPathKind.P2P_IPV6))
         assertEquals("P2P IPv4", formatHistoryTransportLabel(FfiTransportKind.TCP_RELAY, FfiDirectPathKind.P2P_IPV4))
         assertEquals("LAN 直连", formatHistoryTransportLabel(FfiTransportKind.QUIC_LAN_DIRECT, FfiDirectPathKind.NONE))
-        assertEquals("极速中继", formatHistoryTransportLabel(FfiTransportKind.TCP_RELAY, FfiDirectPathKind.NONE))
+        assertEquals("UDP 中继", formatHistoryTransportLabel(FfiTransportKind.QUIC, FfiDirectPathKind.NONE))
+        assertEquals("中继", formatHistoryTransportLabel(FfiTransportKind.TCP_RELAY, FfiDirectPathKind.NONE))
         assertEquals("", formatHistoryTransportLabel(null, FfiDirectPathKind.NONE))
     }
 

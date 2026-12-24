@@ -67,7 +67,7 @@ impl AeadSession {
             ctrl_tx_nonce: NonceCounter::new(),
             ctrl_rx_guard: ReplayGuard::with_sliding_window(),
             media_tx_nonce: NonceCounter::new(),
-            media_rx_guard: ReplayGuard::new(),
+            media_rx_guard: ReplayGuard::with_sliding_window(),
             session_epoch: Instant::now(),
             next_ctrl_seq: AtomicU32::new(1),
             next_media_seq: AtomicU32::new(1),

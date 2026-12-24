@@ -248,11 +248,13 @@ impl RoomState {
         self.extra_pairs.get(&conn_id).map(|p| &p.client)
     }
 
-    fn teardown_media_for_conn(&mut self, conn_id: u64) {
-        if let Some((h, c)) = self.media_pairs.remove(&conn_id) {
+    fn teardown_media_for_conn(&mut self, conn_id: u64) -> Option<(Option<u64>, Option<u64>)> {
+        let unlinked = self.media_pairs.remove(&conn_id).map(|(h, c)| {
+            let pair_ids = (h.quic_conn_id, c.quic_conn_id);
             h.send_close(None);
             c.send_close(None);
-        }
+            pair_ids
+        });
         if let Some(h) = self.waiting_host_media.remove(&conn_id) {
             h.send_close(None);
         }
@@ -264,6 +266,7 @@ impl RoomState {
         if let Some(cancel_tx) = self.raw_media_cancels.remove(&conn_id) {
             let _ = cancel_tx.send(true);
         }
+        unlinked
     }
 
     fn control_pair_for_conn(&self, conn_id: u64) -> Option<&ControlPair> {
@@ -432,6 +435,7 @@ pub struct RelayHub {
     directory_events_tx: broadcast::Sender<DirectoryBroadcastEvent>,
     inner: Mutex<HubInner>,
     quic_conns: Mutex<HashMap<u64, quinn::Connection>>,
+    quic_media_peers: Mutex<HashMap<u64, (u64, quinn::Connection)>>,
     global_conn_sem: Arc<Semaphore>,
     per_ip_sems: Mutex<HashMap<IpAddr, Arc<Semaphore>>>,
     max_conns_per_ip: usize,
@@ -502,6 +506,7 @@ impl RelayHub {
             directory_events_tx,
             inner: Mutex::new(HubInner::default()),
             quic_conns: Mutex::new(HashMap::new()),
+            quic_media_peers: Mutex::new(HashMap::new()),
             global_conn_sem: Arc::new(Semaphore::new(max_global_conns.max(1))),
             per_ip_sems: Mutex::new(HashMap::new()),
             max_conns_per_ip: max_conns_per_ip.max(1),
@@ -904,6 +909,57 @@ impl RelayHub {
 
     pub fn unregister_quic_connection(&self, id: u64) {
         self.quic_conns.lock().unwrap().remove(&id);
+        let peer_opt = self.quic_media_peers.lock().unwrap().remove(&id).map(|(p, _)| p);
+        if let Some(peer_id) = peer_opt {
+            let mut mp = self.quic_media_peers.lock().unwrap();
+            if mp.get(&peer_id).is_some_and(|(back, _)| *back == id) {
+                mp.remove(&peer_id);
+            }
+        }
+    }
+
+    fn link_quic_media_pair(&self, a: Option<u64>, b: Option<u64>) {
+        let (Some(id_a), Some(id_b)) = (a, b) else {
+            return;
+        };
+        if id_a == id_b {
+            return;
+        }
+        let (conn_a, conn_b) = {
+            let conns = self.quic_conns.lock().unwrap();
+            (conns.get(&id_a).cloned(), conns.get(&id_b).cloned())
+        };
+        if let (Some(ca), Some(cb)) = (conn_a, conn_b) {
+            let mut mp = self.quic_media_peers.lock().unwrap();
+            mp.insert(id_a, (id_b, cb));
+            mp.insert(id_b, (id_a, ca));
+        }
+    }
+
+    fn unlink_quic_media_pair(&self, a: Option<u64>, b: Option<u64>) {
+        let mut mp = self.quic_media_peers.lock().unwrap();
+        if let Some(id_a) = a {
+            mp.remove(&id_a);
+        }
+        if let Some(id_b) = b {
+            mp.remove(&id_b);
+        }
+    }
+
+    pub fn lookup_quic_media_peer(&self, quic_conn_id: u64) -> Option<quinn::Connection> {
+        self.quic_media_peers
+            .lock()
+            .unwrap()
+            .get(&quic_conn_id)
+            .map(|(_, c)| c.clone())
+    }
+
+    pub fn room_has_active_pair(&self, room_id: &str) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .rooms
+            .get(room_id)
+            .is_some_and(|r| r.active_pair.is_some() || !r.extra_pairs.is_empty())
     }
 
     pub fn stats(&self) -> HubStats {
@@ -952,6 +1008,7 @@ impl RelayHub {
                 "kicked due to relay_token rotation",
             )));
         }
+        self.quic_media_peers.lock().unwrap().clear();
         let quic_list: Vec<quinn::Connection> = {
             let mut q = self.quic_conns.lock().unwrap();
             q.drain().map(|(_, c)| c).collect()
@@ -1088,6 +1145,23 @@ impl RelayHub {
 
         inner.peer_room.insert(peer_id, room_id.to_owned());
         inner.all_peers.insert(peer_id, handle);
+        let linked_quic_pair = if channel == Channel::Media && initial_reply.status == RelayStatus::MediaBound {
+            inner.rooms.get(room_id).and_then(|room| {
+                room.media_pairs.values().find_map(|(h, c)| {
+                    if h.peer_id == peer_id || c.peer_id == peer_id {
+                        Some((h.quic_conn_id, c.quic_conn_id))
+                    } else {
+                        None
+                    }
+                })
+            })
+        } else {
+            None
+        };
+        drop(inner);
+        if let Some((a, b)) = linked_quic_pair {
+            self.link_quic_media_pair(a, b);
+        }
 
         RegisteredPeer {
             peer_id,
@@ -1694,6 +1768,7 @@ impl RelayHub {
         let Some(room) = inner.rooms.get_mut(&room_id) else {
             return;
         };
+        let mut unlinked_quic_pair: Option<(Option<u64>, Option<u64>)> = None;
 
         match handle.channel {
             Channel::Control => {
@@ -1726,7 +1801,7 @@ impl RelayHub {
                     .is_some_and(|p| p.host.peer_id == peer_id || p.client.peer_id == peer_id)
                 {
                     let pair = room.active_pair.take().unwrap();
-                    room.teardown_media_for_conn(pair.conn_id);
+                    unlinked_quic_pair = room.teardown_media_for_conn(pair.conn_id);
                     if pair.host.peer_id == peer_id {
                         // Host dropped: close active client with ReplacedByNewSession if another pair is already active, else PeerDisconnected.
                         if !room.extra_pairs.is_empty() {
@@ -1758,7 +1833,7 @@ impl RelayHub {
                     });
                     if let Some(cid) = matched_conn {
                         let pair = room.extra_pairs.remove(&cid).unwrap();
-                        room.teardown_media_for_conn(cid);
+                        unlinked_quic_pair = room.teardown_media_for_conn(cid);
                         if pair.host.peer_id == peer_id {
                             pair.client.send_close(Some((
                                 RelayStatus::PeerDisconnected,
@@ -1796,6 +1871,7 @@ impl RelayHub {
                     });
                     if let Some(cid) = matched {
                         let (h, c) = room.media_pairs.remove(&cid).unwrap();
+                        unlinked_quic_pair = Some((h.quic_conn_id, c.quic_conn_id));
                         if h.peer_id == peer_id {
                             c.send_close(None);
                         } else {
@@ -1808,6 +1884,10 @@ impl RelayHub {
 
         if room.is_empty() {
             inner.rooms.remove(&room_id);
+        }
+        drop(inner);
+        if let Some((a, b)) = unlinked_quic_pair {
+            self.unlink_quic_media_pair(a, b);
         }
     }
 }

@@ -151,6 +151,7 @@ fun RemoteDesktopApp(
     val connectionHistory by appPreferences.history.collectAsState()
     val hostPrefs by appPreferences.hostPrefs.collectAsState()
     val silentActionInProgress by rustBridge.silentActionInProgress.collectAsState()
+    val hostLockState by rustBridge.hostLockState.collectAsState()
     val isPreviewSession by rustBridge.isPreviewSession.collectAsState()
     val previewRoomId by rustBridge.previewRoomId.collectAsState()
     val videoDualAtlas by rustBridge.videoDualAtlas.collectAsState()
@@ -327,6 +328,9 @@ fun RemoteDesktopApp(
                     unlockStore.clearCredential(roomId)
                     unlockStoreVersion++
                 },
+                onLoadHostUnlockPassword = { roomId ->
+                    unlockStore.loadCredential(roomId)
+                },
                 onExecuteHostPowerAction = { host, action, cb ->
                     rustBridge.executeOutOfSessionSystemAction(host, action, cb)
                 },
@@ -377,6 +381,7 @@ fun RemoteDesktopApp(
                 livePreviewFirstFrame = isPreviewSession && firstFrameRendered,
                 livePreviewVideoSize = decodedVideoSize ?: videoConfig?.let { it.width.toInt() to it.height.toInt() },
                 knownHostMonitors = knownHostMonitors,
+                livePreviewHostLocked = if (isPreviewSession && sessionState is FfiSessionState.Connected) hostLockState.locked else null,
                 livePreviewIsDirect = if (isPreviewSession && sessionState is FfiSessionState.Connected) livePreviewIsDirect else null,
                 onStartLivePreviewStream = { host, quality, preferDual ->
                     rustBridge.startLivePreviewStream(host, quality, preferDual)
@@ -1540,7 +1545,7 @@ private fun RemoteSessionScreen(
             hevcSupported = hevcSupported,
             onSelectNetworkMode = { p2pDirect ->
                 rustBridge.selectSimplifiedNetworkMode(p2pDirect)
-                showBanner(if (p2pDirect) "已切换为智能直连（优先 LAN/P2P，失败无感回退中继）" else "已切换为仅走极速中继")
+                showBanner(if (p2pDirect) "已切换为智能直连（优先 LAN/P2P，失败无感回退 UDP 中继）" else "已切换为仅走 UDP 中继")
             },
             onToggleZoomEnabled = { enabled ->
                 zoomEnabled = enabled

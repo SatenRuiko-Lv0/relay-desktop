@@ -283,22 +283,45 @@ pub async fn run_quic_listener(
                 let hub = Arc::clone(&hub);
                 tokio::spawn(async move {
                     let _permit = conn_permit;
-                    match tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming).await {
-                        Ok(Ok(conn)) => {
-                            let conn_id = hub.register_quic_connection(conn.clone());
-                            let _quic_guard = QuicConnGuard {
-                                hub: Arc::clone(&hub),
-                                quic_conn_id: conn_id,
-                            };
-                            handle_quic_connection(conn, peer_ip, Arc::clone(&hub), conn_id).await;
+                    let connecting = match incoming.accept() {
+                        Ok(c) => c,
+                        Err(err) => {
+                            debug!(error = %err, "quic incoming accept failed");
+                            return;
                         }
-                        Ok(Err(err)) => {
-                            debug!(error = %err, "quic incoming handshake failed");
+                    };
+                    let (conn, hs_done_rx) = match connecting.into_0rtt() {
+                        Ok((conn, zero_rtt_accepted)) => {
+                            let (tx, rx) = watch::channel(false);
+                            tokio::spawn(async move {
+                                let _ = zero_rtt_accepted.await;
+                                let _ = tx.send(true);
+                            });
+                            (conn, rx)
                         }
-                        Err(_) => {
-                            debug!(%peer_ip, "quic incoming handshake timed out");
+                        Err(connecting) => {
+                            match tokio::time::timeout(HANDSHAKE_TIMEOUT, connecting).await {
+                                Ok(Ok(conn)) => {
+                                    let (_tx, rx) = watch::channel(true);
+                                    (conn, rx)
+                                }
+                                Ok(Err(err)) => {
+                                    debug!(error = %err, "quic incoming handshake failed");
+                                    return;
+                                }
+                                Err(_) => {
+                                    debug!(%peer_ip, "quic incoming handshake timed out");
+                                    return;
+                                }
+                            }
                         }
-                    }
+                    };
+                    let conn_id = hub.register_quic_connection(conn.clone());
+                    let _quic_guard = QuicConnGuard {
+                        hub: Arc::clone(&hub),
+                        quic_conn_id: conn_id,
+                    };
+                    handle_quic_connection(conn, peer_ip, Arc::clone(&hub), conn_id, hs_done_rx).await;
                 });
             }
         }
@@ -335,11 +358,35 @@ async fn handle_quic_connection(
     peer_ip: IpAddr,
     hub: Arc<RelayHub>,
     quic_conn_id: u64,
+    hs_done_rx: watch::Receiver<bool>,
 ) {
     let remote = conn.remote_address();
     let auth = QuicAuthSignal::new();
     let auth_deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
     let mut accepted_streams = 0usize;
+
+    // Zero-copy RFC 9221 unreliable UDP datagram relay forwarder (active strictly post-auth).
+    let dgram_conn = conn.clone();
+    let dgram_hub = Arc::clone(&hub);
+    let dgram_auth = auth.clone();
+    let _dgram_forwarder = AbortOnDrop::new(tokio::spawn(async move {
+        loop {
+            let dgram = match dgram_conn.read_datagram().await {
+                Ok(b) => b,
+                Err(_) => break,
+            };
+            if !dgram_auth.is_authenticated() {
+                continue;
+            }
+            if let Some(peer_conn) = dgram_hub.lookup_quic_media_peer(quic_conn_id) {
+                let len = dgram.len();
+                if peer_conn.send_datagram(dgram).is_ok() {
+                    dgram_hub.record_bytes_relayed(len);
+                }
+            }
+        }
+    }));
+
     loop {
         let accepted = if auth.is_authenticated() {
             conn.accept_bi().await
@@ -382,11 +429,13 @@ async fn handle_quic_connection(
                 let hub = Arc::clone(&hub);
                 let conn_clone = conn.clone();
                 let auth_clone = auth.clone();
+                let hs_done_clone = hs_done_rx.clone();
                 tokio::spawn(async move {
                     if let Err(err) = handle_quic_stream(
                         conn_clone,
                         peer_ip,
                         auth_clone,
+                        hs_done_clone,
                         send,
                         recv,
                         hub,
@@ -431,10 +480,12 @@ async fn read_register_packet(recv: &mut quinn::RecvStream) -> Result<RelayRegis
     RelayRegisterPacket::decode(&full).context("invalid RelayRegisterPacket")
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_quic_stream(
     conn: quinn::Connection,
     peer_ip: IpAddr,
     auth: QuicAuthSignal,
+    mut hs_done_rx: watch::Receiver<bool>,
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
     hub: Arc<RelayHub>,
@@ -473,6 +524,25 @@ async fn handle_quic_stream(
     };
 
     let channel = pkt.channel;
+    // Replay-safe 0-RTT guard: never let an unconfirmed 0-RTT Control registration kick or preempt
+    // an already-active paired room session.
+    if channel == Channel::Control
+        && !*hs_done_rx.borrow()
+        && hub.room_has_active_pair(&pkt.payload.room_id)
+    {
+        let wait_res = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+            while !*hs_done_rx.borrow() {
+                if hs_done_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+        if wait_res.is_err() {
+            conn.close(0u32.into(), b"zero_rtt_confirm_timeout");
+            return Ok(());
+        }
+    }
     let reg = hub.register_with_transport(&pkt, Some(quic_conn_id));
     if !reg.accepted {
         hub.record_ip_auth_failure(peer_ip);

@@ -95,22 +95,28 @@ pub fn build_rustls_server_config(
     Ok(Arc::new(cfg))
 }
 
-/// Builds a `quinn::ServerConfig` using `rustls` (`ring` provider) and ALPN `rp-quic-v1`.
+/// Builds a `quinn::ServerConfig` using `rustls` (`ring` provider), ALPN `rp-quic-v1`,
+/// TLS 1.3 0-RTT early data, and RFC 9221 unreliable datagram buffers.
 pub fn build_quinn_server_config(
     certs: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
 ) -> Result<quinn::ServerConfig> {
-    let tls_cfg = build_rustls_server_config(certs, key, vec![b"rp-quic-v1".to_vec()])?;
-    let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls_cfg)
+    let base_cfg = build_rustls_server_config(certs, key, vec![b"rp-quic-v1".to_vec()])?;
+    let mut tls_cfg = (*base_cfg).clone();
+    tls_cfg.max_early_data_size = u32::MAX;
+    tls_cfg.send_half_rtt_data = true;
+    let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(tls_cfg))
         .context("failed to build quinn QuicServerConfig")?;
     let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
     let mut transport = quinn::TransportConfig::default();
     let mut bbr = quinn::congestion::BbrConfig::default();
-    bbr.initial_window(256 * 1024);
+    bbr.initial_window(512 * 1024);
     transport.congestion_controller_factory(Arc::new(bbr));
     transport.stream_receive_window((4 * 1024 * 1024u32).into());
     transport.receive_window((8 * 1024 * 1024u32).into());
     transport.send_window(8 * 1024 * 1024);
+    transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
+    transport.datagram_send_buffer_size(4 * 1024 * 1024);
     transport.max_idle_timeout(Some(
         Duration::from_secs(30)
             .try_into()

@@ -142,6 +142,12 @@ class HomePreviewPolicyTest {
         val legacyFixed = resolveDualAtlasBounds(832 to 1024, monitors)
         assertEquals(0.5f, legacyFixed.topEndFraction, 0.0001f)
         assertEquals(0.5f, legacyFixed.bottomStartFraction, 0.0001f)
+
+        // Cold-start before secondary monitor metadata arrives (using primary host aspect)
+        val coldStart = resolveDualAtlasBounds(832 to 1004, emptyList(), primaryHostSize = 2560 to 1600)
+        assertEquals(520f / 1004f, coldStart.topEndFraction, 0.0001f)
+        assertEquals(536f / 1004f, coldStart.bottomStartFraction, 0.0001f)
+        assertEquals(16f / 1004f, coldStart.gapFraction, 0.0001f)
     }
 
     @Test

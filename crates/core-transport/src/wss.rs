@@ -22,7 +22,9 @@ use core_proto::{
 };
 
 use crate::error::TransportError;
-use crate::tls::{build_rustls_client_config, is_local_host_str, is_local_ip};
+use crate::tls::{
+    build_rustls_client_config, interleave_happy_eyeballs_addrs, is_local_host_str, is_local_ip,
+};
 use crate::traits::{
     wait_epoch_changed, wait_watch_true, ActiveWriteGuard, SendMetrics, StallMetrics, StallTracker,
     Transport, TransportConnectConfig, TransportKind, TransportMessage, DEFAULT_WSS_PATH,
@@ -180,10 +182,11 @@ pub(crate) async fn resolve_ws_addrs(
     let addrs: Vec<SocketAddr> = if let Ok(ip) = clean_host.parse::<IpAddr>() {
         vec![SocketAddr::new(ip, port)]
     } else {
-        tokio::net::lookup_host((clean_host, port))
+        let resolved: Vec<SocketAddr> = tokio::net::lookup_host((clean_host, port))
             .await
             .map_err(|e| TransportError::WebSocket(format!("DNS lookup failed for {clean_host}: {e}")))?
-            .collect()
+            .collect();
+        interleave_happy_eyeballs_addrs(resolved)
     };
 
     if addrs.is_empty() {

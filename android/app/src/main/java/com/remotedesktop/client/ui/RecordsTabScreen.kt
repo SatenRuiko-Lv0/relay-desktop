@@ -269,9 +269,9 @@ internal fun formatHistoryTransportLabel(
         FfiTransportKind.TCP_LAN_DIRECT,
         FfiTransportKind.QUIC_LAN_DIRECT,
         FfiTransportKind.WSS_LAN_DIRECT -> "LAN 直连"
+        FfiTransportKind.QUIC -> "UDP 中继"
         FfiTransportKind.TCP_RELAY,
-        FfiTransportKind.QUIC,
-        FfiTransportKind.WSS -> "极速中继"
+        FfiTransportKind.WSS -> "中继"
         FfiTransportKind.MOCK,
         null -> ""
     }

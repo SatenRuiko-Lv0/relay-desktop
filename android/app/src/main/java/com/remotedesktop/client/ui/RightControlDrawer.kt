@@ -1053,13 +1053,13 @@ internal fun UuRightControlDrawer(
                                     ) {
                                         Column(modifier = Modifier.weight(1f)) {
                                             Text(
-                                                text = "仅走中继",
+                                                text = "仅走 UDP 中继",
                                                 color = Color.White,
                                                 fontSize = 12.5.sp,
                                                 fontWeight = FontWeight.SemiBold,
                                             )
                                             Text(
-                                                text = "跳过 P2P 探测，全程走稳定极速中继（即时生效）",
+                                                text = "跳过 P2P 探测，全程走 UDP 0-RTT 中继（即时生效）",
                                                 color = if (!p2pEnabled) Color(0xFFE5E7EB) else Color(0xFFA1A1AA),
                                                 fontSize = 10.sp,
                                             )

@@ -457,7 +457,7 @@
             <p class="card-desc" id="relayNodeText">尚未绑定私有 VPS 节点</p>
           </div>
           <div class="row" style="gap:8px;justify-content:flex-end;">
-            <span class="pill sky" id="transportBadge" style="display:none;">极速中继</span>
+            <span class="pill sky" id="transportBadge" style="display:none;">UDP 中继</span>
             <span class="pill warn" id="onlineBadge">未配置节点</span>
           </div>
         </div>
@@ -655,7 +655,7 @@
             <div>
               <label for="chkLanProbe" style="font-weight:700;font-size:14px;cursor:pointer;display:inline-block;">P2P 自动直连加速（局域网 / IPv6 / IPv4，失败自动回退中继）</label>
               <div id="p2pModeDesc" style="font-size:12px;color:var(--sub);margin-top:2px;">
-                网络传输策略：极速中继 + 自动 P2P 直连 (推荐) — 优先尝试局域网与 P2P 打洞直连，失败自动无缝回退个人中继
+                网络传输策略：UDP 0-RTT 中继 + 自动 P2P 直连 (推荐) — 优先尝试局域网与 P2P 打洞直连，失败自动无缝回退 UDP 中继
               </div>
             </div>
             <label class="switch">
@@ -665,10 +665,10 @@
           </div>
           <div class="row" style="justify-content:space-between;">
             <div class="seg-group" role="group" aria-label="网络传输策略">
-              <button type="button" class="seg-btn active" id="btnNetSmart" aria-pressed="true" onclick="setP2pMode(true)">智能直连（自动 P2P，失败无缝回退中继）</button>
-              <button type="button" class="seg-btn" id="btnNetRelayOnly" aria-pressed="false" onclick="setP2pMode(false)">仅走中继（跳过 P2P 探测）</button>
+              <button type="button" class="seg-btn active" id="btnNetSmart" aria-pressed="true" onclick="setP2pMode(true)">智能直连（自动 P2P，失败无缝回退 UDP 中继）</button>
+              <button type="button" class="seg-btn" id="btnNetRelayOnly" aria-pressed="false" onclick="setP2pMode(false)">仅走 UDP 中继（跳过 P2P 探测）</button>
             </div>
-            <span style="font-size:11.5px;color:var(--sub);" id="netModeSummary">极速中继 + 自动 P2P 直连 (推荐)</span>
+            <span style="font-size:11.5px;color:var(--sub);" id="netModeSummary">UDP 0-RTT 中继 + 自动 P2P 直连 (推荐)</span>
           </div>
         </div>
 
@@ -1250,8 +1250,11 @@ function resolveTransportBadge(st) {
   if (raw === 'P2pIpv4') {
     return { label: 'P2P IPv4 直连', cls: 'pill emerald' };
   }
-  if (raw === 'TcpRelay' || raw === 'Quic' || raw === 'Wss') {
-    return { label: '极速中继', cls: 'pill sky' };
+  if (raw === 'UdpRelay' || raw === 'Quic') {
+    return { label: 'UDP 中继', cls: 'pill sky' };
+  }
+  if (raw === 'TcpRelay' || raw === 'Wss') {
+    return { label: '中继', cls: 'pill sky' };
   }
   return { label: raw, cls: 'pill accent' };
 }
@@ -1272,7 +1275,7 @@ function syncNetworkModeUi(lanProbeEnabled) {
     relayBtn.setAttribute('aria-pressed', !enabled ? 'true' : 'false');
   }
   if (summary) {
-    summary.textContent = enabled ? '极速中继 + 自动 P2P 直连 (推荐)' : '仅走中继（跳过 P2P 探测）';
+    summary.textContent = enabled ? 'UDP 0-RTT 中继 + 自动 P2P 直连 (推荐)' : '仅走 UDP 中继（跳过 P2P 探测）';
   }
 }
 
@@ -1722,11 +1725,11 @@ async function setP2pMode(enabled) {
   syncNetworkModeUi(val);
   const r = await apiFetch('/host/config', {
     method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({ lan_probe: val, transport_mode: 'tcp_relay' })
+    body: JSON.stringify({ lan_probe: val, transport_mode: 'quic' })
   });
   const j = await r.json();
   if (j.ok) {
-    showToast(val ? '已启用智能直连（自动 P2P + 极速中继）' : '已切换为仅走中继模式');
+    showToast(val ? '已启用智能直连（自动 P2P + UDP 中继）' : '已切换为仅走 UDP 中继模式');
     setTimeout(refresh, 700);
   } else {
     showToast(j.error || '更新网络传输策略失败');

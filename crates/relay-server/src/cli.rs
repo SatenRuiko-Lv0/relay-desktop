@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -6,6 +6,7 @@ use clap::{Parser, Subcommand};
 use core_proto::MAX_RELAY_TOKEN_LEN;
 use qrcode::render::unicode;
 use qrcode::QrCode;
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::info;
@@ -225,9 +226,33 @@ pub async fn run_rotate_token(args: &RotateTokenArgs) -> Result<(RelayConfig, St
     Ok((cfg, uri, kicked))
 }
 
+/// Binds a companion IPv6-only (`IPV6_V6ONLY`) TCP listener on `[::]:port` when the primary
+/// `wss_listen` bound wildcard IPv4 (`0.0.0.0:port`). Returns `None` gracefully on IPv4-only hosts.
+fn bind_companion_ipv6_tcp_listener(port: u16) -> Option<TcpListener> {
+    let v6_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
+    let sock = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP)).ok()?;
+    if sock.set_only_v6(true).is_err() {
+        return None;
+    }
+    let _ = sock.set_reuse_address(true);
+    if sock.set_nonblocking(true).is_err() {
+        return None;
+    }
+    if sock.bind(&v6_addr.into()).is_err() {
+        return None;
+    }
+    if sock.listen(1024).is_err() {
+        return None;
+    }
+    let std_listener: std::net::TcpListener = sock.into();
+    TcpListener::from_std(std_listener).ok()
+}
+
 pub struct RunningRelay {
     pub wss_addr: SocketAddr,
+    pub wss_v6_addr: Option<SocketAddr>,
     pub quic_addr: SocketAddr,
+    pub quic_v6_addr: Option<SocketAddr>,
     pub admin_addr: SocketAddr,
     pub hub: std::sync::Arc<RelayHub>,
     pub shutdown_tx: watch::Sender<bool>,
@@ -261,6 +286,18 @@ pub async fn start_relay_server(
         .await
         .with_context(|| format!("failed to bind wss_listen {}", cfg.wss_listen))?;
     let wss_addr = wss_listener.local_addr()?;
+    let wss_v6_listener = if wss_addr.is_ipv4() && wss_addr.ip().is_unspecified() {
+        let v6 = bind_companion_ipv6_tcp_listener(wss_addr.port());
+        if v6.is_none() {
+            info!(
+                port = wss_addr.port(),
+                "companion IPv6 WSS/directory TCP socket unavailable on this host; continuing IPv4-only"
+            );
+        }
+        v6
+    } else {
+        None
+    };
 
     let quic_endpoint = bind_quic_endpoint_with_stun(
         quic_cfg.clone(),
@@ -312,10 +349,28 @@ pub async fn start_relay_server(
     let wss_hub = std::sync::Arc::clone(&hub);
     let wss_path = cfg.wss_path.clone();
     let wss_rx = shutdown_rx.clone();
+    let wss_tls_primary = std::sync::Arc::clone(&wss_tls);
     let wss_task = tokio::spawn(async move {
-        if let Err(err) = run_wss_listener(wss_listener, wss_tls, wss_hub, wss_path, wss_rx).await {
+        if let Err(err) =
+            run_wss_listener(wss_listener, wss_tls_primary, wss_hub, wss_path, wss_rx).await
+        {
             tracing::error!(error = %err, "wss listener exited with error");
         }
+    });
+
+    let wss_v6_addr = wss_v6_listener.as_ref().and_then(|l| l.local_addr().ok());
+    let wss_v6_task = wss_v6_listener.map(|listener| {
+        let v6_hub = std::sync::Arc::clone(&hub);
+        let v6_path = cfg.wss_path.clone();
+        let v6_rx = shutdown_rx.clone();
+        let v6_tls = std::sync::Arc::clone(&wss_tls);
+        tokio::spawn(async move {
+            if let Err(err) =
+                run_wss_listener(listener, v6_tls, v6_hub, v6_path, v6_rx).await
+            {
+                tracing::error!(error = %err, "ipv6 wss/directory listener exited with error");
+            }
+        })
     });
 
     let quic_hub = std::sync::Arc::clone(&hub);
@@ -345,15 +400,22 @@ pub async fn start_relay_server(
     });
 
     let join_handle = tokio::spawn(async move {
-        if let Some(v6_task) = quic_v6_task {
-            let _ = tokio::join!(wss_task, quic_task, v6_task, admin_task);
-        } else {
-            let _ = tokio::join!(wss_task, quic_task, admin_task);
-        }
+        let wss_v6_fut = async {
+            if let Some(t) = wss_v6_task {
+                let _ = t.await;
+            }
+        };
+        let quic_v6_fut = async {
+            if let Some(t) = quic_v6_task {
+                let _ = t.await;
+            }
+        };
+        let _ = tokio::join!(wss_task, wss_v6_fut, quic_task, quic_v6_fut, admin_task);
     });
 
     info!(
         wss = %wss_addr,
+        wss_v6 = ?wss_v6_addr,
         quic = %quic_addr,
         quic_v6 = ?quic_v6_addr,
         admin = %admin_addr,
@@ -367,7 +429,9 @@ pub async fn start_relay_server(
 
     Ok(RunningRelay {
         wss_addr,
+        wss_v6_addr,
         quic_addr,
+        quic_v6_addr,
         admin_addr,
         hub,
         shutdown_tx,
@@ -413,10 +477,24 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 cfg.admin_listen = a;
             }
             let running = start_relay_server(cfg, Some(args.config)).await?;
-            println!(
-                "relay-server ready wss={} quic={} admin={}",
-                running.wss_addr, running.quic_addr, running.admin_addr
-            );
+            match (running.wss_v6_addr, running.quic_v6_addr) {
+                (Some(wv6), Some(qv6)) => println!(
+                    "relay-server ready wss={} wss_v6={} quic={} quic_v6={} admin={}",
+                    running.wss_addr, wv6, running.quic_addr, qv6, running.admin_addr
+                ),
+                (Some(wv6), None) => println!(
+                    "relay-server ready wss={} wss_v6={} quic={} admin={}",
+                    running.wss_addr, wv6, running.quic_addr, running.admin_addr
+                ),
+                (None, Some(qv6)) => println!(
+                    "relay-server ready wss={} quic={} quic_v6={} admin={}",
+                    running.wss_addr, running.quic_addr, qv6, running.admin_addr
+                ),
+                (None, None) => println!(
+                    "relay-server ready wss={} quic={} admin={}",
+                    running.wss_addr, running.quic_addr, running.admin_addr
+                ),
+            }
             tokio::signal::ctrl_c()
                 .await
                 .context("failed to listen for Ctrl+C")?;
