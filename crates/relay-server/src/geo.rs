@@ -818,6 +818,9 @@ mod tests {
             geo_policy: GeoPolicyMode::Auto,
             geo_allow_cidrs: vec!["8.8.4.4/32".into()],
             cn_cidr_path: Some("custom_cn.txt".into()),
+            noise_only: false,
+            noise_priv_hex: None,
+            noise_pub_hex: None,
         };
 
         let guard = GeoAccessGuard::from_config(&cfg, Some(&cfg_path)).unwrap();
@@ -871,6 +874,9 @@ mod tests {
             geo_policy: GeoPolicyMode::Auto,
             geo_allow_cidrs: vec![],
             cn_cidr_path: None,
+            noise_only: false,
+            noise_priv_hex: None,
+            noise_pub_hex: None,
         };
         cfg.write_atomic(&cfg_path).unwrap();
         let shared_cfg = Arc::new(Mutex::new(cfg.clone()));

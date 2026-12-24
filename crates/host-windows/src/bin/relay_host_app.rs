@@ -441,6 +441,7 @@ mod win_app {
             fps: settings.fps,
             allow_vps_key_connect: settings.allow_vps_key_connect,
             lan_probe: settings.lan_probe,
+            fec_mode: settings.fec_mode,
             ..HostConfig::default()
         };
 

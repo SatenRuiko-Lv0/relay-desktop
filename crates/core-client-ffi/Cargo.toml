@@ -32,4 +32,6 @@ jni = { version = "0.21", default-features = false }
 async-trait.workspace = true
 bytes.workspace = true
 rcgen.workspace = true
+relay-server = { path = "../relay-server" }
 sha2.workspace = true
+tempfile = "3.14"

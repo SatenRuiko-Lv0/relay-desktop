@@ -10,6 +10,7 @@ use rand::Rng;
 
 use crate::error::TransportError;
 use crate::lan::LanTransport;
+use crate::noise_udp::NoiseUdpTransport;
 use crate::quic::{DialedQuicControl, QuicTransport};
 use crate::tcp_relay::RawTcpTransport;
 use crate::traits::{
@@ -260,7 +261,13 @@ impl AutoTransport {
         cache: &NetworkRouteCache,
     ) -> Result<Box<dyn Transport>, TransportError> {
         let key = RouteCacheKey::from_config(&config);
+        if config.endpoint.is_noise_udp() || config.mode == TransportMode::NoiseUdp {
+            let lan_cfg = config.clone();
+            let noise = NoiseUdpTransport::connect_control(config).await?;
+            return Ok(wrap_lan(noise, &lan_cfg));
+        }
         match config.mode {
+            TransportMode::NoiseUdp => unreachable!(),
             TransportMode::ForceWss => {
                 let lan_cfg = config.clone();
                 let wss = WssTransport::connect_control(config).await?;

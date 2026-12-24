@@ -1,0 +1,560 @@
+package com.remotedesktop.client.host
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.net.LocalServerSocket
+import android.net.LocalSocket
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import com.remotedesktop.client.MainActivity
+import java.io.File
+import java.io.OutputStream
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import uniffi.core_client_ffi.AndroidHostController
+import uniffi.core_client_ffi.FfiDisplayConfig
+import uniffi.core_client_ffi.FfiFecMode
+import uniffi.core_client_ffi.FfiHostScreenState
+import uniffi.core_client_ffi.FfiIdrReason
+import uniffi.core_client_ffi.FfiMouseButton
+import uniffi.core_client_ffi.FfiQualityConfig
+import uniffi.core_client_ffi.FfiRelayConfig
+import uniffi.core_client_ffi.FfiSessionModeConfig
+import uniffi.core_client_ffi.FfiSystemAction
+import uniffi.core_client_ffi.FfiTouchPhase
+import uniffi.core_client_ffi.FfiTouchPoint
+import uniffi.core_client_ffi.FfiVideoCodec
+import uniffi.core_client_ffi.HostEventListener
+import uniffi.core_client_ffi.parseRelayConfig
+
+/**
+ * Foreground service (`specialUse`) hosting the Android Root Host inside the same unified APK.
+ *
+ * Bridges Rust's [AndroidHostController] (Noise-IKpsk2 0-RTT directory + E2EE session host) with
+ * the privileged `su` + `app_process` [RootHostDaemon] over an abstract [LocalServerSocket].
+ */
+class AndroidHostService : Service(), HostEventListener {
+    companion object {
+        private const val TAG = "AndroidHostService"
+        private const val CHANNEL_ID = "relay_android_host"
+        private const val NOTIF_ID = 2041
+        const val ACTION_STOP_HOST = "com.remotedesktop.client.host.STOP_HOST"
+        const val ACTION_RESTART_CONTROLLER = "com.remotedesktop.client.host.RESTART_CONTROLLER"
+        private const val MAX_DAEMON_RESTARTS = 5
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val destroying = AtomicBoolean(false)
+    private val daemonRestarts = AtomicInteger(0)
+    private val daemonOutRef = AtomicReference<OutputStream?>(null)
+    private val controllerRef = AtomicReference<AndroidHostController?>(null)
+    private val serverSocketRef = AtomicReference<LocalServerSocket?>(null)
+    private val daemonProcRef = AtomicReference<Process?>(null)
+    private val activeClientRef = AtomicReference<String?>(null)
+
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var daemonJob: Job? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        ensureNotificationChannel()
+        startForeground(NOTIF_ID, buildNotification("正在启动被控端..."))
+        acquireLocks()
+        daemonJob = scope.launch { startAll() }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP_HOST -> {
+                AndroidHostManager.stopHost(applicationContext)
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_RESTART_CONTROLLER -> {
+                scope.launch { startController() }
+            }
+        }
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        destroying.set(true)
+        daemonJob?.cancel()
+        sendDaemonCmd(HostProtocolCodec.CMD_SHUTDOWN, ByteArray(0))
+        controllerRef.getAndSet(null)?.let { ctrl ->
+            runCatching { ctrl.stop() }
+            runCatching { ctrl.close() }
+        }
+        runCatching { daemonOutRef.getAndSet(null)?.close() }
+        runCatching { serverSocketRef.getAndSet(null)?.close() }
+        runCatching { daemonProcRef.getAndSet(null)?.destroyForcibly() }
+        releaseLocks()
+        scope.cancel()
+        AndroidHostManager.onServiceState(false, null, "已停止")
+        super.onDestroy()
+    }
+
+    private suspend fun startAll() {
+        startController()
+        runDaemonSupervisorLoop()
+    }
+
+    private fun startController() {
+        val relayCfg = loadSavedRelayConfig()
+        if (relayCfg == null) {
+            val msg = "未配置中继节点，请在设置中先配置 VPS 接入码"
+            AndroidHostManager.onServiceState(false, null, msg)
+            updateNotification(msg)
+            return
+        }
+        val st = AndroidHostManager.state.value
+        val storageDir = File(filesDir, "relay_desktop").apply { mkdirs() }.absolutePath
+        val existing = controllerRef.get()
+        val ctrl = existing ?: runCatching {
+            AndroidHostController(storageDir, this)
+        }.onFailure { t ->
+            Log.e(TAG, "Failed to init AndroidHostController", t)
+            AndroidHostManager.onServiceState(false, null, "初始化失败：${t.message}")
+            updateNotification("初始化失败")
+        }.getOrNull() ?: return
+
+        if (existing == null) {
+            controllerRef.set(ctrl)
+            AndroidHostManager.onServiceRoomId(applicationContext, ctrl.roomId())
+        }
+
+        val corePrefs = getSharedPreferences("relay_desktop_core_prefs", Context.MODE_PRIVATE)
+        val p2pEnabled = corePrefs.getBoolean("p2p_enabled", true)
+        val fecMode = when (corePrefs.getString("fec_mode", "auto")?.lowercase()) {
+            "off", "none" -> FfiFecMode.OFF
+            "always", "aggressive" -> FfiFecMode.ALWAYS
+            else -> FfiFecMode.AUTO
+        }
+
+        runCatching {
+            ctrl.start(
+                relayConfig = relayCfg,
+                hostName = st.hostName.ifBlank { Build.MODEL ?: "Android-Host" },
+                width = 1080u,
+                height = 2400u,
+                fps = st.targetFps.coerceIn(15, 120).toUByte(),
+                fecMode = fecMode,
+                p2pEnabled = p2pEnabled,
+            )
+            updateNotification("被控端待机中 · ${st.hostName}")
+        }.onFailure { t ->
+            Log.e(TAG, "Failed to start AndroidHostController", t)
+            AndroidHostManager.onServiceState(false, null, "连接中继失败：${t.message}")
+            updateNotification("连接中继失败")
+        }
+    }
+
+    private fun loadSavedRelayConfig(): FfiRelayConfig? {
+        val cfgFile = File(filesDir, "relay_desktop/relay_config.txt")
+        if (!cfgFile.exists()) return null
+        val raw = runCatching { cfgFile.readText().trim() }.getOrNull().orEmpty()
+        if (raw.isEmpty()) return null
+        return runCatching { parseRelayConfig(raw) }.getOrNull()
+    }
+
+    private suspend fun runDaemonSupervisorLoop() {
+        var backoffMs = 1_000L
+        while (!destroying.get() && scope.isActive) {
+            val started = runSingleDaemonSession()
+            if (destroying.get()) break
+            if (started) {
+                daemonRestarts.set(0)
+                backoffMs = 1_000L
+            }
+            val attempt = daemonRestarts.incrementAndGet()
+            if (attempt > MAX_DAEMON_RESTARTS) {
+                AndroidHostManager.onServiceState(
+                    controllerRef.get()?.isRunning() == true,
+                    activeClientRef.get(),
+                    "Root 采集进程多次退出，请检查 Root 授权",
+                )
+                updateNotification("Root 采集异常，请检查授权")
+                break
+            }
+            Log.w(TAG, "RootHostDaemon exited; restart $attempt/$MAX_DAEMON_RESTARTS in ${backoffMs}ms")
+            delay(backoffMs)
+            backoffMs = (backoffMs * 2L).coerceAtMost(10_000L)
+        }
+    }
+
+    private fun runSingleDaemonSession(): Boolean {
+        val socketName = "rp_host_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+        val server = runCatching { LocalServerSocket(socketName) }.getOrNull() ?: return false
+        serverSocketRef.set(server)
+        var clientSocket: LocalSocket? = null
+        var proc: Process? = null
+        var connected = false
+
+        try {
+            val st = AndroidHostManager.state.value
+            val apkPath = applicationInfo.sourceDir
+            val cmd = "CLASSPATH='$apkPath' app_process /system/bin ${RootHostDaemon::class.java.name} " +
+                "$socketName ${st.maxLongEdge} ${st.targetFps} ${st.bitrateKbps}"
+            proc = ProcessBuilder("su", "-c", cmd)
+                .redirectErrorStream(true)
+                .start()
+            daemonProcRef.set(proc)
+
+            // Drain daemon stdout/stderr on helper thread so pipe never stalls
+            val procRef = proc
+            scope.launch {
+                runCatching {
+                    procRef.inputStream.bufferedReader().forEachLine { line ->
+                        Log.d(TAG, "[daemon] $line")
+                    }
+                }
+            }
+
+            clientSocket = server.accept()
+            connected = true
+            val out = clientSocket.outputStream
+            daemonOutRef.set(out)
+            val input = clientSocket.inputStream
+
+            if (activeClientRef.get() != null) {
+                sendDaemonCmd(HostProtocolCodec.CMD_START_STREAM, ByteArray(0))
+                if (st.screenOffOnConnect) {
+                    sendDaemonCmd(HostProtocolCodec.CMD_SCREEN_POWER, byteArrayOf(0))
+                }
+            }
+
+            while (!destroying.get()) {
+                val frame = HostProtocolCodec.readFrame(input) ?: break
+                handleDaemonFrame(frame.type, frame.payload)
+            }
+        } catch (t: Throwable) {
+            if (!destroying.get()) {
+                Log.w(TAG, "Daemon session error: ${t.message}")
+            }
+        } finally {
+            daemonOutRef.set(null)
+            runCatching { clientSocket?.close() }
+            runCatching { server.close() }
+            serverSocketRef.compareAndSet(server, null)
+            runCatching { proc?.destroyForcibly() }
+            if (proc != null) daemonProcRef.compareAndSet(proc, null)
+        }
+        return connected
+    }
+
+    private fun handleDaemonFrame(type: Byte, payload: ByteArray) {
+        val ctrl = controllerRef.get() ?: return
+        when (type) {
+            HostProtocolCodec.MSG_VIDEO_CONFIG -> {
+                val cfg = HostProtocolCodec.decodeVideoConfig(payload)
+                val codec = if (cfg.codec == HostProtocolCodec.CODEC_HEVC) {
+                    FfiVideoCodec.HEVC
+                } else {
+                    FfiVideoCodec.H264
+                }
+                runCatching {
+                    ctrl.sendVideoConfig(
+                        codec = codec,
+                        width = cfg.width.coerceIn(2, 65535).toUShort(),
+                        height = cfg.height.coerceIn(2, 65535).toUShort(),
+                        fps = cfg.fps.coerceIn(1, 240).toUByte(),
+                        extradata = cfg.extradata,
+                    )
+                }
+            }
+
+            HostProtocolCodec.MSG_VIDEO_FRAME -> {
+                val vf = HostProtocolCodec.decodeVideoFrame(payload)
+                runCatching {
+                    ctrl.sendVideoFrame(
+                        timestampUs = vf.timestampUs.coerceAtLeast(0L).toULong(),
+                        isIdr = vf.isIdr,
+                        data = vf.data,
+                    )
+                }
+            }
+
+            HostProtocolCodec.MSG_PREVIEW_JPEG -> {
+                val pv = HostProtocolCodec.decodePreviewJpeg(payload)
+                runCatching {
+                    ctrl.publishPreviewJpeg(
+                        width = pv.width.coerceIn(0, 65535).toUShort(),
+                        height = pv.height.coerceIn(0, 65535).toUShort(),
+                        locked = pv.locked,
+                        screenState = mapScreenState(pv.screenState),
+                        jpegBytes = pv.jpeg,
+                    )
+                }
+            }
+
+            HostProtocolCodec.MSG_HOST_STATUS -> {
+                val hs = HostProtocolCodec.decodeHostStatus(payload)
+                val mapped = mapScreenState(hs.screenState)
+                ctrl.updateHostStatus(
+                    width = hs.width.coerceIn(2, 65535).toUShort(),
+                    height = hs.height.coerceIn(2, 65535).toUShort(),
+                    fps = hs.fps.coerceIn(1, 240).toUByte(),
+                    locked = hs.locked,
+                    screenState = mapped,
+                )
+                runCatching {
+                    ctrl.sendHostLockState(
+                        locked = hs.locked,
+                        serviceReady = true,
+                        statusHint = if (hs.locked) "手机已锁屏" else null,
+                    )
+                }
+            }
+
+            HostProtocolCodec.MSG_LOG -> {
+                Log.i(TAG, "[RootDaemon] ${HostProtocolCodec.decodeUtf8(payload)}")
+            }
+        }
+    }
+
+    private fun mapScreenState(raw: Byte): FfiHostScreenState = when (raw) {
+        HostProtocolCodec.SCREEN_LOCKED -> FfiHostScreenState.LOCKED
+        HostProtocolCodec.SCREEN_OFF -> FfiHostScreenState.SCREEN_OFF
+        else -> FfiHostScreenState.ACTIVE
+    }
+
+    private fun sendDaemonCmd(type: Byte, payload: ByteArray) {
+        val out = daemonOutRef.get() ?: return
+        scope.launch {
+            runCatching { HostProtocolCodec.writeFrame(out, type, payload) }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // HostEventListener (called by Rust callback dispatcher)
+    // -------------------------------------------------------------------------
+
+    override fun onHostStateChanged(running: Boolean, connectedClient: String?, statusText: String) {
+        val prev = activeClientRef.getAndSet(connectedClient)
+        AndroidHostManager.onServiceState(running, connectedClient, statusText)
+        updateNotification(
+            when {
+                connectedClient != null -> "控制中 · $connectedClient"
+                running -> "被控端待机中 · ${AndroidHostManager.state.value.hostName}"
+                else -> statusText
+            },
+        )
+        if (prev == null && connectedClient != null) {
+            sendDaemonCmd(HostProtocolCodec.CMD_START_STREAM, ByteArray(0))
+            if (AndroidHostManager.state.value.screenOffOnConnect) {
+                sendDaemonCmd(HostProtocolCodec.CMD_SCREEN_POWER, byteArrayOf(0))
+            }
+        } else if (prev != null && connectedClient == null) {
+            sendDaemonCmd(HostProtocolCodec.CMD_STOP_STREAM, ByteArray(0))
+            if (AndroidHostManager.state.value.screenOffOnConnect) {
+                sendDaemonCmd(HostProtocolCodec.CMD_SCREEN_POWER, byteArrayOf(1))
+            }
+        }
+    }
+
+    override fun onInputTouch(points: List<FfiTouchPoint>) {
+        val mapped = points.map { pt ->
+            val phase = when (pt.phase) {
+                FfiTouchPhase.DOWN -> HostProtocolCodec.TOUCH_DOWN
+                FfiTouchPhase.MOVE -> HostProtocolCodec.TOUCH_MOVE
+                FfiTouchPhase.UP -> HostProtocolCodec.TOUCH_UP
+                FfiTouchPhase.CANCEL -> HostProtocolCodec.TOUCH_CANCEL
+            }
+            HostProtocolCodec.TouchPointData(
+                id = pt.id.toInt(),
+                phase = phase,
+                normX = pt.x.toInt(),
+                normY = pt.y.toInt(),
+            )
+        }
+        sendDaemonCmd(HostProtocolCodec.CMD_TOUCH, HostProtocolCodec.encodeTouch(mapped))
+    }
+
+    override fun onInputMouseAbs(x: UShort, y: UShort) {
+        sendDaemonCmd(HostProtocolCodec.CMD_MOUSE_ABS, HostProtocolCodec.encodeMouseAbs(x.toInt(), y.toInt()))
+    }
+
+    override fun onInputMouseButton(button: FfiMouseButton, pressed: Boolean) {
+        val tag = when (button) {
+            FfiMouseButton.LEFT -> HostProtocolCodec.BTN_LEFT
+            FfiMouseButton.RIGHT -> HostProtocolCodec.BTN_RIGHT
+            FfiMouseButton.MIDDLE -> HostProtocolCodec.BTN_MIDDLE
+            FfiMouseButton.X1, FfiMouseButton.X2 -> return
+        }
+        sendDaemonCmd(HostProtocolCodec.CMD_MOUSE_BUTTON, HostProtocolCodec.encodeMouseButton(tag, pressed))
+    }
+
+    override fun onInputMouseWheel(dx: Short, dy: Short) {
+        sendDaemonCmd(HostProtocolCodec.CMD_MOUSE_WHEEL, HostProtocolCodec.encodeMouseWheel(dx.toInt(), dy.toInt()))
+    }
+
+    override fun onInputKey(scancode: UShort, vk: UShort, pressed: Boolean, modifiers: UByte) {
+        sendDaemonCmd(
+            HostProtocolCodec.CMD_KEY,
+            HostProtocolCodec.encodeKey(scancode.toInt(), vk.toInt(), pressed, modifiers.toInt()),
+        )
+    }
+
+    override fun onInputUnicode(text: String) {
+        sendDaemonCmd(HostProtocolCodec.CMD_UNICODE, HostProtocolCodec.encodeUtf8(text))
+    }
+
+    override fun onClipboard(seqHash: ULong, text: String) {
+        // Best-effort forward to Root daemon clipboard if needed
+        if (text.isNotEmpty()) {
+            Log.d(TAG, "Received clipboard seq=$seqHash len=${text.length}")
+        }
+    }
+
+    override fun onRequestIdr(reason: FfiIdrReason) {
+        sendDaemonCmd(HostProtocolCodec.CMD_REQUEST_IDR, ByteArray(0))
+    }
+
+    override fun onDisplayConfig(config: FfiDisplayConfig) {
+        val longEdge = maxOf(config.targetWidth.toInt(), config.targetHeight.toInt()).let {
+            if (it in 480..2560) it else AndroidHostManager.state.value.maxLongEdge
+        }
+        val fps = config.fps.toInt().let { if (it in 15..120) it else AndroidHostManager.state.value.targetFps }
+        sendDaemonCmd(HostProtocolCodec.CMD_DISPLAY_CONFIG, HostProtocolCodec.encodeDisplayConfig(longEdge, fps))
+    }
+
+    override fun onQualityConfig(config: FfiQualityConfig) {
+        val codecByte = if (config.preferCodec == FfiVideoCodec.HEVC) {
+            HostProtocolCodec.CODEC_HEVC
+        } else {
+            HostProtocolCodec.CODEC_H264
+        }
+        sendDaemonCmd(
+            HostProtocolCodec.CMD_QUALITY_CONFIG,
+            HostProtocolCodec.encodeQualityConfig(config.maxBitrateKbps.toInt().coerceIn(800, 25000), codecByte),
+        )
+    }
+
+    override fun onSessionMode(config: FfiSessionModeConfig) {
+        // Ignored on Android single-screen host
+    }
+
+    override fun onSystemAction(action: FfiSystemAction) {
+        val payload = when (action) {
+            is FfiSystemAction.LockScreen -> HostProtocolCodec.encodeSystemAction(HostProtocolCodec.ACTION_LOCK)
+            is FfiSystemAction.Restart -> HostProtocolCodec.encodeSystemAction(HostProtocolCodec.ACTION_RESTART)
+            is FfiSystemAction.Shutdown -> HostProtocolCodec.encodeSystemAction(HostProtocolCodec.ACTION_SHUTDOWN)
+            is FfiSystemAction.QueryLockState -> HostProtocolCodec.encodeSystemAction(HostProtocolCodec.ACTION_QUERY_LOCK)
+            is FfiSystemAction.UnlockScreen -> HostProtocolCodec.encodeSystemAction(
+                HostProtocolCodec.ACTION_UNLOCK,
+                action.credential,
+            )
+        }
+        sendDaemonCmd(HostProtocolCodec.CMD_SYSTEM_ACTION, payload)
+    }
+
+    override fun onPreviewWatchChanged(active: Boolean, maxBytes: UInt, quality: String) {
+        sendDaemonCmd(
+            HostProtocolCodec.CMD_PREVIEW_WATCH,
+            HostProtocolCodec.encodePreviewWatch(active, maxBytes.toInt(), quality),
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // Locks & Foreground Notification
+    // -------------------------------------------------------------------------
+
+    private fun acquireLocks() {
+        runCatching {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "relaydesktop:android_host").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
+        runCatching {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wm.createWifiLock(mode, "relaydesktop:android_host_wifi").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
+    }
+
+    private fun releaseLocks() {
+        runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
+        wakeLock = null
+        runCatching { wifiLock?.takeIf { it.isHeld }?.release() }
+        wifiLock = null
+    }
+
+    private fun ensureNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+                nm.createNotificationChannel(
+                    NotificationChannel(
+                        CHANNEL_ID,
+                        "Android 被控端服务",
+                        NotificationManager.IMPORTANCE_LOW,
+                    ).apply {
+                        description = "在后台保持本机作为 Root 远程被控端在线"
+                    },
+                )
+            }
+        }
+    }
+
+    private fun buildNotification(text: String): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val stopIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, AndroidHostService::class.java).apply { action = ACTION_STOP_HOST },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setContentTitle("Relay Desktop 被控端")
+            .setContentText(text)
+            .setOngoing(true)
+            .setContentIntent(openIntent)
+            .addAction(0, "停止", stopIntent)
+            .build()
+    }
+
+    private fun updateNotification(text: String) {
+        runCatching {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NOTIF_ID, buildNotification(text))
+        }
+    }
+}

@@ -596,6 +596,7 @@ set_toml_geo_policy() {
 if [[ "$NEEDS_INIT" -eq 1 ]]; then
   INIT_ARGS=(
     init
+    --udp-only
     --out "$CONFIG_FILE"
     --listen "0.0.0.0:${WSS_PORT}"
     --quic-listen "0.0.0.0:${QUIC_PORT}"
@@ -617,7 +618,12 @@ elif [[ "$GEO_POLICY_SET" -eq 1 ]]; then
   set_toml_geo_policy "$CONFIG_FILE" "$GEO_POLICY" 0
   echo "[install] Updated geo_policy = \"${GEO_POLICY}\" in ${CONFIG_FILE} (other settings & certs preserved)."
 else
-  echo "[install] Preserving existing config at ${CONFIG_FILE} (pass --force-init to regenerate)."
+  echo "[install] Migrating/preserving existing config at ${CONFIG_FILE} (single-port Noise-UDP 0-RTT)..."
+  if "$INSTALL_BIN" show-key --config "$CONFIG_FILE" --migrate-udp-only; then
+    echo "[install] Ready: paste your domain + key_uri above into PC & Android clients."
+  else
+    echo "Warning: show-key migration returned non-zero; continuing." >&2
+  fi
 fi
 
 if [[ "$RUN_HOST_HOOKS" -eq 1 ]]; then
@@ -713,5 +719,5 @@ fi
 if [[ "$NEEDS_INIT" -eq 0 ]]; then
   echo "Update complete (existing relay.toml, TLS certificate, and rp-cfg://v1/... URI preserved)."
 fi
-echo "Firewall reminder (IPv4 & IPv6 dual-stack): open TCP ${WSS_PORT} (Directory/WSS) and UDP ${QUIC_PORT} (QUIC + STUN); keep TCP ${ADMIN_PORT} localhost-only."
+echo "Firewall reminder (single-port UDP, IPv4 & IPv6 dual-stack): open UDP ${QUIC_PORT} (TCP ${WSS_PORT} is NO longer needed); keep TCP ${ADMIN_PORT} localhost-only."
 echo "Rotate token anytime: sudo -u ${RELAY_USER} ${TARGET_BIN} rotate-token --config ${TARGET_CONFIG_FILE} --kick-existing"

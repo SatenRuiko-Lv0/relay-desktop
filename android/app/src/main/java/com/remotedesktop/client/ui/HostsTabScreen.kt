@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -132,6 +133,7 @@ internal fun HostsTabScreen(
     p2pEnabled: Boolean = true,
     livePreviewHostLocked: Boolean? = null,
     livePreviewIsDirect: Boolean? = null,
+    localHostRoomId: String? = null,
     onPreparePreviewHandoff: (ImageBitmap?) -> Unit = {},
 ) {
     val context = LocalContext.current
@@ -393,15 +395,26 @@ internal fun HostsTabScreen(
                             modifier = Modifier.fillMaxWidth(),
                             onClick = {
                                 val clip = readClipboardText(context)?.trim().orEmpty()
-                                if (clip.startsWith("rp-cfg://")) {
-                                    onPasteVpsKey(clip)
-                                } else {
-                                    Toast.makeText(
-                                        context,
-                                        "剪贴板中没有检测到 rp-cfg:// 接入码，请手动输入",
-                                        Toast.LENGTH_SHORT,
-                                    ).show()
-                                    onOpenVpsConfig()
+                                when {
+                                    clip.startsWith("rp-udp://") || clip.startsWith("rp-cfg://") -> {
+                                        onPasteVpsKey(clip)
+                                    }
+                                    clip.startsWith("rp-key://") -> {
+                                        Toast.makeText(
+                                            context,
+                                            "已检测到 rp-key:// 密钥，请在弹窗中填写中继域名并粘贴密钥",
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                        onOpenVpsConfig()
+                                    }
+                                    else -> {
+                                        Toast.makeText(
+                                            context,
+                                            "剪贴板中没有检测到 rp-udp:// 或 rp-cfg:// 接入码，请手动输入",
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                        onOpenVpsConfig()
+                                    }
                                 }
                             },
                         )
@@ -459,6 +472,7 @@ internal fun HostsTabScreen(
             } else {
                 items(onlineHosts, key = { it.roomId }) { host ->
                     val pref = hostPrefs[host.roomId] ?: HostDevicePrefs()
+                    val isSelf = localHostRoomId != null && host.roomId == localHostRoomId
                     OnlineHostCard(
                         host = host,
                         preview = hostPreviews[host.roomId],
@@ -467,8 +481,21 @@ internal fun HostsTabScreen(
                         okGreen = okGreen,
                         warnAmber = warnAmber,
                         isDark = isDark,
-                        onConnect = { onConnectOnlineHost(host) },
-                        onConnectMonitor = { monIdx -> onConnectOnlineHostMonitor(host, monIdx) },
+                        isSelfHost = isSelf,
+                        onConnect = {
+                            if (isSelf) {
+                                Toast.makeText(context, "这是当前设备自身的被控端，请从其他手机或电脑连接", Toast.LENGTH_SHORT).show()
+                            } else {
+                                onConnectOnlineHost(host)
+                            }
+                        },
+                        onConnectMonitor = { monIdx ->
+                            if (isSelf) {
+                                Toast.makeText(context, "这是当前设备自身的被控端，请从其他手机或电脑连接", Toast.LENGTH_SHORT).show()
+                            } else {
+                                onConnectOnlineHostMonitor(host, monIdx)
+                            }
+                        },
                         onOpenSettings = { settingsTargetHost = host },
                         mediaPipeline = mediaPipeline,
                         livePreviewRoomId = livePreviewRoomId,
@@ -944,6 +971,7 @@ private fun PreviewCornerPill(
     text: String,
     dotColor: Color? = null,
     showWindowsGlyph: Boolean = false,
+    showAndroidGlyph: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val baseDensity = LocalDensity.current
@@ -968,6 +996,13 @@ private fun PreviewCornerPill(
                         .size(4.dp)
                         .clip(CircleShape)
                         .background(dotColor),
+                )
+            } else if (showAndroidGlyph) {
+                Icon(
+                    imageVector = GlassIcons.Smartphone,
+                    contentDescription = null,
+                    tint = Color(0xFF34D399),
+                    modifier = Modifier.size(9.dp),
                 )
             } else if (showWindowsGlyph) {
                 WindowsLogoGlyph(
@@ -996,6 +1031,7 @@ internal fun OnlineHostCard(
     okGreen: Color,
     warnAmber: Color,
     isDark: Boolean,
+    isSelfHost: Boolean = false,
     onConnect: () -> Unit,
     onOpenSettings: () -> Unit = {},
     onConnectMonitor: (Int) -> Unit = { onConnect() },
@@ -1018,6 +1054,12 @@ internal fun OnlineHostCard(
         warnAmber = warnAmber,
     )
     val displayName = hostPref.alias.ifBlank { host.hostName }
+    val isAndroidHost = host.platform.equals("android", ignoreCase = true)
+    val platformLabel = when {
+        isSelfHost -> "本机被控端"
+        isAndroidHost -> "Android"
+        else -> "Windows"
+    }
     val liveBitmap = preview?.bitmap
     val showLive = visual.showLiveBitmap && hostPref.showLivePreview && liveBitmap != null
     val activeLivePipeline = if (
@@ -1121,6 +1163,7 @@ internal fun OnlineHostCard(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(start = 5.dp, end = 5.dp, top = 5.dp)
+                        .then(if (isAndroidHost) Modifier.heightIn(max = 320.dp) else Modifier)
                         .aspectRatio(aspect)
                         .clip(previewShape)
                         .background(if (showDualLayout) cardSeamColor else Color(0xFF10141C))
@@ -1342,8 +1385,9 @@ internal fun OnlineHostCard(
                                     dotColor = if (effectiveLocked) warnAmber else okGreen,
                                 )
                                 PreviewCornerPill(
-                                    text = "Windows",
-                                    showWindowsGlyph = true,
+                                    text = platformLabel,
+                                    showWindowsGlyph = !isAndroidHost,
+                                    showAndroidGlyph = isAndroidHost,
                                 )
                             }
                         }
@@ -1429,6 +1473,7 @@ internal fun OnlineHostCard(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(start = 5.dp, end = 5.dp, top = 5.dp)
+                        .then(if (isAndroidHost) Modifier.heightIn(max = 320.dp) else Modifier)
                         .aspectRatio(singleAspect)
                         .clip(previewShape)
                         .background(Color(0xFF10141C))
@@ -1520,8 +1565,9 @@ internal fun OnlineHostCard(
                         dotColor = visual.badgeDotColor,
                     )
                     PreviewCornerPill(
-                        text = "Windows",
-                        showWindowsGlyph = true,
+                        text = platformLabel,
+                        showWindowsGlyph = !isAndroidHost,
+                        showAndroidGlyph = isAndroidHost,
                     )
                 }
             }
@@ -1804,6 +1850,8 @@ private fun HostSettingsDialog(
                 Text(
                     text = if (host.width.toInt() > 0 && host.height.toInt() > 0) {
                         "${host.width}×${host.height} · ${host.fps}Hz · E2EE 端到端加密"
+                    } else if (host.platform.equals("android", ignoreCase = true)) {
+                        "Android 被控端 · E2EE 端到端加密"
                     } else {
                         "Windows 远程主机 · E2EE 端到端加密"
                     },

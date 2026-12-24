@@ -27,6 +27,7 @@ class HomePreviewPolicyTest {
         locked = locked,
         screenState = screenState,
         onlineSinceMs = 0uL,
+        platform = "windows",
     )
 
     @Test
@@ -113,6 +114,16 @@ class HomePreviewPolicyTest {
                 ),
                 emptyMap(),
             )
+        )
+
+        // Excludes the phone's own local Android Root host room_id
+        assertEquals(
+            "active-ok",
+            selectEligibleLivePreviewHost(
+                listOf(host("self-mob"), host("active-ok")),
+                emptyMap(),
+                excludeRoomId = "self-mob",
+            )?.roomId,
         )
     }
 

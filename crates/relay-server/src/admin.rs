@@ -213,12 +213,23 @@ async fn handle_admin_conn(mut stream: TcpStream, state: Arc<AdminState>) -> Res
 
     if req.method == "GET" && req.path == "/health" {
         let geo = state.hub.geo_policy_status();
+        let (transport_mode, noise_pub_hex) = {
+            let cfg = state.config.lock().unwrap();
+            let mode = if cfg.noise_only {
+                "noise_udp_0rtt"
+            } else {
+                "legacy"
+            };
+            (mode, cfg.noise_pub_hex.clone())
+        };
         return write_json_response(
             &mut stream,
             200,
             "OK",
             &json!({
                 "ok": true,
+                "transport": transport_mode,
+                "noise_pub_hex": noise_pub_hex,
                 "geo_policy_configured": geo.configured,
                 "geo_policy_effective": geo.effective,
                 "vps_region": geo.vps_region,
@@ -260,6 +271,7 @@ async fn handle_admin_conn(mut stream: TcpStream, state: Arc<AdminState>) -> Res
             let cfg = state.config.lock().unwrap().clone();
             let endpoint = cfg.to_endpoint_config()?;
             let cfg_uri = endpoint.to_uri()?;
+            let key_uri = cfg.to_key_uri().ok();
             write_json_response(
                 &mut stream,
                 200,
@@ -271,6 +283,8 @@ async fn handle_admin_conn(mut stream: TcpStream, state: Arc<AdminState>) -> Res
                     "quic_addr": endpoint.quic_addr,
                     "relay_token": state.hub.current_token(),
                     "tls_sha256_hex": cfg.tls_sha256_hex,
+                    "noise_pub_hex": cfg.noise_pub_hex,
+                    "key_uri": key_uri,
                     "cfg_uri": cfg_uri,
                 }),
             )

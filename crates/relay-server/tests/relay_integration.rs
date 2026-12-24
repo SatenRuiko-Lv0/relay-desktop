@@ -104,6 +104,7 @@ async fn spawn_test_relay(dir: &std::path::Path) -> (RelayConfig, RunningRelay, 
         san: vec![],
         allow_insecure_local: false,
         force: true,
+        udp_only: false,
     };
     let mut cfg = run_init(&init_args).expect("run_init succeeds");
     let running = start_relay_server(cfg.clone(), Some(cfg_path.clone()))
@@ -270,6 +271,7 @@ fn init_generates_valid_config_cert_fp_and_cfg_uri() {
         san: vec!["192.168.10.20".to_string()],
         allow_insecure_local: false,
         force: false,
+        udp_only: false,
     };
     let cfg = run_init(&args).unwrap();
     assert_eq!(cfg.quic_listen, "127.0.0.1:9444".parse::<SocketAddr>().unwrap());
@@ -1179,6 +1181,7 @@ fn relay_config_rejects_non_loopback_admin_and_init_port_65535_lazy() {
         san: vec![],
         allow_insecure_local: false,
         force: true,
+        udp_only: false,
     };
     let mut cfg = run_init(&args).expect("explicit ports must not overflow on port 65535");
     assert!(cfg.validate().is_ok());
@@ -2816,6 +2819,7 @@ fn sec06_relay_config_atomic_write_leaves_no_temp_files_and_sets_restrictive_mod
         san: vec![],
         allow_insecure_local: true,
         force: false,
+        udp_only: false,
     })
     .unwrap();
     let key_file = nested.join(&cfg.key_path);
@@ -3591,6 +3595,7 @@ async fn dual_stack_ipv6_wss_directory_and_quic_cross_family_pairing() {
         san: vec!["::1".to_string()],
         allow_insecure_local: false,
         force: true,
+        udp_only: false,
     };
     let mut cfg = run_init(&init_args).expect("run_init succeeds");
     cfg.geo_policy = relay_server::geo::GeoPolicyMode::AllowAll;
@@ -3777,6 +3782,308 @@ async fn dual_stack_ipv6_wss_directory_and_quic_cross_family_pairing() {
 
     host_ep.close(0u32.into(), b"done");
     client_ep.close(0u32.into(), b"done");
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+}
+
+#[tokio::test]
+async fn noise_only_single_port_0rtt_silent_drop_dir_preview_migration_and_dgram() {
+    use core_proto::{
+        derive_psk_bytes, initiate_0rtt, random_session_id, NoiseDataCipher,
+        RelAckFrame, RelDataFrame, ReliableStreamEndpoint, NOISE_DIR_EARLY_PREFIX,
+        NOISE_INNER_MEDIA_DGRAM, NOISE_INNER_REL_ACK, NOISE_INNER_REL_DATA,
+        NOISE_STREAM_CONTROL_OR_DIR, NOISE_STREAM_RELIABLE_MEDIA,
+    };
+    use relay_server::cli::{run_show_key, ShowKeyArgs};
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    fn now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Verify legacy -> noise_only in-place migration via `run_show_key --migrate-udp-only`.
+    let legacy_path = dir.path().join("legacy.toml");
+    let _legacy = run_init(&InitArgs {
+        out: legacy_path.clone(),
+        listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        quic_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+        admin_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+        public_host: Some("relay.example.test".into()),
+        san: vec![],
+        allow_insecure_local: false,
+        force: true,
+        udp_only: false,
+    })
+    .unwrap();
+    let (migrated, key_uri, udp_uri) = run_show_key(&ShowKeyArgs {
+        config: legacy_path.clone(),
+        migrate_udp_only: true,
+    })
+    .unwrap();
+    assert!(migrated.noise_only);
+    assert!(key_uri.starts_with("rp-key://v1/"));
+    assert!(udp_uri.starts_with("rp-udp://v1/"));
+
+    // 2. Initialize pure single-port `noise_only` relay (no TLS cert files generated).
+    let noise_dir = dir.path().join("noise_only");
+    std::fs::create_dir_all(&noise_dir).unwrap();
+    let cfg_path = noise_dir.join("noise.toml");
+    let mut cfg = run_init(&InitArgs {
+        out: cfg_path.clone(),
+        listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        quic_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)),
+        admin_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+        public_host: Some("127.0.0.1".into()),
+        san: vec![],
+        allow_insecure_local: false,
+        force: true,
+        udp_only: true,
+    })
+    .unwrap();
+    assert!(cfg.noise_only);
+    assert!(cfg.cert_path.is_empty());
+    assert!(cfg.key_path.is_empty());
+    assert!(!noise_dir.join("relay.crt").exists());
+    assert!(!noise_dir.join("relay.key").exists());
+    cfg.geo_policy = relay_server::geo::GeoPolicyMode::AllowAll;
+    let running = start_relay_server(cfg.clone(), Some(cfg_path.clone()))
+        .await
+        .expect("start_relay_server noise_only succeeds");
+    assert!(running.wss_v6_addr.is_none());
+
+    let (_, server_pub) = cfg.noise_keypair().unwrap();
+    let psk = derive_psk_bytes(&cfg.relay_token);
+    let srv_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), running.quic_addr.port());
+
+    // 3. Wrong-PSK `PKT_INIT_0RTT` MUST receive 0 bytes (silent drop).
+    let probe_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (_bad_pending, bad_pkt) =
+        initiate_0rtt(&server_pub, &[0xEEu8; 32], random_session_id(), now_ms(), b"DIR:{}").unwrap();
+    probe_sock.send_to(&bad_pkt, srv_v4).await.unwrap();
+    let mut buf = [0u8; 2048];
+    let drop_res = tokio::time::timeout(Duration::from_millis(120), probe_sock.recv_from(&mut buf)).await;
+    assert!(drop_res.is_err(), "wrong-PSK packet must be silently dropped");
+
+    // 4. Valid 0-RTT directory `announce_host` (platform = android) + replay silent drop.
+    let ann_json = serde_json::json!({
+        "action": "announce_host",
+        "room_id": "room-android-0rtt",
+        "host_name": "Hotspot-Phone",
+        "host_id_pub_hex": "11".repeat(32),
+        "width": 1080,
+        "height": 2400,
+        "fps": 60,
+        "platform": "android",
+    })
+    .to_string();
+    let mut early = Vec::from(NOISE_DIR_EARLY_PREFIX);
+    early.extend_from_slice(ann_json.as_bytes());
+    let ann_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (ann_pending, ann_init) =
+        initiate_0rtt(&server_pub, &psk, random_session_id(), now_ms(), &early).unwrap();
+    ann_sock.send_to(&ann_init, srv_v4).await.unwrap();
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), ann_sock.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let (ann_keys, _, ann_resp) = ann_pending.complete_handshake(&buf[..n]).unwrap();
+    let ann_reply: serde_json::Value = serde_json::from_slice(&ann_resp).unwrap();
+    assert_eq!(ann_reply["ok"], true);
+
+    // Replay exact same `ann_init` -> MUST receive 0 bytes!
+    probe_sock.send_to(&ann_init, srv_v4).await.unwrap();
+    let replay_drop = tokio::time::timeout(Duration::from_millis(120), probe_sock.recv_from(&mut buf)).await;
+    assert!(replay_drop.is_err(), "replayed PKT_INIT_0RTT must be silently dropped");
+
+    // Upload a 200 KiB encrypted preview payload over chunked stream 0 and watch it cleanly.
+    let mut ann_cipher = NoiseDataCipher::new(ann_keys);
+    let mut ann_stream = ReliableStreamEndpoint::new(NOISE_STREAM_CONTROL_OR_DIR);
+    let fake_preview_b64 = "A".repeat(200 * 1024);
+    let prev_json = serde_json::json!({
+        "action": "preview_frame",
+        "room_id": "room-android-0rtt",
+        "width": 540,
+        "height": 1200,
+        "screen_state": "active",
+        "locked": false,
+        "preview_b64": fake_preview_b64,
+    })
+    .to_string();
+    let mut prev_msg = Vec::from(NOISE_DIR_EARLY_PREFIX);
+    prev_msg.extend_from_slice(prev_json.as_bytes());
+    ann_stream.queue_message(&prev_msg).unwrap();
+    let mut got_preview_ack = false;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !got_preview_ack && Instant::now() < deadline {
+        for raw in ann_stream.drain_send_packets(Instant::now(), 64) {
+            let pkt = ann_cipher.encrypt_packet(NOISE_INNER_REL_DATA, &raw).unwrap();
+            ann_sock.send_to(&pkt, srv_v4).await.unwrap();
+        }
+        if let Ok(Ok((len, _))) =
+            tokio::time::timeout(Duration::from_millis(30), ann_sock.recv_from(&mut buf)).await
+        {
+            if let Ok((inner, body)) = ann_cipher.decrypt_packet(&buf[..len], Instant::now()) {
+                match inner {
+                    NOISE_INNER_REL_ACK => {
+                        if let Some(ack) = RelAckFrame::decode(&body) {
+                            for r in ann_stream.on_ack(ack, Instant::now()) {
+                                let p = ann_cipher.encrypt_packet(NOISE_INNER_REL_DATA, &r).unwrap();
+                                ann_sock.send_to(&p, srv_v4).await.unwrap();
+                            }
+                        }
+                    }
+                    NOISE_INNER_REL_DATA => {
+                        if let Some(frame) = RelDataFrame::decode(&body) {
+                            let _ = ann_stream.on_data(frame);
+                            while let Some(msg) = ann_stream.pop_message() {
+                                let v: serde_json::Value = serde_json::from_slice(&msg).unwrap();
+                                if v["ok"] == true {
+                                    got_preview_ack = true;
+                                }
+                            }
+                            if let Some(ack) = ann_stream.take_ack_if_dirty(0) {
+                                let p = ann_cipher.encrypt_packet(NOISE_INNER_REL_ACK, &ack.encode()).unwrap();
+                                ann_sock.send_to(&p, srv_v4).await.unwrap();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(got_preview_ack, "200 KiB chunked preview upload must be acked");
+    let previews = running.hub.list_host_previews();
+    assert_eq!(previews.len(), 1);
+    assert_eq!(previews[0].preview_b64.as_ref().unwrap().len(), 200 * 1024);
+
+    // 5. Verify 0-RTT `list_hosts` reports `platform = "android"`.
+    let mut list_early = Vec::from(NOISE_DIR_EARLY_PREFIX);
+    list_early.extend_from_slice(br#"{"action":"list_hosts"}"#);
+    let list_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (lp, linit) = initiate_0rtt(&server_pub, &psk, random_session_id(), now_ms(), &list_early).unwrap();
+    list_sock.send_to(&linit, srv_v4).await.unwrap();
+    let (ln, _) = tokio::time::timeout(Duration::from_secs(2), list_sock.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, _, list_resp) = lp.complete_handshake(&buf[..ln]).unwrap();
+    let list_json: serde_json::Value = serde_json::from_slice(&list_resp).unwrap();
+    assert_eq!(list_json["ok"], true);
+    assert_eq!(list_json["hosts"][0]["platform"], "android");
+
+    // 6. Verify 0-RTT session pairing + cross-family IPv4 <-> IPv6 (when available) + NAT roam + media dgram!
+    let host_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (client_sock, client_srv) = match (running.quic_v6_addr, tokio::net::UdpSocket::bind("[::]:0").await) {
+        (Some(v6), Ok(cs)) => (cs, SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), v6.port())),
+        _ => (tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap(), srv_v4),
+    };
+    let h_reg = RelayRegisterPacket {
+        role: Role::Host,
+        channel: Channel::Control,
+        payload: RelayRegisterPayload {
+            room_id: "room-noise-pair".into(),
+            relay_token: cfg.relay_token.clone(),
+            conn_id: 91,
+        },
+    }
+    .encode()
+    .unwrap();
+    let (hp, hinit) = initiate_0rtt(&server_pub, &psk, random_session_id(), now_ms(), &h_reg).unwrap();
+    host_sock.send_to(&hinit, srv_v4).await.unwrap();
+    let (hn, _) = tokio::time::timeout(Duration::from_secs(2), host_sock.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let (h_keys, _, h_early) = hp.complete_handshake(&buf[..hn]).unwrap();
+    assert_eq!(RelayReply::decode(&h_early).unwrap().status, RelayStatus::RegisteredWaiting);
+
+    let c_reg = RelayRegisterPacket {
+        role: Role::Client,
+        channel: Channel::Control,
+        payload: RelayRegisterPayload {
+            room_id: "room-noise-pair".into(),
+            relay_token: cfg.relay_token.clone(),
+            conn_id: 91,
+        },
+    }
+    .encode()
+    .unwrap();
+    let (cp, cinit) = initiate_0rtt(&server_pub, &psk, random_session_id(), now_ms(), &c_reg).unwrap();
+    client_sock.send_to(&cinit, client_srv).await.unwrap();
+    let (cn, _) = tokio::time::timeout(Duration::from_secs(2), client_sock.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let (c_keys, _, c_early) = cp.complete_handshake(&buf[..cn]).unwrap();
+    assert_eq!(RelayReply::decode(&c_early).unwrap().status, RelayStatus::PeerPaired);
+
+    let mut h_cipher = NoiseDataCipher::new(h_keys);
+    let mut c_cipher = NoiseDataCipher::new(c_keys);
+    let mut h_m = ReliableStreamEndpoint::new(NOISE_STREAM_RELIABLE_MEDIA);
+    let mut c_m = ReliableStreamEndpoint::new(NOISE_STREAM_RELIABLE_MEDIA);
+    let hm_reg = RelayRegisterPacket {
+        role: Role::Host,
+        channel: Channel::Media,
+        payload: RelayRegisterPayload {
+            room_id: "room-noise-pair".into(),
+            relay_token: cfg.relay_token.clone(),
+            conn_id: 91,
+        },
+    }
+    .encode()
+    .unwrap();
+    let cm_reg = RelayRegisterPacket {
+        role: Role::Client,
+        channel: Channel::Media,
+        payload: RelayRegisterPayload {
+            room_id: "room-noise-pair".into(),
+            relay_token: cfg.relay_token.clone(),
+            conn_id: 91,
+        },
+    }
+    .encode()
+    .unwrap();
+    h_m.queue_message(&hm_reg).unwrap();
+    for raw in h_m.drain_send_packets(Instant::now(), 8) {
+        let p = h_cipher.encrypt_packet(NOISE_INNER_REL_DATA, &raw).unwrap();
+        host_sock.send_to(&p, srv_v4).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    c_m.queue_message(&cm_reg).unwrap();
+    for raw in c_m.drain_send_packets(Instant::now(), 8) {
+        let p = c_cipher.encrypt_packet(NOISE_INNER_REL_DATA, &raw).unwrap();
+        client_sock.send_to(&p, client_srv).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // NAT roaming: bind a brand-new host UDP port and send media datagram straight through!
+    let roamed_host_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let payload = b"noise-roam-dgram-ok";
+    let dgram_pkt = h_cipher.encrypt_packet(NOISE_INNER_MEDIA_DGRAM, payload).unwrap();
+    roamed_host_sock.send_to(&dgram_pkt, srv_v4).await.unwrap();
+
+    let mut got_dgram = false;
+    let dg_deadline = Instant::now() + Duration::from_secs(2);
+    while !got_dgram && Instant::now() < dg_deadline {
+        if let Ok(Ok((len, _))) =
+            tokio::time::timeout(Duration::from_millis(100), client_sock.recv_from(&mut buf)).await
+        {
+            if let Ok((NOISE_INNER_MEDIA_DGRAM, body)) =
+                c_cipher.decrypt_packet(&buf[..len], Instant::now())
+            {
+                assert_eq!(body.as_slice(), payload);
+                got_dgram = true;
+            }
+        }
+    }
+    assert!(got_dgram, "roamed Host media datagram must reach Client");
+
     let _ = running.shutdown_tx.send(true);
     let _ = running.join_handle.await;
 }

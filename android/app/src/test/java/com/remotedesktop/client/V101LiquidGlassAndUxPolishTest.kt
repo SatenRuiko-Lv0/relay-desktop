@@ -316,7 +316,7 @@ class V101LiquidGlassAndUxPolishTest {
     @Test
     @Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi")
     fun `SettingsTabScreen renders 连接与传输方式 and VPS 中继地域防火墙 (GeoIP) as distinct top-level sections`() {
-        val relayCfg = FfiRelayConfig("wss://relay.example.com:8443/v1/connect", null, "tok", null, false)
+        val relayCfg = FfiRelayConfig("wss://relay.example.com:8443/v1/connect", null, "tok", null, false, null)
         composeRule.setContent {
             AppTheme(
                 themeMode = ThemeMode.DARK,

@@ -10,3 +10,8 @@
 
 # DirectByteBuffer JNI bridge
 -keep class com.remotedesktop.client.bridge.NativeVideoPull { *; }
+
+# Root Host daemon invoked by class name via app_process
+-keep class com.remotedesktop.client.host.RootHostDaemon { *; }
+-keep class com.remotedesktop.client.host.HostProtocolCodec { *; }
+-keep class com.remotedesktop.client.host.HostProtocolCodec$** { *; }

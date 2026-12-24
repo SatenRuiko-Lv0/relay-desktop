@@ -16,9 +16,12 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.ime
@@ -134,6 +137,9 @@ fun RemoteDesktopApp(
     val hostPreviews by rustBridge.hostPreviews.collectAsState()
     val isDiscoveringHosts by rustBridge.isDiscoveringHosts.collectAsState()
     val savedRelayUri by rustBridge.savedRelayUri.collectAsState()
+    val savedRelayAddr by rustBridge.savedRelayAddr.collectAsState()
+    val savedRelayKeyUri by rustBridge.savedRelayKeyUri.collectAsState()
+    val fecMode by rustBridge.fecMode.collectAsState()
     val transportMode by rustBridge.transportMode.collectAsState()
     val importedRelayConfig by rustBridge.importedRelayConfig.collectAsState()
     val statusMessage by rustBridge.statusMessage.collectAsState()
@@ -191,9 +197,14 @@ fun RemoteDesktopApp(
         is FfiSessionState.Reconnecting -> true
         else -> false
     }
+    val activeHostIsAndroid = remember(activeRoomId, onlineHosts) {
+        val matched = onlineHosts.firstOrNull { it.roomId == activeRoomId }
+        matched?.platform?.equals("android", ignoreCase = true) == true ||
+            activeRoomId?.startsWith("mob-") == true
+    }
 
-    LaunchedEffect(showStreamView, uiSettings.autoLandscape) {
-        onSessionActiveChanged(showStreamView, uiSettings.autoLandscape)
+    LaunchedEffect(showStreamView, uiSettings.autoLandscape, activeHostIsAndroid) {
+        onSessionActiveChanged(showStreamView, uiSettings.autoLandscape && !activeHostIsAndroid)
     }
 
     LaunchedEffect(uiSettings.previewQuality) {
@@ -305,6 +316,7 @@ fun RemoteDesktopApp(
                     }
                 },
                 p2pEnabled = p2pEnabled,
+                isAndroidHost = activeHostIsAndroid,
             )
         } else {
             MainShell(
@@ -343,6 +355,11 @@ fun RemoteDesktopApp(
                 onUpdateUiSettings = { block -> appPreferences.updateSettings(block) },
                 onSaveRelayUri = { uri -> rustBridge.saveRelayConfigUri(uri) },
                 onClearRelayUri = { rustBridge.clearSavedRelayConfig() },
+                savedRelayAddr = savedRelayAddr,
+                savedRelayKeyUri = savedRelayKeyUri,
+                onSaveRelayAddrAndKey = { addr, key -> rustBridge.saveRelayAddrAndKey(addr, key) },
+                fecMode = fecMode,
+                onSelectFecMode = { mode -> rustBridge.setFecMode(mode) },
                 onRefreshOnlineHosts = { rustBridge.refreshOnlineHosts() },
                 onStartDirectoryWatch = { rustBridge.startDirectoryWatch() },
                 onStopDirectoryWatch = { rustBridge.stopDirectoryWatch() },
@@ -426,7 +443,10 @@ internal fun DeepLinkConfirmationDialog(
     onDismiss: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    val isConfig = previewKind == "relay_cfg" || previewKind == "relay_config" || uri.startsWith("rp-cfg://")
+    val isConfig = previewKind == "relay_cfg" ||
+        previewKind == "relay_config" ||
+        uri.startsWith("rp-udp://") ||
+        uri.startsWith("rp-cfg://")
     val hasValidPreview = !previewTitle.isNullOrBlank() && !previewSummary.isNullOrBlank()
 
     val darkSurface = isInDarkTheme()
@@ -542,6 +562,7 @@ private fun RemoteSessionScreen(
     stickyModifierTracker: StickyModifierTracker? = null,
     onPersistTouchSettings: (InputMode, TouchSettings) -> Unit,
     p2pEnabled: Boolean = true,
+    isAndroidHost: Boolean = false,
 ) {
     val haptic = LocalHapticFeedback.current
     val hostView = LocalView.current
@@ -745,7 +766,7 @@ private fun RemoteSessionScreen(
         bannerText = msg
     }
 
-    LaunchedEffect(activeRoomId) {
+    LaunchedEffect(activeRoomId, isAndroidHost) {
         val (w, h) = resolveResolutionModeDims(defaultResolutionMode)
         panelUiState = ControlPanelUiState(
             selectedWidth = w,
@@ -754,6 +775,10 @@ private fun RemoteSessionScreen(
             selectedCodec = if (hevcSupported) FfiVideoCodec.HEVC else FfiVideoCodec.H264,
             directCommitEnabled = panelUiState.directCommitEnabled,
         )
+        if (isAndroidHost && touchEngine.mode != InputMode.DIRECT_TOUCH) {
+            touchEngine.setInputMode(InputMode.DIRECT_TOUCH)
+            inputMode = InputMode.DIRECT_TOUCH
+        }
         userPickedFps = false
         appliedHostPrefForRoom = null
         zoomEnabled = false
@@ -1625,6 +1650,20 @@ private fun RemoteSessionScreen(
         }
 
         // Lock screen unlock overlay & UIPI notice in isolated state consumer
+        if (isAndroidHost && isConnected && !isCompactFloating) {
+            AndroidHostQuickNavBar(
+                keySender = keySender,
+                onLockHost = {
+                    rustBridge.lockRemoteHost()
+                    showBanner("已锁屏")
+                },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = safeInsets.bottom + 10.dp)
+                    .zIndex(7.2f),
+            )
+        }
+
         SessionLockOverlayLayer(
             rustBridge = rustBridge,
             activeRoomId = activeRoomId,
@@ -2114,6 +2153,60 @@ private fun SessionLockOverlayLayer(
                 onDismissUnlockDialog()
                 onShowBanner("已清除本机解锁密码")
             },
+        )
+    }
+}
+
+@Composable
+private fun AndroidHostQuickNavBar(
+    keySender: KeyEventSender,
+    onLockHost: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var expanded by remember { mutableStateOf(true) }
+    val tapKey: (Int) -> Unit = { vk ->
+        keySender.sendKeyEvent(0u, vk.toUShort(), true, 0u)
+        keySender.sendKeyEvent(0u, vk.toUShort(), false, 0u)
+    }
+    Row(
+        modifier = modifier
+            .background(Color(0xB8111827), ContinuousCapsule)
+            .border(0.75.dp, Color.White.copy(alpha = 0.22f), ContinuousCapsule)
+            .padding(horizontal = 8.dp, vertical = 5.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (expanded) {
+            val items: List<Pair<String, () -> Unit>> = listOf(
+                "返回" to { tapKey(0xA6) },
+                "主页" to { tapKey(0xAC) },
+                "任务" to { tapKey(0x7C) },
+                "息屏" to { tapKey(0x5F) },
+                "音-" to { tapKey(0xAE) },
+                "音+" to { tapKey(0xAF) },
+                "锁屏" to onLockHost,
+            )
+            items.forEach { (label, action) ->
+                Text(
+                    text = label,
+                    color = Color.White,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier
+                        .background(Color.White.copy(alpha = 0.12f), ContinuousCapsule)
+                        .clickable(onClick = action)
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                )
+            }
+        }
+        Text(
+            text = if (expanded) "收起" else "导航",
+            color = Color(0xFF93C5FD),
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier
+                .clickable { expanded = !expanded }
+                .padding(horizontal = 6.dp, vertical = 5.dp),
         )
     }
 }

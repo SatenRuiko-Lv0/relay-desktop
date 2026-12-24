@@ -124,7 +124,7 @@ class V100GeoAndP2pFeatureTest {
 
         val dispatcher = StandardTestDispatcher(testScheduler)
         val controller1 = mockk<CloseableController>(relaxed = true)
-        val relayCfg = FfiRelayConfig("wss://10.0.2.2:9443/v1/connect", null, "tok", null, false)
+        val relayCfg = FfiRelayConfig("wss://10.0.2.2:9443/v1/connect", null, "tok", null, false, null)
         val overseasStatus = FfiRelayGeoPolicyStatus(
             configured = FfiGeoPolicyMode.AUTO,
             effective = FfiGeoPolicyMode.BLOCK_CN,
@@ -243,7 +243,7 @@ class V100GeoAndP2pFeatureTest {
 
     @Test
     fun `SettingsTabScreen renders 2-mode network switch, GeoIP card, and self-lockout confirmation dialog`() {
-        val relayCfg = FfiRelayConfig("wss://relay.example.com:8443/v1/connect", null, "tok", null, false)
+        val relayCfg = FfiRelayConfig("wss://relay.example.com:8443/v1/connect", null, "tok", null, false, null)
         var p2pEnabled by mutableStateOf(true)
         var refreshCalls by mutableIntStateOf(0)
         val appliedPolicies = mutableListOf<FfiGeoPolicyMode>()
@@ -645,7 +645,7 @@ class V100GeoAndP2pFeatureTest {
                                 modifier = Modifier.fillMaxSize(),
                             )
                         } else {
-                            val relayCfg = FfiRelayConfig("wss://relay.example.com:8443/v1/connect", null, "tok", null, false)
+                            val relayCfg = FfiRelayConfig("wss://relay.example.com:8443/v1/connect", null, "tok", null, false, null)
                             MainShell(
                                 deviceId = "DEV-NARROW",
                                 sessionState = FfiSessionState.Disconnected,

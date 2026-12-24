@@ -23,6 +23,7 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -47,6 +48,7 @@ import com.remotedesktop.client.bridge.HostPreviewUiState
 import com.remotedesktop.client.bridge.RelayGeoPolicyUiState
 import com.remotedesktop.client.media.MediaPipeline
 import androidx.compose.ui.graphics.ImageBitmap
+import com.remotedesktop.client.host.AndroidHostManager
 import com.remotedesktop.client.ui.icons.GlassIcons
 import com.remotedesktop.client.ui.liquid.LiquidGlassAmbientBackground
 import com.remotedesktop.client.ui.liquid.ProvideSharedGravityLighting
@@ -61,6 +63,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.shader.isRenderEffectSupported
+import uniffi.core_client_ffi.FfiFecMode
 import uniffi.core_client_ffi.FfiGeoPolicyMode
 import uniffi.core_client_ffi.FfiOnlineHost
 import uniffi.core_client_ffi.FfiPairedHost
@@ -92,6 +95,11 @@ fun MainShell(
     onUpdateUiSettings: ((AppUiSettings) -> AppUiSettings) -> Unit,
     onSaveRelayUri: (String) -> Unit,
     onClearRelayUri: () -> Unit,
+    savedRelayAddr: String? = null,
+    savedRelayKeyUri: String? = null,
+    onSaveRelayAddrAndKey: ((String, String) -> Unit)? = null,
+    fecMode: FfiFecMode = FfiFecMode.AUTO,
+    onSelectFecMode: (FfiFecMode) -> Unit = {},
     onRefreshOnlineHosts: () -> Unit,
     onConnectOnlineHost: (FfiOnlineHost) -> Unit,
     onConnectOnlineHostMonitor: (FfiOnlineHost, Int) -> Unit = { host, _ -> onConnectOnlineHost(host) },
@@ -152,6 +160,9 @@ fun MainShell(
     val latestOnStartLivePreviewStream by rememberUpdatedState(onStartLivePreviewStream)
     val latestOnStopLivePreviewStream by rememberUpdatedState(onStopLivePreviewStream)
     val latestSilentActionInProgress by rememberUpdatedState(silentActionInProgress)
+    val androidHostState by AndroidHostManager.state.collectAsState()
+    val localHostRoomId = androidHostState.roomId
+    val latestLocalHostRoomId by rememberUpdatedState(localHostRoomId)
     val tabs = remember { RootTab.entries.map { PillNavTab(it.label, it.icon) } }
 
     var showVpsDialog by remember { mutableStateOf(false) }
@@ -183,7 +194,11 @@ fun MainShell(
                     }
                     val allowed = queryDeviceAllowsHomeLiveVideoStream(context, latestEnableLiveStream)
                     val target = if (allowed) {
-                        selectEligibleLivePreviewHost(latestOnlineHosts, latestHostPrefs)
+                        selectEligibleLivePreviewHost(
+                            onlineHosts = latestOnlineHosts,
+                            hostPrefs = latestHostPrefs,
+                            excludeRoomId = latestLocalHostRoomId,
+                        )
                     } else {
                         null
                     }
@@ -311,6 +326,7 @@ fun MainShell(
                             p2pEnabled = p2pEnabled,
                             livePreviewHostLocked = livePreviewHostLocked,
                             livePreviewIsDirect = livePreviewIsDirect,
+                            localHostRoomId = localHostRoomId,
                             onPreparePreviewHandoff = onPreparePreviewHandoff,
                         )
 
@@ -350,6 +366,8 @@ fun MainShell(
                             onClearRelayUri = onClearRelayUri,
                             savedUnlockHostCount = savedUnlockHostCount,
                             onClearAllUnlockCredentials = onClearAllUnlockCredentials,
+                            fecMode = fecMode,
+                            onSelectFecMode = onSelectFecMode,
                         )
                     }
                 }
@@ -416,10 +434,20 @@ fun MainShell(
     if (showVpsDialog) {
         VpsKeyConfigDialog(
             initialUri = savedRelayUri.orEmpty(),
+            initialAddr = savedRelayAddr.orEmpty(),
+            initialKeyUri = savedRelayKeyUri.orEmpty(),
             onDismiss = { showVpsDialog = false },
             onSave = { uri ->
                 onSaveRelayUri(uri)
+                AndroidHostManager.onRelayConfigUpdated(context)
                 showVpsDialog = false
+            },
+            onSaveAddrAndKey = onSaveRelayAddrAndKey?.let { cb ->
+                { addr, key ->
+                    cb(addr, key)
+                    AndroidHostManager.onRelayConfigUpdated(context)
+                    showVpsDialog = false
+                }
             },
             onClear = {
                 onClearRelayUri()

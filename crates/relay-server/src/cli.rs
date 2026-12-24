@@ -21,6 +21,9 @@ use crate::config::{
 };
 use crate::geo::{GeoAccessGuard, GeoPolicyMode};
 use crate::hub::RelayHub;
+use crate::noise_udp::{
+    bind_companion_ipv6_noise_udp_socket, bind_noise_udp_socket, run_noise_udp_listener,
+};
 use crate::quic::{
     bind_companion_ipv6_quic_endpoint_with_stun, bind_quic_endpoint_with_stun, run_quic_listener,
 };
@@ -35,12 +38,14 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Initialize relay.toml, ECDSA P-256 TLS cert/key, relay_token, and print rp-cfg:// URI + QR
+    /// Initialize relay.toml (single-port Noise-IKpsk2 UDP with --udp-only, or legacy TLS)
     Init(InitArgs),
-    /// Run the WSS + QUIC + Admin HTTP relay server
+    /// Run the single-port Noise-UDP (or legacy WSS + QUIC) + Admin HTTP relay server
     Run(RunArgs),
     /// Rotate relay_token on disk and immediately notify the running admin HTTP endpoint
     RotateToken(RotateTokenArgs),
+    /// Print (and optionally migrate to single-port Noise-UDP) the decoupled rp-key://v1/... URI
+    ShowKey(ShowKeyArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -61,6 +66,18 @@ pub struct InitArgs {
     pub allow_insecure_local: bool,
     #[arg(long)]
     pub force: bool,
+    /// Initialize strictly as a single-port zero-certificate Noise-IKpsk2 true 0-RTT UDP relay
+    #[arg(long)]
+    pub udp_only: bool,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct ShowKeyArgs {
+    #[arg(long, env = "RELAY_CONFIG", default_value = "relay.toml")]
+    pub config: PathBuf,
+    /// Upgrade an existing legacy relay.toml in place to single-port zero-cert Noise-UDP mode
+    #[arg(long)]
+    pub migrate_udp_only: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -137,22 +154,41 @@ pub fn run_init(args: &InitArgs) -> Result<RelayConfig> {
         }
     };
 
-    let mut extra_sans = args.san.clone();
-    extra_sans.push(public_host.clone());
-    let cert = generate_self_signed_cert(&extra_sans)?;
+    let (cert_path_str, key_path_str, tls_sha256_hex, noise_priv_hex, noise_pub_hex) =
+        if args.udp_only {
+            let (np, nq) = core_proto::generate_noise_static_keypair();
+            (
+                String::new(),
+                String::new(),
+                String::new(),
+                Some(hex::encode(np)),
+                Some(hex::encode(nq)),
+            )
+        } else {
+            let mut extra_sans = args.san.clone();
+            extra_sans.push(public_host.clone());
+            let cert = generate_self_signed_cert(&extra_sans)?;
 
-    let out_dir = args
-        .out
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let cert_file_name = "relay.crt";
-    let key_file_name = "relay.key";
-    let cert_path = out_dir.join(cert_file_name);
-    let key_path = out_dir.join(key_file_name);
+            let out_dir = args
+                .out
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let cert_file_name = "relay.crt";
+            let key_file_name = "relay.key";
+            let cert_path = out_dir.join(cert_file_name);
+            let key_path = out_dir.join(key_file_name);
 
-    write_file_atomic(&cert_path, cert.cert_pem.as_bytes(), false)?;
-    write_file_atomic(&key_path, cert.key_pem.as_bytes(), true)?;
+            write_file_atomic(&cert_path, cert.cert_pem.as_bytes(), false)?;
+            write_file_atomic(&key_path, cert.key_pem.as_bytes(), true)?;
+            (
+                cert_file_name.to_string(),
+                key_file_name.to_string(),
+                hex::encode(cert.tls_sha256),
+                None,
+                None,
+            )
+        };
 
     let cfg = RelayConfig {
         wss_listen: args.listen,
@@ -162,19 +198,37 @@ pub fn run_init(args: &InitArgs) -> Result<RelayConfig> {
         wss_path: DEFAULT_WSS_PATH.to_string(),
         relay_token: generate_hex_token_256(),
         admin_secret: generate_hex_token_256(),
-        cert_path: cert_file_name.to_string(),
-        key_path: key_file_name.to_string(),
-        tls_sha256_hex: hex::encode(cert.tls_sha256),
+        cert_path: cert_path_str,
+        key_path: key_path_str,
+        tls_sha256_hex,
         allow_insecure_local: args.allow_insecure_local,
         allow_non_loopback_admin: false,
         default_room_id: generate_room_id(),
         geo_policy: GeoPolicyMode::Auto,
         geo_allow_cidrs: Vec::new(),
         cn_cidr_path: None,
+        noise_only: args.udp_only,
+        noise_priv_hex,
+        noise_pub_hex,
     };
 
     cfg.write_atomic(&args.out)?;
     Ok(cfg)
+}
+
+pub fn run_show_key(args: &ShowKeyArgs) -> Result<(RelayConfig, String, String)> {
+    let mut cfg = RelayConfig::load(&args.config)?;
+    let mut dirty = cfg.ensure_noise_keys()?;
+    if args.migrate_udp_only && !cfg.noise_only {
+        cfg.noise_only = true;
+        dirty = true;
+    }
+    if dirty {
+        cfg.write_atomic(&args.config)?;
+    }
+    let key_uri = cfg.to_key_uri()?;
+    let udp_uri = cfg.to_endpoint_config()?.to_udp_uri()?;
+    Ok((cfg, key_uri, udp_uri))
 }
 
 pub async fn run_rotate_token(args: &RotateTokenArgs) -> Result<(RelayConfig, String, usize)> {
@@ -264,6 +318,117 @@ pub async fn start_relay_server(
     config_path: Option<PathBuf>,
 ) -> Result<RunningRelay> {
     cfg.validate()?;
+
+    let shared_cfg = std::sync::Arc::new(std::sync::Mutex::new(cfg.clone()));
+    let geo_guard = std::sync::Arc::new(
+        GeoAccessGuard::from_config(&cfg, config_path.as_deref())?
+            .with_persister(std::sync::Arc::clone(&shared_cfg), config_path.clone()),
+    );
+    let geo_status = geo_guard.status();
+
+    if cfg.noise_only {
+        if cfg.ensure_noise_keys()? {
+            if let Some(ref p) = config_path {
+                cfg.write_atomic(p)?;
+            }
+        }
+        let (server_priv, server_pub) = cfg.noise_keypair()?;
+        let udp_sock = bind_noise_udp_socket(cfg.quic_listen)?;
+        let udp_addr = udp_sock.local_addr()?;
+        let udp_v6_sock = if udp_addr.is_ipv4() && udp_addr.ip().is_unspecified() {
+            let v6 = bind_companion_ipv6_noise_udp_socket(udp_addr.port());
+            if v6.is_none() {
+                info!(
+                    port = udp_addr.port(),
+                    "companion IPv6 Noise-UDP socket unavailable on this host; continuing IPv4-only"
+                );
+            }
+            v6
+        } else {
+            None
+        };
+        let udp_v6_addr = udp_v6_sock.as_ref().and_then(|s| s.local_addr().ok());
+
+        let admin_listener = TcpListener::bind(cfg.admin_listen)
+            .await
+            .with_context(|| format!("failed to bind admin_listen {}", cfg.admin_listen))?;
+        let admin_addr = admin_listener.local_addr()?;
+
+        cfg.quic_listen = udp_addr;
+        cfg.admin_listen = admin_addr;
+        {
+            let mut locked = shared_cfg.lock().unwrap();
+            let persisted_policy = locked.geo_policy;
+            *locked = cfg.clone();
+            locked.geo_policy = persisted_policy;
+        }
+
+        let hub = RelayHub::with_geo_guard(cfg.relay_token.clone(), geo_guard);
+        let admin_state = std::sync::Arc::new(AdminState {
+            hub: std::sync::Arc::clone(&hub),
+            config: shared_cfg,
+            config_path,
+        });
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let hub_v4 = std::sync::Arc::clone(&hub);
+        let rx_v4 = shutdown_rx.clone();
+        let v4_task = tokio::spawn(async move {
+            if let Err(err) =
+                run_noise_udp_listener(udp_sock, server_priv, server_pub, hub_v4, rx_v4).await
+            {
+                tracing::error!(error = %err, "noise_udp listener exited with error");
+            }
+        });
+        let v6_task = udp_v6_sock.map(|s| {
+            let hub_v6 = std::sync::Arc::clone(&hub);
+            let rx_v6 = shutdown_rx.clone();
+            tokio::spawn(async move {
+                if let Err(err) =
+                    run_noise_udp_listener(s, server_priv, server_pub, hub_v6, rx_v6).await
+                {
+                    tracing::error!(error = %err, "ipv6 noise_udp listener exited with error");
+                }
+            })
+        });
+        let admin_rx = shutdown_rx;
+        let admin_task = tokio::spawn(async move {
+            if let Err(err) = run_admin_server(admin_listener, admin_state, admin_rx).await {
+                tracing::error!(error = %err, "admin server exited with error");
+            }
+        });
+        let join_handle = tokio::spawn(async move {
+            let v6_fut = async {
+                if let Some(t) = v6_task {
+                    let _ = t.await;
+                }
+            };
+            let _ = tokio::join!(v4_task, v6_fut, admin_task);
+        });
+
+        info!(
+            mode = "noise_udp_0rtt",
+            udp = %udp_addr,
+            udp_v6 = ?udp_v6_addr,
+            admin = %admin_addr,
+            vps_region = %geo_status.vps_region,
+            geo_policy_configured = %geo_status.configured,
+            geo_policy_effective = %geo_status.effective,
+            "relay-server listening (single-port zero-cert Noise-IKpsk2 0-RTT UDP)"
+        );
+
+        return Ok(RunningRelay {
+            wss_addr: cfg.wss_listen,
+            wss_v6_addr: None,
+            quic_addr: udp_addr,
+            quic_v6_addr: udp_v6_addr,
+            admin_addr,
+            hub,
+            shutdown_tx,
+            join_handle,
+        });
+    }
+
     let (cert_path, key_path) = match &config_path {
         Some(p) => cfg.resolve_cert_paths(p),
         None => (PathBuf::from(&cfg.cert_path), PathBuf::from(&cfg.key_path)),
@@ -274,13 +439,6 @@ pub async fn start_relay_server(
 
     let wss_tls = build_rustls_server_config(wss_certs, wss_key, vec![])?;
     let quic_cfg = build_quinn_server_config(quic_certs, quic_key)?;
-
-    let shared_cfg = std::sync::Arc::new(std::sync::Mutex::new(cfg.clone()));
-    let geo_guard = std::sync::Arc::new(
-        GeoAccessGuard::from_config(&cfg, config_path.as_deref())?
-            .with_persister(std::sync::Arc::clone(&shared_cfg), config_path.clone()),
-    );
-    let geo_status = geo_guard.status();
 
     let wss_listener = TcpListener::bind(cfg.wss_listen)
         .await
@@ -443,18 +601,38 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Init(args) => {
             let cfg = run_init(&args)?;
-            let uri = cfg.to_cfg_uri()?;
-            let qr = render_qr_unicode(&uri)?;
-            println!("Initialized relay-server config: {}", args.out.display());
-            println!("wss_listen:   {}", cfg.wss_listen);
-            println!("quic_listen:  {}", cfg.quic_listen);
-            println!("admin_listen: {}", cfg.admin_listen);
-            println!("relay_token:  {}", cfg.relay_token);
-            println!("tls_sha256:   {}", cfg.tls_sha256_hex);
-            println!("default_room: {}", cfg.default_room_id);
-            println!("cfg_uri:      {uri}");
-            println!("\nQR Code:\n{qr}");
-            println!("Linux VPS deploy script: scripts/deploy-relay-vps.sh");
+            if cfg.noise_only {
+                let key_uri = cfg.to_key_uri()?;
+                let udp_uri = cfg.to_endpoint_config()?.to_udp_uri()?;
+                let qr = render_qr_unicode(&key_uri)?;
+                println!("Initialized single-port Noise-UDP relay config: {}", args.out.display());
+                println!("udp_listen:   {}", cfg.quic_listen);
+                println!("admin_listen: {}", cfg.admin_listen);
+                println!("default_room: {}", cfg.default_room_id);
+                println!("key_uri:      {key_uri}");
+                println!("udp_uri:      {udp_uri}");
+                println!("\nQR Code (rp-key://v1/...):\n{qr}");
+            } else {
+                let uri = cfg.to_cfg_uri()?;
+                let qr = render_qr_unicode(&uri)?;
+                println!("Initialized relay-server config: {}", args.out.display());
+                println!("wss_listen:   {}", cfg.wss_listen);
+                println!("quic_listen:  {}", cfg.quic_listen);
+                println!("admin_listen: {}", cfg.admin_listen);
+                println!("relay_token:  {}", cfg.relay_token);
+                println!("tls_sha256:   {}", cfg.tls_sha256_hex);
+                println!("default_room: {}", cfg.default_room_id);
+                println!("cfg_uri:      {uri}");
+                println!("\nQR Code:\n{qr}");
+            }
+            println!("Linux VPS deploy script: scripts/install-relay-vps.sh");
+        }
+        Command::ShowKey(args) => {
+            let (cfg, key_uri, udp_uri) = run_show_key(&args)?;
+            println!("mode:         {}", if cfg.noise_only { "noise_udp_0rtt" } else { "legacy" });
+            println!("udp_listen:   {}", cfg.quic_listen);
+            println!("key_uri:      {key_uri}");
+            println!("udp_uri:      {udp_uri}");
         }
         Command::RotateToken(args) => {
             let (cfg, uri, kicked) = run_rotate_token(&args).await?;

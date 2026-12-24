@@ -73,6 +73,7 @@ fn make_test_endpoint(token: &str) -> RelayEndpointConfig {
         relay_token: token.into(),
         tls_sha256: Some(sha),
         allow_insecure_local: false,
+        noise_pub: None,
     }
 }
 
@@ -646,7 +647,8 @@ fn uri_and_transport_mode_parsers_handle_valid_and_malformed_inputs_without_pani
     assert_eq!(parse_transport_mode(1), Ok(FfiTransportMode::ForceWss));
     assert_eq!(parse_transport_mode(2), Ok(FfiTransportMode::ForceQuic));
     assert_eq!(parse_transport_mode(3), Ok(FfiTransportMode::TcpRelay));
-    for bad_mode in [-1, 4, 255, i32::MIN, i32::MAX] {
+    assert_eq!(parse_transport_mode(4), Ok(FfiTransportMode::NoiseUdp));
+    for bad_mode in [-1, 5, 255, i32::MIN, i32::MAX] {
         assert_eq!(
             parse_transport_mode(bad_mode),
             Err(FfiError::InvalidTransportMode { value: bad_mode })
@@ -1691,6 +1693,7 @@ fn uri_parsing_maps_truncated_utf8_and_malformed_urls_to_invalid_uri_and_rejects
         relay_token: "tok-utf8".into(),
         tls_sha256: None,
         allow_insecure_local: false,
+        noise_pub: None,
     };
     let mut bad_utf8_cfg =
         b64url_decode_no_pad(marker_cfg.to_uri().unwrap().strip_prefix("rp-cfg://v1/").unwrap());
@@ -1743,6 +1746,7 @@ fn uri_parsing_maps_truncated_utf8_and_malformed_urls_to_invalid_uri_and_rejects
             relay_token: "tok-good".into(),
             tls_sha256: None,
             allow_insecure_local: false,
+            noise_pub: None,
         };
         let uri = ok_cfg.to_uri().unwrap();
         let parsed = parse_relay_config(uri).expect(good_wss);
@@ -1758,6 +1762,7 @@ fn uri_parsing_maps_truncated_utf8_and_malformed_urls_to_invalid_uri_and_rejects
             relay_token: "tok".into(),
             tls_sha256: None,
             allow_insecure_local: false,
+            noise_pub: None,
         },
         RelayEndpointConfig {
             wss_url: "wss://bad!host:8443/v1/connect".into(),
@@ -1765,6 +1770,7 @@ fn uri_parsing_maps_truncated_utf8_and_malformed_urls_to_invalid_uri_and_rejects
             relay_token: "tok".into(),
             tls_sha256: None,
             allow_insecure_local: false,
+            noise_pub: None,
         },
         RelayEndpointConfig {
             wss_url: "wss://127.0.0.1:0/v1/connect".into(),
@@ -1772,6 +1778,7 @@ fn uri_parsing_maps_truncated_utf8_and_malformed_urls_to_invalid_uri_and_rejects
             relay_token: "tok".into(),
             tls_sha256: None,
             allow_insecure_local: false,
+            noise_pub: None,
         },
         RelayEndpointConfig {
             wss_url: "wss://127.0.0.1:8443/v1/connect".into(),
@@ -1779,6 +1786,7 @@ fn uri_parsing_maps_truncated_utf8_and_malformed_urls_to_invalid_uri_and_rejects
             relay_token: "tok".into(),
             tls_sha256: None,
             allow_insecure_local: false,
+            noise_pub: None,
         },
         RelayEndpointConfig {
             wss_url: "wss://127.0.0.1:8443/v1/connect".into(),
@@ -1786,6 +1794,7 @@ fn uri_parsing_maps_truncated_utf8_and_malformed_urls_to_invalid_uri_and_rejects
             relay_token: "tok".into(),
             tls_sha256: None,
             allow_insecure_local: false,
+            noise_pub: None,
         },
         RelayEndpointConfig {
             wss_url: "wss://127.0.0.1:8443/v1/connect".into(),
@@ -1793,6 +1802,7 @@ fn uri_parsing_maps_truncated_utf8_and_malformed_urls_to_invalid_uri_and_rejects
             relay_token: "tok".into(),
             tls_sha256: None,
             allow_insecure_local: false,
+            noise_pub: None,
         },
         RelayEndpointConfig {
             wss_url: "wss://127.0.0.1:8443/v1/connect".into(),
@@ -1800,6 +1810,7 @@ fn uri_parsing_maps_truncated_utf8_and_malformed_urls_to_invalid_uri_and_rejects
             relay_token: "tok".into(),
             tls_sha256: None,
             allow_insecure_local: false,
+            noise_pub: None,
         },
         RelayEndpointConfig {
             wss_url: "wss://127.0.0.1:8443/v1/connect".into(),
@@ -1807,6 +1818,7 @@ fn uri_parsing_maps_truncated_utf8_and_malformed_urls_to_invalid_uri_and_rejects
             relay_token: "   ".into(),
             tls_sha256: None,
             allow_insecure_local: false,
+            noise_pub: None,
         },
     ];
     for bad in bad_configs {
@@ -1981,6 +1993,7 @@ fn triple_slash_empty_authority_urls_rejected_as_invalid_uri() {
             relay_token: "tok-triple".into(),
             tls_sha256: None,
             allow_insecure_local,
+            noise_pub: None,
         };
         let cfg_uri = cfg.to_uri().unwrap();
         assert!(
@@ -2069,6 +2082,7 @@ fn direct_ffi_relay_config_rejects_malformed_endpoints_without_dialing_or_overwr
             relay_token: "tok-direct-cfg".into(),
             tls_sha256: None,
             allow_insecure_local: false,
+            noise_pub: None,
         },
         FfiRelayConfig {
             wss_url: "wss://127.0.0.1:8443/v1/connect".into(),
@@ -2076,6 +2090,7 @@ fn direct_ffi_relay_config_rejects_malformed_endpoints_without_dialing_or_overwr
             relay_token: "tok-direct-cfg".into(),
             tls_sha256: None,
             allow_insecure_local: false,
+            noise_pub: None,
         },
         FfiRelayConfig {
             wss_url: "wss://127.0.0.1:8443/v1/connect".into(),
@@ -2083,6 +2098,7 @@ fn direct_ffi_relay_config_rejects_malformed_endpoints_without_dialing_or_overwr
             relay_token: "tok-direct-cfg".into(),
             tls_sha256: None,
             allow_insecure_local: false,
+            noise_pub: None,
         },
         FfiRelayConfig {
             wss_url: "wss:///v1/connect".into(),
@@ -2090,6 +2106,7 @@ fn direct_ffi_relay_config_rejects_malformed_endpoints_without_dialing_or_overwr
             relay_token: "tok-direct-cfg".into(),
             tls_sha256: None,
             allow_insecure_local: false,
+            noise_pub: None,
         },
         FfiRelayConfig {
             wss_url: "ws:///v1/connect".into(),
@@ -2097,6 +2114,7 @@ fn direct_ffi_relay_config_rejects_malformed_endpoints_without_dialing_or_overwr
             relay_token: "tok-direct-cfg".into(),
             tls_sha256: None,
             allow_insecure_local: true,
+            noise_pub: None,
         },
         FfiRelayConfig {
             wss_url: "http://127.0.0.1:8443/v1/connect".into(),
@@ -2104,6 +2122,7 @@ fn direct_ffi_relay_config_rejects_malformed_endpoints_without_dialing_or_overwr
             relay_token: "tok-direct-cfg".into(),
             tls_sha256: None,
             allow_insecure_local: false,
+            noise_pub: None,
         },
         FfiRelayConfig {
             wss_url: "wss://bad!host:8443/v1/connect".into(),
@@ -2111,6 +2130,7 @@ fn direct_ffi_relay_config_rejects_malformed_endpoints_without_dialing_or_overwr
             relay_token: "tok-direct-cfg".into(),
             tls_sha256: None,
             allow_insecure_local: false,
+            noise_pub: None,
         },
         FfiRelayConfig {
             wss_url: "wss://127.0.0.1:8443/v1/connect\n".into(),
@@ -2118,6 +2138,7 @@ fn direct_ffi_relay_config_rejects_malformed_endpoints_without_dialing_or_overwr
             relay_token: "tok-direct-cfg".into(),
             tls_sha256: None,
             allow_insecure_local: false,
+            noise_pub: None,
         },
         FfiRelayConfig {
             wss_url: "wss://127.0.0.1:8443/v1/connect".into(),
@@ -2125,6 +2146,7 @@ fn direct_ffi_relay_config_rejects_malformed_endpoints_without_dialing_or_overwr
             relay_token: "tok-direct-cfg".into(),
             tls_sha256: None,
             allow_insecure_local: false,
+            noise_pub: None,
         },
         FfiRelayConfig {
             wss_url: "ws://127.0.0.1:8443/v1/connect".into(),
@@ -2132,6 +2154,7 @@ fn direct_ffi_relay_config_rejects_malformed_endpoints_without_dialing_or_overwr
             relay_token: "".into(),
             tls_sha256: None,
             allow_insecure_local: true,
+            noise_pub: None,
         },
     ];
 
@@ -2174,6 +2197,7 @@ fn direct_ffi_relay_config_rejects_malformed_endpoints_without_dialing_or_overwr
                 relay_token: "".into(),
                 tls_sha256: None,
                 allow_insecure_local: true,
+                noise_pub: None,
             },
         ),
         Err(FfiError::InvalidInput { .. })
@@ -2195,6 +2219,7 @@ fn direct_ffi_relay_config_rejects_malformed_endpoints_without_dialing_or_overwr
         relay_token: "".into(),
         tls_sha256: None,
         allow_insecure_local: true,
+        noise_pub: None,
     };
     let host_identity2 = IdentityKeypair::generate();
     let (host_handle2, _ev2, host_task2) = {
@@ -2259,6 +2284,7 @@ fn concurrent_connect_failure_during_pairing_resets_state_from_pairing_to_discon
         relay_token: "".into(),
         tls_sha256: None,
         allow_insecure_local: true,
+        noise_pub: None,
     };
     let (pair_uri_1, _) = host_handle
         .create_pairing_session(empty_tok_ep.clone())
@@ -2362,6 +2388,7 @@ fn oversized_relay_token_on_direct_ffi_relay_config_rejected_as_invalid_input() 
             relay_token: "a".repeat(len),
             tls_sha256: None,
             allow_insecure_local: false,
+            noise_pub: None,
         };
         let pair_res = ctrl.pair_with_code(
             bad_cfg.clone(),
@@ -2428,6 +2455,7 @@ fn concurrent_failing_connect_during_shutdown_resets_connected_state_to_disconne
         relay_token: "".into(),
         tls_sha256: None,
         allow_insecure_local: true,
+        noise_pub: None,
     };
 
     let (pair_ok_uri, _) = host_ok.create_pairing_session(ep_ok).unwrap();
@@ -3360,6 +3388,7 @@ fn ffi_geo_policy_conversions_and_validation() {
         relay_token: "tok".into(),
         tls_sha256: None,
         allow_insecure_local: false,
+        noise_pub: None,
     };
     assert!(matches!(
         ctrl.fetch_relay_geo_policy(bad_cfg.clone()),
@@ -3449,5 +3478,247 @@ fn ffi_p2p_controls_and_direct_path_stats_roundtrip() {
     rt.block_on(async {
         host_handle.shutdown().await;
         let _ = host_task.await;
+    });
+}
+
+#[test]
+fn android_host_controller_announces_platform_android_and_streams_over_noise_udp() {
+    use core_client_ffi::{AndroidHostController, FfiFecMode, FfiSystemAction, HostEventListener};
+    use relay_server::cli::{run_init, start_relay_server, InitArgs};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    struct HostRecorder {
+        touches: Mutex<Vec<Vec<FfiTouchPoint>>>,
+        keys: Mutex<Vec<u16>>,
+        actions: Mutex<Vec<FfiSystemAction>>,
+    }
+    impl HostEventListener for HostRecorder {
+        fn on_host_state_changed(
+            &self,
+            _running: bool,
+            _connected_client: Option<String>,
+            _status_text: String,
+        ) {
+        }
+        fn on_input_touch(&self, points: Vec<FfiTouchPoint>) {
+            self.touches.lock().unwrap().push(points);
+        }
+        fn on_input_mouse_abs(&self, _x: u16, _y: u16) {}
+        fn on_input_mouse_button(&self, _button: FfiMouseButton, _pressed: bool) {}
+        fn on_input_mouse_wheel(&self, _dx: i16, _dy: i16) {}
+        fn on_input_key(&self, _scancode: u16, vk: u16, pressed: bool, _modifiers: u8) {
+            if pressed {
+                self.keys.lock().unwrap().push(vk);
+            }
+        }
+        fn on_input_unicode(&self, _text: String) {}
+        fn on_clipboard(&self, _seq_hash: u64, _text: String) {}
+        fn on_request_idr(&self, _reason: FfiIdrReason) {}
+        fn on_display_config(&self, _config: FfiDisplayConfig) {}
+        fn on_quality_config(&self, _config: FfiQualityConfig) {}
+        fn on_session_mode(&self, _config: core_client_ffi::types::FfiSessionModeConfig) {}
+        fn on_system_action(&self, action: FfiSystemAction) {
+            self.actions.lock().unwrap().push(action);
+        }
+        fn on_preview_watch_changed(&self, _active: bool, _max_bytes: u32, _quality: String) {}
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("relay.toml");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (relay, ep) = rt.block_on(async {
+        let mut cfg = run_init(&InitArgs {
+            out: cfg_path.clone(),
+            listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            quic_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)),
+            admin_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+            public_host: Some("127.0.0.1".into()),
+            san: vec![],
+            allow_insecure_local: false,
+            force: true,
+            udp_only: true,
+        })
+        .unwrap();
+        cfg.geo_policy = relay_server::geo::GeoPolicyMode::AllowAll;
+        let running = start_relay_server(cfg.clone(), Some(cfg_path))
+            .await
+            .unwrap();
+        let key_uri = cfg.to_key_uri().unwrap();
+        let ep = core_proto::RelayEndpointConfig::from_key_and_addr(
+            &key_uri,
+            &format!("127.0.0.1:{}", running.quic_addr.port()),
+        )
+        .unwrap();
+        (running, ep)
+    });
+
+    let recorder = Arc::new(HostRecorder {
+        touches: Mutex::new(Vec::new()),
+        keys: Mutex::new(Vec::new()),
+        actions: Mutex::new(Vec::new()),
+    });
+    let rec_clone = Arc::clone(&recorder);
+    struct HostRecAdapter(Arc<HostRecorder>);
+    impl HostEventListener for HostRecAdapter {
+        fn on_host_state_changed(&self, r: bool, c: Option<String>, t: String) {
+            self.0.on_host_state_changed(r, c, t);
+        }
+        fn on_input_touch(&self, p: Vec<FfiTouchPoint>) {
+            self.0.on_input_touch(p);
+        }
+        fn on_input_mouse_abs(&self, x: u16, y: u16) {
+            self.0.on_input_mouse_abs(x, y);
+        }
+        fn on_input_mouse_button(&self, b: FfiMouseButton, p: bool) {
+            self.0.on_input_mouse_button(b, p);
+        }
+        fn on_input_mouse_wheel(&self, dx: i16, dy: i16) {
+            self.0.on_input_mouse_wheel(dx, dy);
+        }
+        fn on_input_key(&self, s: u16, v: u16, p: bool, m: u8) {
+            self.0.on_input_key(s, v, p, m);
+        }
+        fn on_input_unicode(&self, t: String) {
+            self.0.on_input_unicode(t);
+        }
+        fn on_clipboard(&self, s: u64, t: String) {
+            self.0.on_clipboard(s, t);
+        }
+        fn on_request_idr(&self, r: FfiIdrReason) {
+            self.0.on_request_idr(r);
+        }
+        fn on_display_config(&self, c: FfiDisplayConfig) {
+            self.0.on_display_config(c);
+        }
+        fn on_quality_config(&self, c: FfiQualityConfig) {
+            self.0.on_quality_config(c);
+        }
+        fn on_session_mode(&self, c: core_client_ffi::types::FfiSessionModeConfig) {
+            self.0.on_session_mode(c);
+        }
+        fn on_system_action(&self, a: FfiSystemAction) {
+            self.0.on_system_action(a);
+        }
+        fn on_preview_watch_changed(&self, a: bool, m: u32, q: String) {
+            self.0.on_preview_watch_changed(a, m, q);
+        }
+    }
+
+    let host_ctrl = AndroidHostController::new(
+        tmp.path().join("host").to_string_lossy().into_owned(),
+        Box::new(HostRecAdapter(rec_clone)),
+    )
+    .unwrap();
+    let ffi_ep = FfiRelayConfig::from(ep);
+    host_ctrl
+        .start(
+            ffi_ep.clone(),
+            "Hotspot-Phone".into(),
+            1080,
+            2400,
+            60,
+            FfiFecMode::Auto,
+            false,
+        )
+        .unwrap();
+    assert!(host_ctrl.is_running());
+    assert!(host_ctrl.room_id().starts_with("mob-"));
+
+    let client_listener = RecordingListener::new();
+    let client_ctrl = SessionController::new(
+        tmp.path().join("client").to_string_lossy().into_owned(),
+        Box::new(ListenerAdapter(client_listener.clone())),
+    )
+    .unwrap();
+
+    // 1. Discover host over Noise-UDP 0-RTT directory and assert platform == "android".
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let discovered = loop {
+        let list = client_ctrl.discover_online_hosts(ffi_ep.clone()).unwrap();
+        if let Some(h) = list.into_iter().find(|h| h.room_id == host_ctrl.room_id()) {
+            break h;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for Android host announcement");
+        std::thread::sleep(Duration::from_millis(80));
+    };
+    assert_eq!(discovered.platform, "android");
+    assert_eq!(discovered.host_name, "Hotspot-Phone");
+
+    // 2. Connect via VPS-key auto-enrollment over Noise-UDP 0-RTT.
+    client_ctrl
+        .connect_online_host(
+            ffi_ep,
+            discovered.room_id,
+            discovered.host_id_pub_hex,
+            "Controller-Phone".into(),
+            false,
+        )
+        .unwrap();
+    let c_deadline = Instant::now() + Duration::from_secs(5);
+    while !matches!(client_ctrl.state(), FfiSessionState::Connected { .. }) {
+        assert!(Instant::now() < c_deadline, "client failed to connect: {:?}", client_ctrl.state());
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    std::thread::sleep(Duration::from_millis(120));
+
+    // 3. Stream VideoConfig + IDR VideoFrame from AndroidHostController -> Client SessionListener.
+    host_ctrl
+        .send_video_config(FfiVideoCodec::H264, 720, 1600, 60, vec![0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x28])
+        .unwrap();
+    host_ctrl
+        .send_video_frame(1_000, true, vec![0, 0, 0, 1, 0x65, 0xAA, 0xBB])
+        .unwrap();
+    let got_frame = client_listener.wait_until(Duration::from_secs(3), |ev| !ev.video_frames.is_empty());
+    assert!(got_frame, "client never received video frame from AndroidHostController");
+    assert!(client_listener.inner.lock().unwrap().video_frames[0].is_idr);
+
+    // 4. Send Touch, Key (Back = 0xA6), and SystemAction::LockScreen -> HostEventListener.
+    client_ctrl
+        .send_touch_event(vec![FfiTouchPoint {
+            id: 1,
+            phase: core_client_ffi::FfiTouchPhase::Down,
+            x: 32768,
+            y: 32768,
+        }])
+        .unwrap();
+    client_ctrl.send_key_event(0, 0xA6, true, 0).unwrap();
+    client_ctrl
+        .send_system_action(FfiSystemAction::LockScreen)
+        .unwrap();
+
+    let i_deadline = Instant::now() + Duration::from_secs(3);
+    while recorder.touches.lock().unwrap().is_empty()
+        || recorder.keys.lock().unwrap().is_empty()
+        || !recorder
+            .actions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|a| matches!(a, FfiSystemAction::LockScreen))
+    {
+        assert!(
+            Instant::now() < i_deadline,
+            "host did not receive all input/system actions (actions={:?})",
+            *recorder.actions.lock().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert_eq!(recorder.keys.lock().unwrap()[0], 0xA6);
+    assert!(recorder
+        .actions
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|a| matches!(a, FfiSystemAction::LockScreen)));
+
+    client_ctrl.disconnect();
+    host_ctrl.stop();
+    assert!(!host_ctrl.is_running());
+    rt.block_on(async {
+        let _ = relay.shutdown_tx.send(true);
+        let _ = relay.join_handle.await;
     });
 }

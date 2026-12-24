@@ -18,8 +18,17 @@ use crate::trust::{TrustStore, TrustedDevice};
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// URI prefix for VPS relay endpoint configuration strings.
+/// URI prefix for legacy VPS relay endpoint configuration strings (`postcard` encoded).
 pub const RELAY_CONFIG_URI_PREFIX: &str = "rp-cfg://v1/";
+
+/// URI prefix for address-independent Noise-IKpsk2 relay authentication keys (`S_pub || PSK`).
+pub const RELAY_KEY_URI_PREFIX: &str = "rp-key://v1/";
+
+/// URI prefix for combined Noise-UDP relay strings (`rp-udp://v1/<host:port>#<b64(S_pub||PSK)>`).
+pub const RELAY_UDP_URI_PREFIX: &str = "rp-udp://v1/";
+
+/// Default single-port UDP listen/dial port for `Noise-IKpsk2` relays.
+pub const DEFAULT_RELAY_UDP_PORT: u16 = 9444;
 
 /// URI prefix for combined pairing bundles.
 pub const PAIRING_BUNDLE_URI_PREFIX: &str = "rp-pair://v1/";
@@ -61,9 +70,139 @@ pub fn derive_vps_enroll_secret(relay_token: &str) -> Result<Zeroizing<[u8; 32]>
     Ok(secret)
 }
 
-/// Portable relay server connection config encoded in `rp-cfg://v1/...`.
+/// Address-independent authentication key for a single-port `Noise-IKpsk2` UDP relay.
+///
+/// Decoupled from domain/IP/port so users can edit or swap DNS domains freely on clients
+/// without touching the VPS or re-issuing keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayAccessKey {
+    pub server_noise_pub: [u8; 32],
+    pub psk: [u8; 32],
+}
+
+impl RelayAccessKey {
+    pub fn to_key_uri(&self) -> String {
+        let mut raw = [0u8; 64];
+        raw[..32].copy_from_slice(&self.server_noise_pub);
+        raw[32..].copy_from_slice(&self.psk);
+        format!("{RELAY_KEY_URI_PREFIX}{}", URL_SAFE_NO_PAD.encode(raw))
+    }
+
+    pub fn from_key_uri(uri: &str) -> Result<Self, ProtoError> {
+        let trimmed = uri.trim();
+        let encoded = trimmed.strip_prefix(RELAY_KEY_URI_PREFIX).ok_or_else(|| {
+            ProtoError::InvalidUri(format!(
+                "relay key must start with '{RELAY_KEY_URI_PREFIX}'"
+            ))
+        })?;
+        Self::from_b64_payload(encoded)
+    }
+
+    fn from_b64_payload(encoded: &str) -> Result<Self, ProtoError> {
+        let raw = URL_SAFE_NO_PAD
+            .decode(encoded.trim())
+            .map_err(|e| ProtoError::InvalidUri(format!("invalid base64url relay key: {e}")))?;
+        if raw.len() != 64 {
+            return Err(ProtoError::InvalidUri(format!(
+                "relay key payload must be 64 bytes, got {}",
+                raw.len()
+            )));
+        }
+        let mut server_noise_pub = [0u8; 32];
+        let mut psk = [0u8; 32];
+        server_noise_pub.copy_from_slice(&raw[..32]);
+        psk.copy_from_slice(&raw[32..]);
+        if bool::from(server_noise_pub.ct_eq(&[0u8; 32])) || bool::from(psk.ct_eq(&[0u8; 32])) {
+            return Err(ProtoError::InvalidUri(
+                "relay key public key and PSK must be non-zero".into(),
+            ));
+        }
+        Ok(Self {
+            server_noise_pub,
+            psk,
+        })
+    }
+
+    pub fn relay_token_hex(&self) -> String {
+        hex::encode(self.psk)
+    }
+}
+
+/// Normalizes a user-typed relay address/domain into canonical `host:port` or `[ipv6]:port`.
+///
+/// Accepts bare domains (`jp.example.com`), `domain:port`, IPv4, IPv6, `[ipv6]:port`, and
+/// strips accidental `udp://` / `wss://` / `https://` prefixes or trailing paths.
+pub fn normalize_relay_udp_addr(raw: &str) -> Result<String, ProtoError> {
+    let mut s = raw.trim();
+    for scheme in ["udp://", "wss://", "ws://", "https://", "http://"] {
+        if let Some(rest) = s.strip_prefix(scheme) {
+            s = rest;
+            break;
+        }
+    }
+    if let Some((before_slash, _)) = s.split_once('/') {
+        s = before_slash;
+    }
+    if let Some((before_hash, _)) = s.split_once('#') {
+        s = before_hash;
+    }
+    s = s.trim();
+    if s.is_empty() || s.chars().any(char::is_whitespace) {
+        return Err(ProtoError::InvalidUri(
+            "中继域名/地址不能为空且不能包含空格".into(),
+        ));
+    }
+
+    // Bracketed IPv6 literal: `[2001:db8::1]` or `[2001:db8::1]:9444`.
+    if let Some(rest) = s.strip_prefix('[') {
+        let (host, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| ProtoError::InvalidUri("IPv6 地址缺少右括号 ']'".into()))?;
+        let ip: std::net::Ipv6Addr = host
+            .parse()
+            .map_err(|_| ProtoError::InvalidUri(format!("无效的 IPv6 地址: {host}")))?;
+        let port = if tail.is_empty() {
+            DEFAULT_RELAY_UDP_PORT
+        } else if let Some(p_str) = tail.strip_prefix(':') {
+            p_str
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p > 0)
+                .ok_or_else(|| ProtoError::InvalidUri(format!("无效端口: {p_str}")))?
+        } else {
+            return Err(ProtoError::InvalidUri(format!("无效的 IPv6 端口后缀: {tail}")));
+        };
+        return Ok(format!("[{ip}]:{port}"));
+    }
+
+    // Unbracketed IPv6 literal (contains >= 2 colons).
+    if s.matches(':').count() >= 2 {
+        let ip: std::net::Ipv6Addr = s
+            .parse()
+            .map_err(|_| ProtoError::InvalidUri(format!("无效的 IPv6 地址: {s}")))?;
+        return Ok(format!("[{ip}]:{DEFAULT_RELAY_UDP_PORT}"));
+    }
+
+    // Domain or IPv4 with optional `:port`.
+    let (host, port) = match s.rsplit_once(':') {
+        Some((h, p_str)) => {
+            let port = p_str
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p > 0)
+                .ok_or_else(|| ProtoError::InvalidUri(format!("无效端口: {p_str}")))?;
+            (h.trim(), port)
+        }
+        None => (s, DEFAULT_RELAY_UDP_PORT),
+    };
+    if host.is_empty() {
+        return Err(ProtoError::InvalidUri("中继主机名不能为空".into()));
+    }
+    Ok(format!("{host}:{port}"))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RelayEndpointConfig {
+struct LegacyRelayEndpointConfig {
     pub wss_url: String,
     pub quic_addr: Option<String>,
     pub relay_token: String,
@@ -71,18 +210,151 @@ pub struct RelayEndpointConfig {
     pub allow_insecure_local: bool,
 }
 
+/// Portable relay server connection config encoded in `rp-udp://v1/...` (Noise-IKpsk2 single-port UDP)
+/// or legacy `rp-cfg://v1/...` (WSS/QUIC).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayEndpointConfig {
+    pub wss_url: String,
+    pub quic_addr: Option<String>,
+    pub relay_token: String,
+    pub tls_sha256: Option<[u8; 32]>,
+    pub allow_insecure_local: bool,
+    #[serde(default)]
+    pub noise_pub: Option<[u8; 32]>,
+}
+
 impl RelayEndpointConfig {
-    /// Validates URL scheme (`wss://`, or `ws://` only if `allow_insecure_local == true`) and token length.
+    /// Returns `true` when this endpoint uses the single-port `Noise-IKpsk2` pure-UDP protocol.
+    pub fn is_noise_udp(&self) -> bool {
+        self.noise_pub.is_some()
+    }
+
+    /// Returns the canonical `host:port` (or `[ipv6]:port`) UDP relay address.
+    pub fn udp_addr(&self) -> Option<String> {
+        if let Some(ref q) = self.quic_addr {
+            if !q.trim().is_empty() {
+                return Some(q.trim().to_owned());
+            }
+        }
+        self.wss_url
+            .strip_prefix("udp://")
+            .map(|s| s.split('/').next().unwrap_or(s).to_owned())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Constructs a decoupled `Noise-IKpsk2` UDP endpoint from an `rp-key://v1/...` key and any
+    /// user-editable domain/IP (`host` or `host:port`).
+    pub fn from_key_and_addr(key_uri: &str, addr: &str) -> Result<Self, ProtoError> {
+        let key = RelayAccessKey::from_key_uri(key_uri)?;
+        let normalized = normalize_relay_udp_addr(addr)?;
+        let cfg = Self {
+            wss_url: format!("udp://{normalized}"),
+            quic_addr: Some(normalized),
+            relay_token: key.relay_token_hex(),
+            tls_sha256: None,
+            allow_insecure_local: false,
+            noise_pub: Some(key.server_noise_pub),
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Replaces the endpoint host/domain (and optional port) without touching the authentication key.
+    pub fn with_addr(&self, new_addr: &str) -> Result<Self, ProtoError> {
+        let normalized = normalize_relay_udp_addr(new_addr)?;
+        let mut next = self.clone();
+        if self.is_noise_udp() {
+            next.wss_url = format!("udp://{normalized}");
+            next.quic_addr = Some(normalized);
+        } else {
+            let path = self
+                .wss_url
+                .split_once("://")
+                .and_then(|(_, rest)| rest.find('/').map(|idx| &rest[idx..]))
+                .unwrap_or("/v1/connect");
+            let scheme = if self.wss_url.starts_with("ws://") {
+                "ws"
+            } else {
+                "wss"
+            };
+            next.wss_url = format!("{scheme}://{normalized}{path}");
+            next.quic_addr = Some(normalized);
+        }
+        next.validate()?;
+        Ok(next)
+    }
+
+    /// Encodes the address-independent `rp-key://v1/...` key URI if this is a Noise-UDP endpoint.
+    pub fn to_key_uri(&self) -> Result<String, ProtoError> {
+        let pub_key = self
+            .noise_pub
+            .ok_or_else(|| ProtoError::InvalidUri("not a Noise-UDP endpoint".into()))?;
+        let psk = crate::noise_udp::derive_psk_bytes(&self.relay_token);
+        Ok(RelayAccessKey {
+            server_noise_pub: pub_key,
+            psk,
+        }
+        .to_key_uri())
+    }
+
+    /// Encodes a combined `rp-udp://v1/<host:port>#<b64(S_pub||PSK)>` URI.
+    pub fn to_udp_uri(&self) -> Result<String, ProtoError> {
+        let addr = self
+            .udp_addr()
+            .ok_or_else(|| ProtoError::InvalidUri("missing UDP relay address".into()))?;
+        let key_uri = self.to_key_uri()?;
+        let b64 = key_uri
+            .strip_prefix(RELAY_KEY_URI_PREFIX)
+            .ok_or_else(|| ProtoError::InvalidUri("invalid key uri".into()))?;
+        Ok(format!("{RELAY_UDP_URI_PREFIX}{addr}#{b64}"))
+    }
+
+    /// Decodes a combined `rp-udp://v1/<host:port>#<b64(S_pub||PSK)>` URI.
+    pub fn from_udp_uri(uri: &str) -> Result<Self, ProtoError> {
+        let rest = uri.trim().strip_prefix(RELAY_UDP_URI_PREFIX).ok_or_else(|| {
+            ProtoError::InvalidUri(format!(
+                "UDP config URI must start with '{RELAY_UDP_URI_PREFIX}'"
+            ))
+        })?;
+        let (raw_addr, b64_key) = rest
+            .split_once('#')
+            .ok_or_else(|| ProtoError::InvalidUri("rp-udp:// URI missing '#<key>'".into()))?;
+        let key = RelayAccessKey::from_b64_payload(b64_key)?;
+        let normalized = normalize_relay_udp_addr(raw_addr)?;
+        let cfg = Self {
+            wss_url: format!("udp://{normalized}"),
+            quic_addr: Some(normalized),
+            relay_token: key.relay_token_hex(),
+            tls_sha256: None,
+            allow_insecure_local: false,
+            noise_pub: Some(key.server_noise_pub),
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Validates URL scheme (`udp://` for Noise-UDP, `wss://`, or `ws://` if `allow_insecure_local == true`)
+    /// and token length.
     pub fn validate(&self) -> Result<(), ProtoError> {
+        let valid_udp = self.noise_pub.is_some()
+            && self.wss_url.starts_with("udp://")
+            && self.wss_url.len() > "udp://".len();
         let valid_wss = self.wss_url.starts_with("wss://") && self.wss_url.len() > "wss://".len();
         let valid_ws = self.allow_insecure_local
             && self.wss_url.starts_with("ws://")
             && self.wss_url.len() > "ws://".len();
-        if !valid_wss && !valid_ws {
+        if !valid_udp && !valid_wss && !valid_ws {
             return Err(ProtoError::InvalidUri(format!(
                 "invalid wss_url scheme (allow_insecure_local={}): {}",
                 self.allow_insecure_local, self.wss_url
             )));
+        }
+        if let Some(pub_key) = self.noise_pub {
+            if bool::from(pub_key.ct_eq(&[0u8; 32])) {
+                return Err(ProtoError::InvalidUri(
+                    "noise_pub must be non-zero".into(),
+                ));
+            }
         }
         if let Some(quic) = &self.quic_addr {
             if quic.trim().is_empty() {
@@ -100,21 +372,35 @@ impl RelayEndpointConfig {
         Ok(())
     }
 
-    /// Encodes this config into an `rp-cfg://v1/<base64url>` URI.
+    /// Encodes this config into `rp-udp://v1/...` (for Noise-UDP) or legacy `rp-cfg://v1/...`.
     pub fn to_uri(&self) -> Result<String, ProtoError> {
         self.validate()?;
-        let bytes = postcard::to_allocvec(self)?;
+        if self.is_noise_udp() {
+            return self.to_udp_uri();
+        }
+        let legacy = LegacyRelayEndpointConfig {
+            wss_url: self.wss_url.clone(),
+            quic_addr: self.quic_addr.clone(),
+            relay_token: self.relay_token.clone(),
+            tls_sha256: self.tls_sha256,
+            allow_insecure_local: self.allow_insecure_local,
+        };
+        let bytes = postcard::to_allocvec(&legacy)?;
         Ok(format!(
             "{RELAY_CONFIG_URI_PREFIX}{}",
             URL_SAFE_NO_PAD.encode(bytes)
         ))
     }
 
-    /// Decodes and validates an `rp-cfg://v1/<base64url>` URI.
+    /// Decodes and validates either `rp-udp://v1/...` or legacy `rp-cfg://v1/...`.
     pub fn from_uri(uri: &str) -> Result<Self, ProtoError> {
-        let encoded = uri.trim().strip_prefix(RELAY_CONFIG_URI_PREFIX).ok_or_else(|| {
+        let trimmed = uri.trim();
+        if trimmed.starts_with(RELAY_UDP_URI_PREFIX) {
+            return Self::from_udp_uri(trimmed);
+        }
+        let encoded = trimmed.strip_prefix(RELAY_CONFIG_URI_PREFIX).ok_or_else(|| {
             ProtoError::InvalidUri(format!(
-                "config URI must start with '{RELAY_CONFIG_URI_PREFIX}'"
+                "config URI must start with '{RELAY_UDP_URI_PREFIX}' or '{RELAY_CONFIG_URI_PREFIX}'"
             ))
         })?;
         if encoded.is_empty() {
@@ -123,12 +409,20 @@ impl RelayEndpointConfig {
         let raw = URL_SAFE_NO_PAD
             .decode(encoded)
             .map_err(|e| ProtoError::InvalidUri(format!("invalid base64url: {e}")))?;
-        let (cfg, rest) = postcard::take_from_bytes::<Self>(&raw)?;
+        let (legacy, rest) = postcard::take_from_bytes::<LegacyRelayEndpointConfig>(&raw)?;
         if !rest.is_empty() {
             return Err(ProtoError::InvalidUri(
                 "trailing bytes inside config URI payload".into(),
             ));
         }
+        let cfg = Self {
+            wss_url: legacy.wss_url,
+            quic_addr: legacy.quic_addr,
+            relay_token: legacy.relay_token,
+            tls_sha256: legacy.tls_sha256,
+            allow_insecure_local: legacy.allow_insecure_local,
+            noise_pub: None,
+        };
         cfg.validate()?;
         Ok(cfg)
     }
@@ -841,5 +1135,84 @@ impl ClientPairingHandshake {
         }
 
         Ok(trust_secret)
+    }
+}
+
+#[cfg(test)]
+mod decoupled_key_tests {
+    use super::*;
+
+    #[test]
+    fn normalize_relay_udp_addr_handles_domains_ipv4_ipv6_and_strips_schemes() {
+        assert_eq!(
+            normalize_relay_udp_addr("jp.example.com").unwrap(),
+            "jp.example.com:9444"
+        );
+        assert_eq!(
+            normalize_relay_udp_addr("udp://jp.example.com:12345/path#frag").unwrap(),
+            "jp.example.com:12345"
+        );
+        assert_eq!(
+            normalize_relay_udp_addr("wss://relay.example.com:8443/v1/connect").unwrap(),
+            "relay.example.com:8443"
+        );
+        assert_eq!(
+            normalize_relay_udp_addr("203.0.113.9").unwrap(),
+            "203.0.113.9:9444"
+        );
+        assert_eq!(
+            normalize_relay_udp_addr("2001:db8::1").unwrap(),
+            "[2001:db8::1]:9444"
+        );
+        assert_eq!(
+            normalize_relay_udp_addr("[2001:db8::1]:7777").unwrap(),
+            "[2001:db8::1]:7777"
+        );
+        assert!(normalize_relay_udp_addr("").is_err());
+        assert!(normalize_relay_udp_addr("bad host:9444").is_err());
+        assert!(normalize_relay_udp_addr("jp.example.com:0").is_err());
+    }
+
+    #[test]
+    fn decoupled_key_udp_uri_domain_swap_and_legacy_rp_cfg_roundtrip() {
+        let (_priv_k, pub_k) = crate::noise_udp::generate_noise_static_keypair();
+        let key = RelayAccessKey {
+            server_noise_pub: pub_k,
+            psk: [0x42u8; 32],
+        };
+        let key_uri = key.to_key_uri();
+        assert!(key_uri.starts_with(RELAY_KEY_URI_PREFIX));
+        assert_eq!(RelayAccessKey::from_key_uri(&key_uri).unwrap(), key);
+
+        let ep = RelayEndpointConfig::from_key_and_addr(&key_uri, "jp1.example.com").unwrap();
+        assert!(ep.is_noise_udp());
+        assert_eq!(ep.udp_addr().as_deref(), Some("jp1.example.com:9444"));
+        assert_eq!(ep.to_key_uri().unwrap(), key_uri);
+
+        let combined = ep.to_uri().unwrap();
+        assert!(combined.starts_with(RELAY_UDP_URI_PREFIX));
+        assert_eq!(RelayEndpointConfig::from_uri(&combined).unwrap(), ep);
+
+        // Domain swap preserves key verbatim.
+        let swapped = ep.with_addr("jp2.example.com:9555").unwrap();
+        assert_eq!(swapped.udp_addr().as_deref(), Some("jp2.example.com:9555"));
+        assert_eq!(swapped.to_key_uri().unwrap(), key_uri);
+
+        // Legacy rp-cfg://v1/ postcard format decodes cleanly with noise_pub: None.
+        let legacy = LegacyRelayEndpointConfig {
+            wss_url: "wss://legacy.example.com:9443/v1/connect".into(),
+            quic_addr: Some("legacy.example.com:9444".into()),
+            relay_token: "legacy-tok".into(),
+            tls_sha256: Some([0xABu8; 32]),
+            allow_insecure_local: false,
+        };
+        let legacy_uri = format!(
+            "{RELAY_CONFIG_URI_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(postcard::to_allocvec(&legacy).unwrap())
+        );
+        let decoded = RelayEndpointConfig::from_uri(&legacy_uri).unwrap();
+        assert!(!decoded.is_noise_udp());
+        assert_eq!(decoded.wss_url, legacy.wss_url);
+        assert_eq!(decoded.to_uri().unwrap(), legacy_uri);
     }
 }

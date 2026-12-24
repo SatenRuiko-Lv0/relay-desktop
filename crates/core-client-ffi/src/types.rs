@@ -3,7 +3,7 @@ use core_client::{
     RelayGeoPolicyStatus, SessionState, SessionStats, VpsRegion,
 };
 use core_proto::{
-    AudioCodec, AudioConfig, ClientCapabilities, CursorImage, CursorState, DisplayConfig,
+    AudioCodec, AudioConfig, ClientCapabilities, CursorImage, CursorState, DisplayConfig, FecMode,
     HostLockState, IdrReason, MonitorInfo, MonitorList, MouseButton, PairingBundle, QualityConfig,
     RelayEndpointConfig, SessionMode, SessionModeConfig, SystemAction, TouchPhase, TouchPoint,
     VideoCodec, VideoConfig,
@@ -13,12 +13,41 @@ use core_transport::{DirectPathKind, TransportKind, TransportMode};
 use crate::error::{FfiAuthRejectCode, FfiError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, uniffi::Enum)]
+pub enum FfiFecMode {
+    #[default]
+    Auto,
+    Always,
+    Off,
+}
+
+impl From<FecMode> for FfiFecMode {
+    fn from(value: FecMode) -> Self {
+        match value {
+            FecMode::Auto => Self::Auto,
+            FecMode::Always => Self::Always,
+            FecMode::Off => Self::Off,
+        }
+    }
+}
+
+impl From<FfiFecMode> for FecMode {
+    fn from(value: FfiFecMode) -> Self {
+        match value {
+            FfiFecMode::Auto => Self::Auto,
+            FfiFecMode::Always => Self::Always,
+            FfiFecMode::Off => Self::Off,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, uniffi::Enum)]
 pub enum FfiTransportMode {
     #[default]
     Auto,
     ForceWss,
     ForceQuic,
     TcpRelay,
+    NoiseUdp,
 }
 
 impl From<TransportMode> for FfiTransportMode {
@@ -28,6 +57,7 @@ impl From<TransportMode> for FfiTransportMode {
             TransportMode::ForceWss => Self::ForceWss,
             TransportMode::ForceQuic => Self::ForceQuic,
             TransportMode::TcpRelay => Self::TcpRelay,
+            TransportMode::NoiseUdp => Self::NoiseUdp,
         }
     }
 }
@@ -39,6 +69,7 @@ impl From<FfiTransportMode> for TransportMode {
             FfiTransportMode::ForceWss => Self::ForceWss,
             FfiTransportMode::ForceQuic => Self::ForceQuic,
             FfiTransportMode::TcpRelay => Self::TcpRelay,
+            FfiTransportMode::NoiseUdp => Self::NoiseUdp,
         }
     }
 }
@@ -68,9 +99,11 @@ pub enum FfiTransportKind {
     Wss,
     Quic,
     TcpRelay,
+    NoiseUdp,
     WssLanDirect,
     QuicLanDirect,
     TcpLanDirect,
+    NoiseUdpLanDirect,
     Mock,
 }
 
@@ -80,9 +113,11 @@ impl From<TransportKind> for FfiTransportKind {
             TransportKind::Wss => Self::Wss,
             TransportKind::Quic => Self::Quic,
             TransportKind::TcpRelay => Self::TcpRelay,
+            TransportKind::NoiseUdp => Self::NoiseUdp,
             TransportKind::WssLanDirect => Self::WssLanDirect,
             TransportKind::QuicLanDirect => Self::QuicLanDirect,
             TransportKind::TcpLanDirect => Self::TcpLanDirect,
+            TransportKind::NoiseUdpLanDirect => Self::NoiseUdpLanDirect,
             TransportKind::Mock => Self::Mock,
         }
     }
@@ -190,6 +225,18 @@ impl From<FfiMouseButton> for MouseButton {
     }
 }
 
+impl From<MouseButton> for FfiMouseButton {
+    fn from(value: MouseButton) -> Self {
+        match value {
+            MouseButton::Left => Self::Left,
+            MouseButton::Right => Self::Right,
+            MouseButton::Middle => Self::Middle,
+            MouseButton::X1 => Self::X1,
+            MouseButton::X2 => Self::X2,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
 pub enum FfiTouchPhase {
     Down,
@@ -205,6 +252,17 @@ impl From<FfiTouchPhase> for TouchPhase {
             FfiTouchPhase::Move => Self::Move,
             FfiTouchPhase::Up => Self::Up,
             FfiTouchPhase::Cancel => Self::Cancel,
+        }
+    }
+}
+
+impl From<TouchPhase> for FfiTouchPhase {
+    fn from(value: TouchPhase) -> Self {
+        match value {
+            TouchPhase::Down => Self::Down,
+            TouchPhase::Move => Self::Move,
+            TouchPhase::Up => Self::Up,
+            TouchPhase::Cancel => Self::Cancel,
         }
     }
 }
@@ -258,6 +316,7 @@ pub struct FfiRelayConfig {
     pub relay_token: String,
     pub tls_sha256: Option<Vec<u8>>,
     pub allow_insecure_local: bool,
+    pub noise_pub: Option<Vec<u8>>,
 }
 
 impl From<RelayEndpointConfig> for FfiRelayConfig {
@@ -268,6 +327,7 @@ impl From<RelayEndpointConfig> for FfiRelayConfig {
             relay_token: value.relay_token,
             tls_sha256: value.tls_sha256.map(|sha| sha.to_vec()),
             allow_insecure_local: value.allow_insecure_local,
+            noise_pub: value.noise_pub.map(|pk| pk.to_vec()),
         }
     }
 }
@@ -289,12 +349,26 @@ impl TryFrom<FfiRelayConfig> for RelayEndpointConfig {
             }
             None => None,
         };
+        let noise_pub = match value.noise_pub {
+            Some(bytes) => {
+                if bytes.len() != 32 {
+                    return Err(FfiError::InvalidInput {
+                        reason: format!("noise_pub must be 32 bytes, got {}", bytes.len()),
+                    });
+                }
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&bytes);
+                Some(arr)
+            }
+            None => None,
+        };
         let cfg = RelayEndpointConfig {
             wss_url: value.wss_url,
             quic_addr: value.quic_addr,
             relay_token: value.relay_token,
             tls_sha256,
             allow_insecure_local: value.allow_insecure_local,
+            noise_pub,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -361,6 +435,18 @@ impl From<HostScreenState> for FfiHostScreenState {
     }
 }
 
+impl From<FfiHostScreenState> for HostScreenState {
+    fn from(value: FfiHostScreenState) -> Self {
+        match value {
+            FfiHostScreenState::Unknown => Self::Unknown,
+            FfiHostScreenState::Active => Self::Active,
+            FfiHostScreenState::Locked => Self::Locked,
+            FfiHostScreenState::ScreenOff => Self::ScreenOff,
+            FfiHostScreenState::PrivacyBlackout => Self::PrivacyBlackout,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiHostPreview {
     pub room_id: String,
@@ -399,6 +485,7 @@ pub struct FfiOnlineHost {
     pub online_since_ms: u64,
     pub locked: bool,
     pub screen_state: FfiHostScreenState,
+    pub platform: String,
 }
 
 impl From<OnlineHostEntry> for FfiOnlineHost {
@@ -415,6 +502,7 @@ impl From<OnlineHostEntry> for FfiOnlineHost {
             online_since_ms: value.online_since_ms,
             locked: value.locked,
             screen_state: value.screen_state.into(),
+            platform: value.platform.as_str().to_owned(),
         }
     }
 }
@@ -422,6 +510,8 @@ impl From<OnlineHostEntry> for FfiOnlineHost {
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiSavedRelayConfig {
     pub uri: String,
+    pub addr: String,
+    pub key_uri: Option<String>,
     pub config: FfiRelayConfig,
 }
 
@@ -576,6 +666,17 @@ impl From<FfiTouchPoint> for TouchPoint {
     }
 }
 
+impl From<TouchPoint> for FfiTouchPoint {
+    fn from(value: TouchPoint) -> Self {
+        Self {
+            id: value.id,
+            phase: value.phase.into(),
+            x: value.x,
+            y: value.y,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
 pub struct FfiDisplayConfig {
     pub target_width: u16,
@@ -598,6 +699,18 @@ impl TryFrom<FfiDisplayConfig> for DisplayConfig {
         };
         cfg.validate()?;
         Ok(cfg)
+    }
+}
+
+impl From<DisplayConfig> for FfiDisplayConfig {
+    fn from(value: DisplayConfig) -> Self {
+        Self {
+            target_width: value.target_width,
+            target_height: value.target_height,
+            fps: value.fps,
+            privacy_screen: value.privacy_screen,
+            virtual_display: value.virtual_display,
+        }
     }
 }
 
@@ -678,6 +791,18 @@ impl TryFrom<FfiSystemAction> for SystemAction {
     }
 }
 
+impl From<SystemAction> for FfiSystemAction {
+    fn from(value: SystemAction) -> Self {
+        match value {
+            SystemAction::LockScreen => Self::LockScreen,
+            SystemAction::Restart => Self::Restart,
+            SystemAction::Shutdown => Self::Shutdown,
+            SystemAction::QueryLockState => Self::QueryLockState,
+            SystemAction::UnlockScreen { credential } => Self::UnlockScreen { credential },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, uniffi::Record)]
 pub struct FfiHostLockState {
     pub locked: bool,
@@ -715,6 +840,16 @@ impl TryFrom<FfiQualityConfig> for QualityConfig {
         };
         cfg.validate()?;
         Ok(cfg)
+    }
+}
+
+impl From<QualityConfig> for FfiQualityConfig {
+    fn from(value: QualityConfig) -> Self {
+        Self {
+            max_bitrate_kbps: value.max_bitrate_kbps,
+            min_bitrate_kbps: value.min_bitrate_kbps,
+            prefer_codec: value.prefer_codec.into(),
+        }
     }
 }
 

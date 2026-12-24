@@ -752,6 +752,48 @@ internal interface UniffiCallbackInterfaceSessionListenerMethod10 : com.sun.jna.
 internal interface UniffiCallbackInterfaceSessionListenerMethod11 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`error`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
+internal interface UniffiCallbackInterfaceHostEventListenerMethod0 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`running`: Byte,`connectedClient`: RustBuffer.ByValue,`statusText`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfaceHostEventListenerMethod1 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`points`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfaceHostEventListenerMethod2 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`x`: Short,`y`: Short,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfaceHostEventListenerMethod3 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`button`: RustBuffer.ByValue,`pressed`: Byte,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfaceHostEventListenerMethod4 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`dx`: Short,`dy`: Short,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfaceHostEventListenerMethod5 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`scancode`: Short,`vk`: Short,`pressed`: Byte,`modifiers`: Byte,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfaceHostEventListenerMethod6 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`text`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfaceHostEventListenerMethod7 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`seqHash`: Long,`text`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfaceHostEventListenerMethod8 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`reason`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfaceHostEventListenerMethod9 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`config`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfaceHostEventListenerMethod10 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`config`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfaceHostEventListenerMethod11 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`config`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfaceHostEventListenerMethod12 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`action`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfaceHostEventListenerMethod13 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`active`: Byte,`maxBytes`: Int,`quality`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
 @Structure.FieldOrder("uniffiFree", "uniffiClone", "onOnlineHosts", "onHostPreview")
 internal open class UniffiVTableCallbackInterfaceDirectoryWatcherListener(
     @JvmField internal var `uniffiFree`: UniffiCallbackInterfaceFree? = null,
@@ -826,6 +868,64 @@ internal open class UniffiVTableCallbackInterfaceSessionListener(
     }
 
 }
+@Structure.FieldOrder("uniffiFree", "uniffiClone", "onHostStateChanged", "onInputTouch", "onInputMouseAbs", "onInputMouseButton", "onInputMouseWheel", "onInputKey", "onInputUnicode", "onClipboard", "onRequestIdr", "onDisplayConfig", "onQualityConfig", "onSessionMode", "onSystemAction", "onPreviewWatchChanged")
+internal open class UniffiVTableCallbackInterfaceHostEventListener(
+    @JvmField internal var `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+    @JvmField internal var `uniffiClone`: UniffiCallbackInterfaceClone? = null,
+    @JvmField internal var `onHostStateChanged`: UniffiCallbackInterfaceHostEventListenerMethod0? = null,
+    @JvmField internal var `onInputTouch`: UniffiCallbackInterfaceHostEventListenerMethod1? = null,
+    @JvmField internal var `onInputMouseAbs`: UniffiCallbackInterfaceHostEventListenerMethod2? = null,
+    @JvmField internal var `onInputMouseButton`: UniffiCallbackInterfaceHostEventListenerMethod3? = null,
+    @JvmField internal var `onInputMouseWheel`: UniffiCallbackInterfaceHostEventListenerMethod4? = null,
+    @JvmField internal var `onInputKey`: UniffiCallbackInterfaceHostEventListenerMethod5? = null,
+    @JvmField internal var `onInputUnicode`: UniffiCallbackInterfaceHostEventListenerMethod6? = null,
+    @JvmField internal var `onClipboard`: UniffiCallbackInterfaceHostEventListenerMethod7? = null,
+    @JvmField internal var `onRequestIdr`: UniffiCallbackInterfaceHostEventListenerMethod8? = null,
+    @JvmField internal var `onDisplayConfig`: UniffiCallbackInterfaceHostEventListenerMethod9? = null,
+    @JvmField internal var `onQualityConfig`: UniffiCallbackInterfaceHostEventListenerMethod10? = null,
+    @JvmField internal var `onSessionMode`: UniffiCallbackInterfaceHostEventListenerMethod11? = null,
+    @JvmField internal var `onSystemAction`: UniffiCallbackInterfaceHostEventListenerMethod12? = null,
+    @JvmField internal var `onPreviewWatchChanged`: UniffiCallbackInterfaceHostEventListenerMethod13? = null,
+) : Structure() {
+    class UniffiByValue(
+        `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+        `uniffiClone`: UniffiCallbackInterfaceClone? = null,
+        `onHostStateChanged`: UniffiCallbackInterfaceHostEventListenerMethod0? = null,
+        `onInputTouch`: UniffiCallbackInterfaceHostEventListenerMethod1? = null,
+        `onInputMouseAbs`: UniffiCallbackInterfaceHostEventListenerMethod2? = null,
+        `onInputMouseButton`: UniffiCallbackInterfaceHostEventListenerMethod3? = null,
+        `onInputMouseWheel`: UniffiCallbackInterfaceHostEventListenerMethod4? = null,
+        `onInputKey`: UniffiCallbackInterfaceHostEventListenerMethod5? = null,
+        `onInputUnicode`: UniffiCallbackInterfaceHostEventListenerMethod6? = null,
+        `onClipboard`: UniffiCallbackInterfaceHostEventListenerMethod7? = null,
+        `onRequestIdr`: UniffiCallbackInterfaceHostEventListenerMethod8? = null,
+        `onDisplayConfig`: UniffiCallbackInterfaceHostEventListenerMethod9? = null,
+        `onQualityConfig`: UniffiCallbackInterfaceHostEventListenerMethod10? = null,
+        `onSessionMode`: UniffiCallbackInterfaceHostEventListenerMethod11? = null,
+        `onSystemAction`: UniffiCallbackInterfaceHostEventListenerMethod12? = null,
+        `onPreviewWatchChanged`: UniffiCallbackInterfaceHostEventListenerMethod13? = null,
+    ): UniffiVTableCallbackInterfaceHostEventListener(`uniffiFree`,`uniffiClone`,`onHostStateChanged`,`onInputTouch`,`onInputMouseAbs`,`onInputMouseButton`,`onInputMouseWheel`,`onInputKey`,`onInputUnicode`,`onClipboard`,`onRequestIdr`,`onDisplayConfig`,`onQualityConfig`,`onSessionMode`,`onSystemAction`,`onPreviewWatchChanged`,), Structure.ByValue
+
+   internal fun uniffiSetValue(other: UniffiVTableCallbackInterfaceHostEventListener) {
+        `uniffiFree` = other.`uniffiFree`
+        `uniffiClone` = other.`uniffiClone`
+        `onHostStateChanged` = other.`onHostStateChanged`
+        `onInputTouch` = other.`onInputTouch`
+        `onInputMouseAbs` = other.`onInputMouseAbs`
+        `onInputMouseButton` = other.`onInputMouseButton`
+        `onInputMouseWheel` = other.`onInputMouseWheel`
+        `onInputKey` = other.`onInputKey`
+        `onInputUnicode` = other.`onInputUnicode`
+        `onClipboard` = other.`onClipboard`
+        `onRequestIdr` = other.`onRequestIdr`
+        `onDisplayConfig` = other.`onDisplayConfig`
+        `onQualityConfig` = other.`onQualityConfig`
+        `onSessionMode` = other.`onSessionMode`
+        `onSystemAction` = other.`onSystemAction`
+        `onPreviewWatchChanged` = other.`onPreviewWatchChanged`
+    }
+
+}
 
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
@@ -877,6 +977,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_enable_direct_video_pull(
     ): Int
+    external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_fec_mode(
+    ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_fetch_relay_geo_policy(
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_host_lock_state(
@@ -904,6 +1006,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_request_idr(
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_request_monitor_list(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_save_relay_addr_and_key(
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_save_relay_config_uri(
     ): Int
@@ -935,6 +1039,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_set_capabilities(
     ): Int
+    external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_set_fec_mode(
+    ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_set_p2p_enabled(
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_set_preview_quality(
@@ -959,9 +1065,33 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessioncontroller_transport_mode(
     ): Int
+    external fun uniffi_core_client_ffi_checksum_method_androidhostcontroller_host_id_pub_hex(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_androidhostcontroller_is_running(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_androidhostcontroller_publish_preview_jpeg(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_androidhostcontroller_room_id(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_androidhostcontroller_send_clipboard(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_androidhostcontroller_send_host_lock_state(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_androidhostcontroller_send_video_config(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_androidhostcontroller_send_video_frame(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_androidhostcontroller_start(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_androidhostcontroller_stop(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_androidhostcontroller_update_host_status(
+    ): Int
     external fun uniffi_core_client_ffi_checksum_constructor_sessioncontroller_new(
     ): Int
     external fun uniffi_core_client_ffi_checksum_constructor_sessioncontroller_new_in_memory(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_constructor_androidhostcontroller_new(
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_directorywatcherlistener_on_online_hosts(
     ): Int
@@ -991,6 +1121,34 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_core_client_ffi_checksum_method_sessionlistener_on_error(
     ): Int
+    external fun uniffi_core_client_ffi_checksum_method_hosteventlistener_on_host_state_changed(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_hosteventlistener_on_input_touch(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_hosteventlistener_on_input_mouse_abs(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_hosteventlistener_on_input_mouse_button(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_hosteventlistener_on_input_mouse_wheel(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_hosteventlistener_on_input_key(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_hosteventlistener_on_input_unicode(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_hosteventlistener_on_clipboard(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_hosteventlistener_on_request_idr(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_hosteventlistener_on_display_config(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_hosteventlistener_on_quality_config(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_hosteventlistener_on_session_mode(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_hosteventlistener_on_system_action(
+    ): Int
+    external fun uniffi_core_client_ffi_checksum_method_hosteventlistener_on_preview_watch_changed(
+    ): Int
     external fun ffi_core_client_ffi_uniffi_contract_version(
     ): Int
 
@@ -1009,6 +1167,7 @@ internal object UniffiLib {
         Native.register(UniffiLib::class.java, findLibraryName(componentName = "core_client_ffi"))
         uniffiEnsureInitialized()
         uniffiCallbackInterfaceDirectoryWatcherListener.register(this)
+        uniffiCallbackInterfaceHostEventListener.register(this)
         uniffiCallbackInterfaceSessionListener.register(this)
         
     }
@@ -1042,6 +1201,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_enable_direct_video_pull(`ptr`: Long,`enabled`: Byte,uniffi_out_err: Pointer, 
     ): Long
+    external fun uniffi_core_client_ffi_fn_method_sessioncontroller_fec_mode(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_fetch_relay_geo_policy(`ptr`: Long,`relayConfig`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_host_lock_state(`ptr`: Long,uniffi_out_err: Pointer, 
@@ -1070,6 +1231,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_request_monitor_list(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_core_client_ffi_fn_method_sessioncontroller_save_relay_addr_and_key(`ptr`: Long,`addr`: RustBuffer.ByValue,`keyUri`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_save_relay_config_uri(`ptr`: Long,`uri`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_send_clipboard(`ptr`: Long,`seqHash`: Long,`text`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
@@ -1100,6 +1263,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_set_capabilities(`ptr`: Long,`caps`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_core_client_ffi_fn_method_sessioncontroller_set_fec_mode(`ptr`: Long,`mode`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_set_p2p_enabled(`ptr`: Long,`enabled`: Byte,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_set_preview_quality(`ptr`: Long,`quality`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
@@ -1124,9 +1289,39 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_core_client_ffi_fn_method_sessioncontroller_transport_mode(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_core_client_ffi_fn_clone_androidhostcontroller(`handle`: Long,uniffi_out_err: Pointer, 
+    ): Long
+    external fun uniffi_core_client_ffi_fn_free_androidhostcontroller(`handle`: Long,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_core_client_ffi_fn_constructor_androidhostcontroller_new(`storageDir`: RustBuffer.ByValue,`listener`: Long,uniffi_out_err: Pointer, 
+    ): Long
+    external fun uniffi_core_client_ffi_fn_method_androidhostcontroller_host_id_pub_hex(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_client_ffi_fn_method_androidhostcontroller_is_running(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): Byte
+    external fun uniffi_core_client_ffi_fn_method_androidhostcontroller_publish_preview_jpeg(`ptr`: Long,`width`: Short,`height`: Short,`locked`: Byte,`screenState`: RustBuffer.ByValue,`jpegBytes`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_core_client_ffi_fn_method_androidhostcontroller_room_id(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_client_ffi_fn_method_androidhostcontroller_send_clipboard(`ptr`: Long,`seqHash`: Long,`text`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_core_client_ffi_fn_method_androidhostcontroller_send_host_lock_state(`ptr`: Long,`locked`: Byte,`serviceReady`: Byte,`statusHint`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_core_client_ffi_fn_method_androidhostcontroller_send_video_config(`ptr`: Long,`codec`: RustBuffer.ByValue,`width`: Short,`height`: Short,`fps`: Byte,`extradata`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_core_client_ffi_fn_method_androidhostcontroller_send_video_frame(`ptr`: Long,`timestampUs`: Long,`isIdr`: Byte,`data`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_core_client_ffi_fn_method_androidhostcontroller_start(`ptr`: Long,`relayConfig`: RustBuffer.ByValue,`hostName`: RustBuffer.ByValue,`width`: Short,`height`: Short,`fps`: Byte,`fecMode`: RustBuffer.ByValue,`p2pEnabled`: Byte,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_core_client_ffi_fn_method_androidhostcontroller_stop(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_core_client_ffi_fn_method_androidhostcontroller_update_host_status(`ptr`: Long,`width`: Short,`height`: Short,`fps`: Byte,`locked`: Byte,`screenState`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
     external fun uniffi_core_client_ffi_fn_init_callback_vtable_directorywatcherlistener(`vtable`: UniffiVTableCallbackInterfaceDirectoryWatcherListener,
     ): Unit
     external fun uniffi_core_client_ffi_fn_init_callback_vtable_sessionlistener(`vtable`: UniffiVTableCallbackInterfaceSessionListener,
+    ): Unit
+    external fun uniffi_core_client_ffi_fn_init_callback_vtable_hosteventlistener(`vtable`: UniffiVTableCallbackInterfaceHostEventListener,
     ): Unit
     external fun uniffi_core_client_ffi_fn_func_parse_pairing_bundle(`uri`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
@@ -1259,7 +1454,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_core_client_ffi_checksum_func_parse_relay_config() and 0xFFFF) != 13096) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_core_client_ffi_checksum_func_parse_transport_mode() and 0xFFFF) != 9895) {
+    if ((lib.uniffi_core_client_ffi_checksum_func_parse_transport_mode() and 0xFFFF) != 9674) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_clear_route_cache() and 0xFFFF) != 62898) {
@@ -1292,6 +1487,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_enable_direct_video_pull() and 0xFFFF) != 17844) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_fec_mode() and 0xFFFF) != 27184) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_fetch_relay_geo_policy() and 0xFFFF) != 36891) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1304,7 +1502,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_list_paired_hosts() and 0xFFFF) != 25955) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_load_saved_relay_config() and 0xFFFF) != 12725) {
+    if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_load_saved_relay_config() and 0xFFFF) != 643) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_monitor_list() and 0xFFFF) != 8434) {
@@ -1332,6 +1530,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_request_monitor_list() and 0xFFFF) != 37511) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_save_relay_addr_and_key() and 0xFFFF) != 51728) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_save_relay_config_uri() and 0xFFFF) != 39414) {
@@ -1379,6 +1580,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_set_capabilities() and 0xFFFF) != 32645) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_set_fec_mode() and 0xFFFF) != 32304) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_set_p2p_enabled() and 0xFFFF) != 34958) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1415,10 +1619,46 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_transport_mode() and 0xFFFF) != 39780) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_core_client_ffi_checksum_method_androidhostcontroller_host_id_pub_hex() and 0xFFFF) != 31205) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_androidhostcontroller_is_running() and 0xFFFF) != 15797) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_androidhostcontroller_publish_preview_jpeg() and 0xFFFF) != 448) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_androidhostcontroller_room_id() and 0xFFFF) != 31920) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_androidhostcontroller_send_clipboard() and 0xFFFF) != 3197) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_androidhostcontroller_send_host_lock_state() and 0xFFFF) != 19148) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_androidhostcontroller_send_video_config() and 0xFFFF) != 2487) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_androidhostcontroller_send_video_frame() and 0xFFFF) != 61566) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_androidhostcontroller_start() and 0xFFFF) != 21147) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_androidhostcontroller_stop() and 0xFFFF) != 50170) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_androidhostcontroller_update_host_status() and 0xFFFF) != 48560) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_core_client_ffi_checksum_constructor_sessioncontroller_new() and 0xFFFF) != 31895) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_core_client_ffi_checksum_constructor_sessioncontroller_new_in_memory() and 0xFFFF) != 30472) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_constructor_androidhostcontroller_new() and 0xFFFF) != 720) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_core_client_ffi_checksum_method_directorywatcherlistener_on_online_hosts() and 0xFFFF) != 4650) {
@@ -1461,6 +1701,48 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_core_client_ffi_checksum_method_sessionlistener_on_error() and 0xFFFF) != 36839) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_hosteventlistener_on_host_state_changed() and 0xFFFF) != 33743) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_hosteventlistener_on_input_touch() and 0xFFFF) != 20366) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_hosteventlistener_on_input_mouse_abs() and 0xFFFF) != 46496) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_hosteventlistener_on_input_mouse_button() and 0xFFFF) != 37797) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_hosteventlistener_on_input_mouse_wheel() and 0xFFFF) != 62050) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_hosteventlistener_on_input_key() and 0xFFFF) != 7399) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_hosteventlistener_on_input_unicode() and 0xFFFF) != 3927) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_hosteventlistener_on_clipboard() and 0xFFFF) != 43797) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_hosteventlistener_on_request_idr() and 0xFFFF) != 48387) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_hosteventlistener_on_display_config() and 0xFFFF) != 18204) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_hosteventlistener_on_quality_config() and 0xFFFF) != 48837) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_hosteventlistener_on_session_mode() and 0xFFFF) != 57041) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_hosteventlistener_on_system_action() and 0xFFFF) != 34715) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_client_ffi_checksum_method_hosteventlistener_on_preview_watch_changed() and 0xFFFF) != 6030) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
 }
@@ -2016,6 +2298,459 @@ public object FfiConverterByteArray: FfiConverterRustBuffer<ByteArray> {
 
 
 /**
+ * Persistent Android Root host controller embedded inside the unified APK.
+ */
+public interface AndroidHostControllerInterface {
+    
+    fun `hostIdPubHex`(): kotlin.String
+    
+    fun `isRunning`(): kotlin.Boolean
+    
+    fun `publishPreviewJpeg`(`width`: kotlin.UShort, `height`: kotlin.UShort, `locked`: kotlin.Boolean, `screenState`: FfiHostScreenState, `jpegBytes`: kotlin.ByteArray)
+    
+    fun `roomId`(): kotlin.String
+    
+    fun `sendClipboard`(`seqHash`: kotlin.ULong, `text`: kotlin.String)
+    
+    fun `sendHostLockState`(`locked`: kotlin.Boolean, `serviceReady`: kotlin.Boolean, `statusHint`: kotlin.String?)
+    
+    fun `sendVideoConfig`(`codec`: FfiVideoCodec, `width`: kotlin.UShort, `height`: kotlin.UShort, `fps`: kotlin.UByte, `extradata`: kotlin.ByteArray)
+    
+    fun `sendVideoFrame`(`timestampUs`: kotlin.ULong, `isIdr`: kotlin.Boolean, `data`: kotlin.ByteArray)
+    
+    fun `start`(`relayConfig`: FfiRelayConfig, `hostName`: kotlin.String, `width`: kotlin.UShort, `height`: kotlin.UShort, `fps`: kotlin.UByte, `fecMode`: FfiFecMode, `p2pEnabled`: kotlin.Boolean)
+    
+    fun `stop`()
+    
+    fun `updateHostStatus`(`width`: kotlin.UShort, `height`: kotlin.UShort, `fps`: kotlin.UByte, `locked`: kotlin.Boolean, `screenState`: FfiHostScreenState)
+    
+    companion object
+}
+
+/**
+ * Persistent Android Root host controller embedded inside the unified APK.
+ */
+open class AndroidHostController: Disposable, AutoCloseable, AndroidHostControllerInterface
+{
+
+    @Suppress("UNUSED_PARAMETER")
+    /**
+     * @suppress
+     */
+    constructor(withHandle: UniffiWithHandle, handle: Long) {
+        this.handle = handle
+        this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(handle))
+    }
+
+    /**
+     * @suppress
+     *
+     * This constructor can be used to instantiate a fake object. Only used for tests. Any
+     * attempt to actually use an object constructed this way will fail as there is no
+     * connected Rust object.
+     */
+    @Suppress("UNUSED_PARAMETER")
+    constructor(noHandle: NoHandle) {
+        this.handle = 0
+        this.cleanable = null
+    }
+    constructor(`storageDir`: kotlin.String, `listener`: HostEventListener) :
+        this(UniffiWithHandle, 
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_core_client_ffi_fn_constructor_androidhostcontroller_new(
+    
+        
+        FfiConverterString.lower(`storageDir`),
+        FfiConverterTypeHostEventListener.lower(`listener`),_status)
+}
+    )
+
+    protected val handle: Long
+    protected val cleanable: UniffiCleaner.Cleanable?
+
+    private val wasDestroyed = AtomicBoolean(false)
+    private val callCounter = AtomicLong(1)
+
+    /**
+     * Whether the current object has been destroyed and its reference is gone in the Rust side.
+     */
+    val uniffiIsDestroyed: Boolean get() = wasDestroyed.get()
+
+    override fun destroy() {
+        // Only allow a single call to this method.
+        // TODO: maybe we should log a warning if called more than once?
+        if (this.wasDestroyed.compareAndSet(false, true)) {
+            // This decrement always matches the initial count of 1 given at creation time.
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable?.clean()
+            }
+        }
+    }
+
+    @Synchronized
+    override fun close() {
+        this.destroy()
+    }
+
+    internal inline fun <R> callWithHandle(block: (handle: Long) -> R): R {
+        // Check and increment the call counter, to keep the object alive.
+        // This needs a compare-and-set retry loop in case of concurrent updates.
+        do {
+            val c = this.callCounter.get()
+            if (c == 0L) {
+                throw IllegalStateException("${this.javaClass.simpleName} object has already been destroyed")
+            }
+            if (c == Long.MAX_VALUE) {
+                throw IllegalStateException("${this.javaClass.simpleName} call counter would overflow")
+            }
+        } while (! this.callCounter.compareAndSet(c, c + 1L))
+        // Now we can safely do the method call without the handle being freed concurrently.
+        try {
+            return block(this.uniffiCloneHandle())
+        } finally {
+            // This decrement always matches the increment we performed above.
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable?.clean()
+            }
+        }
+    }
+
+    // Use a static inner class instead of a closure so as not to accidentally
+    // capture `this` as part of the cleanable's action.
+    private class UniffiCleanAction(private val handle: Long) : Runnable {
+        override fun run() {
+            if (handle == 0.toLong()) {
+                // Fake object created with `NoHandle`, don't try to free.
+                return;
+            }
+            uniffiRustCall { status ->
+                UniffiLib.uniffi_core_client_ffi_fn_free_androidhostcontroller(handle, status)
+            }
+        }
+    }
+
+    /**
+     * @suppress
+     */
+    fun uniffiCloneHandle(): Long {
+        if (handle == 0.toLong()) {
+            throw InternalException("uniffiCloneHandle() called on NoHandle object");
+        }
+        return uniffiRustCall() { status ->
+            UniffiLib.uniffi_core_client_ffi_fn_clone_androidhostcontroller(handle, status).also {
+                // Use a reachability fence to ensure this object isn't finalized while `handle` is
+                // "in-flight" to the Rust side of things.  Otherwise, it's possible that the GC could
+                // finalize this object and free the handle before Rust can clone it.
+                java.lang.ref.Reference.reachabilityFence(this)
+            }
+        }
+    }
+
+    override fun `hostIdPubHex`(): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_core_client_ffi_fn_method_androidhostcontroller_host_id_pub_hex(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    override fun `isRunning`(): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_core_client_ffi_fn_method_androidhostcontroller_is_running(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    override fun `publishPreviewJpeg`(`width`: kotlin.UShort, `height`: kotlin.UShort, `locked`: kotlin.Boolean, `screenState`: FfiHostScreenState, `jpegBytes`: kotlin.ByteArray)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_core_client_ffi_fn_method_androidhostcontroller_publish_preview_jpeg(
+        it,
+        
+        FfiConverterUShort.lower(`width`),
+        FfiConverterUShort.lower(`height`),
+        FfiConverterBoolean.lower(`locked`),
+        FfiConverterTypeFfiHostScreenState.lower(`screenState`),
+        FfiConverterByteArray.lower(`jpegBytes`),_status)
+}
+    }
+    
+    
+
+    override fun `roomId`(): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_core_client_ffi_fn_method_androidhostcontroller_room_id(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiException::class)override fun `sendClipboard`(`seqHash`: kotlin.ULong, `text`: kotlin.String)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_core_client_ffi_fn_method_androidhostcontroller_send_clipboard(
+        it,
+        
+        FfiConverterULong.lower(`seqHash`),
+        FfiConverterString.lower(`text`),_status)
+}
+    }
+    
+    
+
+    
+    @Throws(FfiException::class)override fun `sendHostLockState`(`locked`: kotlin.Boolean, `serviceReady`: kotlin.Boolean, `statusHint`: kotlin.String?)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_core_client_ffi_fn_method_androidhostcontroller_send_host_lock_state(
+        it,
+        
+        FfiConverterBoolean.lower(`locked`),
+        FfiConverterBoolean.lower(`serviceReady`),
+        FfiConverterOptionalString.lower(`statusHint`),_status)
+}
+    }
+    
+    
+
+    
+    @Throws(FfiException::class)override fun `sendVideoConfig`(`codec`: FfiVideoCodec, `width`: kotlin.UShort, `height`: kotlin.UShort, `fps`: kotlin.UByte, `extradata`: kotlin.ByteArray)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_core_client_ffi_fn_method_androidhostcontroller_send_video_config(
+        it,
+        
+        FfiConverterTypeFfiVideoCodec.lower(`codec`),
+        FfiConverterUShort.lower(`width`),
+        FfiConverterUShort.lower(`height`),
+        FfiConverterUByte.lower(`fps`),
+        FfiConverterByteArray.lower(`extradata`),_status)
+}
+    }
+    
+    
+
+    
+    @Throws(FfiException::class)override fun `sendVideoFrame`(`timestampUs`: kotlin.ULong, `isIdr`: kotlin.Boolean, `data`: kotlin.ByteArray)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_core_client_ffi_fn_method_androidhostcontroller_send_video_frame(
+        it,
+        
+        FfiConverterULong.lower(`timestampUs`),
+        FfiConverterBoolean.lower(`isIdr`),
+        FfiConverterByteArray.lower(`data`),_status)
+}
+    }
+    
+    
+
+    
+    @Throws(FfiException::class)override fun `start`(`relayConfig`: FfiRelayConfig, `hostName`: kotlin.String, `width`: kotlin.UShort, `height`: kotlin.UShort, `fps`: kotlin.UByte, `fecMode`: FfiFecMode, `p2pEnabled`: kotlin.Boolean)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_core_client_ffi_fn_method_androidhostcontroller_start(
+        it,
+        
+        FfiConverterTypeFfiRelayConfig.lower(`relayConfig`),
+        FfiConverterString.lower(`hostName`),
+        FfiConverterUShort.lower(`width`),
+        FfiConverterUShort.lower(`height`),
+        FfiConverterUByte.lower(`fps`),
+        FfiConverterTypeFfiFecMode.lower(`fecMode`),
+        FfiConverterBoolean.lower(`p2pEnabled`),_status)
+}
+    }
+    
+    
+
+    override fun `stop`()
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_core_client_ffi_fn_method_androidhostcontroller_stop(
+        it,
+        _status)
+}
+    }
+    
+    
+
+    override fun `updateHostStatus`(`width`: kotlin.UShort, `height`: kotlin.UShort, `fps`: kotlin.UByte, `locked`: kotlin.Boolean, `screenState`: FfiHostScreenState)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_core_client_ffi_fn_method_androidhostcontroller_update_host_status(
+        it,
+        
+        FfiConverterUShort.lower(`width`),
+        FfiConverterUShort.lower(`height`),
+        FfiConverterUByte.lower(`fps`),
+        FfiConverterBoolean.lower(`locked`),
+        FfiConverterTypeFfiHostScreenState.lower(`screenState`),_status)
+}
+    }
+    
+    
+
+    
+
+    
+
+
+    
+    
+    /**
+     * @suppress
+     */
+    companion object
+    
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeAndroidHostController: FfiConverter<AndroidHostController, Long> {
+    override fun lower(value: AndroidHostController): Long {
+        return value.uniffiCloneHandle()
+    }
+
+    override fun lift(value: Long): AndroidHostController {
+        return AndroidHostController(UniffiWithHandle, value)
+    }
+
+    override fun read(buf: ByteBuffer): AndroidHostController {
+        return lift(buf.getLong())
+    }
+
+    override fun allocationSize(value: AndroidHostController) = 8UL
+
+    override fun write(value: AndroidHostController, buf: ByteBuffer) {
+        buf.putLong(lower(value))
+    }
+}
+
+
+// This template implements a class for working with a Rust struct via a handle
+// to the live Rust struct on the other side of the FFI.
+//
+// There's some subtlety here, because we have to be careful not to operate on a Rust
+// struct after it has been dropped, and because we must expose a public API for freeing
+// theq Kotlin wrapper object in lieu of reliable finalizers. The core requirements are:
+//
+//   * Each instance holds an opaque handle to the underlying Rust struct.
+//     Method calls need to read this handle from the object's state and pass it in to
+//     the Rust FFI.
+//
+//   * When an instance is no longer needed, its handle should be passed to a
+//     special destructor function provided by the Rust FFI, which will drop the
+//     underlying Rust struct.
+//
+//   * Given an instance, calling code is expected to call the special
+//     `destroy` method in order to free it after use, either by calling it explicitly
+//     or by using a higher-level helper like the `use` method. Failing to do so risks
+//     leaking the underlying Rust struct.
+//
+//   * We can't assume that calling code will do the right thing, and must be prepared
+//     to handle Kotlin method calls executing concurrently with or even after a call to
+//     `destroy`, and to handle multiple (possibly concurrent!) calls to `destroy`.
+//
+//   * We must never allow Rust code to operate on the underlying Rust struct after
+//     the destructor has been called, and must never call the destructor more than once.
+//     Doing so may trigger memory unsafety.
+//
+//   * To mitigate many of the risks of leaking memory and use-after-free unsafety, a `Cleaner`
+//     is implemented to call the destructor when the Kotlin object becomes unreachable.
+//     This is done in a background thread. This is not a panacea, and client code should be aware that
+//      1. the thread may starve if some there are objects that have poorly performing
+//     `drop` methods or do significant work in their `drop` methods.
+//      2. the thread is shared across the whole library. This can be tuned by using `android_cleaner = true`,
+//         or `android = true` in the [`kotlin` section of the `uniffi.toml` file](https://mozilla.github.io/uniffi-rs/kotlin/configuration.html).
+//
+// If we try to implement this with mutual exclusion on access to the handle, there is the
+// possibility of a race between a method call and a concurrent call to `destroy`:
+//
+//    * Thread A starts a method call, reads the value of the handle, but is interrupted
+//      before it can pass the handle over the FFI to Rust.
+//    * Thread B calls `destroy` and frees the underlying Rust struct.
+//    * Thread A resumes, passing the already-read handle value to Rust and triggering
+//      a use-after-free.
+//
+// One possible solution would be to use a `ReadWriteLock`, with each method call taking
+// a read lock (and thus allowed to run concurrently) and the special `destroy` method
+// taking a write lock (and thus blocking on live method calls). However, we aim not to
+// generate methods with any hidden blocking semantics, and a `destroy` method that might
+// block if called incorrectly seems to meet that bar.
+//
+// So, we achieve our goals by giving each instance an associated `AtomicLong` counter to track
+// the number of in-flight method calls, and an `AtomicBoolean` flag to indicate whether `destroy`
+// has been called. These are updated according to the following rules:
+//
+//    * The initial value of the counter is 1, indicating a live object with no in-flight calls.
+//      The initial value for the flag is false.
+//
+//    * At the start of each method call, we atomically check the counter.
+//      If it is 0 then the underlying Rust struct has already been destroyed and the call is aborted.
+//      If it is nonzero them we atomically increment it by 1 and proceed with the method call.
+//
+//    * At the end of each method call, we atomically decrement and check the counter.
+//      If it has reached zero then we destroy the underlying Rust struct.
+//
+//    * When `destroy` is called, we atomically flip the flag from false to true.
+//      If the flag was already true we silently fail.
+//      Otherwise we atomically decrement and check the counter.
+//      If it has reached zero then we destroy the underlying Rust struct.
+//
+// Astute readers may observe that this all sounds very similar to the way that Rust's `Arc<T>` works,
+// and indeed it is, with the addition of a flag to guard against multiple calls to `destroy`.
+//
+// The overall effect is that the underlying Rust struct is destroyed only when `destroy` has been
+// called *and* all in-flight method calls have completed, avoiding violating any of the expectations
+// of the underlying Rust code.
+//
+// This makes a cleaner a better alternative to _not_ calling `destroy()` as
+// and when the object is finished with, but the abstraction is not perfect: if the Rust object's `drop`
+// method is slow, and/or there are many objects to cleanup, and it's on a low end Android device, then the cleaner
+// thread may be starved, and the app will leak memory.
+//
+// In this case, `destroy`ing manually may be a better solution.
+//
+// The cleaner can live side by side with the manual calling of `destroy`. In the order of responsiveness, uniffi objects
+// with Rust peers are reclaimed:
+//
+// 1. By calling the `destroy` method of the object, which calls `rustObject.free()`. If that doesn't happen:
+// 2. When the object becomes unreachable, AND the Cleaner thread gets to call `rustObject.free()`. If the thread is starved then:
+// 3. The memory is reclaimed when the process terminates.
+//
+// [1] https://stackoverflow.com/questions/24376768/can-java-finalize-an-object-when-it-is-still-in-scope/24380219
+//
+
+
+/**
  * UniFFI-exported stateful controller managing client identity, pairing credentials,
  * transport selection, session lifecycle, event callbacks, and input/control senders.
  */
@@ -2079,6 +2814,11 @@ public interface SessionControllerInterface {
     fun `enableDirectVideoPull`(`enabled`: kotlin.Boolean): kotlin.ULong
     
     /**
+     * Returns the currently configured adaptive RS-FEC parity mode.
+     */
+    fun `fecMode`(): FfiFecMode
+    
+    /**
      * Queries the VPS `/v1/directory` for the active GeoIP access-guard policy & statistics.
      */
     fun `fetchRelayGeoPolicy`(`relayConfig`: FfiRelayConfig): FfiRelayGeoPolicyStatus
@@ -2099,7 +2839,7 @@ public interface SessionControllerInterface {
     fun `listPairedHosts`(): List<FfiPairedHost>
     
     /**
-     * Loads the saved personal VPS `rp-cfg://v1/...` URI and parsed config, if any.
+     * Loads the saved personal VPS URI (`rp-udp://v1/...` or legacy `rp-cfg://v1/...`) and parsed config.
      */
     fun `loadSavedRelayConfig`(): FfiSavedRelayConfig?
     
@@ -2149,6 +2889,14 @@ public interface SessionControllerInterface {
     fun `requestMonitorList`()
     
     /**
+     * Saves decoupled relay domain/address (`host` or `host:port`) and `rp-key://v1/...` key.
+     *
+     * Also accepts a combined `rp-udp://v1/...` or legacy `rp-cfg://v1/...` URI in either field,
+     * and allows editing `addr` alone when `key_uri` is blank (reusing the saved relay's key).
+     */
+    fun `saveRelayAddrAndKey`(`addr`: kotlin.String, `keyUri`: kotlin.String): FfiRelayConfig
+    
+    /**
      * Saves a personal VPS `rp-cfg://v1/...` URI to persistent storage (or in-memory store).
      */
     fun `saveRelayConfigUri`(`uri`: kotlin.String): FfiRelayConfig
@@ -2190,6 +2938,11 @@ public interface SessionControllerInterface {
      * Updates advertised client display/codec capabilities.
      */
     fun `setCapabilities`(`caps`: FfiClientCapabilities)
+    
+    /**
+     * Updates adaptive RS-FEC parity mode (`Auto`, `Always`, or `Off`) for Noise-UDP media.
+     */
+    fun `setFecMode`(`mode`: FfiFecMode)
     
     /**
      * Enables or disables P2P/LAN auto-direct upgrade in controller config (for future sessions)
@@ -2569,6 +3322,22 @@ open class SessionController: Disposable, AutoCloseable, SessionControllerInterf
 
     
     /**
+     * Returns the currently configured adaptive RS-FEC parity mode.
+     */override fun `fecMode`(): FfiFecMode {
+            return FfiConverterTypeFfiFecMode.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_core_client_ffi_fn_method_sessioncontroller_fec_mode(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Queries the VPS `/v1/directory` for the active GeoIP access-guard policy & statistics.
      */
     @Throws(FfiException::class)override fun `fetchRelayGeoPolicy`(`relayConfig`: FfiRelayConfig): FfiRelayGeoPolicyStatus {
@@ -2636,7 +3405,7 @@ open class SessionController: Disposable, AutoCloseable, SessionControllerInterf
 
     
     /**
-     * Loads the saved personal VPS `rp-cfg://v1/...` URI and parsed config, if any.
+     * Loads the saved personal VPS URI (`rp-udp://v1/...` or legacy `rp-cfg://v1/...`) and parsed config.
      */
     @Throws(FfiException::class)override fun `loadSavedRelayConfig`(): FfiSavedRelayConfig? {
             return FfiConverterOptionalTypeFfiSavedRelayConfig.lift(
@@ -2804,6 +3573,28 @@ open class SessionController: Disposable, AutoCloseable, SessionControllerInterf
 }
     }
     
+    
+
+    
+    /**
+     * Saves decoupled relay domain/address (`host` or `host:port`) and `rp-key://v1/...` key.
+     *
+     * Also accepts a combined `rp-udp://v1/...` or legacy `rp-cfg://v1/...` URI in either field,
+     * and allows editing `addr` alone when `key_uri` is blank (reusing the saved relay's key).
+     */
+    @Throws(FfiException::class)override fun `saveRelayAddrAndKey`(`addr`: kotlin.String, `keyUri`: kotlin.String): FfiRelayConfig {
+            return FfiConverterTypeFfiRelayConfig.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_core_client_ffi_fn_method_sessioncontroller_save_relay_addr_and_key(
+        it,
+        
+        FfiConverterString.lower(`addr`),
+        FfiConverterString.lower(`keyUri`),_status)
+}
+    }
+    )
+    }
     
 
     
@@ -3034,6 +3825,22 @@ open class SessionController: Disposable, AutoCloseable, SessionControllerInterf
         it,
         
         FfiConverterTypeFfiClientCapabilities.lower(`caps`),_status)
+}
+    }
+    
+    
+
+    
+    /**
+     * Updates adaptive RS-FEC parity mode (`Auto`, `Always`, or `Off`) for Noise-UDP media.
+     */override fun `setFecMode`(`mode`: FfiFecMode)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_core_client_ffi_fn_method_sessioncontroller_set_fec_mode(
+        it,
+        
+        FfiConverterTypeFfiFecMode.lower(`mode`),_status)
 }
     }
     
@@ -3829,6 +4636,8 @@ data class FfiOnlineHost (
     var `locked`: kotlin.Boolean
     , 
     var `screenState`: FfiHostScreenState
+    , 
+    var `platform`: kotlin.String
     
 ){
     
@@ -3856,6 +4665,7 @@ public object FfiConverterTypeFfiOnlineHost: FfiConverterRustBuffer<FfiOnlineHos
             FfiConverterULong.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterTypeFfiHostScreenState.read(buf),
+            FfiConverterString.read(buf),
         )
     }
 
@@ -3870,7 +4680,8 @@ public object FfiConverterTypeFfiOnlineHost: FfiConverterRustBuffer<FfiOnlineHos
             FfiConverterOptionalString.allocationSize(value.`activeClientName`) +
             FfiConverterULong.allocationSize(value.`onlineSinceMs`) +
             FfiConverterBoolean.allocationSize(value.`locked`) +
-            FfiConverterTypeFfiHostScreenState.allocationSize(value.`screenState`)
+            FfiConverterTypeFfiHostScreenState.allocationSize(value.`screenState`) +
+            FfiConverterString.allocationSize(value.`platform`)
     )
 
     override fun write(value: FfiOnlineHost, buf: ByteBuffer) {
@@ -3885,6 +4696,7 @@ public object FfiConverterTypeFfiOnlineHost: FfiConverterRustBuffer<FfiOnlineHos
             FfiConverterULong.write(value.`onlineSinceMs`, buf)
             FfiConverterBoolean.write(value.`locked`, buf)
             FfiConverterTypeFfiHostScreenState.write(value.`screenState`, buf)
+            FfiConverterString.write(value.`platform`, buf)
     }
 }
 
@@ -4039,6 +4851,8 @@ data class FfiRelayConfig (
     var `tlsSha256`: kotlin.ByteArray?
     , 
     var `allowInsecureLocal`: kotlin.Boolean
+    , 
+    var `noisePub`: kotlin.ByteArray?
     
 ){
     
@@ -4060,6 +4874,7 @@ public object FfiConverterTypeFfiRelayConfig: FfiConverterRustBuffer<FfiRelayCon
             FfiConverterString.read(buf),
             FfiConverterOptionalByteArray.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterOptionalByteArray.read(buf),
         )
     }
 
@@ -4068,7 +4883,8 @@ public object FfiConverterTypeFfiRelayConfig: FfiConverterRustBuffer<FfiRelayCon
             FfiConverterOptionalString.allocationSize(value.`quicAddr`) +
             FfiConverterString.allocationSize(value.`relayToken`) +
             FfiConverterOptionalByteArray.allocationSize(value.`tlsSha256`) +
-            FfiConverterBoolean.allocationSize(value.`allowInsecureLocal`)
+            FfiConverterBoolean.allocationSize(value.`allowInsecureLocal`) +
+            FfiConverterOptionalByteArray.allocationSize(value.`noisePub`)
     )
 
     override fun write(value: FfiRelayConfig, buf: ByteBuffer) {
@@ -4077,6 +4893,7 @@ public object FfiConverterTypeFfiRelayConfig: FfiConverterRustBuffer<FfiRelayCon
             FfiConverterString.write(value.`relayToken`, buf)
             FfiConverterOptionalByteArray.write(value.`tlsSha256`, buf)
             FfiConverterBoolean.write(value.`allowInsecureLocal`, buf)
+            FfiConverterOptionalByteArray.write(value.`noisePub`, buf)
     }
 }
 
@@ -4143,6 +4960,10 @@ public object FfiConverterTypeFfiRelayGeoPolicyStatus: FfiConverterRustBuffer<Ff
 data class FfiSavedRelayConfig (
     var `uri`: kotlin.String
     , 
+    var `addr`: kotlin.String
+    , 
+    var `keyUri`: kotlin.String?
+    , 
     var `config`: FfiRelayConfig
     
 ){
@@ -4161,17 +4982,23 @@ public object FfiConverterTypeFfiSavedRelayConfig: FfiConverterRustBuffer<FfiSav
     override fun read(buf: ByteBuffer): FfiSavedRelayConfig {
         return FfiSavedRelayConfig(
             FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
             FfiConverterTypeFfiRelayConfig.read(buf),
         )
     }
 
     override fun allocationSize(value: FfiSavedRelayConfig) = (
             FfiConverterString.allocationSize(value.`uri`) +
+            FfiConverterString.allocationSize(value.`addr`) +
+            FfiConverterOptionalString.allocationSize(value.`keyUri`) +
             FfiConverterTypeFfiRelayConfig.allocationSize(value.`config`)
     )
 
     override fun write(value: FfiSavedRelayConfig, buf: ByteBuffer) {
             FfiConverterString.write(value.`uri`, buf)
+            FfiConverterString.write(value.`addr`, buf)
+            FfiConverterOptionalString.write(value.`keyUri`, buf)
             FfiConverterTypeFfiRelayConfig.write(value.`config`, buf)
     }
 }
@@ -4890,6 +5717,41 @@ public object FfiConverterTypeFfiError : FfiConverterRustBuffer<FfiException> {
 
 
 
+enum class FfiFecMode {
+    
+    AUTO,
+    ALWAYS,
+    OFF;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiFecMode: FfiConverterRustBuffer<FfiFecMode> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiFecMode.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiFecMode) = 4UL
+
+    override fun write(value: FfiFecMode, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
 enum class FfiGeoPolicyMode {
     
     AUTO,
@@ -5450,9 +6312,11 @@ enum class FfiTransportKind {
     WSS,
     QUIC,
     TCP_RELAY,
+    NOISE_UDP,
     WSS_LAN_DIRECT,
     QUIC_LAN_DIRECT,
     TCP_LAN_DIRECT,
+    NOISE_UDP_LAN_DIRECT,
     MOCK;
 
     
@@ -5489,7 +6353,8 @@ enum class FfiTransportMode {
     AUTO,
     FORCE_WSS,
     FORCE_QUIC,
-    TCP_RELAY;
+    TCP_RELAY,
+    NOISE_UDP;
 
     
 
@@ -5664,6 +6529,276 @@ internal object uniffiCallbackInterfaceDirectoryWatcherListener {
  * @suppress
  */
 public object FfiConverterTypeDirectoryWatcherListener: FfiConverterCallbackInterface<DirectoryWatcherListener>()
+
+
+
+
+
+/**
+ * UniFFI callback interface implemented by Android's `AndroidHostService` to forward decoded
+ * remote input, control requests, and preview-watch toggles into `RootHostDaemon`.
+ */
+public interface HostEventListener {
+    
+    fun `onHostStateChanged`(`running`: kotlin.Boolean, `connectedClient`: kotlin.String?, `statusText`: kotlin.String)
+    
+    fun `onInputTouch`(`points`: List<FfiTouchPoint>)
+    
+    fun `onInputMouseAbs`(`x`: kotlin.UShort, `y`: kotlin.UShort)
+    
+    fun `onInputMouseButton`(`button`: FfiMouseButton, `pressed`: kotlin.Boolean)
+    
+    fun `onInputMouseWheel`(`dx`: kotlin.Short, `dy`: kotlin.Short)
+    
+    fun `onInputKey`(`scancode`: kotlin.UShort, `vk`: kotlin.UShort, `pressed`: kotlin.Boolean, `modifiers`: kotlin.UByte)
+    
+    fun `onInputUnicode`(`text`: kotlin.String)
+    
+    fun `onClipboard`(`seqHash`: kotlin.ULong, `text`: kotlin.String)
+    
+    fun `onRequestIdr`(`reason`: FfiIdrReason)
+    
+    fun `onDisplayConfig`(`config`: FfiDisplayConfig)
+    
+    fun `onQualityConfig`(`config`: FfiQualityConfig)
+    
+    fun `onSessionMode`(`config`: FfiSessionModeConfig)
+    
+    fun `onSystemAction`(`action`: FfiSystemAction)
+    
+    fun `onPreviewWatchChanged`(`active`: kotlin.Boolean, `maxBytes`: kotlin.UInt, `quality`: kotlin.String)
+    
+    companion object
+}
+
+
+
+// Put the implementation in an object so we don't pollute the top-level namespace
+internal object uniffiCallbackInterfaceHostEventListener {
+    internal object `onHostStateChanged`: UniffiCallbackInterfaceHostEventListenerMethod0 {
+        override fun callback(`uniffiHandle`: Long,`running`: Byte,`connectedClient`: RustBuffer.ByValue,`statusText`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeHostEventListener.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onHostStateChanged`(
+                    FfiConverterBoolean.lift(`running`),
+                    FfiConverterOptionalString.lift(`connectedClient`),
+                    FfiConverterString.lift(`statusText`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `onInputTouch`: UniffiCallbackInterfaceHostEventListenerMethod1 {
+        override fun callback(`uniffiHandle`: Long,`points`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeHostEventListener.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onInputTouch`(
+                    FfiConverterSequenceTypeFfiTouchPoint.lift(`points`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `onInputMouseAbs`: UniffiCallbackInterfaceHostEventListenerMethod2 {
+        override fun callback(`uniffiHandle`: Long,`x`: Short,`y`: Short,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeHostEventListener.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onInputMouseAbs`(
+                    FfiConverterUShort.lift(`x`),
+                    FfiConverterUShort.lift(`y`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `onInputMouseButton`: UniffiCallbackInterfaceHostEventListenerMethod3 {
+        override fun callback(`uniffiHandle`: Long,`button`: RustBuffer.ByValue,`pressed`: Byte,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeHostEventListener.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onInputMouseButton`(
+                    FfiConverterTypeFfiMouseButton.lift(`button`),
+                    FfiConverterBoolean.lift(`pressed`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `onInputMouseWheel`: UniffiCallbackInterfaceHostEventListenerMethod4 {
+        override fun callback(`uniffiHandle`: Long,`dx`: Short,`dy`: Short,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeHostEventListener.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onInputMouseWheel`(
+                    FfiConverterShort.lift(`dx`),
+                    FfiConverterShort.lift(`dy`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `onInputKey`: UniffiCallbackInterfaceHostEventListenerMethod5 {
+        override fun callback(`uniffiHandle`: Long,`scancode`: Short,`vk`: Short,`pressed`: Byte,`modifiers`: Byte,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeHostEventListener.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onInputKey`(
+                    FfiConverterUShort.lift(`scancode`),
+                    FfiConverterUShort.lift(`vk`),
+                    FfiConverterBoolean.lift(`pressed`),
+                    FfiConverterUByte.lift(`modifiers`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `onInputUnicode`: UniffiCallbackInterfaceHostEventListenerMethod6 {
+        override fun callback(`uniffiHandle`: Long,`text`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeHostEventListener.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onInputUnicode`(
+                    FfiConverterString.lift(`text`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `onClipboard`: UniffiCallbackInterfaceHostEventListenerMethod7 {
+        override fun callback(`uniffiHandle`: Long,`seqHash`: Long,`text`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeHostEventListener.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onClipboard`(
+                    FfiConverterULong.lift(`seqHash`),
+                    FfiConverterString.lift(`text`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `onRequestIdr`: UniffiCallbackInterfaceHostEventListenerMethod8 {
+        override fun callback(`uniffiHandle`: Long,`reason`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeHostEventListener.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onRequestIdr`(
+                    FfiConverterTypeFfiIdrReason.lift(`reason`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `onDisplayConfig`: UniffiCallbackInterfaceHostEventListenerMethod9 {
+        override fun callback(`uniffiHandle`: Long,`config`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeHostEventListener.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onDisplayConfig`(
+                    FfiConverterTypeFfiDisplayConfig.lift(`config`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `onQualityConfig`: UniffiCallbackInterfaceHostEventListenerMethod10 {
+        override fun callback(`uniffiHandle`: Long,`config`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeHostEventListener.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onQualityConfig`(
+                    FfiConverterTypeFfiQualityConfig.lift(`config`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `onSessionMode`: UniffiCallbackInterfaceHostEventListenerMethod11 {
+        override fun callback(`uniffiHandle`: Long,`config`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeHostEventListener.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onSessionMode`(
+                    FfiConverterTypeFfiSessionModeConfig.lift(`config`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `onSystemAction`: UniffiCallbackInterfaceHostEventListenerMethod12 {
+        override fun callback(`uniffiHandle`: Long,`action`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeHostEventListener.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onSystemAction`(
+                    FfiConverterTypeFfiSystemAction.lift(`action`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `onPreviewWatchChanged`: UniffiCallbackInterfaceHostEventListenerMethod13 {
+        override fun callback(`uniffiHandle`: Long,`active`: Byte,`maxBytes`: Int,`quality`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeHostEventListener.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onPreviewWatchChanged`(
+                    FfiConverterBoolean.lift(`active`),
+                    FfiConverterUInt.lift(`maxBytes`),
+                    FfiConverterString.lift(`quality`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+
+    internal object uniffiFree: UniffiCallbackInterfaceFree {
+        override fun callback(handle: Long) {
+            FfiConverterTypeHostEventListener.handleMap.remove(handle)
+        }
+    }
+
+    internal object uniffiClone: UniffiCallbackInterfaceClone {
+        override fun callback(handle: Long): Long {
+            return FfiConverterTypeHostEventListener.handleMap.clone(handle)
+        }
+    }
+
+    internal var vtable = UniffiVTableCallbackInterfaceHostEventListener.UniffiByValue(
+        uniffiFree,
+        uniffiClone,
+        `onHostStateChanged`,
+        `onInputTouch`,
+        `onInputMouseAbs`,
+        `onInputMouseButton`,
+        `onInputMouseWheel`,
+        `onInputKey`,
+        `onInputUnicode`,
+        `onClipboard`,
+        `onRequestIdr`,
+        `onDisplayConfig`,
+        `onQualityConfig`,
+        `onSessionMode`,
+        `onSystemAction`,
+        `onPreviewWatchChanged`,
+    )
+
+    // Registers the foreign callback with the Rust side.
+    // This method is generated for each callback interface.
+    internal fun register(lib: UniffiLib) {
+        lib.uniffi_core_client_ffi_fn_init_callback_vtable_hosteventlistener(vtable)
+    }
+}
+
+/**
+ * The ffiConverter which transforms the Callbacks in to handles to pass to Rust.
+ *
+ * @suppress
+ */
+public object FfiConverterTypeHostEventListener: FfiConverterCallbackInterface<HostEventListener>()
 
 
 
@@ -6192,7 +7327,7 @@ public object FfiConverterSequenceTypeFfiVideoCodec: FfiConverterRustBuffer<List
     
 
         /**
-         * Converts a raw integer transport mode (`0 = Auto`, `1 = ForceWss`, `2 = ForceQuic`, `3 = TcpRelay`) safely.
+         * Converts a raw integer transport mode (`0 = Auto`, `1 = ForceWss`, `2 = ForceQuic`, `3 = TcpRelay`, `4 = NoiseUdp`) safely.
          */
     @Throws(FfiException::class) fun `parseTransportMode`(`raw`: kotlin.Int): FfiTransportMode {
             return FfiConverterTypeFfiTransportMode.lift(

@@ -57,6 +57,7 @@ pub struct HostIpcState {
     pub lan_listener_bound: bool,
     pub relay_cfg_uri: Option<String>,
     pub relay_config_error: Option<String>,
+    pub fec_mode: RwLock<core_proto::FecMode>,
     pub device_audit: Arc<SharedDeviceAuditStore>,
     pub announce_status_tx: watch::Sender<HostAnnounceStatus>,
     pub restart_notify: Arc<Notify>,
@@ -128,6 +129,12 @@ struct UpdateDisplayReq {
 struct UpdateConfigReq {
     #[serde(default)]
     relay_cfg_uri: Option<String>,
+    #[serde(default)]
+    relay_addr: Option<String>,
+    #[serde(default)]
+    relay_key_uri: Option<String>,
+    #[serde(default)]
+    fec_mode: Option<core_proto::FecMode>,
     #[serde(default)]
     host_name: Option<String>,
     #[serde(default)]
@@ -219,6 +226,10 @@ pub struct HostStateSnapshot {
     pub blocked_input_count: u64,
     pub relay_configured: bool,
     pub relay_wss_url: Option<String>,
+    pub relay_addr: Option<String>,
+    pub relay_key_uri: Option<String>,
+    pub relay_protocol: &'static str,
+    pub fec_mode: core_proto::FecMode,
     pub relay_cfg_uri: Option<String>,
     pub relay_config_error: Option<String>,
     pub allow_vps_key_connect: bool,
@@ -394,6 +405,14 @@ impl HostIpcState {
             blocked_input_count: self.dispatcher.blocked_input_count(),
             relay_configured: self.relay_config.is_some(),
             relay_wss_url: self.relay_config.as_ref().map(|r| r.wss_url.clone()),
+            relay_addr: self.relay_config.as_ref().and_then(|r| r.udp_addr()),
+            relay_key_uri: self.relay_config.as_ref().and_then(|r| r.to_key_uri().ok()),
+            relay_protocol: match self.relay_config.as_ref() {
+                Some(r) if r.is_noise_udp() => "noise_udp_0rtt",
+                Some(_) => "legacy_quic",
+                None => "none",
+            },
+            fec_mode: *self.fec_mode.read().unwrap(),
             relay_cfg_uri: self.relay_cfg_uri.clone(),
             relay_config_error: self.relay_config_error.clone(),
             allow_vps_key_connect: self.allow_vps_key_connect.load(Ordering::Acquire),
@@ -548,6 +567,8 @@ struct ParsedHttpRequest {
     sec_fetch_site: Option<String>,
     content_type: Option<String>,
     relay_token: Option<String>,
+    upgrade: Option<String>,
+    sec_websocket_key: Option<String>,
     duplicate_security_header: bool,
     body: Vec<u8>,
 }
@@ -604,6 +625,8 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<ParsedHttpRe
     let mut sec_fetch_site: Option<String> = None;
     let mut content_type: Option<String> = None;
     let mut relay_token: Option<String> = None;
+    let mut upgrade: Option<String> = None;
+    let mut sec_websocket_key: Option<String> = None;
     let mut duplicate_security_header = false;
 
     for h in req.headers.iter() {
@@ -630,6 +653,10 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<ParsedHttpRe
             if content_type.replace(val.to_owned()).is_some() {
                 duplicate_security_header = true;
             }
+        } else if h.name.eq_ignore_ascii_case("upgrade") {
+            upgrade = Some(val.to_owned());
+        } else if h.name.eq_ignore_ascii_case("sec-websocket-key") {
+            sec_websocket_key = Some(val.to_owned());
         } else if h.name.eq_ignore_ascii_case(IPC_TOKEN_HEADER)
             && relay_token.replace(val.to_owned()).is_some()
         {
@@ -659,6 +686,8 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<ParsedHttpRe
         sec_fetch_site,
         content_type,
         relay_token,
+        upgrade,
+        sec_websocket_key,
         duplicate_security_header,
         body,
     }))
@@ -779,6 +808,57 @@ async fn handle_http_conn(
         )
         .await;
     }
+    if req.method == "GET" && req.path == "/ws/viewer" {
+        let query_str = req.query.as_deref().unwrap_or("");
+        let params = crate::viewer::parse_query_params(query_str);
+        let q_tok = params.get("token").map(String::as_str);
+        if !state.allow_empty_token_for_test && !verify_relay_token(q_tok, state.ipc_token()) {
+            return write_json(
+                &mut stream,
+                401,
+                "Unauthorized",
+                &json!({"ok": false, "error": "missing or invalid token"}),
+            )
+            .await;
+        }
+        let is_ws = req
+            .upgrade
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+        let Some(ws_key) = req.sec_websocket_key.as_deref().filter(|k| !k.is_empty()) else {
+            return write_json(
+                &mut stream,
+                400,
+                "Bad Request",
+                &json!({"ok": false, "error": "missing Sec-WebSocket-Key"}),
+            )
+            .await;
+        };
+        if !is_ws {
+            return write_json(
+                &mut stream,
+                400,
+                "Bad Request",
+                &json!({"ok": false, "error": "expected WebSocket upgrade"}),
+            )
+            .await;
+        }
+        let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(ws_key.as_bytes());
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        stream.write_all(resp.as_bytes()).await?;
+        stream.flush().await?;
+        let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            stream,
+            tokio_tungstenite::tungstenite::protocol::Role::Server,
+            None,
+        )
+        .await;
+        crate::viewer::handle_viewer_websocket(ws, query_str, state).await;
+        return Ok(());
+    }
+
     if (req.path.starts_with("/host/") || req.path == "/host")
         && !verify_relay_token(req.relay_token.as_deref(), state.ipc_token())
     {
@@ -803,6 +883,10 @@ async fn handle_http_conn(
             .await
         }
         ("GET", "/health") => write_json(&mut stream, 200, "OK", &json!({"ok": true})).await,
+        ("GET", "/host/remote/hosts") => {
+            let val = crate::viewer::list_remote_hosts_json(&state).await;
+            write_json(&mut stream, 200, "OK", &val).await
+        }
         ("GET", "/host/state") => {
             let is_lite = req
                 .query
@@ -1131,7 +1215,82 @@ async fn handle_http_conn(
             let mut settings = HostSettings::load(&state.data_dir);
             let mut needs_restart = false;
 
-            if let Some(ref uri_raw) = parsed.relay_cfg_uri {
+            if let Some(ref addr_raw) = parsed.relay_addr {
+                let addr_trimmed = addr_raw.trim();
+                let key_opt = parsed
+                    .relay_key_uri
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if addr_trimmed.is_empty() && key_opt.is_none() {
+                    if settings.relay_cfg_uri.is_some() {
+                        settings.relay_cfg_uri = None;
+                        needs_restart = true;
+                    }
+                } else {
+                    let ep_res = if let Some(key_str) = key_opt {
+                        if key_str.starts_with(core_proto::RELAY_UDP_URI_PREFIX)
+                            || key_str.starts_with(core_proto::RELAY_CONFIG_URI_PREFIX)
+                        {
+                            load_relay_endpoint(key_str).and_then(|base| {
+                                if addr_trimmed.is_empty() {
+                                    Ok(base)
+                                } else {
+                                    base.with_addr(addr_trimmed).map_err(Into::into)
+                                }
+                            })
+                        } else {
+                            core_proto::RelayEndpointConfig::from_key_and_addr(key_str, addr_trimmed)
+                                .map_err(Into::into)
+                        }
+                    } else if let Some(ref existing) = state.relay_config {
+                        existing.with_addr(addr_trimmed).map_err(Into::into)
+                    } else {
+                        Err(crate::error::HostError::Config(
+                            "请同时填写认证密钥 (rp-key://v1/...)".into(),
+                        ))
+                    };
+                    let ep = match ep_res {
+                        Ok(ep) => ep,
+                        Err(err) => {
+                            return write_json(
+                                &mut stream,
+                                400,
+                                "Bad Request",
+                                &json!({"ok": false, "error": format!("无效的中继域名或密钥: {err}")}),
+                            )
+                            .await;
+                        }
+                    };
+                    if let Err(err) =
+                        validate_endpoint_config(&ep, state.allow_empty_token_for_test)
+                    {
+                        return write_json(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            &json!({"ok": false, "error": format!("中继配置校验未通过: {err}")}),
+                        )
+                        .await;
+                    }
+                    let canonical_uri = match ep.to_uri() {
+                        Ok(u) => u,
+                        Err(err) => {
+                            return write_json(
+                                &mut stream,
+                                400,
+                                "Bad Request",
+                                &json!({"ok": false, "error": format!("中继配置序列化失败: {err}")}),
+                            )
+                            .await;
+                        }
+                    };
+                    if settings.relay_cfg_uri.as_deref() != Some(canonical_uri.as_str()) {
+                        settings.relay_cfg_uri = Some(canonical_uri);
+                        needs_restart = true;
+                    }
+                }
+            } else if let Some(ref uri_raw) = parsed.relay_cfg_uri {
                 let trimmed = uri_raw.trim();
                 if trimmed.is_empty() {
                     if settings.relay_cfg_uri.is_some() {
@@ -1139,7 +1298,7 @@ async fn handle_http_conn(
                         needs_restart = true;
                     }
                 } else {
-                    // WIN-04: Validate with full endpoint policy and persist canonical rp-cfg:// URI
+                    // WIN-04: Validate with full endpoint policy and persist canonical URI
                     // (never raw local file paths or empty-token/invalid-host URIs).
                     let ep = match load_relay_endpoint(trimmed) {
                         Ok(ep) => ep,
@@ -1180,6 +1339,14 @@ async fn handle_http_conn(
                         settings.relay_cfg_uri = Some(canonical_uri);
                         needs_restart = true;
                     }
+                }
+            }
+
+            if let Some(fm) = parsed.fec_mode {
+                if settings.fec_mode != fm {
+                    settings.fec_mode = fm;
+                    *state.fec_mode.write().unwrap() = fm;
+                    needs_restart = true;
                 }
             }
 

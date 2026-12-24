@@ -4,7 +4,10 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use core_proto::{RelayEndpointConfig, MAX_RELAY_TOKEN_LEN};
+use core_proto::{
+    derive_psk_bytes, generate_noise_static_keypair, RelayAccessKey, RelayEndpointConfig,
+    MAX_RELAY_TOKEN_LEN,
+};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -38,6 +41,14 @@ pub struct RelayConfig {
     pub geo_allow_cidrs: Vec<String>,
     #[serde(default)]
     pub cn_cidr_path: Option<String>,
+    /// When `true`, `relay-server` runs strictly as a single-port zero-certificate `Noise-IKpsk2`
+    /// true 0-RTT UDP relay (`quic_listen` only; `wss_listen` TCP port and TLS certs are unused).
+    #[serde(default)]
+    pub noise_only: bool,
+    #[serde(default)]
+    pub noise_priv_hex: Option<String>,
+    #[serde(default)]
+    pub noise_pub_hex: Option<String>,
 }
 
 fn default_wss_path() -> String {
@@ -96,10 +107,26 @@ impl RelayConfig {
                 self.admin_listen
             );
         }
-        let sha_bytes = hex::decode(&self.tls_sha256_hex)
-            .context("tls_sha256_hex must be valid hex")?;
-        if sha_bytes.len() != 32 {
-            anyhow::bail!("tls_sha256_hex must decode to 32 bytes");
+        if !self.noise_only {
+            let sha_bytes = hex::decode(&self.tls_sha256_hex)
+                .context("tls_sha256_hex must be valid hex")?;
+            if sha_bytes.len() != 32 {
+                anyhow::bail!("tls_sha256_hex must decode to 32 bytes");
+            }
+        }
+        if self.noise_only {
+            if let Some(ref p) = self.noise_priv_hex {
+                let raw = hex::decode(p.trim()).context("noise_priv_hex must be valid hex")?;
+                if raw.len() != 32 {
+                    anyhow::bail!("noise_priv_hex must decode to 32 bytes");
+                }
+            }
+            if let Some(ref p) = self.noise_pub_hex {
+                let raw = hex::decode(p.trim()).context("noise_pub_hex must be valid hex")?;
+                if raw.len() != 32 {
+                    anyhow::bail!("noise_pub_hex must decode to 32 bytes");
+                }
+            }
         }
         parse_cidr_list(&self.geo_allow_cidrs).context("invalid geo_allow_cidrs entry")?;
         if let Some(ref cidr_path) = self.cn_cidr_path {
@@ -136,8 +163,65 @@ impl RelayConfig {
         Ok(arr)
     }
 
+    /// Generates an X25519 static keypair if not already present. Returns `true` if generated.
+    pub fn ensure_noise_keys(&mut self) -> Result<bool> {
+        if self.noise_priv_hex.is_some() && self.noise_pub_hex.is_some() {
+            return Ok(false);
+        }
+        let (priv_b, pub_b) = generate_noise_static_keypair();
+        self.noise_priv_hex = Some(hex::encode(priv_b));
+        self.noise_pub_hex = Some(hex::encode(pub_b));
+        Ok(true)
+    }
+
+    pub fn noise_keypair(&self) -> Result<([u8; 32], [u8; 32])> {
+        let priv_hex = self
+            .noise_priv_hex
+            .as_deref()
+            .context("missing noise_priv_hex in relay config")?;
+        let pub_hex = self
+            .noise_pub_hex
+            .as_deref()
+            .context("missing noise_pub_hex in relay config")?;
+        let priv_vec = hex::decode(priv_hex.trim()).context("invalid noise_priv_hex")?;
+        let pub_vec = hex::decode(pub_hex.trim()).context("invalid noise_pub_hex")?;
+        let priv_b: [u8; 32] = priv_vec
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("noise_priv_hex must be 32 bytes"))?;
+        let pub_b: [u8; 32] = pub_vec
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("noise_pub_hex must be 32 bytes"))?;
+        Ok((priv_b, pub_b))
+    }
+
+    pub fn to_key_uri(&self) -> Result<String> {
+        let (_priv_b, pub_b) = self.noise_keypair()?;
+        let psk = derive_psk_bytes(&self.relay_token);
+        Ok(RelayAccessKey {
+            server_noise_pub: pub_b,
+            psk,
+        }
+        .to_key_uri())
+    }
+
     pub fn to_endpoint_config(&self) -> Result<RelayEndpointConfig> {
         let host = format_host_for_url(self.public_host.trim());
+        if self.noise_only || self.noise_pub_hex.is_some() {
+            let (_priv_b, pub_b) = self.noise_keypair()?;
+            let addr = format!("{host}:{}", self.quic_listen.port());
+            let psk_hex = hex::encode(derive_psk_bytes(&self.relay_token));
+            let cfg = RelayEndpointConfig {
+                wss_url: format!("udp://{addr}"),
+                quic_addr: Some(addr),
+                relay_token: psk_hex,
+                tls_sha256: None,
+                allow_insecure_local: false,
+                noise_pub: Some(pub_b),
+            };
+            cfg.validate()
+                .context("invalid generated Noise-UDP RelayEndpointConfig")?;
+            return Ok(cfg);
+        }
         let wss_url = format!("wss://{}:{}{}", host, self.wss_listen.port(), self.wss_path);
         let quic_addr = Some(format!("{}:{}", host, self.quic_listen.port()));
         let cfg = RelayEndpointConfig {
@@ -146,6 +230,7 @@ impl RelayConfig {
             relay_token: self.relay_token.clone(),
             tls_sha256: Some(self.tls_sha256_bytes()?),
             allow_insecure_local: self.allow_insecure_local,
+            noise_pub: None,
         };
         cfg.validate().context("invalid generated RelayEndpointConfig")?;
         Ok(cfg)

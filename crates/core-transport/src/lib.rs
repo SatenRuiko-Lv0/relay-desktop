@@ -5,6 +5,7 @@
 pub mod auto;
 pub mod error;
 pub mod lan;
+pub mod noise_udp;
 pub mod quic;
 pub mod stun;
 pub mod tcp_relay;
@@ -21,6 +22,7 @@ pub use lan::{
     LanDirectCert, LanDirectListener, LanMediaOverlay, LanProbeHit, LanProber, LanResponderHandle,
     LanTransport, LanUpgradeConfig, QuicDirectMedia, STUN_REQ_MAGIC, STUN_RESP_MAGIC,
 };
+pub use noise_udp::{NoiseUdpDirectoryChannel, NoiseUdpTransport};
 pub use quic::QuicTransport;
 pub use stun::{
     classify_nat_observations, decode_rfc5389_binding_response, default_stun_servers,
@@ -41,7 +43,7 @@ pub use traits::{
     DEFAULT_WSS_CONNECT_TIMEOUT_MS, DEFAULT_WSS_PATH, RP_QUIC_ALPN,
 };
 pub use udp_fec::{
-    encode_fec_datagrams, FecReassembler, UDP_FEC_HEADER_LEN, UDP_FEC_MAGIC,
-    UDP_FEC_MAX_DATA_SHARDS, UDP_FEC_MAX_MSG_BYTES, UDP_FEC_MAX_PARITY_SHARDS,
+    encode_fec_datagrams, encode_fec_datagrams_with_parity_pct, FecReassembler, UDP_FEC_HEADER_LEN,
+    UDP_FEC_MAGIC, UDP_FEC_MAX_DATA_SHARDS, UDP_FEC_MAX_MSG_BYTES, UDP_FEC_MAX_PARITY_SHARDS,
 };
 pub use wss::{normalize_and_validate_ws_url, WssTextChannel, WssTransport};

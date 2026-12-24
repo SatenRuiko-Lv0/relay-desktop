@@ -39,6 +39,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -64,9 +65,11 @@ import com.kyant.capsule.ContinuousCapsule
 import com.kyant.capsule.ContinuousRoundedRectangle
 import com.remotedesktop.client.bridge.RelayGeoPolicyUiState
 import com.remotedesktop.client.input.InputMode
+import com.remotedesktop.client.host.AndroidHostManager
 import com.remotedesktop.client.ui.icons.GlassIcons
 import com.remotedesktop.client.ui.liquid.LiquidGlassActionButton
 import com.remotedesktop.client.ui.liquid.LiquidGlassDialog
+import com.remotedesktop.client.ui.liquid.LiquidGlassTextField
 import com.remotedesktop.client.ui.liquid.liquidPressScale
 import com.remotedesktop.client.ui.theme.LocalEnableLiquidGlass
 import com.remotedesktop.client.ui.theme.ThemeMode
@@ -75,6 +78,7 @@ import com.remotedesktop.client.ui.theme.isInDarkTheme
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import uniffi.core_client_ffi.FfiFecMode
 import uniffi.core_client_ffi.FfiGeoPolicyMode
 import uniffi.core_client_ffi.FfiRelayConfig
 import uniffi.core_client_ffi.FfiVpsRegion
@@ -88,6 +92,7 @@ internal enum class SettingsSubPage(val title: String) {
     DISPLAY_QUALITY("画面与画质"),
     CONTROL_MOUSE("操控与鼠标"),
     NETWORK_NODE("网络与安全节点"),
+    ANDROID_HOST("本机作为被控端 (Root)"),
     APPEARANCE("外观与液态玻璃"),
 }
 
@@ -109,6 +114,8 @@ internal fun SettingsTabScreen(
     onClearRelayUri: () -> Unit,
     savedUnlockHostCount: Int = 0,
     onClearAllUnlockCredentials: () -> Unit = {},
+    fecMode: FfiFecMode = FfiFecMode.AUTO,
+    onSelectFecMode: (FfiFecMode) -> Unit = {},
 ) {
     val context = LocalContext.current
     val accent = appleAccentColor()
@@ -194,6 +201,15 @@ internal fun SettingsTabScreen(
         val bar = if (uiSettings.enableFloatingBottomBar) "悬浮底栏" else "贴底导航"
         "$glass · $bar"
     }
+    val hostState by AndroidHostManager.state.collectAsState()
+    val androidHostSummary = remember(hostState.enabled, hostState.running, hostState.connectedClient) {
+        when {
+            hostState.connectedClient != null -> "控制中 · ${hostState.connectedClient}"
+            hostState.running -> "待机在线"
+            hostState.enabled -> "启动中"
+            else -> "未开启 · 需 Root"
+        }
+    }
 
     AnimatedContent(
         targetState = activeSubPage,
@@ -218,6 +234,7 @@ internal fun SettingsTabScreen(
                     displaySummary = displaySummary,
                     controlSummary = controlSummary,
                     networkSummary = networkSummary,
+                    androidHostSummary = androidHostSummary,
                     appearanceSummary = appearanceSummary,
                     accent = accent,
                     isDark = isDark,
@@ -292,6 +309,20 @@ internal fun SettingsTabScreen(
                     onOpenVpsConfig = onOpenVpsConfig,
                     onClearRelayUri = onClearRelayUri,
                     onClearAllUnlockCredentials = onClearAllUnlockCredentials,
+                    fecMode = fecMode,
+                    onSelectFecMode = onSelectFecMode,
+                )
+            }
+
+            SettingsSubPage.ANDROID_HOST -> {
+                SettingsAndroidHostSubPage(
+                    accent = accent,
+                    isDark = isDark,
+                    topInset = topInset,
+                    startInset = startInset,
+                    endInset = endInset,
+                    bottomBarClearance = bottomBarClearance,
+                    onBack = { activeSubPage = SettingsSubPage.HUB },
                 )
             }
 
@@ -359,6 +390,7 @@ private fun SettingsHubContent(
     displaySummary: String,
     controlSummary: String,
     networkSummary: String,
+    androidHostSummary: String,
     appearanceSummary: String,
     accent: Color,
     isDark: Boolean,
@@ -441,6 +473,19 @@ private fun SettingsHubContent(
                         isDark = isDark,
                         modifier = Modifier.testTag("SettingsCategory_network"),
                         onClick = { onOpenSubPage(SettingsSubPage.NETWORK_NODE) },
+                    )
+                    HorizontalDivider(
+                        color = colors.outlineVariant,
+                        modifier = Modifier.padding(start = 64.dp, end = 16.dp),
+                    )
+                    SettingsCategoryRow(
+                        icon = GlassIcons.Smartphone,
+                        badgeColor = Color(0xFF34C759),
+                        title = "本机作为被控端 (Root)",
+                        summary = androidHostSummary,
+                        isDark = isDark,
+                        modifier = Modifier.testTag("SettingsCategory_android_host"),
+                        onClick = { onOpenSubPage(SettingsSubPage.ANDROID_HOST) },
                     )
                     HorizontalDivider(
                         color = colors.outlineVariant,
@@ -959,6 +1004,8 @@ private fun SettingsNetworkNodeSubPage(
     onOpenVpsConfig: () -> Unit,
     onClearRelayUri: () -> Unit,
     onClearAllUnlockCredentials: () -> Unit,
+    fecMode: FfiFecMode = FfiFecMode.AUTO,
+    onSelectFecMode: (FfiFecMode) -> Unit = {},
 ) {
     val colors = MaterialTheme.colorScheme
     LazyColumn(
@@ -1020,12 +1067,32 @@ private fun SettingsNetworkNodeSubPage(
                     )
                     SimplifiedNetworkModeOption(
                         title = "仅走 UDP 中继",
-                        subtitle = "跳过 P2P 探测，全程走 UDP 0-RTT 中继（9444/UDP）",
+                        subtitle = "跳过 P2P 探测，全程走单端口 Noise-IKpsk2 UDP 0-RTT（9444/UDP）",
                         selected = !p2pEnabled,
                         accent = accent,
                         isDark = isDark,
                         modifier = Modifier.testTag("SettingsNetworkModeRelay"),
                         onClick = { onSelectNetworkMode(false) },
+                    )
+                    HorizontalDivider(color = colors.outlineVariant, modifier = Modifier.padding(top = 4.dp))
+                    Text(
+                        text = "抗丢包 RS-FEC",
+                        color = colors.onSurface,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    val fecModes = remember { listOf(FfiFecMode.AUTO, FfiFecMode.ALWAYS, FfiFecMode.OFF) }
+                    SegmentedOptionRow(
+                        options = listOf("自动(推荐)", "始终开启", "关闭"),
+                        selectedIndex = fecModes.indexOf(fecMode).coerceAtLeast(0),
+                        accent = accent,
+                        onSelect = { idx -> onSelectFecMode(fecModes.getOrElse(idx) { FfiFecMode.AUTO }) },
+                    )
+                    Text(
+                        text = "自动模式在 VLESS/无丢包链路保持 0% 冗余开销，弱网检测到丢包时自动开启纠错",
+                        color = colors.onSurfaceVariant,
+                        fontSize = 11.5.sp,
+                        lineHeight = 16.sp,
                     )
                 }
             }
@@ -1229,6 +1296,254 @@ private fun SettingsAppearanceSubPage(
                             icon = GlassIcons.Sparkles,
                             onCheckedChange = { on -> onUpdateUiSettings { it.copy(useMonet = on) } },
                         )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SettingsAndroidHostSubPage(
+    accent: Color,
+    isDark: Boolean,
+    topInset: Dp,
+    startInset: Dp,
+    endInset: Dp,
+    bottomBarClearance: Dp,
+    onBack: () -> Unit,
+) {
+    val context = LocalContext.current
+    val colors = MaterialTheme.colorScheme
+    val hostState by AndroidHostManager.state.collectAsState()
+    var nameInput by remember(hostState.hostName) { mutableStateOf(hostState.hostName) }
+    val okGreen = if (isDark) Color(0xFF30D158) else Color(0xFF16A34A)
+    val warnAmber = if (isDark) Color(0xFFFF9F0A) else Color(0xFFD97706)
+
+    LaunchedEffect(Unit) {
+        if (!hostState.rootChecked) {
+            AndroidHostManager.checkRootAccess()
+        }
+    }
+
+    val edgeModes = remember { listOf(720, 1080, 1440) }
+    val edgeIdx = edgeModes.indexOf(hostState.maxLongEdge).coerceAtLeast(1)
+    val fpsModes = remember { listOf(30, 60) }
+    val fpsIdx = fpsModes.indexOf(hostState.targetFps).coerceAtLeast(1)
+    val bitrateOptions = remember { listOf(3000 to "3M", 6000 to "6M", 10000 to "10M", 15000 to "15M") }
+
+    LazyColumn(
+        contentPadding = PaddingValues(
+            start = startInset + 16.dp,
+            end = endInset + 16.dp,
+            top = topInset + 8.dp,
+            bottom = bottomBarClearance + 16.dp,
+        ),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("SettingsSubPageLazyColumn"),
+    ) {
+        item {
+            SettingsSubPageHeader(
+                title = "本机作为被控端 (Root)",
+                accent = accent,
+                onBack = onBack,
+            )
+        }
+
+        item {
+            ShellCard {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(
+                                text = "Root 权限检测",
+                                color = colors.onSurface,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            val rootLabel = when {
+                                hostState.rootChecking -> "正在检测 su 授权..."
+                                hostState.rootAvailable -> "已获取 Root 权限 (uid=0)"
+                                hostState.rootChecked -> "未检测到 Root 权限"
+                                else -> "尚未检测"
+                            }
+                            Text(
+                                text = rootLabel,
+                                color = when {
+                                    hostState.rootAvailable -> okGreen
+                                    hostState.rootChecked -> warnAmber
+                                    else -> colors.onSurfaceVariant
+                                },
+                                fontSize = 12.sp,
+                            )
+                        }
+                        SmallActionPill(
+                            label = if (hostState.rootChecking) "检测中" else "重新检测",
+                            color = accent,
+                            onClick = { AndroidHostManager.checkRootAccess() },
+                        )
+                    }
+
+                    HorizontalDivider(color = colors.outlineVariant)
+
+                    SettingSwitchRow(
+                        title = "开启本机被控端",
+                        summary = "通过同一个 APK 将本机注册到 VPS 中继，供其他手机或电脑远控",
+                        checked = hostState.enabled,
+                        accent = okGreen,
+                        icon = GlassIcons.Smartphone,
+                        onCheckedChange = { enable ->
+                            if (enable) {
+                                AndroidHostManager.startHost(context)
+                            } else {
+                                AndroidHostManager.stopHost(context)
+                            }
+                        },
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "运行状态：${hostState.statusText}",
+                            color = if (hostState.running) okGreen else colors.onSurfaceVariant,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        hostState.roomId?.let { rid ->
+                            Text(
+                                text = rid,
+                                color = colors.onSurfaceVariant,
+                                fontSize = 11.5.sp,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            SectionHeader("设备与启动")
+            Spacer(Modifier.height(4.dp))
+            ShellCard {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        LiquidGlassTextField(
+                            value = nameInput,
+                            onValueChange = { nameInput = it.take(32) },
+                            placeholder = Build.MODEL.orEmpty().ifBlank { "Android-Host" },
+                            singleLine = true,
+                            darkSurface = isDark,
+                            modifier = Modifier.weight(1f),
+                        )
+                        SmallActionPill(
+                            label = "保存名称",
+                            color = accent,
+                            onClick = {
+                                val cleaned = nameInput.trim().ifBlank { Build.MODEL.orEmpty().ifBlank { "Android-Host" } }
+                                AndroidHostManager.updatePrefs(context) { it.copy(hostName = cleaned) }
+                                Toast.makeText(context, "已保存被控端名称：$cleaned", Toast.LENGTH_SHORT).show()
+                            },
+                        )
+                    }
+                    HorizontalDivider(color = colors.outlineVariant, modifier = Modifier.padding(horizontal = 16.dp))
+                    SettingSwitchRow(
+                        title = "开机自动启动被控端",
+                        summary = "适合作为长期在线热点机或备用机",
+                        checked = hostState.bootAutostart,
+                        accent = accent,
+                        icon = GlassIcons.Power,
+                        onCheckedChange = { on ->
+                            AndroidHostManager.updatePrefs(context) { it.copy(bootAutostart = on) }
+                        },
+                    )
+                    HorizontalDivider(color = colors.outlineVariant, modifier = Modifier.padding(horizontal = 16.dp))
+                    SettingSwitchRow(
+                        title = "远控接入时自动息屏",
+                        summary = "保持虚拟屏推流的同时关闭物理屏幕背光省电",
+                        checked = hostState.screenOffOnConnect,
+                        accent = accent,
+                        icon = GlassIcons.EyeSlash,
+                        onCheckedChange = { on ->
+                            AndroidHostManager.updatePrefs(context) { it.copy(screenOffOnConnect = on) }
+                        },
+                    )
+                }
+            }
+        }
+
+        item {
+            SectionHeader("编码参数")
+            Spacer(Modifier.height(4.dp))
+            ShellCard {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("最大长边分辨率", color = colors.onSurface, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
+                        SegmentedOptionRow(
+                            options = listOf("720p", "1080p", "1440p"),
+                            selectedIndex = edgeIdx,
+                            accent = accent,
+                            onSelect = { idx ->
+                                val v = edgeModes.getOrElse(idx) { 1080 }
+                                AndroidHostManager.updatePrefs(context) { it.copy(maxLongEdge = v) }
+                            },
+                        )
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("目标帧率", color = colors.onSurface, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
+                        SegmentedOptionRow(
+                            options = listOf("30 FPS", "60 FPS"),
+                            selectedIndex = fpsIdx,
+                            accent = accent,
+                            onSelect = { idx ->
+                                val v = fpsModes.getOrElse(idx) { 60 }
+                                AndroidHostManager.updatePrefs(context) { it.copy(targetFps = v) }
+                            },
+                        )
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("码率上限", color = colors.onSurface, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            bitrateOptions.forEach { (kbps, label) ->
+                                CompactPresetChip(
+                                    label = label,
+                                    selected = hostState.bitrateKbps == kbps,
+                                    accent = accent,
+                                    isDark = isDark,
+                                    onClick = {
+                                        AndroidHostManager.updatePrefs(context) { it.copy(bitrateKbps = kbps) }
+                                    },
+                                )
+                            }
+                        }
                     }
                 }
             }

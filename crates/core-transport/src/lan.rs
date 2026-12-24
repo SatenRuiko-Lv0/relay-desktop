@@ -3659,6 +3659,9 @@ impl Transport for LanTransport {
                 | TransportKind::QuicLanDirect
                 | TransportKind::TcpRelay
                 | TransportKind::TcpLanDirect => TransportKind::QuicLanDirect,
+                TransportKind::NoiseUdp | TransportKind::NoiseUdpLanDirect => {
+                    TransportKind::NoiseUdpLanDirect
+                }
                 TransportKind::Wss | TransportKind::WssLanDirect => TransportKind::WssLanDirect,
                 TransportKind::Mock => TransportKind::QuicLanDirect,
             }

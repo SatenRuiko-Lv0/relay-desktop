@@ -98,6 +98,7 @@ async fn run_scenario(spec: ScenarioSpec) -> Result<()> {
         relay_token: token.clone(),
         tls_sha256: None,
         allow_insecure_local: true,
+        noise_pub: None,
     };
     let client_ep = RelayEndpointConfig {
         wss_url: format!("ws://{client_proxy}/ws"),
@@ -105,6 +106,7 @@ async fn run_scenario(spec: ScenarioSpec) -> Result<()> {
         relay_token: token,
         tls_sha256: None,
         allow_insecure_local: true,
+        noise_pub: None,
     };
 
     let host_id = IdentityKeypair::generate();

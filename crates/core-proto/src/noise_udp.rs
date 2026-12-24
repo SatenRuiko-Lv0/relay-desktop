@@ -1,0 +1,1472 @@
+//! Single-port pure-UDP `Noise-IKpsk2` true 0-RTT protocol, selective-ACK reliable stream,
+//! sliding-window replay guard, packet-loss estimator, and adaptive RS-FEC selector.
+//!
+//! Designed for zero-certificate, zero-TCP, `mihomo TUN` + `VLESS Reality` friendly single-port
+//! UDP relay (`<= 1150` bytes per outer UDP packet):
+//! - Outer `0x10` (`PKT_INIT_0RTT`): `type(1) | client_sid(4) | client_ephem_pub(32) | mac1(16) | AEAD(ts_ms(8) | flags(4) | early_payload)`
+//! - Outer `0x11` (`PKT_INIT_RESP`): `type(1) | client_sid(4) | server_sid(4) | server_ephem_pub(32) | AEAD(server_ts_ms(8) | early_resp)`
+//! - Outer `0x12` (`PKT_DATA`):      `type(1) | remote_sid(4) | pkt_nonce(8) | AEAD(inner_type(1) | payload)`
+//!
+//! Security properties:
+//! - Constant-time `mac1` keyed by `PSK` is verified **before** any X25519 DH or replay allocation;
+//!   unauthorized packets are silently dropped with 0 bytes replied (zero scan surface, zero DDoS amplification).
+//! - Rejects all-zero X25519 shared secrets.
+//! - 0-RTT replay protection combines ±30s timestamp window + 65s bounded `client_ephem_pub` dedup cache.
+//! - Transport `0x12` uses a 256-packet sliding replay window and strict per-direction ChaCha20-Poly1305 AEAD keys.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::time::{Duration, Instant};
+
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+use hkdf::Hkdf;
+use hmac::{Hmac, Mac};
+use rand::rngs::OsRng;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::aead::MAX_WIRE_RECORD_LEN;
+use crate::error::ProtoError;
+
+type HmacSha256 = Hmac<Sha256>;
+
+/// Hard outer UDP packet ceiling keeping packets unfragmented through `mihomo TUN` + `VLESS XUDP`.
+pub const NOISE_UDP_MAX_PACKET_BYTES: usize = 1150;
+
+pub const NOISE_UDP_PKT_INIT_0RTT: u8 = 0x10;
+pub const NOISE_UDP_PKT_INIT_RESP: u8 = 0x11;
+pub const NOISE_UDP_PKT_DATA: u8 = 0x12;
+
+pub const NOISE_INNER_REL_DATA: u8 = 0x01;
+pub const NOISE_INNER_REL_ACK: u8 = 0x02;
+pub const NOISE_INNER_MEDIA_DGRAM: u8 = 0x03;
+pub const NOISE_INNER_KEEPALIVE: u8 = 0x04;
+pub const NOISE_INNER_CLOSE: u8 = 0x05;
+
+pub const NOISE_STREAM_CONTROL_OR_DIR: u8 = 0;
+pub const NOISE_STREAM_RELIABLE_MEDIA: u8 = 1;
+
+/// Maximum reliable stream chunk payload bytes (fits inside `1150B` outer packet with all headers + AEAD tag).
+pub const NOISE_REL_MAX_CHUNK_BYTES: usize = 1080;
+/// Maximum FEC media datagram bytes carried inside `NOISE_INNER_MEDIA_DGRAM` (`<= 1150B` outer packet).
+pub const NOISE_MEDIA_MAX_DGRAM_BYTES: usize = 1100;
+/// Maximum encrypted 0-RTT early payload bytes inside `PKT_INIT_0RTT`.
+pub const NOISE_INIT_MAX_EARLY_PAYLOAD: usize = 960;
+
+pub const NOISE_INIT_TIMESTAMP_WINDOW_MS: u64 = 30_000;
+pub const NOISE_REPLAY_CACHE_TTL_SECS: u64 = 65;
+pub const NOISE_REPLAY_CACHE_MAX_ENTRIES: usize = 16_384;
+
+/// Early-payload / stream-0 prefix marking JSON directory RPC commands on the single UDP port.
+pub const NOISE_DIR_EARLY_PREFIX: &[u8] = b"DIR:";
+
+const INIT_HEADER_BEFORE_MAC_LEN: usize = 1 + 4 + 32; // 37
+const INIT_MAC1_LEN: usize = 16;
+const INIT_HEADER_LEN: usize = INIT_HEADER_BEFORE_MAC_LEN + INIT_MAC1_LEN; // 53
+const INIT_BODY_PREFIX_LEN: usize = 8 + 4; // ts_ms + flags = 12
+const INIT_RESP_HEADER_LEN: usize = 1 + 4 + 4 + 32; // 41
+const INIT_RESP_PREFIX_LEN: usize = 8; // server_ts_ms
+const DATA_HEADER_LEN: usize = 1 + 4 + 8; // 13
+const AEAD_TAG_BYTES: usize = 16;
+const REL_DATA_HEADER_LEN: usize = 1 + 4 + 1; // stream_id + seq + flags = 6
+const REL_ACK_HEADER_LEN: usize = 1 + 4 + 8 + 2; // stream_id + cum_ack + sack_bits + rx_loss_permille = 15
+
+const REL_FLAG_MSG_START: u8 = 0x01;
+const REL_FLAG_MSG_END: u8 = 0x02;
+const REL_SEND_WINDOW: usize = 128;
+const REL_MAX_REORDER_BUF: usize = 256;
+const REL_MIN_RTO: Duration = Duration::from_millis(60);
+const REL_MAX_RTO: Duration = Duration::from_millis(800);
+const REL_DEFAULT_SRTT: Duration = Duration::from_millis(120);
+const REL_FAST_RTX_SACK_GAPS: u8 = 2;
+
+const MAX_DIRECTORY_WIRE_MSG_LEN: usize = 512 * 1024;
+const LOSS_WINDOW_DURATION: Duration = Duration::from_secs(1);
+
+/// User-configurable RS-FEC mode for UDP media datagrams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FecMode {
+    /// Zero parity overhead on clean links (e.g., `VLESS Reality` TCP tunnel); automatically
+    /// ramps RS-FEC up to 15%-25% when measured packet loss exceeds 0.5%.
+    #[default]
+    Auto,
+    /// Always emit RS-FEC parity shards regardless of measured loss.
+    Always,
+    /// Disable RS-FEC parity shards permanently (compact 14B header data shards only).
+    Off,
+}
+
+impl FecMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "always" | "on" => Self::Always,
+            "off" | "disabled" | "none" => Self::Off,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// Platform type reported by online hosts in the single-port directory (preparing Phase 2 Android host).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostPlatform {
+    #[default]
+    Windows,
+    Android,
+}
+
+impl HostPlatform {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Windows => "windows",
+            Self::Android => "android",
+        }
+    }
+
+    pub fn from_wire_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "android" => Self::Android,
+            _ => Self::Windows,
+        }
+    }
+}
+
+/// Generates a fresh static X25519 keypair `(priv_bytes, pub_bytes)` for a `relay-server`.
+pub fn generate_noise_static_keypair() -> ([u8; 32], [u8; 32]) {
+    let secret = StaticSecret::random_from_rng(OsRng);
+    let public = X25519PublicKey::from(&secret);
+    (secret.to_bytes(), public.to_bytes())
+}
+
+/// Derives the X25519 public key corresponding to `priv_bytes`.
+pub fn noise_pub_from_priv(priv_bytes: &[u8; 32]) -> [u8; 32] {
+    let secret = StaticSecret::from(*priv_bytes);
+    X25519PublicKey::from(&secret).to_bytes()
+}
+
+/// Generates a random non-zero `u32` session identifier.
+pub fn random_session_id() -> u32 {
+    loop {
+        let v = OsRng.next_u32();
+        if v != 0 {
+            return v;
+        }
+    }
+}
+
+/// Converts a `relay_token` string into a fixed 32-byte `PSK`:
+/// exact 64-char hex strings decode directly; arbitrary strings derive via domain-separated SHA-256.
+pub fn derive_psk_bytes(relay_token: &str) -> [u8; 32] {
+    let trimmed = relay_token.trim();
+    if trimmed.len() == 64 {
+        if let Ok(raw) = hex::decode(trimmed) {
+            if let Ok(arr) = <[u8; 32]>::try_from(raw.as_slice()) {
+                return arr;
+            }
+        }
+    }
+    let mut h = Sha256::new();
+    h.update(b"rp-noise-psk-v1");
+    h.update(trimmed.as_bytes());
+    h.finalize().into()
+}
+
+fn is_all_zero(bytes: &[u8; 32]) -> bool {
+    bool::from(bytes.ct_eq(&[0u8; 32]))
+}
+
+/// Computes the 16-byte `mac1` PSK authentication tag placed in `PKT_INIT_0RTT[37..53]`.
+pub fn compute_mac1(psk: &[u8; 32], header_before_mac: &[u8], body_after_mac: &[u8]) -> [u8; 16] {
+    let mut kh = Sha256::new();
+    kh.update(b"rp-mac1-v1");
+    kh.update(psk);
+    let mac_key: [u8; 32] = kh.finalize().into();
+
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(&mac_key).expect("HMAC accepts 32-byte key");
+    mac.update(header_before_mac);
+    mac.update(body_after_mac);
+    let full = mac.finalize().into_bytes();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&full[..16]);
+    out
+}
+
+fn verify_mac1(
+    psk: &[u8; 32],
+    header_before_mac: &[u8],
+    body_after_mac: &[u8],
+    provided: &[u8],
+) -> bool {
+    if provided.len() != INIT_MAC1_LEN {
+        return false;
+    }
+    let expected = compute_mac1(psk, header_before_mac, body_after_mac);
+    bool::from(expected.ct_eq(provided))
+}
+
+fn derive_init_prk_and_key(
+    server_pub: &[u8; 32],
+    client_ephem_pub: &[u8; 32],
+    dh_es: &[u8; 32],
+    psk: &[u8; 32],
+) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
+    let mut salt_h = Sha256::new();
+    salt_h.update(b"rp-ikpsk2-init-v1");
+    salt_h.update(server_pub);
+    salt_h.update(client_ephem_pub);
+    let salt: [u8; 32] = salt_h.finalize().into();
+
+    let mut ikm = Zeroizing::new([0u8; 64]);
+    ikm[..32].copy_from_slice(dh_es);
+    ikm[32..].copy_from_slice(psk);
+
+    let (prk_arr, hk) = Hkdf::<Sha256>::extract(Some(&salt), &ikm[..]);
+    let mut prk = Zeroizing::new([0u8; 32]);
+    prk.copy_from_slice(prk_arr.as_slice());
+
+    let mut init_key = Zeroizing::new([0u8; 32]);
+    hk.expand(b"c2s-0rtt-key", &mut *init_key)
+        .expect("HKDF expand 32 bytes");
+    (prk, init_key)
+}
+
+fn derive_transport_keys(
+    init_prk: &[u8; 32],
+    dh_ee: &[u8; 32],
+    psk: &[u8; 32],
+) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
+    let mut ikm = Zeroizing::new([0u8; 64]);
+    ikm[..32].copy_from_slice(dh_ee);
+    ikm[32..].copy_from_slice(psk);
+
+    let hk = Hkdf::<Sha256>::new(Some(init_prk), &ikm[..]);
+    let mut k_c2s = Zeroizing::new([0u8; 32]);
+    let mut k_s2c = Zeroizing::new([0u8; 32]);
+    hk.expand(b"tr-c2s", &mut *k_c2s)
+        .expect("HKDF expand c2s");
+    hk.expand(b"tr-s2c", &mut *k_s2c)
+        .expect("HKDF expand s2c");
+    (k_c2s, k_s2c)
+}
+
+fn nonce96_from_u64(n: u64) -> [u8; 12] {
+    let mut out = [0u8; 12];
+    out[4..12].copy_from_slice(&n.to_be_bytes());
+    out
+}
+
+/// Bounded anti-replay cache storing recently accepted `client_ephem_pub` values for `65s`.
+#[derive(Debug)]
+pub struct NoiseInitReplayCache {
+    seen: HashMap<[u8; 32], Instant>,
+    ttl: Duration,
+    max_entries: usize,
+}
+
+impl Default for NoiseInitReplayCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NoiseInitReplayCache {
+    pub fn new() -> Self {
+        Self {
+            seen: HashMap::new(),
+            ttl: Duration::from_secs(NOISE_REPLAY_CACHE_TTL_SECS),
+            max_entries: NOISE_REPLAY_CACHE_MAX_ENTRIES,
+        }
+    }
+
+    pub fn prune(&mut self, now: Instant) {
+        let ttl = self.ttl;
+        self.seen
+            .retain(|_, ts| now.saturating_duration_since(*ts) <= ttl);
+    }
+
+    pub fn contains(&mut self, ephem_pub: &[u8; 32], now: Instant) -> bool {
+        if self.seen.len() >= self.max_entries / 2 {
+            self.prune(now);
+        }
+        matches!(
+            self.seen.get(ephem_pub),
+            Some(ts) if now.saturating_duration_since(*ts) <= self.ttl
+        )
+    }
+
+    pub fn insert(&mut self, ephem_pub: [u8; 32], now: Instant) {
+        if self.seen.len() >= self.max_entries {
+            self.prune(now);
+            if self.seen.len() >= self.max_entries {
+                if let Some(oldest) = self
+                    .seen
+                    .iter()
+                    .min_by_key(|(_, ts)| **ts)
+                    .map(|(k, _)| *k)
+                {
+                    self.seen.remove(&oldest);
+                }
+            }
+        }
+        self.seen.insert(ephem_pub, now);
+    }
+}
+
+/// Client state awaiting `PKT_INIT_RESP` (`0x11`) to finish the `Noise-IKpsk2` handshake.
+pub struct NoiseClientPending {
+    pub client_sid: u32,
+    client_ephem_priv: Zeroizing<[u8; 32]>,
+    init_prk: Zeroizing<[u8; 32]>,
+    psk: Zeroizing<[u8; 32]>,
+}
+
+/// Symmetric session keys derived upon completing `Noise-IKpsk2`.
+#[derive(Clone)]
+pub struct NoiseSessionKeys {
+    pub local_sid: u32,
+    pub remote_sid: u32,
+    pub tx_key: Zeroizing<[u8; 32]>,
+    pub rx_key: Zeroizing<[u8; 32]>,
+}
+
+/// Result returned by [`accept_0rtt`] after `mac1`, anti-replay, AEAD, and timestamp verification pass.
+pub struct NoiseServerAccepted {
+    pub client_sid: u32,
+    pub server_sid: u32,
+    pub server_ephem_pub: [u8; 32],
+    pub k_c2s: Zeroizing<[u8; 32]>,
+    pub k_s2c: Zeroizing<[u8; 32]>,
+    pub early_payload: Vec<u8>,
+    pub client_flags: u32,
+}
+
+impl NoiseServerAccepted {
+    /// Encodes `PKT_INIT_RESP` (`0x11`) encrypted under `k_s2c` (`nonce = 0`), optionally carrying
+    /// an encrypted 0-RTT response payload (e.g., directory JSON or initial `RelayReply`).
+    pub fn encode_init_resp(
+        &self,
+        server_now_ms: u64,
+        early_resp: &[u8],
+    ) -> Result<Vec<u8>, ProtoError> {
+        let mut header = [0u8; INIT_RESP_HEADER_LEN];
+        header[0] = NOISE_UDP_PKT_INIT_RESP;
+        header[1..5].copy_from_slice(&self.client_sid.to_be_bytes());
+        header[5..9].copy_from_slice(&self.server_sid.to_be_bytes());
+        header[9..41].copy_from_slice(&self.server_ephem_pub);
+
+        let mut plaintext = Vec::with_capacity(INIT_RESP_PREFIX_LEN + early_resp.len());
+        plaintext.extend_from_slice(&server_now_ms.to_be_bytes());
+        plaintext.extend_from_slice(early_resp);
+
+        let cipher = ChaCha20Poly1305::new_from_slice(&*self.k_s2c)
+            .map_err(|_| ProtoError::InvalidKeyOrDh)?;
+        let nonce = nonce96_from_u64(0);
+        let ct = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &plaintext,
+                    aad: &header,
+                },
+            )
+            .map_err(|_| ProtoError::AeadError)?;
+
+        let mut out = Vec::with_capacity(INIT_RESP_HEADER_LEN + ct.len());
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&ct);
+        Ok(out)
+    }
+
+    pub fn into_session_keys(self) -> NoiseSessionKeys {
+        NoiseSessionKeys {
+            local_sid: self.server_sid,
+            remote_sid: self.client_sid,
+            tx_key: self.k_s2c,
+            rx_key: self.k_c2s,
+        }
+    }
+}
+
+/// Builds a `PKT_INIT_0RTT` (`0x10`) packet encrypting `early_payload` directly in the first UDP datagram.
+pub fn initiate_0rtt(
+    server_pub: &[u8; 32],
+    psk: &[u8; 32],
+    client_sid: u32,
+    now_ms: u64,
+    early_payload: &[u8],
+) -> Result<(NoiseClientPending, Vec<u8>), ProtoError> {
+    if is_all_zero(server_pub) || client_sid == 0 {
+        return Err(ProtoError::InvalidKeyOrDh);
+    }
+    if early_payload.len() > NOISE_INIT_MAX_EARLY_PAYLOAD {
+        return Err(ProtoError::OversizedPayload {
+            len: early_payload.len(),
+            max: NOISE_INIT_MAX_EARLY_PAYLOAD,
+        });
+    }
+
+    let ephem_priv = StaticSecret::random_from_rng(OsRng);
+    let ephem_pub = X25519PublicKey::from(&ephem_priv);
+    let srv_pub = X25519PublicKey::from(*server_pub);
+    let dh_es = ephem_priv.diffie_hellman(&srv_pub);
+    let dh_es_bytes = Zeroizing::new(*dh_es.as_bytes());
+    if is_all_zero(&dh_es_bytes) {
+        return Err(ProtoError::InvalidKeyOrDh);
+    }
+
+    let (init_prk, init_key) =
+        derive_init_prk_and_key(server_pub, ephem_pub.as_bytes(), &dh_es_bytes, psk);
+
+    let mut header_before_mac = [0u8; INIT_HEADER_BEFORE_MAC_LEN];
+    header_before_mac[0] = NOISE_UDP_PKT_INIT_0RTT;
+    header_before_mac[1..5].copy_from_slice(&client_sid.to_be_bytes());
+    header_before_mac[5..37].copy_from_slice(ephem_pub.as_bytes());
+
+    let mut plaintext = Vec::with_capacity(INIT_BODY_PREFIX_LEN + early_payload.len());
+    plaintext.extend_from_slice(&now_ms.to_be_bytes());
+    plaintext.extend_from_slice(&1u32.to_be_bytes());
+    plaintext.extend_from_slice(early_payload);
+
+    let cipher =
+        ChaCha20Poly1305::new_from_slice(&*init_key).map_err(|_| ProtoError::InvalidKeyOrDh)?;
+    let nonce = nonce96_from_u64(0);
+    let ct = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: &plaintext,
+                aad: &header_before_mac,
+            },
+        )
+        .map_err(|_| ProtoError::AeadError)?;
+
+    let mac1 = compute_mac1(psk, &header_before_mac, &ct);
+    let mut packet = Vec::with_capacity(INIT_HEADER_LEN + ct.len());
+    packet.extend_from_slice(&header_before_mac);
+    packet.extend_from_slice(&mac1);
+    packet.extend_from_slice(&ct);
+
+    let pending = NoiseClientPending {
+        client_sid,
+        client_ephem_priv: Zeroizing::new(ephem_priv.to_bytes()),
+        init_prk,
+        psk: Zeroizing::new(*psk),
+    };
+    Ok((pending, packet))
+}
+
+impl NoiseClientPending {
+    /// Verifies and decrypts `PKT_INIT_RESP` (`0x11`), deriving the bidirectional transport keys.
+    pub fn complete_handshake(
+        &self,
+        packet: &[u8],
+    ) -> Result<(NoiseSessionKeys, u64, Vec<u8>), ProtoError> {
+        if packet.len() < INIT_RESP_HEADER_LEN + INIT_RESP_PREFIX_LEN + AEAD_TAG_BYTES {
+            return Err(ProtoError::Truncated {
+                expected: INIT_RESP_HEADER_LEN + INIT_RESP_PREFIX_LEN + AEAD_TAG_BYTES,
+                actual: packet.len(),
+            });
+        }
+        if packet[0] != NOISE_UDP_PKT_INIT_RESP {
+            return Err(ProtoError::InvalidMagic);
+        }
+        let echoed_client_sid = u32::from_be_bytes(packet[1..5].try_into().unwrap());
+        let server_sid = u32::from_be_bytes(packet[5..9].try_into().unwrap());
+        if echoed_client_sid != self.client_sid || server_sid == 0 {
+            return Err(ProtoError::InvalidPayload("mismatched noise session id".into()));
+        }
+        let mut srv_ephem_bytes = [0u8; 32];
+        srv_ephem_bytes.copy_from_slice(&packet[9..41]);
+        if is_all_zero(&srv_ephem_bytes) {
+            return Err(ProtoError::InvalidKeyOrDh);
+        }
+
+        let client_ephem = StaticSecret::from(*self.client_ephem_priv);
+        let srv_ephem = X25519PublicKey::from(srv_ephem_bytes);
+        let dh_ee = client_ephem.diffie_hellman(&srv_ephem);
+        let dh_ee_bytes = Zeroizing::new(*dh_ee.as_bytes());
+        if is_all_zero(&dh_ee_bytes) {
+            return Err(ProtoError::InvalidKeyOrDh);
+        }
+
+        let (k_c2s, k_s2c) = derive_transport_keys(&self.init_prk, &dh_ee_bytes, &self.psk);
+        let cipher =
+            ChaCha20Poly1305::new_from_slice(&*k_s2c).map_err(|_| ProtoError::InvalidKeyOrDh)?;
+        let nonce = nonce96_from_u64(0);
+        let plaintext = cipher
+            .decrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &packet[INIT_RESP_HEADER_LEN..],
+                    aad: &packet[..INIT_RESP_HEADER_LEN],
+                },
+            )
+            .map_err(|_| ProtoError::AeadError)?;
+
+        if plaintext.len() < INIT_RESP_PREFIX_LEN {
+            return Err(ProtoError::Truncated {
+                expected: INIT_RESP_PREFIX_LEN,
+                actual: plaintext.len(),
+            });
+        }
+        let server_now_ms = u64::from_be_bytes(plaintext[..8].try_into().unwrap());
+        let early_resp = plaintext[8..].to_vec();
+        Ok((
+            NoiseSessionKeys {
+                local_sid: self.client_sid,
+                remote_sid: server_sid,
+                tx_key: k_c2s,
+                rx_key: k_s2c,
+            },
+            server_now_ms,
+            early_resp,
+        ))
+    }
+}
+
+/// Validates and accepts a `PKT_INIT_0RTT` (`0x10`) packet on the server.
+/// Returns `None` on ANY failure so the caller drops the datagram silently (0 bytes replied).
+pub fn accept_0rtt(
+    server_priv: &[u8; 32],
+    server_pub: &[u8; 32],
+    psk: &[u8; 32],
+    replay_cache: &mut NoiseInitReplayCache,
+    packet: &[u8],
+    now_ms: u64,
+    now_inst: Instant,
+) -> Option<NoiseServerAccepted> {
+    if packet.len() < INIT_HEADER_LEN + INIT_BODY_PREFIX_LEN + AEAD_TAG_BYTES {
+        return None;
+    }
+    if packet.len() > NOISE_UDP_MAX_PACKET_BYTES + 128 {
+        return None;
+    }
+    if packet[0] != NOISE_UDP_PKT_INIT_0RTT {
+        return None;
+    }
+    let client_sid = u32::from_be_bytes(packet[1..5].try_into().ok()?);
+    if client_sid == 0 {
+        return None;
+    }
+
+    let header_before_mac = &packet[..INIT_HEADER_BEFORE_MAC_LEN];
+    let mac1 = &packet[INIT_HEADER_BEFORE_MAC_LEN..INIT_HEADER_LEN];
+    let ct = &packet[INIT_HEADER_LEN..];
+
+    // Constant-time PSK mac1 gate BEFORE any X25519 DH or replay-cache allocation.
+    if !verify_mac1(psk, header_before_mac, ct, mac1) {
+        return None;
+    }
+
+    let mut client_ephem_bytes = [0u8; 32];
+    client_ephem_bytes.copy_from_slice(&packet[5..37]);
+    if is_all_zero(&client_ephem_bytes) {
+        return None;
+    }
+    if replay_cache.contains(&client_ephem_bytes, now_inst) {
+        return None;
+    }
+
+    let srv_priv = StaticSecret::from(*server_priv);
+    let client_ephem = X25519PublicKey::from(client_ephem_bytes);
+    let dh_es = srv_priv.diffie_hellman(&client_ephem);
+    let dh_es_bytes = Zeroizing::new(*dh_es.as_bytes());
+    if is_all_zero(&dh_es_bytes) {
+        return None;
+    }
+
+    let (init_prk, init_key) =
+        derive_init_prk_and_key(server_pub, &client_ephem_bytes, &dh_es_bytes, psk);
+    let cipher = ChaCha20Poly1305::new_from_slice(&*init_key).ok()?;
+    let nonce = nonce96_from_u64(0);
+    let plaintext = cipher
+        .decrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: ct,
+                aad: header_before_mac,
+            },
+        )
+        .ok()?;
+    if plaintext.len() < INIT_BODY_PREFIX_LEN {
+        return None;
+    }
+
+    let ts_ms = u64::from_be_bytes(plaintext[0..8].try_into().ok()?);
+    if now_ms.abs_diff(ts_ms) > NOISE_INIT_TIMESTAMP_WINDOW_MS {
+        return None;
+    }
+    let client_flags = u32::from_be_bytes(plaintext[8..12].try_into().ok()?);
+    let early_payload = plaintext[12..].to_vec();
+
+    // Commit to anti-replay cache only after AEAD + timestamp verification succeed.
+    replay_cache.insert(client_ephem_bytes, now_inst);
+
+    let srv_ephem_priv = StaticSecret::random_from_rng(OsRng);
+    let srv_ephem_pub = X25519PublicKey::from(&srv_ephem_priv);
+    let dh_ee = srv_ephem_priv.diffie_hellman(&client_ephem);
+    let dh_ee_bytes = Zeroizing::new(*dh_ee.as_bytes());
+    if is_all_zero(&dh_ee_bytes) {
+        return None;
+    }
+    let (k_c2s, k_s2c) = derive_transport_keys(&init_prk, &dh_ee_bytes, psk);
+    let server_sid = random_session_id();
+
+    Some(NoiseServerAccepted {
+        client_sid,
+        server_sid,
+        server_ephem_pub: srv_ephem_pub.to_bytes(),
+        k_c2s,
+        k_s2c,
+        early_payload,
+        client_flags,
+    })
+}
+
+/// 256-packet sliding anti-replay window for authenticated `PKT_DATA` nonces (`>= 1`).
+#[derive(Debug, Default)]
+struct SlidingNonceWindow {
+    highest: u64,
+    bitmap: [u64; 4], // bit i represents `highest - i` for i in 0..256
+}
+
+impl SlidingNonceWindow {
+    fn is_duplicate(&self, nonce: u64) -> bool {
+        if nonce == 0 {
+            return true;
+        }
+        if self.highest == 0 || nonce > self.highest {
+            return false;
+        }
+        let diff = self.highest - nonce;
+        if diff >= 256 {
+            return true;
+        }
+        let word = (diff / 64) as usize;
+        let bit = diff % 64;
+        (self.bitmap[word] & (1u64 << bit)) != 0
+    }
+
+    fn mark_seen(&mut self, nonce: u64) {
+        if nonce == 0 {
+            return;
+        }
+        if self.highest == 0 {
+            self.highest = nonce;
+            self.bitmap = [1, 0, 0, 0];
+            return;
+        }
+        if nonce > self.highest {
+            let shift = nonce - self.highest;
+            if shift >= 256 {
+                self.bitmap = [1, 0, 0, 0];
+            } else {
+                let word_shift = (shift / 64) as usize;
+                let bit_shift = (shift % 64) as u32;
+                let mut next = [0u64; 4];
+                for i in 0..4 {
+                    let src_idx = i + word_shift;
+                    if src_idx < 4 {
+                        next[src_idx] |= self.bitmap[i] << bit_shift;
+                        if bit_shift > 0 && src_idx + 1 < 4 {
+                            next[src_idx + 1] |= self.bitmap[i] >> (64 - bit_shift);
+                        }
+                    }
+                }
+                next[0] |= 1;
+                self.bitmap = next;
+            }
+            self.highest = nonce;
+        } else {
+            let diff = self.highest - nonce;
+            if diff < 256 {
+                let word = (diff / 64) as usize;
+                let bit = diff % 64;
+                self.bitmap[word] |= 1u64 << bit;
+            }
+        }
+    }
+}
+
+/// Rolling 1-second packet loss estimator derived from received authenticated `pkt_nonce` values.
+#[derive(Debug)]
+struct RxLossTracker {
+    window_start: Instant,
+    window_min_nonce: Option<u64>,
+    window_max_nonce: u64,
+    window_received: u64,
+    last_permille: u16,
+}
+
+impl Default for RxLossTracker {
+    fn default() -> Self {
+        Self {
+            window_start: Instant::now(),
+            window_min_nonce: None,
+            window_max_nonce: 0,
+            window_received: 0,
+            last_permille: 0,
+        }
+    }
+}
+
+impl RxLossTracker {
+    fn record(&mut self, nonce: u64, now: Instant) {
+        if now.saturating_duration_since(self.window_start) >= LOSS_WINDOW_DURATION {
+            self.flush(now);
+        }
+        match self.window_min_nonce {
+            None => {
+                self.window_min_nonce = Some(nonce);
+                self.window_max_nonce = nonce;
+            }
+            Some(min_n) => {
+                if nonce < min_n {
+                    self.window_min_nonce = Some(nonce);
+                }
+                if nonce > self.window_max_nonce {
+                    self.window_max_nonce = nonce;
+                }
+            }
+        }
+        self.window_received += 1;
+    }
+
+    fn flush(&mut self, now: Instant) {
+        if let Some(min_n) = self.window_min_nonce {
+            let expected = self.window_max_nonce.saturating_sub(min_n).saturating_add(1);
+            if expected >= 8 {
+                let lost = expected.saturating_sub(self.window_received);
+                let pm = ((lost.saturating_mul(1000)) / expected).min(1000) as u16;
+                self.last_permille = pm;
+            } else {
+                self.last_permille = 0;
+            }
+        }
+        self.window_start = now;
+        self.window_min_nonce = None;
+        self.window_max_nonce = 0;
+        self.window_received = 0;
+    }
+
+    fn loss_permille(&mut self, now: Instant) -> u16 {
+        if now.saturating_duration_since(self.window_start) >= LOSS_WINDOW_DURATION {
+            self.flush(now);
+        }
+        self.last_permille
+    }
+}
+
+/// Authenticated bidirectional `PKT_DATA` (`0x12`) cipher wrapper with replay protection & loss tracking.
+pub struct NoiseDataCipher {
+    tx_cipher: ChaCha20Poly1305,
+    rx_cipher: ChaCha20Poly1305,
+    pub local_sid: u32,
+    pub remote_sid: u32,
+    tx_nonce: u64,
+    replay: SlidingNonceWindow,
+    loss: RxLossTracker,
+}
+
+impl NoiseDataCipher {
+    pub fn new(keys: NoiseSessionKeys) -> Self {
+        let tx_cipher =
+            ChaCha20Poly1305::new_from_slice(&*keys.tx_key).expect("32-byte ChaCha20Poly1305 key");
+        let rx_cipher =
+            ChaCha20Poly1305::new_from_slice(&*keys.rx_key).expect("32-byte ChaCha20Poly1305 key");
+        Self {
+            tx_cipher,
+            rx_cipher,
+            local_sid: keys.local_sid,
+            remote_sid: keys.remote_sid,
+            tx_nonce: 1,
+            replay: SlidingNonceWindow::default(),
+            loss: RxLossTracker::default(),
+        }
+    }
+
+    pub fn rx_loss_permille(&mut self, now: Instant) -> u16 {
+        self.loss.loss_permille(now)
+    }
+
+    pub fn encrypt_packet(&mut self, inner_type: u8, payload: &[u8]) -> Result<Vec<u8>, ProtoError> {
+        let nonce_val = self.tx_nonce;
+        self.tx_nonce = self.tx_nonce.checked_add(1).ok_or(ProtoError::NonceOverflow)?;
+
+        let mut header = [0u8; DATA_HEADER_LEN];
+        header[0] = NOISE_UDP_PKT_DATA;
+        header[1..5].copy_from_slice(&self.remote_sid.to_be_bytes());
+        header[5..13].copy_from_slice(&nonce_val.to_be_bytes());
+
+        let mut plaintext = Vec::with_capacity(1 + payload.len());
+        plaintext.push(inner_type);
+        plaintext.extend_from_slice(payload);
+
+        let nonce = nonce96_from_u64(nonce_val);
+        let ct = self
+            .tx_cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &plaintext,
+                    aad: &header,
+                },
+            )
+            .map_err(|_| ProtoError::AeadError)?;
+
+        let mut out = Vec::with_capacity(DATA_HEADER_LEN + ct.len());
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&ct);
+        Ok(out)
+    }
+
+    pub fn decrypt_packet(
+        &mut self,
+        packet: &[u8],
+        now: Instant,
+    ) -> Result<(u8, Vec<u8>), ProtoError> {
+        if packet.len() < DATA_HEADER_LEN + 1 + AEAD_TAG_BYTES {
+            return Err(ProtoError::Truncated {
+                expected: DATA_HEADER_LEN + 1 + AEAD_TAG_BYTES,
+                actual: packet.len(),
+            });
+        }
+        if packet[0] != NOISE_UDP_PKT_DATA {
+            return Err(ProtoError::InvalidMagic);
+        }
+        let sid = u32::from_be_bytes(packet[1..5].try_into().unwrap());
+        if sid != self.local_sid {
+            return Err(ProtoError::InvalidPayload("wrong session id".into()));
+        }
+        let pkt_nonce = u64::from_be_bytes(packet[5..13].try_into().unwrap());
+        if self.replay.is_duplicate(pkt_nonce) {
+            return Err(ProtoError::ReplayNonce {
+                nonce: pkt_nonce,
+                last: self.replay.highest,
+            });
+        }
+        let nonce = nonce96_from_u64(pkt_nonce);
+        let plaintext = self
+            .rx_cipher
+            .decrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &packet[DATA_HEADER_LEN..],
+                    aad: &packet[..DATA_HEADER_LEN],
+                },
+            )
+            .map_err(|_| ProtoError::AeadError)?;
+        if plaintext.is_empty() {
+            return Err(ProtoError::Truncated {
+                expected: 1,
+                actual: 0,
+            });
+        }
+        self.replay.mark_seen(pkt_nonce);
+        self.loss.record(pkt_nonce, now);
+        Ok((plaintext[0], plaintext[1..].to_vec()))
+    }
+}
+
+/// Adaptive RS-FEC parity selector with 5-second hold-down hysteresis.
+#[derive(Debug)]
+pub struct AdaptiveFecSelector {
+    mode: FecMode,
+    active_parity_pct: u8,
+    last_elevated_at: Option<Instant>,
+    hold_down: Duration,
+}
+
+impl AdaptiveFecSelector {
+    pub fn new(mode: FecMode) -> Self {
+        Self {
+            mode,
+            active_parity_pct: 0,
+            last_elevated_at: None,
+            hold_down: Duration::from_secs(5),
+        }
+    }
+
+    pub fn mode(&self) -> FecMode {
+        self.mode
+    }
+
+    pub fn set_mode(&mut self, mode: FecMode) {
+        self.mode = mode;
+        if mode == FecMode::Off {
+            self.active_parity_pct = 0;
+            self.last_elevated_at = None;
+        }
+    }
+
+    pub fn select_parity_pct(
+        &mut self,
+        rx_loss_permille: u16,
+        high_redundancy: bool,
+        now: Instant,
+    ) -> u8 {
+        match self.mode {
+            FecMode::Off => {
+                self.active_parity_pct = 0;
+                0
+            }
+            FecMode::Always => {
+                let pct = if high_redundancy { 25 } else { 15 };
+                self.active_parity_pct = pct;
+                pct
+            }
+            FecMode::Auto => {
+                let target = if rx_loss_permille >= 30 {
+                    25
+                } else if rx_loss_permille >= 5 {
+                    if high_redundancy { 25 } else { 15 }
+                } else {
+                    0
+                };
+                if target > 0 {
+                    self.active_parity_pct = target.max(self.active_parity_pct);
+                    self.last_elevated_at = Some(now);
+                    self.active_parity_pct
+                } else if self.active_parity_pct > 0 {
+                    let expired = self
+                        .last_elevated_at
+                        .is_none_or(|t| now.saturating_duration_since(t) >= self.hold_down);
+                    if expired {
+                        self.active_parity_pct = 0;
+                        self.last_elevated_at = None;
+                    }
+                    self.active_parity_pct
+                } else {
+                    0
+                }
+            }
+        }
+    }
+}
+
+/// Decoded header for `NOISE_INNER_REL_DATA` (`0x01`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelDataFrame {
+    pub stream_id: u8,
+    pub seq: u32,
+    pub msg_start: bool,
+    pub msg_end: bool,
+    pub payload: Vec<u8>,
+}
+
+impl RelDataFrame {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut flags = 0u8;
+        if self.msg_start {
+            flags |= REL_FLAG_MSG_START;
+        }
+        if self.msg_end {
+            flags |= REL_FLAG_MSG_END;
+        }
+        let mut out = Vec::with_capacity(REL_DATA_HEADER_LEN + self.payload.len());
+        out.push(self.stream_id);
+        out.extend_from_slice(&self.seq.to_be_bytes());
+        out.push(flags);
+        out.extend_from_slice(&self.payload);
+        out
+    }
+
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() < REL_DATA_HEADER_LEN {
+            return None;
+        }
+        let stream_id = buf[0];
+        let seq = u32::from_be_bytes(buf[1..5].try_into().ok()?);
+        let flags = buf[5];
+        Some(Self {
+            stream_id,
+            seq,
+            msg_start: (flags & REL_FLAG_MSG_START) != 0,
+            msg_end: (flags & REL_FLAG_MSG_END) != 0,
+            payload: buf[REL_DATA_HEADER_LEN..].to_vec(),
+        })
+    }
+}
+
+/// Decoded `NOISE_INNER_REL_ACK` (`0x02`) frame with 64-bit SACK bitmap and piggybacked loss permille.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelAckFrame {
+    pub stream_id: u8,
+    pub cum_ack: u32,
+    /// Bit `i` (0..64) indicates chunk `cum_ack + 1 + i` has been received.
+    pub sack_bits: u64,
+    pub rx_loss_permille: u16,
+}
+
+impl RelAckFrame {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(REL_ACK_HEADER_LEN);
+        out.push(self.stream_id);
+        out.extend_from_slice(&self.cum_ack.to_be_bytes());
+        out.extend_from_slice(&self.sack_bits.to_be_bytes());
+        out.extend_from_slice(&self.rx_loss_permille.to_be_bytes());
+        out
+    }
+
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() < REL_ACK_HEADER_LEN {
+            return None;
+        }
+        Some(Self {
+            stream_id: buf[0],
+            cum_ack: u32::from_be_bytes(buf[1..5].try_into().ok()?),
+            sack_bits: u64::from_be_bytes(buf[5..13].try_into().ok()?),
+            rx_loss_permille: u16::from_be_bytes(buf[13..15].try_into().ok()?),
+        })
+    }
+}
+
+struct SentChunk {
+    frame: RelDataFrame,
+    wire: Vec<u8>,
+    first_sent: Instant,
+    last_sent: Instant,
+    retransmits: u8,
+    higher_sacks: u8,
+}
+
+/// Single-stream Selective-ACK reliable transport endpoint over encrypted Noise-UDP datagrams.
+///
+/// Messages are framed internally with `[u32 BE len][body]`, fragmented into `<= 1080B` chunks,
+/// delivered strictly in order, and retransmitted via 64-bit SACK + adaptive RTO.
+pub struct ReliableStreamEndpoint {
+    pub stream_id: u8,
+    max_msg_len: usize,
+    next_tx_seq: u32,
+    tx_queue: VecDeque<RelDataFrame>,
+    inflight: BTreeMap<u32, SentChunk>,
+    next_rx_seq: u32,
+    rx_reorder: BTreeMap<u32, RelDataFrame>,
+    rx_partial: Vec<u8>,
+    rx_msg_expected: Option<usize>,
+    ready_msgs: VecDeque<Vec<u8>>,
+    srtt: Duration,
+    ack_dirty: bool,
+    last_rx_loss_permille: u16,
+}
+
+impl ReliableStreamEndpoint {
+    pub fn new(stream_id: u8) -> Self {
+        Self::with_max_msg_len(stream_id, MAX_WIRE_RECORD_LEN)
+    }
+
+    pub fn with_max_msg_len(stream_id: u8, max_msg_len: usize) -> Self {
+        Self {
+            stream_id,
+            max_msg_len: max_msg_len.max(MAX_DIRECTORY_WIRE_MSG_LEN),
+            next_tx_seq: 1,
+            tx_queue: VecDeque::new(),
+            inflight: BTreeMap::new(),
+            next_rx_seq: 1,
+            rx_reorder: BTreeMap::new(),
+            rx_partial: Vec::new(),
+            rx_msg_expected: None,
+            ready_msgs: VecDeque::new(),
+            srtt: REL_DEFAULT_SRTT,
+            ack_dirty: false,
+            last_rx_loss_permille: 0,
+        }
+    }
+
+    pub fn rto(&self) -> Duration {
+        self.srtt.mul_f32(2.0).clamp(REL_MIN_RTO, REL_MAX_RTO)
+    }
+
+    pub fn peer_rx_loss_permille(&self) -> u16 {
+        self.last_rx_loss_permille
+    }
+
+    pub fn inflight_count(&self) -> usize {
+        self.inflight.len()
+    }
+
+    pub fn queued_chunks(&self) -> usize {
+        self.tx_queue.len()
+    }
+
+    pub fn queue_message(&mut self, msg: &[u8]) -> Result<(), ProtoError> {
+        if msg.len() > self.max_msg_len {
+            return Err(ProtoError::OversizedPayload {
+                len: msg.len(),
+                max: self.max_msg_len,
+            });
+        }
+        let len_u32 = u32::try_from(msg.len()).map_err(|_| ProtoError::OversizedPayload {
+            len: msg.len(),
+            max: self.max_msg_len,
+        })?;
+        let mut framed = Vec::with_capacity(4 + msg.len());
+        framed.extend_from_slice(&len_u32.to_be_bytes());
+        framed.extend_from_slice(msg);
+
+        let total_chunks = framed.len().div_ceil(NOISE_REL_MAX_CHUNK_BYTES);
+        for (idx, chunk) in framed.chunks(NOISE_REL_MAX_CHUNK_BYTES).enumerate() {
+            let seq = self.next_tx_seq;
+            self.next_tx_seq = self.next_tx_seq.wrapping_add(1);
+            if self.next_tx_seq == 0 {
+                self.next_tx_seq = 1;
+            }
+            self.tx_queue.push_back(RelDataFrame {
+                stream_id: self.stream_id,
+                seq,
+                msg_start: idx == 0,
+                msg_end: idx + 1 == total_chunks,
+                payload: chunk.to_vec(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Drains pending new chunks (within `REL_SEND_WINDOW`) and returns encoded `REL_DATA` payloads.
+    pub fn drain_send_packets(&mut self, now: Instant, max_packets: usize) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        while out.len() < max_packets && self.inflight.len() < REL_SEND_WINDOW {
+            let Some(frame) = self.tx_queue.pop_front() else {
+                break;
+            };
+            let seq = frame.seq;
+            let wire = frame.encode();
+            out.push(wire.clone());
+            self.inflight.insert(
+                seq,
+                SentChunk {
+                    frame,
+                    wire,
+                    first_sent: now,
+                    last_sent: now,
+                    retransmits: 0,
+                    higher_sacks: 0,
+                },
+            );
+        }
+        out
+    }
+
+    /// Returns encoded `REL_DATA` payloads for chunks whose adaptive RTO has elapsed.
+    pub fn collect_retransmits(&mut self, now: Instant, max_packets: usize) -> Vec<Vec<u8>> {
+        let rto = self.rto();
+        let mut out = Vec::new();
+        for chunk in self.inflight.values_mut() {
+            if out.len() >= max_packets {
+                break;
+            }
+            let wait = if chunk.retransmits == 0 {
+                rto
+            } else {
+                (rto * (1u32 << chunk.retransmits.min(3))).min(REL_MAX_RTO)
+            };
+            if now.saturating_duration_since(chunk.last_sent) >= wait {
+                chunk.last_sent = now;
+                chunk.retransmits = chunk.retransmits.saturating_add(1);
+                out.push(chunk.wire.clone());
+            }
+        }
+        out
+    }
+
+    /// Processes an incoming `REL_ACK`, updates SRTT & peer loss, and returns any fast-retransmit packets.
+    pub fn on_ack(&mut self, ack: RelAckFrame, now: Instant) -> Vec<Vec<u8>> {
+        if ack.stream_id != self.stream_id {
+            return Vec::new();
+        }
+        self.last_rx_loss_permille = ack.rx_loss_permille;
+
+        let mut acked_seqs = Vec::new();
+        for &seq in self.inflight.keys() {
+            let cum_ok = seq <= ack.cum_ack && ack.cum_ack.wrapping_sub(seq) < (u32::MAX / 2);
+            let sack_ok = if seq > ack.cum_ack {
+                let offset = seq - ack.cum_ack - 1;
+                offset < 64 && (ack.sack_bits & (1u64 << offset)) != 0
+            } else {
+                false
+            };
+            if cum_ok || sack_ok {
+                acked_seqs.push(seq);
+            }
+        }
+
+        let highest_acked = acked_seqs.iter().copied().max();
+        for seq in acked_seqs {
+            if let Some(sent) = self.inflight.remove(&seq) {
+                if sent.retransmits == 0 {
+                    let sample = now.saturating_duration_since(sent.first_sent);
+                    if !sample.is_zero() {
+                        let next_ms = (self.srtt.as_millis() as u64 * 7
+                            + sample.as_millis() as u64)
+                            / 8;
+                        self.srtt = Duration::from_millis(next_ms.clamp(20, 400));
+                    }
+                }
+            }
+        }
+
+        let mut fast_rtx = Vec::new();
+        if let Some(hi) = highest_acked {
+            let min_gap = Duration::from_millis(35);
+            for (&seq, chunk) in self.inflight.iter_mut() {
+                if seq < hi {
+                    chunk.higher_sacks = chunk.higher_sacks.saturating_add(1);
+                    if chunk.higher_sacks >= REL_FAST_RTX_SACK_GAPS
+                        && now.saturating_duration_since(chunk.last_sent) >= min_gap
+                    {
+                        chunk.higher_sacks = 0;
+                        chunk.last_sent = now;
+                        chunk.retransmits = chunk.retransmits.saturating_add(1);
+                        fast_rtx.push(chunk.wire.clone());
+                    }
+                }
+            }
+        }
+        let _ = &self.inflight.values().next().map(|c| &c.frame);
+        fast_rtx
+    }
+
+    /// Processes an incoming `REL_DATA` chunk, buffers out-of-order chunks, and reassembles complete messages.
+    pub fn on_data(&mut self, frame: RelDataFrame) -> Result<(), ProtoError> {
+        if frame.stream_id != self.stream_id {
+            return Ok(());
+        }
+        self.ack_dirty = true;
+        if frame.seq < self.next_rx_seq {
+            return Ok(());
+        }
+        if frame.seq == self.next_rx_seq {
+            self.consume_in_order(frame)?;
+            while let Some(next_frame) = self.rx_reorder.remove(&self.next_rx_seq) {
+                self.consume_in_order(next_frame)?;
+            }
+        } else if self.rx_reorder.len() < REL_MAX_REORDER_BUF {
+            self.rx_reorder.entry(frame.seq).or_insert(frame);
+        }
+        Ok(())
+    }
+
+    fn consume_in_order(&mut self, frame: RelDataFrame) -> Result<(), ProtoError> {
+        self.next_rx_seq = self.next_rx_seq.wrapping_add(1);
+        if self.next_rx_seq == 0 {
+            self.next_rx_seq = 1;
+        }
+        if frame.msg_start && !self.rx_partial.is_empty() {
+            self.rx_partial.clear();
+            self.rx_msg_expected = None;
+        }
+        if self.rx_partial.len().saturating_add(frame.payload.len()) > self.max_msg_len + 4 {
+            self.rx_partial.clear();
+            self.rx_msg_expected = None;
+            return Err(ProtoError::OversizedPayload {
+                len: frame.payload.len(),
+                max: self.max_msg_len,
+            });
+        }
+        self.rx_partial.extend_from_slice(&frame.payload);
+        if self.rx_msg_expected.is_none() && self.rx_partial.len() >= 4 {
+            let expected = u32::from_be_bytes(self.rx_partial[0..4].try_into().unwrap()) as usize;
+            if expected > self.max_msg_len {
+                self.rx_partial.clear();
+                self.rx_msg_expected = None;
+                return Err(ProtoError::OversizedPayload {
+                    len: expected,
+                    max: self.max_msg_len,
+                });
+            }
+            self.rx_msg_expected = Some(expected);
+        }
+        if let Some(expected) = self.rx_msg_expected {
+            if self.rx_partial.len() >= 4 + expected {
+                let msg = self.rx_partial[4..4 + expected].to_vec();
+                self.rx_partial.clear();
+                self.rx_msg_expected = None;
+                self.ready_msgs.push_back(msg);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn pop_message(&mut self) -> Option<Vec<u8>> {
+        self.ready_msgs.pop_front()
+    }
+
+    pub fn take_ack_if_dirty(&mut self, rx_loss_permille: u16) -> Option<RelAckFrame> {
+        if !self.ack_dirty {
+            return None;
+        }
+        self.ack_dirty = false;
+        let cum_ack = self.next_rx_seq.saturating_sub(1);
+        let mut sack_bits = 0u64;
+        for &seq in self.rx_reorder.keys() {
+            if seq > cum_ack {
+                let off = seq - cum_ack - 1;
+                if off < 64 {
+                    sack_bits |= 1u64 << off;
+                }
+            }
+        }
+        Some(RelAckFrame {
+            stream_id: self.stream_id,
+            cum_ack,
+            sack_bits,
+            rx_loss_permille,
+        })
+    }
+}
+
+/// Zeroizes a 32-byte key buffer explicitly on drop (for callers holding raw `[u8; 32]` secrets).
+pub fn zeroize_key(key: &mut [u8; 32]) {
+    key.zeroize();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn noise_ikpsk2_0rtt_roundtrip_and_security_gates() {
+        let (srv_priv, srv_pub) = generate_noise_static_keypair();
+        assert_eq!(noise_pub_from_priv(&srv_priv), srv_pub);
+        let psk = derive_psk_bytes("super-secret-jp-token");
+        let wrong_psk = derive_psk_bytes("wrong-token");
+        let mut cache = NoiseInitReplayCache::new();
+        let now_inst = Instant::now();
+        let now_ms = 1_700_000_000_000u64;
+
+        let (pending, init_pkt) =
+            initiate_0rtt(&srv_pub, &psk, 42, now_ms, b"DIR:{\"action\":\"list_hosts\"}").unwrap();
+        assert!(init_pkt.len() <= NOISE_UDP_MAX_PACKET_BYTES);
+
+        // Wrong PSK silently rejected before DH.
+        assert!(accept_0rtt(&srv_priv, &srv_pub, &wrong_psk, &mut cache, &init_pkt, now_ms, now_inst).is_none());
+
+        // Tampered header silently rejected.
+        let mut tampered = init_pkt.clone();
+        tampered[6] ^= 0x55;
+        assert!(accept_0rtt(&srv_priv, &srv_pub, &psk, &mut cache, &tampered, now_ms, now_inst).is_none());
+
+        // Stale timestamp (>30s) silently rejected and must not poison replay cache.
+        assert!(
+            accept_0rtt(&srv_priv, &srv_pub, &psk, &mut cache, &init_pkt, now_ms + 31_000, now_inst)
+                .is_none()
+        );
+
+        // Valid 0-RTT accepted with early payload intact.
+        let accepted = accept_0rtt(&srv_priv, &srv_pub, &psk, &mut cache, &init_pkt, now_ms + 500, now_inst)
+            .expect("valid 0-RTT accepted");
+        assert_eq!(accepted.early_payload, b"DIR:{\"action\":\"list_hosts\"}");
+
+        // Replaying identical 0-RTT init rejected silently.
+        assert!(
+            accept_0rtt(&srv_priv, &srv_pub, &psk, &mut cache, &init_pkt, now_ms + 600, now_inst)
+                .is_none()
+        );
+
+        let resp_pkt = accepted.encode_init_resp(now_ms + 501, b"{\"ok\":true}").unwrap();
+        let (c_keys, srv_ts, early_resp) = pending.complete_handshake(&resp_pkt).unwrap();
+        assert_eq!(srv_ts, now_ms + 501);
+        assert_eq!(early_resp, b"{\"ok\":true}");
+
+        let s_keys = accepted.into_session_keys();
+        let mut client_cipher = NoiseDataCipher::new(c_keys);
+        let mut server_cipher = NoiseDataCipher::new(s_keys);
+
+        let p1 = client_cipher.encrypt_packet(NOISE_INNER_REL_DATA, b"hello").unwrap();
+        let p2 = client_cipher.encrypt_packet(NOISE_INNER_MEDIA_DGRAM, b"frame2").unwrap();
+        // Out-of-order within 256 window succeeds!
+        let (t2, b2) = server_cipher.decrypt_packet(&p2, now_inst).unwrap();
+        assert_eq!((t2, b2.as_slice()), (NOISE_INNER_MEDIA_DGRAM, b"frame2".as_slice()));
+        let (t1, b1) = server_cipher.decrypt_packet(&p1, now_inst).unwrap();
+        assert_eq!((t1, b1.as_slice()), (NOISE_INNER_REL_DATA, b"hello".as_slice()));
+        // Replay rejected!
+        assert!(matches!(
+            server_cipher.decrypt_packet(&p1, now_inst),
+            Err(ProtoError::ReplayNonce { .. })
+        ));
+
+        let sp = server_cipher.encrypt_packet(NOISE_INNER_KEEPALIVE, b"").unwrap();
+        let (st, sb) = client_cipher.decrypt_packet(&sp, now_inst).unwrap();
+        assert_eq!((st, sb.as_slice()), (NOISE_INNER_KEEPALIVE, b"".as_slice()));
+    }
+
+    #[test]
+    fn adaptive_fec_and_loss_tracker_behave_accurately() {
+        let mut sel = AdaptiveFecSelector::new(FecMode::Auto);
+        let t0 = Instant::now();
+        // Zero-loss VLESS Reality starts at 0% overhead.
+        assert_eq!(sel.select_parity_pct(0, false, t0), 0);
+        // 1.5% loss ramps to 15% (normal) or 25% (high).
+        assert_eq!(sel.select_parity_pct(15, false, t0 + Duration::from_secs(1)), 15);
+        // 4% loss ramps to 25%.
+        assert_eq!(sel.select_parity_pct(40, false, t0 + Duration::from_secs(2)), 25);
+        // Hold-down keeps FEC alive for 5s before dropping back to 0%.
+        assert_eq!(sel.select_parity_pct(0, false, t0 + Duration::from_secs(5)), 25);
+        assert_eq!(sel.select_parity_pct(0, false, t0 + Duration::from_secs(8)), 0);
+
+        sel.set_mode(FecMode::Always);
+        assert_eq!(sel.select_parity_pct(0, false, t0), 15);
+        assert_eq!(sel.select_parity_pct(0, true, t0), 25);
+        sel.set_mode(FecMode::Off);
+        assert_eq!(sel.select_parity_pct(500, true, t0), 0);
+
+        let mut tracker = RxLossTracker::default();
+        for n in [1u64, 2, 4, 5, 6, 8, 9, 10] {
+            tracker.record(n, t0);
+        }
+        // Expected 1..=10 (10 pkts), received 8 -> 200 permille (20%) loss.
+        assert_eq!(tracker.loss_permille(t0 + Duration::from_millis(1200)), 200);
+    }
+
+    #[test]
+    fn reliable_stream_reassembles_256kib_under_loss_and_reorder() {
+        let mut sender = ReliableStreamEndpoint::new(NOISE_STREAM_CONTROL_OR_DIR);
+        let mut receiver = ReliableStreamEndpoint::new(NOISE_STREAM_CONTROL_OR_DIR);
+        let payload: Vec<u8> = (0..(256 * 1024)).map(|i| (i * 37 + 13) as u8).collect();
+        sender.queue_message(&payload).unwrap();
+
+        let mut now = Instant::now();
+        let mut pkt_idx = 0usize;
+        let mut received = None;
+        for _tick in 0..400 {
+            let mut batch = sender.drain_send_packets(now, 32);
+            batch.extend(sender.collect_retransmits(now, 32));
+            // Drop every 5th initial send deterministically and reverse every pair to reorder.
+            batch.reverse();
+            for raw in batch {
+                pkt_idx += 1;
+                if pkt_idx.is_multiple_of(5) {
+                    continue;
+                }
+                let frame = RelDataFrame::decode(&raw).unwrap();
+                receiver.on_data(frame).unwrap();
+            }
+            if let Some(ack) = receiver.take_ack_if_dirty(0) {
+                let fast = sender.on_ack(ack, now);
+                for raw in fast {
+                    let frame = RelDataFrame::decode(&raw).unwrap();
+                    receiver.on_data(frame).unwrap();
+                }
+            }
+            if let Some(msg) = receiver.pop_message() {
+                received = Some(msg);
+                break;
+            }
+            now += Duration::from_millis(30);
+        }
+        assert_eq!(received.expect("256 KiB message reassembled"), payload);
+    }
+}

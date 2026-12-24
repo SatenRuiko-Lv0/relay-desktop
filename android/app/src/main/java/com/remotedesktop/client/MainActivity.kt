@@ -120,7 +120,9 @@ internal class NetworkHandoverTracker {
 internal object DeepLinkIntentGuard {
     fun isSupportedDeepLink(uri: String?): Boolean {
         val trimmed = uri?.trim().orEmpty()
-        return trimmed.startsWith("rp-pair://") || trimmed.startsWith("rp-cfg://")
+        return trimmed.startsWith("rp-pair://") ||
+            trimmed.startsWith("rp-udp://") ||
+            trimmed.startsWith("rp-cfg://")
     }
 
     /**
@@ -381,6 +383,7 @@ class MainActivity : ComponentActivity() {
         rustBridge = RustBridge(
             prefs = getSharedPreferences("relay_desktop_core_prefs", Context.MODE_PRIVATE),
         )
+        com.remotedesktop.client.host.AndroidHostManager.init(applicationContext)
         cursorModel = CursorStateModel()
         appPreferences = AppPreferences(this)
         stickyModifierTracker = StickyModifierTracker(keyEventSender)

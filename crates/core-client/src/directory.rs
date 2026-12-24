@@ -13,8 +13,113 @@ use serde_json::json;
 use sha2::Sha256;
 use tokio::sync::watch;
 
-use core_proto::{IdentityKeypair, PairingBundle, RelayEndpointConfig, VPS_KEY_AUTO_PAIR_CODE};
-use core_transport::{TransportConnector, WssTextChannel};
+use core_proto::{
+    HostPlatform, IdentityKeypair, PairingBundle, RelayEndpointConfig, VPS_KEY_AUTO_PAIR_CODE,
+};
+use core_transport::{NoiseUdpDirectoryChannel, TransportConnector, WssTextChannel};
+
+enum DirChannel {
+    Wss(Box<WssTextChannel>),
+    Noise(NoiseUdpDirectoryChannel),
+}
+
+impl DirChannel {
+    async fn send_text(&mut self, text: impl Into<String>) -> Result<(), core_transport::TransportError> {
+        match self {
+            Self::Wss(ch) => ch.send_text(text).await,
+            Self::Noise(ch) => ch.send_text(text).await,
+        }
+    }
+
+    async fn recv_text(&mut self) -> Result<Option<String>, core_transport::TransportError> {
+        match self {
+            Self::Wss(ch) => ch.recv_text().await,
+            Self::Noise(ch) => ch.recv_text().await,
+        }
+    }
+
+    async fn close(&mut self) {
+        match self {
+            Self::Wss(ch) => ch.close().await,
+            Self::Noise(ch) => ch.close().await,
+        }
+    }
+}
+
+async fn open_dir_stream_with_first_req(
+    endpoint: &RelayEndpointConfig,
+    req_json: &str,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+) -> Result<(DirChannel, Option<String>), ClientError> {
+    if endpoint.is_noise_udp() {
+        let (ch, reply) =
+            NoiseUdpDirectoryChannel::connect_stream_0rtt(endpoint, req_json, connect_timeout)
+                .await?;
+        return Ok((DirChannel::Noise(ch), Some(reply)));
+    }
+    let mut ch = WssTextChannel::connect(endpoint, VPS_DIRECTORY_PATH, connect_timeout).await?;
+    match tokio::time::timeout(io_timeout, ch.send_text(req_json.to_owned())).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            ch.close().await;
+            return Err(err.into());
+        }
+        Err(_) => {
+            ch.close().await;
+            return Err(ClientError::HandshakeTimeout);
+        }
+    }
+    let reply = tokio::time::timeout(io_timeout, ch.recv_text())
+        .await
+        .map_err(|_| ClientError::HandshakeTimeout)?;
+    match reply {
+        Ok(opt) => Ok((DirChannel::Wss(Box::new(ch)), opt)),
+        Err(err) => {
+            ch.close().await;
+            Err(err.into())
+        }
+    }
+}
+
+async fn dir_request_once(
+    endpoint: &RelayEndpointConfig,
+    req_json: String,
+    timeout: Duration,
+) -> Result<String, ClientError> {
+    if endpoint.is_noise_udp() {
+        return Ok(
+            NoiseUdpDirectoryChannel::request_once_0rtt(endpoint, &req_json, timeout).await?,
+        );
+    }
+    let mut ch = WssTextChannel::connect(endpoint, VPS_DIRECTORY_PATH, timeout).await?;
+    let send_res = tokio::time::timeout(timeout, ch.send_text(req_json))
+        .await
+        .map_err(|_| ClientError::HandshakeTimeout)?;
+    if let Err(err) = send_res {
+        ch.close().await;
+        return Err(err.into());
+    }
+    let raw = match tokio::time::timeout(timeout, ch.recv_text()).await {
+        Ok(Ok(Some(txt))) => txt,
+        Ok(Ok(None)) => {
+            ch.close().await;
+            return Err(ClientError::Transport(
+                "directory closed without response".into(),
+            ));
+        }
+        Ok(Err(err)) => {
+            ch.close().await;
+            return Err(err.into());
+        }
+        Err(_) => {
+            ch.close().await;
+            return Err(ClientError::HandshakeTimeout);
+        }
+    };
+    ch.close().await;
+    Ok(raw)
+}
 
 use crate::config::{ClientCredential, CredentialStore, SessionConfig};
 use crate::error::ClientError;
@@ -154,9 +259,10 @@ pub struct OnlineHostEntry {
     pub online_since_ms: u64,
     pub locked: bool,
     pub screen_state: HostScreenState,
+    pub platform: HostPlatform,
 }
 
-/// Live presence snapshot published by a Windows host to the VPS directory.
+/// Live presence snapshot published by a Windows or Android host to the VPS directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostAnnounceStatus {
     pub room_id: String,
@@ -169,6 +275,7 @@ pub struct HostAnnounceStatus {
     pub active_client_name: Option<String>,
     pub locked: bool,
     pub screen_state: HostScreenState,
+    pub platform: HostPlatform,
 }
 
 #[derive(Debug, Deserialize)]
@@ -192,6 +299,8 @@ struct WireOnlineHost {
     locked: bool,
     #[serde(default)]
     screen_state: String,
+    #[serde(default)]
+    platform: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -448,33 +557,7 @@ async fn send_geo_policy_directory_cmd(
     req_json: String,
     timeout: Duration,
 ) -> Result<RelayGeoPolicyStatus, ClientError> {
-    let mut ch = WssTextChannel::connect(endpoint, VPS_DIRECTORY_PATH, timeout).await?;
-    let send_res = tokio::time::timeout(timeout, ch.send_text(req_json))
-        .await
-        .map_err(|_| ClientError::HandshakeTimeout)?;
-    if let Err(err) = send_res {
-        ch.close().await;
-        return Err(err.into());
-    }
-
-    let raw = match tokio::time::timeout(timeout, ch.recv_text()).await {
-        Ok(Ok(Some(txt))) => txt,
-        Ok(Ok(None)) => {
-            ch.close().await;
-            return Err(ClientError::Transport(
-                "directory closed without geo policy response".into(),
-            ));
-        }
-        Ok(Err(err)) => {
-            ch.close().await;
-            return Err(err.into());
-        }
-        Err(_) => {
-            ch.close().await;
-            return Err(ClientError::HandshakeTimeout);
-        }
-    };
-    ch.close().await;
+    let raw = dir_request_once(endpoint, req_json, timeout).await?;
 
     let resp: GeoPolicyWireResponse = serde_json::from_str(&raw)
         .map_err(|e| ClientError::Transport(format!("invalid geo policy response: {e}")))?;
@@ -539,19 +622,12 @@ pub async fn discover_online_hosts(
     endpoint: &RelayEndpointConfig,
     timeout: Duration,
 ) -> Result<Vec<OnlineHostEntry>, ClientError> {
-    let mut ch = WssTextChannel::connect(endpoint, VPS_DIRECTORY_PATH, timeout).await?;
     let req = json!({
         "relay_token": endpoint.relay_token,
         "action": "list_hosts",
     })
     .to_string();
-    ch.send_text(req).await?;
-
-    let raw = tokio::time::timeout(timeout, ch.recv_text())
-        .await
-        .map_err(|_| ClientError::HandshakeTimeout)??
-        .ok_or_else(|| ClientError::Transport("directory closed without response".into()))?;
-    ch.close().await;
+    let raw = dir_request_once(endpoint, req, timeout).await?;
 
     let resp: ListHostsResponse = serde_json::from_str(&raw)
         .map_err(|e| ClientError::Transport(format!("invalid directory response: {e}")))?;
@@ -587,6 +663,7 @@ fn parse_wire_hosts(raw_hosts: Vec<WireOnlineHost>) -> Vec<OnlineHostEntry> {
             online_since_ms: h.online_since_ms,
             locked: h.locked,
             screen_state: HostScreenState::from_wire_str(&h.screen_state),
+            platform: HostPlatform::from_wire_str(&h.platform),
         });
     }
     out
@@ -606,6 +683,7 @@ fn build_announce_json(relay_token: &str, st: &HostAnnounceStatus) -> String {
         "active_client_name": st.active_client_name,
         "locked": st.locked,
         "screen_state": st.screen_state.as_str(),
+        "platform": st.platform.as_str(),
     })
     .to_string()
 }
@@ -774,7 +852,15 @@ async fn run_host_directory_announcer_impl(
             return;
         }
 
-        let conn_res = tokio::select! {
+        let (init_room_id, init_host_pub, init_payload) = {
+            let st = status_rx.borrow_and_update();
+            (
+                st.room_id.clone(),
+                st.host_id_pub,
+                build_announce_json(&endpoint.relay_token, &st),
+            )
+        };
+        let open_res = tokio::select! {
             biased;
             res = shutdown_rx.changed() => {
                 if res.is_err() || *shutdown_rx.borrow() {
@@ -782,11 +868,11 @@ async fn run_host_directory_announcer_impl(
                 }
                 continue;
             }
-            r = WssTextChannel::connect(&endpoint, VPS_DIRECTORY_PATH, connect_timeout) => r,
+            r = open_dir_stream_with_first_req(&endpoint, &init_payload, connect_timeout, io_timeout) => r,
         };
 
-        let mut ch = match conn_res {
-            Ok(c) => c,
+        let (mut ch, first_opt) = match open_res {
+            Ok(pair) => pair,
             Err(err) => {
                 tracing::debug!(error = %err, "vps directory connect failed; retrying");
                 if sleep_or_shutdown(reconnect_delay, &mut shutdown_rx).await {
@@ -796,26 +882,8 @@ async fn run_host_directory_announcer_impl(
             }
         };
 
-        let (init_room_id, init_host_pub, init_payload) = {
-            let st = status_rx.borrow_and_update();
-            (
-                st.room_id.clone(),
-                st.host_id_pub,
-                build_announce_json(&endpoint.relay_token, &st),
-            )
-        };
-        if !matches!(
-            tokio::time::timeout(io_timeout, ch.send_text(init_payload)).await,
-            Ok(Ok(()))
-        ) {
-            ch.close().await;
-            if sleep_or_shutdown(reconnect_delay, &mut shutdown_rx).await {
-                return;
-            }
-            continue;
-        }
-
-        let ack_raw = tokio::time::timeout(io_timeout, ch.recv_text()).await;
+        let ack_raw: Result<Result<Option<String>, core_transport::TransportError>, ()> =
+            Ok(Ok(first_opt));
         match ack_raw {
             Ok(Ok(Some(txt))) => {
                 if let Ok(msg) = serde_json::from_str::<DirectoryServerMsg>(&txt) {
@@ -1049,7 +1117,14 @@ pub async fn run_directory_watcher_with_quality<FHosts, FPreview>(
             return;
         }
 
-        let conn_res = tokio::select! {
+        let initial_quality = *quality_rx.borrow_and_update();
+        let sub_req = json!({
+            "relay_token": endpoint.relay_token,
+            "action": "watch_directory",
+            "preview_quality": initial_quality.as_str(),
+        })
+        .to_string();
+        let open_res = tokio::select! {
             biased;
             res = shutdown_rx.changed() => {
                 if res.is_err() || *shutdown_rx.borrow() {
@@ -1057,11 +1132,11 @@ pub async fn run_directory_watcher_with_quality<FHosts, FPreview>(
                 }
                 continue;
             }
-            r = WssTextChannel::connect(&endpoint, VPS_DIRECTORY_PATH, DIRECTORY_CONNECT_TIMEOUT) => r,
+            r = open_dir_stream_with_first_req(&endpoint, &sub_req, DIRECTORY_CONNECT_TIMEOUT, DIRECTORY_IO_TIMEOUT) => r,
         };
 
-        let mut ch = match conn_res {
-            Ok(c) => c,
+        let (mut ch, first_opt) = match open_res {
+            Ok(pair) => pair,
             Err(err) => {
                 tracing::debug!(error = %err, "directory watcher connect failed; retrying");
                 if sleep_or_shutdown(backoff, &mut shutdown_rx).await {
@@ -1072,26 +1147,8 @@ pub async fn run_directory_watcher_with_quality<FHosts, FPreview>(
             }
         };
 
-        let initial_quality = *quality_rx.borrow_and_update();
-        let sub_req = json!({
-            "relay_token": endpoint.relay_token,
-            "action": "watch_directory",
-            "preview_quality": initial_quality.as_str(),
-        })
-        .to_string();
-        if !matches!(
-            tokio::time::timeout(DIRECTORY_IO_TIMEOUT, ch.send_text(sub_req)).await,
-            Ok(Ok(()))
-        ) {
-            ch.close().await;
-            if sleep_or_shutdown(backoff, &mut shutdown_rx).await {
-                return;
-            }
-            backoff = (backoff * 2).min(Duration::from_secs(8));
-            continue;
-        }
-
-        let first = tokio::time::timeout(DIRECTORY_IO_TIMEOUT, ch.recv_text()).await;
+        let first: Result<Result<Option<String>, core_transport::TransportError>, ()> =
+            Ok(Ok(first_opt));
         match first {
             Ok(Ok(Some(txt))) => match serde_json::from_str::<WatcherServerMsg>(&txt) {
                 Ok(msg) if msg.ok == Some(false) => {

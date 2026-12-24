@@ -418,6 +418,10 @@
       <span>🛡️</span><span>设备与记录</span>
       <span class="nav-badge" id="devCountBadge">0</span>
     </button>
+    <button class="nav-btn" data-tab="remote" onclick="switchTab('remote')">
+      <span>📱</span><span>远程控制</span>
+      <span class="nav-badge" id="remoteCountBadge">0</span>
+    </button>
     <button class="nav-btn" data-tab="settings" onclick="switchTab('settings')">
       <span>⚙️</span><span>高级设置</span>
     </button>
@@ -482,14 +486,31 @@
       </div>
 
       <div class="card">
-        <h2 class="card-title">🔑 个人 VPS 接入码（长期有效，免过期）</h2>
+        <h2 class="card-title">🔑 中继域名与认证密钥（域名可随时修改）</h2>
         <p class="card-desc">
-          粘贴你的 VPS 生成的 <code>rp-cfg://v1/...</code> 密钥。电脑与手机输入同一个接入码后，手机打开即可看到本机并一键直连（全程 E2EE 端到端加密）。
+          中继地址支持域名/IPv4/IPv6（默认端口 <code>9444/UDP</code>，本地 DNS 自动双栈竞速），可单独修改无需重签 VPS 密钥。密钥栏支持填写 <code>rp-key://v1/...</code> 或直接粘贴完整 <code>rp-udp://v1/...</code>（兼容旧版 <code>rp-cfg://v1/...</code>）。
         </p>
-        <textarea id="vpsUriInput" placeholder="粘贴 rp-cfg://v1/..."></textarea>
+        <div style="display:grid;gap:10px;">
+          <div>
+            <label for="vpsAddrInput" style="display:block;font-size:12px;color:var(--sub);margin-bottom:4px;">中继域名 / 地址（如 jp.example.com 或 jp.example.com:9444）</label>
+            <input id="vpsAddrInput" type="text" placeholder="jp.example.com" style="width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:var(--surface);color:var(--text);font-size:13.5px;box-sizing:border-box;" />
+          </div>
+          <div>
+            <label for="vpsUriInput" style="display:block;font-size:12px;color:var(--sub);margin-bottom:4px;">认证密钥（rp-key://v1/...）</label>
+            <textarea id="vpsUriInput" placeholder="粘贴 rp-key://v1/...（或 rp-udp://v1/... / 旧版 rp-cfg://v1/...）"></textarea>
+          </div>
+          <div class="row" style="align-items:center;gap:10px;flex-wrap:wrap;">
+            <label for="fecModeSelect" style="font-size:12.5px;color:var(--sub);">抗丢包 RS-FEC：</label>
+            <select id="fecModeSelect" onchange="saveFecMode(this.value)" style="padding:7px 10px;border-radius:9px;border:1px solid var(--line);background:var(--surface);color:var(--text);font-size:13px;">
+              <option value="auto">自动（推荐，VLESS/TCP 零冗余，丢包自动启用）</option>
+              <option value="always">始终开启</option>
+              <option value="off">关闭</option>
+            </select>
+          </div>
+        </div>
         <div class="row" style="margin-top:12px;">
           <button class="btn primary" onclick="saveVpsConfig()">保存并上线</button>
-          <button class="btn soft" onclick="copyCurrentUri()">复制当前接入码</button>
+          <button class="btn soft" onclick="copyCurrentUri()">复制当前密钥</button>
           <button class="btn ghost" onclick="clearVpsConfig()">断开节点</button>
         </div>
       </div>
@@ -502,7 +523,7 @@
               <span class="pill accent" id="geoStatusPill">检测中</span>
             </h2>
             <p class="card-desc" style="margin-bottom:10px;">
-              仅中国大陆 IP 归类为 CN（港澳台按海外处理）；被拦截连接在 TLS/QUIC 握手前静默丢弃
+              仅中国大陆 IP 归类为 CN（港澳台按海外处理）；被拦截连接在单口 Noise 0-RTT UDP 握手前静默丢弃
             </p>
           </div>
           <button type="button" class="btn ghost" id="btnGeoRefresh" onclick="refreshGeoPolicy()">刷新</button>
@@ -713,6 +734,49 @@
         默认以标准用户模式安装即用，无需 UAC 提权弹窗。受 Windows 系统安全限制，任务管理器或 UAC 授权窗口需在本机操作确认。
       </p>
     </section>
+
+    <!-- TAB 4: 远程控制（WebCodecs 电脑控手机 / 电脑） -->
+    <section class="page" id="page-remote">
+      <div class="row-between" style="margin-bottom:16px;">
+        <div>
+          <h1 class="page-title" style="margin:0;">远程控制</h1>
+          <p class="page-sub" style="margin:4px 0 0;">通过本机 Noise-IKpsk2 0-RTT 通道，用浏览器 WebCodecs 硬解直控手机或其它电脑</p>
+        </div>
+        <button class="btn soft" onclick="refreshRemoteHosts()">刷新设备</button>
+      </div>
+
+      <div id="remoteDeviceListCard" class="card">
+        <div id="remoteHostGrid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:12px;">
+          <div style="color:var(--sub);font-size:13px;">点击「刷新设备」发现同一中继下的在线手机与电脑…</div>
+        </div>
+      </div>
+
+      <div id="remoteViewerCard" class="card" style="display:none;padding:12px;">
+        <div class="row-between" style="margin-bottom:8px;flex-wrap:wrap;gap:8px;">
+          <div style="display:flex;align-items:center;gap:8px;font-size:13px;">
+            <strong id="viewerTitle">远程画面</strong>
+            <span id="viewerStats" style="color:var(--sub);font-family:monospace;">连接中…</span>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+            <button class="btn ghost" id="btnAndBack" onclick="viewerSendKey(0xA6)" style="padding:5px 9px;font-size:12px;">返回</button>
+            <button class="btn ghost" id="btnAndHome" onclick="viewerSendKey(0xAC)" style="padding:5px 9px;font-size:12px;">主页</button>
+            <button class="btn ghost" id="btnAndRecent" onclick="viewerSendKey(0x7C)" style="padding:5px 9px;font-size:12px;">多任务</button>
+            <button class="btn ghost" id="btnAndScreenOff" onclick="viewerToggleScreenOff()" style="padding:5px 9px;font-size:12px;">息屏省电</button>
+            <button class="btn ghost" id="btnAndVolDown" onclick="viewerSendKey(0xAE)" style="padding:5px 9px;font-size:12px;">音量-</button>
+            <button class="btn ghost" id="btnAndVolUp" onclick="viewerSendKey(0xAF)" style="padding:5px 9px;font-size:12px;">音量+</button>
+            <button class="btn ghost" onclick="viewerSendAction('lock')" style="padding:5px 9px;font-size:12px;">锁屏</button>
+            <button class="btn ghost" onclick="viewerUnlockPrompt()" style="padding:5px 9px;font-size:12px;">解锁</button>
+            <button class="btn ghost" onclick="viewerSendTextPrompt()" style="padding:5px 9px;font-size:12px;">发文字</button>
+            <button class="btn ghost" onclick="viewerFullscreen()" style="padding:5px 9px;font-size:12px;">全屏</button>
+            <button class="btn soft" onclick="disconnectViewer()" style="padding:5px 9px;font-size:12px;color:var(--danger);">断开</button>
+          </div>
+        </div>
+        <div id="viewerStage" style="background:#000;border-radius:12px;overflow:hidden;display:flex;align-items:center;justify-content:center;min-height:420px;max-height:76vh;">
+          <canvas id="remoteCanvas" tabindex="0" style="max-width:100%;max-height:76vh;outline:none;cursor:crosshair;touch-action:none;"></canvas>
+        </div>
+        <div id="viewerErrHint" style="display:none;color:var(--danger);font-size:12px;margin-top:8px;"></div>
+      </div>
+    </section>
   </main>
 </div>
 <div class="toast" id="toast"></div>
@@ -833,12 +897,23 @@ function apiFetch(url, opts = {}) {
   return fetch(url, Object.assign({}, opts, { headers }));
 }
 
-document.getElementById('vpsUriInput').addEventListener('input', () => { vpsInputDirty = true; });
+document.getElementById('vpsAddrInput').addEventListener('input', () => { vpsInputDirty = true; });
+document.getElementById('vpsUriInput').addEventListener('input', (e) => {
+  vpsInputDirty = true;
+  const val = (e.target.value || '').trim();
+  if (val.startsWith('rp-udp://v1/') && val.includes('#')) {
+    const rest = val.slice('rp-udp://v1/'.length);
+    const hashIdx = rest.indexOf('#');
+    document.getElementById('vpsAddrInput').value = rest.slice(0, hashIdx);
+    e.target.value = 'rp-key://v1/' + rest.slice(hashIdx + 1);
+  }
+});
 document.getElementById('hostNameInput').addEventListener('input', () => { hostNameDirty = true; });
 
 function switchTab(name) {
   document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
   document.querySelectorAll('.page').forEach(p => p.classList.toggle('active', p.id === 'page-' + name));
+  if (name === 'remote') refreshRemoteHosts();
 }
 
 let toastTimer = null;
@@ -1443,7 +1518,14 @@ async function refresh() {
     const hostName = st.host_name || '本机远程主机';
     document.getElementById('heroHostName').textContent = hostName;
     if (!hostNameDirty) document.getElementById('hostNameInput').value = hostName;
-    if (!vpsInputDirty && st.relay_cfg_uri) document.getElementById('vpsUriInput').value = st.relay_cfg_uri;
+    if (!vpsInputDirty) {
+      document.getElementById('vpsAddrInput').value = st.relay_addr || '';
+      document.getElementById('vpsUriInput').value = st.relay_key_uri || st.relay_cfg_uri || '';
+    }
+    if (st.fec_mode) {
+      const fecSel = document.getElementById('fecModeSelect');
+      if (fecSel && document.activeElement !== fecSel) fecSel.value = st.fec_mode;
+    }
 
     const dot = document.getElementById('sideDot');
     const onlineBadge = document.getElementById('onlineBadge');
@@ -1664,17 +1746,32 @@ async function refresh() {
   } catch (_) {}
 }
 
-async function saveVpsConfig() {
-  const uri = document.getElementById('vpsUriInput').value.trim();
-  if (!uri) { showToast('请先粘贴 rp-cfg://v1/... 接入码'); return; }
+async function saveFecMode(mode) {
   const r = await apiFetch('/host/config', {
     method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({ relay_cfg_uri: uri })
+    body: JSON.stringify({ fec_mode: mode })
+  });
+  const j = await r.json();
+  if (!j.ok) { showToast(j.error || 'FEC 设置保存失败'); return; }
+  showToast('RS-FEC 模式已更新，正在生效...');
+  setTimeout(refresh, 600);
+}
+
+async function saveVpsConfig() {
+  const addr = document.getElementById('vpsAddrInput').value.trim();
+  const keyOrUri = document.getElementById('vpsUriInput').value.trim();
+  if (!addr && !keyOrUri) { showToast('请填写中继域名或粘贴接入密钥'); return; }
+  const payload = (keyOrUri.startsWith('rp-cfg://') || keyOrUri.startsWith('rp-udp://')) && !addr
+    ? { relay_cfg_uri: keyOrUri }
+    : { relay_addr: addr, relay_key_uri: keyOrUri };
+  const r = await apiFetch('/host/config', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(payload)
   });
   const j = await r.json();
   if (!j.ok) { showToast(j.error || '保存失败'); return; }
   vpsInputDirty = false;
-  showToast(j.restarting ? 'VPS 接入码已保存，正在重连上线...' : 'VPS 接入码已更新');
+  showToast(j.restarting ? '中继配置已保存，正在重连上线...' : '中继配置已更新');
   setTimeout(refresh, 700);
   setTimeout(refreshGeoPolicy, 1200);
 }
@@ -1682,11 +1779,12 @@ async function saveVpsConfig() {
 async function clearVpsConfig() {
   const r = await apiFetch('/host/config', {
     method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({ relay_cfg_uri: '' })
+    body: JSON.stringify({ relay_addr: '', relay_key_uri: '', relay_cfg_uri: '' })
   });
   const j = await r.json();
   if (j.ok) {
     vpsInputDirty = false;
+    document.getElementById('vpsAddrInput').value = '';
     document.getElementById('vpsUriInput').value = '';
     showToast('已断开 VPS 节点');
     renderGeoPolicy({ ok: false, supported: false });
@@ -1833,6 +1931,315 @@ async function createLegacyPair() {
   pre.textContent = j.pair_uri || '';
   box.replaceChildren(info, pre);
 }
+
+// === Remote Viewer (WebCodecs H.264/HEVC controller for Android & Windows hosts) ===
+let viewerWs = null;
+let viewerDecoder = null;
+let viewerPlatform = 'windows';
+let viewerScreenOff = false;
+let viewerCanvasW = 1080;
+let viewerCanvasH = 2400;
+let viewerPointerDown = false;
+
+async function refreshRemoteHosts() {
+  if (!relayIpcToken) return;
+  const grid = document.getElementById('remoteHostGrid');
+  if (!grid) return;
+  try {
+    const r = await apiFetch('/host/remote/hosts');
+    const j = await r.json();
+    const hosts = (j && j.hosts) ? j.hosts : [];
+    const badge = document.getElementById('remoteCountBadge');
+    const remoteOnly = hosts.filter(h => !h.is_self);
+    if (badge) badge.textContent = String(remoteOnly.length);
+    if (!j.ok) {
+      grid.textContent = j.error || '拉取在线设备失败';
+      return;
+    }
+    if (!hosts.length) {
+      grid.textContent = '当前中继下暂无在线设备';
+      return;
+    }
+    grid.replaceChildren(...hosts.map(h => {
+      const card = document.createElement('div');
+      card.style.cssText = 'padding:14px;border-radius:14px;border:1px solid var(--card-border);background:var(--input-bg);display:flex;flex-direction:column;gap:6px;';
+      const isAnd = h.platform === 'android';
+      const title = document.createElement('div');
+      title.style.cssText = 'font-weight:700;font-size:14px;display:flex;align-items:center;gap:6px;';
+      title.textContent = (isAnd ? '📱 ' : '🖥️ ') + (h.host_name || h.room_id) + (h.is_self ? '（本机）' : '');
+      const meta = document.createElement('div');
+      meta.style.cssText = 'font-size:12px;color:var(--sub);';
+      meta.textContent = `${isAnd ? 'Android 被控端' : 'Windows 主机'} · ${h.width}×${h.height} · ${h.fps}Hz` + (h.locked ? ' · 已锁屏' : '');
+      card.append(title, meta);
+      if (!h.is_self) {
+        const btn = document.createElement('button');
+        btn.className = 'btn';
+        btn.style.cssText = 'margin-top:4px;padding:7px 12px;font-size:12.5px;';
+        btn.textContent = '立即控制';
+        btn.onclick = () => connectViewer(h);
+        card.append(btn);
+      }
+      return card;
+    }));
+  } catch (e) {
+    grid.textContent = '查询失败: ' + e;
+  }
+}
+
+function buildAvcCodecString(extradata) {
+  for (let i = 0; i + 7 < extradata.length; i++) {
+    const start4 = extradata[i] === 0 && extradata[i+1] === 0 && extradata[i+2] === 0 && extradata[i+3] === 1;
+    const start3 = extradata[i] === 0 && extradata[i+1] === 0 && extradata[i+2] === 1;
+    const off = start4 ? i + 4 : (start3 ? i + 3 : -1);
+    if (off >= 0 && off + 3 < extradata.length && (extradata[off] & 0x1F) === 7) {
+      const hex = n => n.toString(16).padStart(2, '0');
+      return `avc1.${hex(extradata[off+1])}${hex(extradata[off+2])}${hex(extradata[off+3])}`;
+    }
+  }
+  return 'avc1.42e028';
+}
+
+function connectViewer(host) {
+  disconnectViewer();
+  viewerPlatform = host.platform || 'windows';
+  viewerScreenOff = false;
+  document.getElementById('remoteDeviceListCard').style.display = 'none';
+  document.getElementById('remoteViewerCard').style.display = '';
+  document.getElementById('viewerTitle').textContent = (viewerPlatform === 'android' ? '📱 ' : '🖥️ ') + (host.host_name || host.room_id);
+  document.getElementById('viewerStats').textContent = '正在连接…';
+  document.getElementById('viewerErrHint').style.display = 'none';
+  const showAnd = viewerPlatform === 'android';
+  ['btnAndBack','btnAndHome','btnAndRecent','btnAndScreenOff','btnAndVolDown','btnAndVolUp'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.style.display = showAnd ? '' : 'none';
+  });
+
+  if (typeof VideoDecoder === 'undefined') {
+    const err = document.getElementById('viewerErrHint');
+    err.textContent = '当前 WebView 不支持 WebCodecs VideoDecoder，请使用新版 Edge/Chrome 访问本页面。';
+    err.style.display = '';
+    return;
+  }
+
+  const canvas = document.getElementById('remoteCanvas');
+  const ctx = canvas.getContext('2d');
+  const qs = new URLSearchParams({
+    room_id: host.room_id,
+    host_id_pub_hex: host.host_id_pub_hex,
+    platform: viewerPlatform,
+    token: relayIpcToken,
+  });
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  viewerWs = new WebSocket(`${proto}//${location.host}/ws/viewer?${qs.toString()}`);
+  viewerWs.binaryType = 'arraybuffer';
+
+  let waitKeyFrame = true;
+  viewerDecoder = new VideoDecoder({
+    output: frame => {
+      if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+        canvas.width = frame.displayWidth;
+        canvas.height = frame.displayHeight;
+        viewerCanvasW = frame.displayWidth;
+        viewerCanvasH = frame.displayHeight;
+      }
+      ctx.drawImage(frame, 0, 0);
+      frame.close();
+    },
+    error: e => {
+      console.warn('VideoDecoder error', e);
+      waitKeyFrame = true;
+      viewerSend({ type: 'request_idr' });
+    },
+  });
+
+  viewerWs.onmessage = ev => {
+    if (typeof ev.data === 'string') {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'stats') {
+          document.getElementById('viewerStats').textContent =
+            `${msg.direct_path && msg.direct_path !== 'None' ? msg.direct_path : (msg.transport || 'UDP')} · ${msg.rtt_ms || 0}ms · ${msg.rx_video_frames || 0}f`;
+        } else if (msg.type === 'state') {
+          document.getElementById('viewerStats').textContent = msg.state;
+        } else if (msg.type === 'error') {
+          const err = document.getElementById('viewerErrHint');
+          err.textContent = msg.error || '连接错误';
+          err.style.display = '';
+        }
+      } catch {}
+      return;
+    }
+    const buf = new Uint8Array(ev.data);
+    if (buf.length < 7) return;
+    if (buf[0] === 0x01) {
+      const codecId = buf[1];
+      const w = (buf[2] << 8) | buf[3];
+      const h = (buf[4] << 8) | buf[5];
+      const extradata = buf.slice(7);
+      const codecStr = codecId === 1 ? 'hev1.1.6.L120.90' : buildAvcCodecString(extradata);
+      try {
+        viewerDecoder.configure({
+          codec: codecStr,
+          codedWidth: w,
+          codedHeight: h,
+          optimizeForLatency: true,
+        });
+        waitKeyFrame = true;
+      } catch (e) {
+        const err = document.getElementById('viewerErrHint');
+        err.textContent = `解码器配置失败 (${codecStr}): ${e}`;
+        err.style.display = '';
+      }
+    } else if (buf[0] === 0x02 && buf.length > 10 && viewerDecoder && viewerDecoder.state === 'configured') {
+      const isKey = (buf[1] & 1) === 1;
+      if (waitKeyFrame && !isKey) return;
+      if (isKey) waitKeyFrame = false;
+      const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+      const ts = Number(view.getBigUint64(2, false));
+      const payload = buf.slice(10);
+      try {
+        viewerDecoder.decode(new EncodedVideoChunk({
+          type: isKey ? 'key' : 'delta',
+          timestamp: ts,
+          data: payload,
+        }));
+      } catch (e) {
+        waitKeyFrame = true;
+        viewerSend({ type: 'request_idr' });
+      }
+    }
+  };
+  viewerWs.onclose = () => {
+    document.getElementById('viewerStats').textContent = '已断开';
+  };
+  canvas.focus();
+}
+
+function disconnectViewer() {
+  if (viewerWs) { try { viewerWs.close(); } catch {} viewerWs = null; }
+  if (viewerDecoder) { try { viewerDecoder.close(); } catch {} viewerDecoder = null; }
+  viewerPointerDown = false;
+  const list = document.getElementById('remoteDeviceListCard');
+  const view = document.getElementById('remoteViewerCard');
+  if (list) list.style.display = '';
+  if (view) view.style.display = 'none';
+}
+
+function viewerSend(obj) {
+  if (viewerWs && viewerWs.readyState === WebSocket.OPEN) {
+    viewerWs.send(JSON.stringify(obj));
+  }
+}
+
+function viewerSendKey(vk) {
+  viewerSend({ type: 'key', vk, pressed: true });
+  setTimeout(() => viewerSend({ type: 'key', vk, pressed: false }), 25);
+}
+
+function viewerToggleScreenOff() {
+  viewerScreenOff = !viewerScreenOff;
+  viewerSend({ type: 'display_config', target_width: viewerCanvasW, target_height: viewerCanvasH, fps: 60, privacy_screen: viewerScreenOff });
+  const btn = document.getElementById('btnAndScreenOff');
+  if (btn) btn.textContent = viewerScreenOff ? '点亮屏幕' : '息屏省电';
+}
+
+function viewerSendAction(action) {
+  viewerSend({ type: 'system_action', action });
+}
+
+function viewerUnlockPrompt() {
+  const pwd = prompt('输入远端设备解锁密码或 PIN：');
+  if (pwd) viewerSend({ type: 'system_action', action: 'unlock', credential: pwd });
+}
+
+function viewerSendTextPrompt() {
+  const txt = prompt('输入要发送到远端的文字（支持中文）：');
+  if (txt) viewerSend({ type: 'unicode', text: txt });
+}
+
+function viewerFullscreen() {
+  const stage = document.getElementById('viewerStage');
+  if (stage && stage.requestFullscreen) stage.requestFullscreen().catch(() => {});
+}
+
+(function bindViewerCanvas() {
+  const canvas = document.getElementById('remoteCanvas');
+  if (!canvas) return;
+  const toNorm = ev => {
+    const r = canvas.getBoundingClientRect();
+    const x = Math.max(0, Math.min(65535, Math.round(((ev.clientX - r.left) / Math.max(1, r.width)) * 65535)));
+    const y = Math.max(0, Math.min(65535, Math.round(((ev.clientY - r.top) / Math.max(1, r.height)) * 65535)));
+    return { x, y };
+  };
+  canvas.addEventListener('contextmenu', ev => {
+    ev.preventDefault();
+    if (viewerPlatform === 'android') viewerSendKey(0xA6);
+  });
+  canvas.addEventListener('pointerdown', ev => {
+    canvas.setPointerCapture(ev.pointerId);
+    canvas.focus();
+    const { x, y } = toNorm(ev);
+    viewerPointerDown = true;
+    if (viewerPlatform === 'android') {
+      if (ev.button === 2) { viewerSendKey(0xA6); return; }
+      viewerSend({ type: 'touch', points: [{ id: 1, phase: 'down', x, y }] });
+    } else {
+      viewerSend({ type: 'mouse_abs', x, y });
+      viewerSend({ type: 'mouse_btn', button: ev.button === 2 ? 'right' : (ev.button === 1 ? 'middle' : 'left'), pressed: true });
+    }
+  });
+  canvas.addEventListener('pointermove', ev => {
+    const { x, y } = toNorm(ev);
+    if (viewerPlatform === 'android') {
+      if (viewerPointerDown) viewerSend({ type: 'touch', points: [{ id: 1, phase: 'move', x, y }] });
+    } else {
+      viewerSend({ type: 'mouse_abs', x, y });
+    }
+  });
+  const endPtr = ev => {
+    if (!viewerPointerDown) return;
+    viewerPointerDown = false;
+    const { x, y } = toNorm(ev);
+    if (viewerPlatform === 'android') {
+      viewerSend({ type: 'touch', points: [{ id: 1, phase: 'up', x, y }] });
+    } else {
+      viewerSend({ type: 'mouse_btn', button: ev.button === 2 ? 'right' : (ev.button === 1 ? 'middle' : 'left'), pressed: false });
+    }
+  };
+  canvas.addEventListener('pointerup', endPtr);
+  canvas.addEventListener('pointercancel', endPtr);
+  canvas.addEventListener('wheel', ev => {
+    ev.preventDefault();
+    viewerSend({ type: 'mouse_wheel', dx: Math.round(-ev.deltaX), dy: Math.round(-ev.deltaY) });
+  }, { passive: false });
+  const domKeyToVk = ev => {
+    if (ev.key === 'Backspace') return 0x08;
+    if (ev.key === 'Tab') return 0x09;
+    if (ev.key === 'Enter') return 0x0D;
+    if (ev.key === 'Escape') return viewerPlatform === 'android' ? 0xA6 : 0x1B;
+    if (ev.key === ' ') return 0x20;
+    if (ev.key === 'ArrowLeft') return 0x25;
+    if (ev.key === 'ArrowUp') return 0x26;
+    if (ev.key === 'ArrowRight') return 0x27;
+    if (ev.key === 'ArrowDown') return 0x28;
+    if (ev.key.length === 1) return ev.key.toUpperCase().charCodeAt(0);
+    return 0;
+  };
+  canvas.addEventListener('keydown', ev => {
+    const vk = domKeyToVk(ev);
+    if (vk) {
+      ev.preventDefault();
+      viewerSend({ type: 'key', vk, pressed: true });
+    }
+  });
+  canvas.addEventListener('keyup', ev => {
+    const vk = domKeyToVk(ev);
+    if (vk) {
+      ev.preventDefault();
+      viewerSend({ type: 'key', vk, pressed: false });
+    }
+  });
+})();
 
 let pollTimer = null;
 function startPolling() {

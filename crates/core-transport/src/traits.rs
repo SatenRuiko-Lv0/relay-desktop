@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use core_proto::{Channel, LanCandidates, RelayEndpointConfig, RelayReply, RelayStatus, Role};
+use core_proto::{Channel, FecMode, LanCandidates, RelayEndpointConfig, RelayReply, RelayStatus, Role};
 
 use tokio::sync::{watch, MutexGuard};
 
@@ -128,6 +128,8 @@ pub enum TransportMode {
     /// RustDesk-style zero-copy Raw TCP relay (`RPT1`) multiplexed on the relay TCP port,
     /// with automatic P2P/LAN upgrade and transparent WSS fallback for legacy servers/proxies.
     TcpRelay,
+    /// Single-port zero-certificate `Noise-IKpsk2` true 0-RTT pure-UDP relay (`<= 1150B` packets).
+    NoiseUdp,
 }
 
 /// Active transport path kind.
@@ -136,9 +138,11 @@ pub enum TransportKind {
     Wss,
     Quic,
     TcpRelay,
+    NoiseUdp,
     WssLanDirect,
     QuicLanDirect,
     TcpLanDirect,
+    NoiseUdpLanDirect,
     Mock,
 }
 
@@ -235,6 +239,8 @@ pub struct TransportConnectConfig {
     pub lan_upgrade_control: bool,
     /// RFC 5389 public UDP STUN servers queried in parallel with self-hosted relay STUN.
     pub stun_servers: Vec<String>,
+    /// Adaptive RS-FEC parity mode for unreliable UDP media datagrams.
+    pub fec_mode: FecMode,
 }
 
 impl TransportConnectConfig {
@@ -265,6 +271,7 @@ impl TransportConnectConfig {
             lan_allow_private_self_signed: false,
             lan_upgrade_control: false,
             stun_servers: crate::stun::default_stun_servers(),
+            fec_mode: FecMode::Auto,
         }
     }
 }

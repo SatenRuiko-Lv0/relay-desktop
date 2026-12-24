@@ -32,6 +32,31 @@ object GlassIcons {
     // Navigation & Shell
     // -------------------------------------------------------------------------
 
+    /** Thin-bezel smartphone + home pill (SF Symbols: iphone) for Android hosts. */
+    val Smartphone: ImageVector by lazy {
+        icon("Smartphone") {
+            path(
+                stroke = strokeBrush,
+                strokeLineWidth = W,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(8.0f, 3.0f)
+                horizontalLineTo(16.0f)
+                curveTo(17.2f, 3.0f, 18.0f, 3.8f, 18.0f, 5.0f)
+                verticalLineTo(19.0f)
+                curveTo(18.0f, 20.2f, 17.2f, 21.0f, 16.0f, 21.0f)
+                horizontalLineTo(8.0f)
+                curveTo(6.8f, 21.0f, 6.0f, 20.2f, 6.0f, 19.0f)
+                verticalLineTo(5.0f)
+                curveTo(6.0f, 3.8f, 6.8f, 3.0f, 8.0f, 3.0f)
+                close()
+                moveTo(10.5f, 18.2f)
+                horizontalLineTo(13.5f)
+            }
+        }
+    }
+
     /** Thin-bezel monitor + clean stand (SF Symbols: display). */
     val Display: ImageVector by lazy {
         icon("Display") {
@@ -1444,6 +1469,7 @@ object GlassIcons {
             "MoreHoriz" to MoreHoriz,
             "Volume" to Volume,
             "VolumeMute" to VolumeMute,
+            "Smartphone" to Smartphone,
         )
     }
 }

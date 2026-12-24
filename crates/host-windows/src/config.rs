@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Once, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use core_proto::{IdentityKeypair, RelayEndpointConfig, RELAY_CONFIG_URI_PREFIX};
+use core_proto::{
+    FecMode, IdentityKeypair, RelayEndpointConfig, RELAY_CONFIG_URI_PREFIX, RELAY_UDP_URI_PREFIX,
+};
 use core_transport::TransportMode;
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -71,6 +73,8 @@ pub struct HostConfig {
     /// When `true` in `mock_capture` mode, `MockCapturer::capture_next` yields the first frame
     /// and returns `Ok(None)` thereafter (simulating DXGI `WAIT_TIMEOUT` on a totally still desktop).
     pub mock_timeout_after_first: bool,
+    /// Adaptive RS-FEC parity mode for `Noise-IKpsk2` UDP media datagrams.
+    pub fec_mode: FecMode,
 }
 
 impl Default for HostConfig {
@@ -97,6 +101,7 @@ impl Default for HostConfig {
             allow_vps_key_connect: true,
             mock_monitors: Vec::new(),
             mock_timeout_after_first: false,
+            fec_mode: FecMode::Auto,
         }
     }
 }
@@ -170,6 +175,8 @@ pub struct HostSettings {
     pub allow_vps_key_connect: bool,
     #[serde(default = "default_true")]
     pub lan_probe: bool,
+    #[serde(default)]
+    pub fec_mode: FecMode,
 }
 
 fn default_fps_60() -> u8 {
@@ -188,6 +195,7 @@ impl Default for HostSettings {
             fps: 60,
             allow_vps_key_connect: true,
             lan_probe: true,
+            fec_mode: FecMode::Auto,
         }
     }
 }
@@ -706,19 +714,21 @@ pub fn load_relay_endpoint(arg: &str) -> Result<RelayEndpointConfig, HostError> 
     if trimmed.is_empty() {
         return Err(HostError::Config("relay_cfg must not be empty".into()));
     }
-    if trimmed.starts_with(RELAY_CONFIG_URI_PREFIX) {
+    if trimmed.starts_with(RELAY_CONFIG_URI_PREFIX) || trimmed.starts_with(RELAY_UDP_URI_PREFIX) {
         return RelayEndpointConfig::from_uri(trimmed).map_err(HostError::from);
     }
 
     let path = Path::new(trimmed);
     let content = fs::read_to_string(path).map_err(|e| {
         HostError::Config(format!(
-            "relay_cfg '{}' is neither a valid rp-cfg:// URI nor a readable file: {e}",
+            "relay_cfg '{}' is neither a valid rp-udp:///rp-cfg:// URI nor a readable file: {e}",
             trimmed
         ))
     })?;
     let content_trimmed = content.trim();
-    if content_trimmed.starts_with(RELAY_CONFIG_URI_PREFIX) {
+    if content_trimmed.starts_with(RELAY_CONFIG_URI_PREFIX)
+        || content_trimmed.starts_with(RELAY_UDP_URI_PREFIX)
+    {
         return RelayEndpointConfig::from_uri(content_trimmed).map_err(HostError::from);
     }
     if content_trimmed.starts_with('{') {
@@ -748,7 +758,10 @@ pub fn load_relay_endpoint(arg: &str) -> Result<RelayEndpointConfig, HostError> 
         let key = k.trim();
         let val = v.trim().trim_matches('"').trim_matches('\'');
         match key {
-            "cfg_uri" if val.starts_with(RELAY_CONFIG_URI_PREFIX) => {
+            "cfg_uri" | "udp_uri"
+                if val.starts_with(RELAY_CONFIG_URI_PREFIX)
+                    || val.starts_with(RELAY_UDP_URI_PREFIX) =>
+            {
                 return RelayEndpointConfig::from_uri(val).map_err(HostError::from);
             }
             "public_host" => public_host = Some(val.to_string()),
@@ -807,6 +820,7 @@ pub fn load_relay_endpoint(arg: &str) -> Result<RelayEndpointConfig, HostError> 
         relay_token: token,
         tls_sha256,
         allow_insecure_local,
+        noise_pub: None,
     };
     ep.validate()?;
     Ok(ep)
@@ -833,6 +847,7 @@ mod tests {
             relay_token: "tok123".into(),
             tls_sha256: Some([0xabu8; 32]),
             allow_insecure_local: false,
+            noise_pub: None,
         };
         let uri = ep.to_uri().unwrap();
         assert_eq!(load_relay_endpoint(&uri).unwrap(), ep);

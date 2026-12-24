@@ -394,6 +394,19 @@ pub struct OnlineHostInfo {
     pub locked: bool,
     #[serde(default)]
     pub screen_state: String,
+    #[serde(default = "default_host_platform")]
+    pub platform: String,
+}
+
+fn default_host_platform() -> String {
+    "windows".to_string()
+}
+
+pub fn sanitize_host_platform(raw: Option<&str>) -> String {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("android") => "android".to_string(),
+        _ => "windows".to_string(),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -436,6 +449,8 @@ pub struct RelayHub {
     inner: Mutex<HubInner>,
     quic_conns: Mutex<HashMap<u64, quinn::Connection>>,
     quic_media_peers: Mutex<HashMap<u64, (u64, quinn::Connection)>>,
+    noise_conns: Mutex<HashMap<u64, mpsc::Sender<Bytes>>>,
+    noise_media_peers: Mutex<HashMap<u64, (u64, mpsc::Sender<Bytes>)>>,
     global_conn_sem: Arc<Semaphore>,
     per_ip_sems: Mutex<HashMap<IpAddr, Arc<Semaphore>>>,
     max_conns_per_ip: usize,
@@ -507,6 +522,8 @@ impl RelayHub {
             inner: Mutex::new(HubInner::default()),
             quic_conns: Mutex::new(HashMap::new()),
             quic_media_peers: Mutex::new(HashMap::new()),
+            noise_conns: Mutex::new(HashMap::new()),
+            noise_media_peers: Mutex::new(HashMap::new()),
             global_conn_sem: Arc::new(Semaphore::new(max_global_conns.max(1))),
             per_ip_sems: Mutex::new(HashMap::new()),
             max_conns_per_ip: max_conns_per_ip.max(1),
@@ -739,6 +756,7 @@ impl RelayHub {
                         || prev.active_client_name != info.active_client_name
                         || prev.locked != info.locked
                         || prev.screen_state != info.screen_state
+                        || prev.platform != info.platform
                 }
                 None => true,
             };
@@ -918,6 +936,31 @@ impl RelayHub {
         }
     }
 
+    pub fn register_noise_dgram_conn(&self, tx: mpsc::Sender<Bytes>) -> u64 {
+        let id = self.next_quic_id.fetch_add(1, Ordering::Relaxed);
+        self.noise_conns.lock().unwrap().insert(id, tx);
+        id
+    }
+
+    pub fn unregister_noise_dgram_conn(&self, id: u64) {
+        self.noise_conns.lock().unwrap().remove(&id);
+        let peer_opt = self.noise_media_peers.lock().unwrap().remove(&id).map(|(p, _)| p);
+        if let Some(peer_id) = peer_opt {
+            let mut mp = self.noise_media_peers.lock().unwrap();
+            if mp.get(&peer_id).is_some_and(|(back, _)| *back == id) {
+                mp.remove(&peer_id);
+            }
+        }
+    }
+
+    pub fn lookup_noise_media_peer(&self, conn_id: u64) -> Option<mpsc::Sender<Bytes>> {
+        self.noise_media_peers
+            .lock()
+            .unwrap()
+            .get(&conn_id)
+            .map(|(_, tx)| tx.clone())
+    }
+
     fn link_quic_media_pair(&self, a: Option<u64>, b: Option<u64>) {
         let (Some(id_a), Some(id_b)) = (a, b) else {
             return;
@@ -934,6 +977,15 @@ impl RelayHub {
             mp.insert(id_a, (id_b, cb));
             mp.insert(id_b, (id_a, ca));
         }
+        let (na, nb) = {
+            let conns = self.noise_conns.lock().unwrap();
+            (conns.get(&id_a).cloned(), conns.get(&id_b).cloned())
+        };
+        if let (Some(ta), Some(tb)) = (na, nb) {
+            let mut mp = self.noise_media_peers.lock().unwrap();
+            mp.insert(id_a, (id_b, tb));
+            mp.insert(id_b, (id_a, ta));
+        }
     }
 
     fn unlink_quic_media_pair(&self, a: Option<u64>, b: Option<u64>) {
@@ -943,6 +995,14 @@ impl RelayHub {
         }
         if let Some(id_b) = b {
             mp.remove(&id_b);
+        }
+        drop(mp);
+        let mut nmp = self.noise_media_peers.lock().unwrap();
+        if let Some(id_a) = a {
+            nmp.remove(&id_a);
+        }
+        if let Some(id_b) = b {
+            nmp.remove(&id_b);
         }
     }
 
@@ -1009,6 +1069,7 @@ impl RelayHub {
             )));
         }
         self.quic_media_peers.lock().unwrap().clear();
+        self.noise_media_peers.lock().unwrap().clear();
         let quic_list: Vec<quinn::Connection> = {
             let mut q = self.quic_conns.lock().unwrap();
             q.drain().map(|(_, c)| c).collect()

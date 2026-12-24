@@ -30,10 +30,10 @@ use crate::pairing::{
     validate_ffi_relay_config,
 };
 use crate::types::{
-    FfiClientCapabilities, FfiDisplayConfig, FfiGeoPolicyMode, FfiHostLockState, FfiIdrReason,
-    FfiMonitorList, FfiMouseButton, FfiOnlineHost, FfiPairedHost, FfiQualityConfig, FfiRelayConfig,
-    FfiRelayGeoPolicyStatus, FfiSavedRelayConfig, FfiSessionModeConfig, FfiSessionState,
-    FfiSessionStats, FfiSystemAction, FfiTouchPoint, FfiTransportMode,
+    FfiClientCapabilities, FfiDisplayConfig, FfiFecMode, FfiGeoPolicyMode, FfiHostLockState,
+    FfiIdrReason, FfiMonitorList, FfiMouseButton, FfiOnlineHost, FfiPairedHost, FfiQualityConfig,
+    FfiRelayConfig, FfiRelayGeoPolicyStatus, FfiSavedRelayConfig, FfiSessionModeConfig,
+    FfiSessionState, FfiSessionStats, FfiSystemAction, FfiTouchPoint, FfiTransportMode,
 };
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -251,6 +251,9 @@ impl SessionController {
         }
 
         let mut cfg = self.config.read().unwrap().clone();
+        if cred.relay_config.is_noise_udp() {
+            cfg.transport_mode = core_transport::TransportMode::NoiseUdp;
+        }
         cfg.initial_session_mode = initial_session_mode;
         if is_preview {
             cfg.reconnect.enabled = false;
@@ -451,27 +454,89 @@ impl SessionController {
         }
     }
 
-    /// Loads the saved personal VPS `rp-cfg://v1/...` URI and parsed config, if any.
+    /// Loads the saved personal VPS URI (`rp-udp://v1/...` or legacy `rp-cfg://v1/...`) and parsed config.
     pub fn load_saved_relay_config(&self) -> Result<Option<FfiSavedRelayConfig>, FfiError> {
-        if let Some(ref dir) = self.storage_dir {
-            let loaded = load_relay_config_uri(&dir.join("relay_config.txt"))?;
-            Ok(loaded.map(|(uri, cfg)| FfiSavedRelayConfig {
-                uri,
-                config: FfiRelayConfig::from(cfg),
-            }))
+        let loaded = if let Some(ref dir) = self.storage_dir {
+            load_relay_config_uri(&dir.join("relay_config.txt"))?
         } else {
             let guard = self.mem_relay_uri.read().unwrap();
             match guard.as_deref() {
                 Some(uri) => {
                     let cfg = core_proto::RelayEndpointConfig::from_uri(uri)?;
-                    Ok(Some(FfiSavedRelayConfig {
-                        uri: uri.to_owned(),
-                        config: FfiRelayConfig::from(cfg),
-                    }))
+                    Some((uri.to_owned(), cfg))
                 }
-                None => Ok(None),
+                None => None,
             }
-        }
+        };
+        Ok(loaded.map(|(uri, cfg)| {
+            let addr = cfg.udp_addr().unwrap_or_default();
+            let key_uri = cfg.to_key_uri().ok();
+            FfiSavedRelayConfig {
+                uri,
+                addr,
+                key_uri,
+                config: FfiRelayConfig::from(cfg),
+            }
+        }))
+    }
+
+    /// Saves decoupled relay domain/address (`host` or `host:port`) and `rp-key://v1/...` key.
+    ///
+    /// Also accepts a combined `rp-udp://v1/...` or legacy `rp-cfg://v1/...` URI in either field,
+    /// and allows editing `addr` alone when `key_uri` is blank (reusing the saved relay's key).
+    pub fn save_relay_addr_and_key(
+        &self,
+        addr: String,
+        key_uri: String,
+    ) -> Result<FfiRelayConfig, FfiError> {
+        let trimmed_addr = addr.trim();
+        let trimmed_key = key_uri.trim();
+
+        let cfg = if trimmed_key.starts_with(core_proto::RELAY_UDP_URI_PREFIX)
+            || trimmed_key.starts_with(core_proto::RELAY_CONFIG_URI_PREFIX)
+        {
+            let parsed = core_proto::RelayEndpointConfig::from_uri(trimmed_key)?;
+            if !trimmed_addr.is_empty() {
+                parsed.with_addr(trimmed_addr)?
+            } else {
+                parsed
+            }
+        } else if trimmed_addr.starts_with(core_proto::RELAY_UDP_URI_PREFIX)
+            || trimmed_addr.starts_with(core_proto::RELAY_CONFIG_URI_PREFIX)
+        {
+            core_proto::RelayEndpointConfig::from_uri(trimmed_addr)?
+        } else if !trimmed_key.is_empty() {
+            if trimmed_addr.is_empty() {
+                return Err(FfiError::InvalidInput {
+                    reason: "中继域名或地址不能为空".into(),
+                });
+            }
+            core_proto::RelayEndpointConfig::from_key_and_addr(trimmed_key, trimmed_addr)?
+        } else {
+            if trimmed_addr.is_empty() {
+                return Err(FfiError::InvalidInput {
+                    reason: "请输入中继域名/地址或认证密钥".into(),
+                });
+            }
+            let existing = self.load_saved_relay_config()?.ok_or_else(|| FfiError::InvalidInput {
+                reason: "首次配置请粘贴 rp-key://v1/... 密钥".into(),
+            })?;
+            let existing_cfg = core_proto::RelayEndpointConfig::try_from(existing.config)?;
+            existing_cfg.with_addr(trimmed_addr)?
+        };
+
+        let uri = cfg.to_uri()?;
+        self.save_relay_config_uri(uri)
+    }
+
+    /// Updates adaptive RS-FEC parity mode (`Auto`, `Always`, or `Off`) for Noise-UDP media.
+    pub fn set_fec_mode(&self, mode: FfiFecMode) {
+        self.config.write().unwrap().fec_mode = mode.into();
+    }
+
+    /// Returns the currently configured adaptive RS-FEC parity mode.
+    pub fn fec_mode(&self) -> FfiFecMode {
+        self.config.read().unwrap().fec_mode.into()
     }
 
     /// Clears the saved personal VPS URI.

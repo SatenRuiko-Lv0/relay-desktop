@@ -66,8 +66,10 @@ internal fun queryDeviceAllowsHomeLiveVideoStream(
 internal fun selectEligibleLivePreviewHost(
     onlineHosts: List<FfiOnlineHost>,
     hostPrefs: Map<String, HostDevicePrefs>,
+    excludeRoomId: String? = null,
 ): FfiOnlineHost? = onlineHosts.firstOrNull { host ->
-    !host.inSession &&
+    (excludeRoomId == null || host.roomId != excludeRoomId) &&
+        !host.inSession &&
         (hostPrefs[host.roomId]?.showLivePreview ?: true) &&
         host.screenState != FfiHostScreenState.SCREEN_OFF &&
         host.screenState != FfiHostScreenState.PRIVACY_BLACKOUT

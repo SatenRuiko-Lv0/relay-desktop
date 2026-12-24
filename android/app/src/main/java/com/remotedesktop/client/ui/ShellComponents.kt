@@ -370,19 +370,60 @@ internal fun AccentPillButton(
 @Composable
 internal fun VpsKeyConfigDialog(
     initialUri: String,
+    initialAddr: String = "",
+    initialKeyUri: String = "",
     onDismiss: () -> Unit,
     onSave: (String) -> Unit,
+    onSaveAddrAndKey: ((String, String) -> Unit)? = null,
     onClear: () -> Unit,
 ) {
     val context = LocalContext.current
     val colors = MaterialTheme.colorScheme
     val isDark = isInDarkTheme()
-    var text by remember(initialUri) { mutableStateOf(initialUri) }
-    val canConfirm = text.trim().isNotBlank()
+    val defaultAddr = remember(initialAddr, initialUri) {
+        if (initialAddr.isNotBlank()) {
+            initialAddr
+        } else if (initialUri.startsWith("rp-udp://v1/")) {
+            initialUri.removePrefix("rp-udp://v1/").substringBefore('#')
+        } else {
+            ""
+        }
+    }
+    val defaultKey = remember(initialKeyUri, initialUri) {
+        when {
+            initialKeyUri.isNotBlank() -> initialKeyUri
+            initialUri.startsWith("rp-udp://v1/") && initialUri.contains('#') ->
+                "rp-key://v1/${initialUri.substringAfter('#')}"
+            initialUri.startsWith("rp-cfg://") -> initialUri
+            else -> ""
+        }
+    }
+    var addrText by remember(defaultAddr) { mutableStateOf(defaultAddr) }
+    var keyText by remember(defaultKey) { mutableStateOf(defaultKey) }
+    val hasSavedConfig = initialAddr.isNotBlank() || initialUri.isNotBlank()
+    val canConfirm = addrText.trim().isNotBlank() && (keyText.trim().isNotBlank() || hasSavedConfig) ||
+        keyText.trim().startsWith("rp-udp://") || keyText.trim().startsWith("rp-cfg://")
+
+    fun applySmartPaste(raw: String) {
+        val trimmed = raw.trim()
+        when {
+            trimmed.startsWith("rp-udp://v1/") && trimmed.contains('#') -> {
+                val body = trimmed.removePrefix("rp-udp://v1/")
+                addrText = body.substringBefore('#').trim()
+                keyText = "rp-key://v1/${body.substringAfter('#').trim()}"
+            }
+            trimmed.startsWith("rp-key://") || trimmed.startsWith("rp-cfg://") -> {
+                keyText = trimmed
+            }
+            trimmed.isNotBlank() -> {
+                addrText = trimmed
+            }
+        }
+    }
 
     LiquidGlassDialog(
         onDismissRequest = onDismiss,
-        title = "个人 VPS 接入码",
+        title = "中继节点与认证密钥",
         darkSurface = isDark,
         confirmButton = {
             LiquidGlassActionButton(
@@ -390,7 +431,19 @@ internal fun VpsKeyConfigDialog(
                 enabled = canConfirm,
                 primary = true,
                 darkSurface = isDark,
-                onClick = { onSave(text.trim()) },
+                onClick = {
+                    val a = addrText.trim()
+                    val k = keyText.trim()
+                    if (onSaveAddrAndKey != null) {
+                        onSaveAddrAndKey(a, k)
+                    } else if (k.startsWith("rp-udp://") || k.startsWith("rp-cfg://")) {
+                        onSave(k)
+                    } else if (a.startsWith("rp-udp://") || a.startsWith("rp-cfg://")) {
+                        onSave(a)
+                    } else {
+                        onSave(k.ifBlank { a })
+                    }
+                },
             )
         },
         dismissButton = {
@@ -402,30 +455,62 @@ internal fun VpsKeyConfigDialog(
         },
     ) {
         Text(
-            text = "输入 VPS 安装脚本输出的 rp-cfg://v1/... 接入码（长期有效，电脑与手机共用同一份即可自动发现彼此）。",
-            fontSize = 12.5.sp,
+            text = "域名/地址与密钥已解耦：换域名只需修改上方地址，下方保留密钥或留空沿用当前密钥。也可直接粘贴 rp-udp://v1/... 自动拆分（兼容旧版 rp-cfg://）。",
+            fontSize = 12.sp,
             color = colors.onSurfaceVariant,
-            lineHeight = 18.sp,
+            lineHeight = 17.sp,
+        )
+        Text(
+            text = "中继域名 / 地址",
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.Medium,
+            color = colors.onSurface,
         )
         LiquidGlassTextField(
-            value = text,
-            onValueChange = { text = it },
-            placeholder = "rp-cfg://v1/...",
+            value = addrText,
+            onValueChange = { raw ->
+                if (raw.trim().startsWith("rp-udp://v1/") && raw.contains('#')) {
+                    applySmartPaste(raw)
+                } else {
+                    addrText = raw
+                }
+            },
+            placeholder = "jp.example.com 或 域名:9444",
+            singleLine = true,
+            darkSurface = isDark,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Text(
+            text = "认证密钥 (rp-key://v1/...)",
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.Medium,
+            color = colors.onSurface,
+        )
+        LiquidGlassTextField(
+            value = keyText,
+            onValueChange = { raw ->
+                if (raw.trim().startsWith("rp-udp://v1/") && raw.contains('#')) {
+                    applySmartPaste(raw)
+                } else {
+                    keyText = raw
+                }
+            },
+            placeholder = if (hasSavedConfig) "rp-key://v1/... (修改域名时可留空)" else "rp-key://v1/...",
             singleLine = false,
-            maxLines = 4,
+            maxLines = 3,
             darkSurface = isDark,
             modifier = Modifier.fillMaxWidth(),
         )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             LiquidGlassActionButton(
-                label = "从剪贴板粘贴",
+                label = "从剪贴板智能粘贴",
                 darkSurface = isDark,
                 onClick = {
                     val clip = readClipboardText(context)?.trim().orEmpty()
-                    if (clip.isNotBlank()) text = clip
+                    if (clip.isNotBlank()) applySmartPaste(clip)
                 },
             )
-            if (initialUri.isNotBlank()) {
+            if (hasSavedConfig) {
                 LiquidGlassActionButton(
                     label = "清除节点",
                     destructive = true,

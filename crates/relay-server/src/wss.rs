@@ -20,9 +20,9 @@ use tracing::{debug, warn};
 
 use crate::geo::GeoPolicyMode;
 use crate::hub::{
-    preview_tier_to_str, sanitize_screen_state, DirectoryBroadcastEvent, HostPreviewSnapshot,
-    OnlineHostInfo, PeerRegistrationGuard, RelayHub, RelayOutbound, MAX_PREVIEW_B64_LEN,
-    MAX_PREVIEW_BYTES,
+    preview_tier_to_str, sanitize_host_platform, sanitize_screen_state, DirectoryBroadcastEvent,
+    HostPreviewSnapshot, OnlineHostInfo, PeerRegistrationGuard, RelayHub, RelayOutbound,
+    MAX_PREVIEW_B64_LEN, MAX_PREVIEW_BYTES,
 };
 use crate::tcp_relay::{configure_raw_tcp_socket, AbortOnDrop, WRITER_DRAIN_TIMEOUT};
 
@@ -451,6 +451,8 @@ struct DirectoryRequest {
     preview_quality: Option<String>,
     #[serde(default)]
     policy: Option<String>,
+    #[serde(default)]
+    platform: Option<String>,
 }
 
 fn unix_now_ms() -> u64 {
@@ -750,6 +752,7 @@ async fn handle_directory_ws(
                 screen_state: sanitize_screen_state(
                     req.screen_state.as_deref().unwrap_or("unknown"),
                 ),
+                platform: sanitize_host_platform(req.platform.as_deref()),
             };
             if !hub.announce_host(dir_id, current.clone()) {
                 let _ = send_dir_json(

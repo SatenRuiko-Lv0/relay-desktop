@@ -551,6 +551,7 @@ class AuditUiAndLifecycleFixesTest {
             relayToken = "tok",
             tlsSha256 = null,
             allowInsecureLocal = false,
+            noisePub = null,
         )
 
         composeRule.setContent {

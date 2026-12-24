@@ -12,6 +12,7 @@ pub mod pipeline;
 pub mod preview;
 pub mod preview_atlas;
 pub mod system_ops;
+pub mod viewer;
 pub mod winlogon_capture;
 
 use std::net::SocketAddr;
@@ -68,8 +69,10 @@ fn format_audit_transport(
             Some(
                 TransportKind::TcpLanDirect
                 | TransportKind::QuicLanDirect
-                | TransportKind::WssLanDirect,
+                | TransportKind::WssLanDirect
+                | TransportKind::NoiseUdpLanDirect,
             ) => "LanDirect",
+            Some(TransportKind::NoiseUdp) => "NoiseUdp0Rtt",
             Some(TransportKind::Quic) => "UdpRelay",
             Some(TransportKind::TcpRelay | TransportKind::Wss) => "TcpRelay",
             Some(TransportKind::Mock) | None => "",
@@ -649,12 +652,18 @@ impl HostRuntime {
             let connector = Arc::new(DefaultTransportConnector::new(Arc::new(
                 NetworkRouteCache::default(),
             )));
+            let effective_mode = if ep.is_noise_udp() {
+                TransportMode::NoiseUdp
+            } else {
+                config.transport_mode
+            };
             let mut acc = RelayHostAcceptor::new(
                 identity_store.room_id(),
                 ep.clone(),
                 connector,
-                config.transport_mode,
-            );
+                effective_mode,
+            )
+            .with_fec_mode(config.fec_mode);
             if config.lan_probe {
                 // Default to binding 0.0.0.0:0 so Windows Host ALWAYS opens a LAN direct UDP
                 // listener and advertises its real Wi-Fi / Ethernet LAN candidates to same-LAN clients!
@@ -827,9 +836,20 @@ impl HostRuntime {
             } else {
                 None
             };
+            let effective_mode = relay_config
+                .as_ref()
+                .map(|ep| {
+                    if ep.is_noise_udp() {
+                        TransportMode::NoiseUdp
+                    } else {
+                        config.transport_mode
+                    }
+                })
+                .unwrap_or(config.transport_mode);
             let sess_cfg = SessionConfig {
-                transport_mode: config.transport_mode,
-                enable_lan_probe: config.lan_probe && config.transport_mode != TransportMode::ForceWss,
+                transport_mode: effective_mode,
+                fec_mode: config.fec_mode,
+                enable_lan_probe: config.lan_probe && effective_mode != TransportMode::ForceWss,
                 lan_listen_addr: effective_lan_listen,
                 lan_include_loopback: config.lan_include_loopback,
                 allow_empty_token_for_test: config.allow_empty_token_for_test,
@@ -863,6 +883,7 @@ impl HostRuntime {
             active_client_name: None,
             locked: false,
             screen_state: HostScreenState::Unknown,
+            platform: core_proto::HostPlatform::Windows,
         });
         let display_power_watcher = preview::DisplayPowerWatcher::new(config.mock_capture);
         let display_power_state = display_power_watcher.state_atomic();
@@ -906,6 +927,7 @@ impl HostRuntime {
                 && config.transport_mode != TransportMode::ForceWss,
             relay_cfg_uri,
             relay_config_error,
+            fec_mode: RwLock::new(config.fec_mode),
             device_audit: Arc::clone(&device_audit),
             announce_status_tx: announce_status_tx.clone(),
             restart_notify: Arc::clone(&restart_notify),

@@ -104,14 +104,13 @@ fn mul_acc_slice(dst: &mut [u8], src: &[u8], coeff: u8) {
     }
 }
 
-/// Splits `payload` into `data_k` equal-sized shards plus `parity_m` Cauchy RS parity shards,
-/// each prefixed with the 14-byte FEC datagram header. Returns `None` if payload is empty,
-/// exceeds `UDP_FEC_MAX_MSG_BYTES`, requires `> 96` shards, or `max_datagram_bytes` is too small.
-pub fn encode_fec_datagrams(
+/// Splits `payload` into `data_k` equal-sized shards plus Cauchy RS parity shards governed by
+/// `parity_pct` (`0` = zero parity overhead; `1..=30` = proportional parity shards).
+pub fn encode_fec_datagrams_with_parity_pct(
     msg_id: u32,
     payload: &[u8],
     max_datagram_bytes: usize,
-    high_redundancy: bool,
+    parity_pct: u8,
 ) -> Option<Vec<Vec<u8>>> {
     if max_datagram_bytes < UDP_FEC_HEADER_LEN + 64 {
         return None;
@@ -125,12 +124,15 @@ pub fn encode_fec_datagrams(
     if data_k == 0 || data_k > UDP_FEC_MAX_DATA_SHARDS {
         return None;
     }
-    let parity_m = if data_k == 1 {
-        usize::from(high_redundancy)
-    } else if high_redundancy {
-        (data_k * 30).div_ceil(100).clamp(2, UDP_FEC_MAX_PARITY_SHARDS)
+    let high_redundancy = parity_pct >= 25;
+    let parity_m = if parity_pct == 0 {
+        0
+    } else if data_k == 1 {
+        usize::from(parity_pct >= 20)
     } else {
-        (data_k * 20).div_ceil(100).clamp(1, 16)
+        (data_k * usize::from(parity_pct.min(35)))
+            .div_ceil(100)
+            .clamp(1, UDP_FEC_MAX_PARITY_SHARDS)
     };
 
     // Equal-sized compact shards reduce last-shard zero padding while preserving exact `msg_len`.
@@ -193,6 +195,19 @@ pub fn encode_fec_datagrams(
     }
 
     Some(out)
+}
+
+/// Splits `payload` into `data_k` equal-sized shards plus `parity_m` Cauchy RS parity shards,
+/// each prefixed with the 14-byte FEC datagram header. Returns `None` if payload is empty,
+/// exceeds `UDP_FEC_MAX_MSG_BYTES`, requires `> 96` shards, or `max_datagram_bytes` is too small.
+pub fn encode_fec_datagrams(
+    msg_id: u32,
+    payload: &[u8],
+    max_datagram_bytes: usize,
+    high_redundancy: bool,
+) -> Option<Vec<Vec<u8>>> {
+    let parity_pct = if high_redundancy { 30 } else { 20 };
+    encode_fec_datagrams_with_parity_pct(msg_id, payload, max_datagram_bytes, parity_pct)
 }
 
 /// Solves `A * X = B` in-place over GF(256) via Gauss-Jordan elimination where `A` is `k x k`
@@ -609,5 +624,25 @@ mod tests {
         let t_later = t0 + Duration::from_millis(300);
         assert!(rx.push_datagram(&aged[1], t_later).is_none());
         assert!(rx.push_datagram(&aged[2], t_later).is_none());
+    }
+
+    #[test]
+    fn zero_parity_pct_emits_only_data_shards_and_reconstructs() {
+        let payload = make_payload(5000);
+        let dgrams = encode_fec_datagrams_with_parity_pct(7, &payload, 1100, 0).unwrap();
+        let data_k = dgrams[0][3] as usize;
+        let parity_m = dgrams[0][4] as usize;
+        assert_eq!(parity_m, 0);
+        assert_eq!(dgrams.len(), data_k);
+
+        let mut rx = FecReassembler::new();
+        let now = Instant::now();
+        let mut out = None;
+        for d in &dgrams {
+            if let Some(b) = rx.push_datagram(d, now) {
+                out = Some(b);
+            }
+        }
+        assert_eq!(out.as_deref(), Some(payload.as_slice()));
     }
 }

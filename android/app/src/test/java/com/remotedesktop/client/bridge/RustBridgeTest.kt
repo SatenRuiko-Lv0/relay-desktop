@@ -61,7 +61,7 @@ class RustBridgeTest {
     fun `initializes off main thread and auto-pairs plus connects on rp-pair deep link`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val controller = mockk<CloseableController>(relaxed = true)
-        val relayCfg = FfiRelayConfig("wss://10.0.2.2:9443/v1/connect", "10.0.2.2:9444", "tok", null, false)
+        val relayCfg = FfiRelayConfig("wss://10.0.2.2:9443/v1/connect", "10.0.2.2:9444", "tok", null, false, null)
         val bundle = FfiPairingBundle("room-123", "ABC123", ByteArray(32), relayCfg)
         val pairedHost = FfiPairedHost("room-123", ByteArray(32), relayCfg, 1000uL)
 
@@ -103,7 +103,7 @@ class RustBridgeTest {
     fun `rp-cfg deep link populates importedRelayConfig and listener exceptions never escape`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val controller = mockk<CloseableController>(relaxed = true)
-        val relayCfg = FfiRelayConfig("wss://relay.example/v1/connect", null, "tok2", null, false)
+        val relayCfg = FfiRelayConfig("wss://relay.example/v1/connect", null, "tok2", null, false, null)
 
         every { controller.deviceId() } returns "0123456789abcdef"
         every { controller.listPairedHosts() } returns emptyList()
@@ -160,7 +160,7 @@ class RustBridgeTest {
     fun `pairWithCode, transport mode parsing, touch cap, and empty unicode guard work off UI thread`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val controller = mockk<CloseableController>(relaxed = true)
-        val relayCfg = FfiRelayConfig("wss://10.0.2.2:9443/v1/connect", null, "tok3", null, true)
+        val relayCfg = FfiRelayConfig("wss://10.0.2.2:9443/v1/connect", null, "tok3", null, true, null)
         val pairedHost = FfiPairedHost("room-99", ByteArray(32), relayCfg, 2000uL)
 
         every { controller.deviceId() } returns "abcdef0123456789"
@@ -308,7 +308,7 @@ class RustBridgeTest {
     fun `rp-pair deep link retries transient FfiException and succeeds on 3rd attempt`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val controller = mockk<CloseableController>(relaxed = true)
-        val relayCfg = FfiRelayConfig("wss://10.0.2.2:9443/v1/connect", "10.0.2.2:9444", "tok", null, false)
+        val relayCfg = FfiRelayConfig("wss://10.0.2.2:9443/v1/connect", "10.0.2.2:9444", "tok", null, false, null)
         val bundle = FfiPairingBundle("room-retry", "ABC123", ByteArray(32), relayCfg)
         val pairedHost = FfiPairedHost("room-retry", ByteArray(32), relayCfg, 1000uL)
 
@@ -351,7 +351,7 @@ class RustBridgeTest {
     fun `rp-pair deep link fails immediately on fatal FfiException without retrying`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val controller = mockk<CloseableController>(relaxed = true)
-        val relayCfg = FfiRelayConfig("wss://10.0.2.2:9443/v1/connect", null, "tok", null, false)
+        val relayCfg = FfiRelayConfig("wss://10.0.2.2:9443/v1/connect", null, "tok", null, false, null)
         val bundle = FfiPairingBundle("room-fatal", "ABC123", ByteArray(32), relayCfg)
 
         every { controller.deviceId() } returns "dev-fatal"
@@ -405,7 +405,7 @@ class RustBridgeTest {
     @Test
     fun `concurrent handleDeepLink calls serialize cleanly`() {
         val controller = mockk<CloseableController>(relaxed = true)
-        val relayCfg = FfiRelayConfig("wss://10.0.2.2:9443/v1/connect", null, "tok", null, false)
+        val relayCfg = FfiRelayConfig("wss://10.0.2.2:9443/v1/connect", null, "tok", null, false, null)
         val bundle = FfiPairingBundle("room-serial", "ABC123", ByteArray(32), relayCfg)
         val pairedHost = FfiPairedHost("room-serial", ByteArray(32), relayCfg, 1000uL)
 
@@ -896,7 +896,7 @@ class RustBridgeTest {
     fun `MED-05 AuthRejected UNKNOWN_DEVICE never silently reconnects stale lastAutoEnrollHost on another room`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val controller = mockk<CloseableController>(relaxed = true)
-        val relayCfg = FfiRelayConfig("wss://relay.example:9443/v1/connect", null, "tok", null, false)
+        val relayCfg = FfiRelayConfig("wss://relay.example:9443/v1/connect", null, "tok", null, false, null)
         val hostA = FfiOnlineHost(
             roomId = "room-a",
             hostName = "Office-PC",
@@ -909,6 +909,7 @@ class RustBridgeTest {
             onlineSinceMs = 1000uL,
             locked = false,
             screenState = uniffi.core_client_ffi.FfiHostScreenState.ACTIVE,
+            platform = "windows",
         )
         val pairedHostA = FfiPairedHost("room-a", ByteArray(32), relayCfg, 1000uL)
 
@@ -986,7 +987,7 @@ class RustBridgeTest {
     fun `MED-06 superseded connect error is excluded from transient retries and ignored across deep link, importUri, and pairWithCode`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val controller = mockk<CloseableController>(relaxed = true)
-        val relayCfg = FfiRelayConfig("wss://10.0.2.2:9443/v1/connect", null, "tok", null, false)
+        val relayCfg = FfiRelayConfig("wss://10.0.2.2:9443/v1/connect", null, "tok", null, false, null)
         val dlHost = FfiPairedHost("room-dl", ByteArray(32), relayCfg, 1000uL)
         val impHost = FfiPairedHost("room-imp", ByteArray(32), relayCfg, 1000uL)
         val codeHost = FfiPairedHost("room-code", ByteArray(32), relayCfg, 1000uL)
@@ -1041,7 +1042,7 @@ class RustBridgeTest {
     @Test
     fun `MED-06 confirmAndProcessDeepLink serializes connect under sessionOpMutex and aborts if user disconnects during pairing`() {
         val controller = mockk<CloseableController>(relaxed = true)
-        val relayCfg = FfiRelayConfig("wss://10.0.2.2:9443/v1/connect", null, "tok", null, false)
+        val relayCfg = FfiRelayConfig("wss://10.0.2.2:9443/v1/connect", null, "tok", null, false, null)
         val bundleA = FfiPairingBundle("room-dl-serial", "CODE", ByteArray(32), relayCfg)
         val hostSerial = FfiPairedHost("room-dl-serial", ByteArray(32), relayCfg, 1000uL)
         val hostAborted = FfiPairedHost("room-dl-aborted", ByteArray(32), relayCfg, 1000uL)
@@ -1147,6 +1148,7 @@ class RustBridgeTest {
             relayToken = "SUPER_SECRET_RELAY_TOKEN",
             tlsSha256 = null,
             allowInsecureLocal = false,
+            noisePub = null,
         )
         val bundle = FfiPairingBundle(
             roomId = "room-42",
@@ -1229,10 +1231,81 @@ class RustBridgeTest {
     }
 
     @Test
+    fun `rp-udp deep link preview saveRelayAddrAndKey and fecMode persistence work cleanly`() = runTest {
+        val prefMap = mutableMapOf<String, String?>()
+        val editor = mockk<android.content.SharedPreferences.Editor>(relaxed = true)
+        every { editor.putString(any(), any()) } answers {
+            prefMap[firstArg()] = secondArg()
+            editor
+        }
+        val prefs = mockk<android.content.SharedPreferences>(relaxed = true)
+        every { prefs.getString(any(), any()) } answers {
+            prefMap[firstArg()] ?: secondArg()
+        }
+        every { prefs.edit() } returns editor
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val controller = mockk<CloseableController>(relaxed = true)
+        val noiseCfg = FfiRelayConfig(
+            wssUrl = "udp://jp.example.com:9444",
+            quicAddr = "jp.example.com:9444",
+            relayToken = "ab".repeat(32),
+            tlsSha256 = null,
+            allowInsecureLocal = false,
+            noisePub = ByteArray(32) { 0x11 },
+        )
+        val savedRec = uniffi.core_client_ffi.FfiSavedRelayConfig(
+            uri = "rp-udp://v1/jp.example.com:9444#fakekey",
+            addr = "jp.example.com:9444",
+            keyUri = "rp-key://v1/fakekey",
+            config = noiseCfg,
+        )
+        every { controller.deviceId() } returns "dev-noise"
+        every { controller.listPairedHosts() } returns emptyList()
+        every { controller.transportMode() } returns FfiTransportMode.FORCE_QUIC
+        every { controller.state() } returns FfiSessionState.Disconnected
+        every { controller.saveRelayAddrAndKey("jp.example.com:9444", "rp-key://v1/fakekey") } returns noiseCfg
+        every { controller.loadSavedRelayConfig() } returns savedRec
+        every { controller.discoverOnlineHosts(noiseCfg) } returns emptyList()
+
+        val parser = object : UriParser {
+            override fun parseRelayConfig(uri: String): FfiRelayConfig = noiseCfg
+            override fun parsePairingBundle(uri: String): FfiPairingBundle = error("unused")
+            override fun parseTransportMode(raw: Int): FfiTransportMode = FfiTransportMode.NOISE_UDP
+        }
+
+        val bridge = RustBridge(
+            controllerFactory = SessionControllerFactory { _, _ -> controller },
+            uriParser = parser,
+            ioDispatcher = dispatcher,
+            prefs = prefs,
+        )
+        bridge.initialize("/tmp/test-noise-bridge")
+        advanceUntilIdle()
+        assertEquals(uniffi.core_client_ffi.FfiFecMode.AUTO, bridge.fecMode.value)
+
+        val preview = bridge.previewDeepLinkUri("rp-udp://v1/jp.example.com:9444#fakekey")
+        assertNotNull(preview)
+        assertEquals("relay_cfg", preview!!.kind)
+        assertTrue(preview.summary.contains("UDP 0-RTT: jp.example.com:9444"))
+
+        bridge.setFecMode(uniffi.core_client_ffi.FfiFecMode.ALWAYS)
+        advanceUntilIdle()
+        assertEquals("always", prefs.getString("fec_mode", null))
+        verify { controller.setFecMode(uniffi.core_client_ffi.FfiFecMode.ALWAYS) }
+
+        bridge.saveRelayAddrAndKey("jp.example.com:9444", "rp-key://v1/fakekey")
+        advanceUntilIdle()
+        assertEquals("jp.example.com:9444", bridge.savedRelayAddr.value)
+        assertEquals("rp-key://v1/fakekey", bridge.savedRelayKeyUri.value)
+        assertEquals(noiseCfg, bridge.importedRelayConfig.value)
+        bridge.close()
+    }
+
+    @Test
     fun `directory watch starts stops cleanly and screen_off clears cached preview bitmap`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val controller = mockk<CloseableController>(relaxed = true)
-        val relayCfg = FfiRelayConfig("wss://relay.example:9443/v1/connect", null, "tok", null, false)
+        val relayCfg = FfiRelayConfig("wss://relay.example:9443/v1/connect", null, "tok", null, false, null)
         every { controller.deviceId() } returns "dev-watch"
         every { controller.listPairedHosts() } returns emptyList()
         every { controller.transportMode() } returns FfiTransportMode.AUTO
@@ -1305,7 +1378,7 @@ class RustBridgeTest {
         Dispatchers.setMain(mainDispatcher)
         try {
             val controller = mockk<CloseableController>(relaxed = true)
-            val relayCfg = FfiRelayConfig("wss://198.51.100.10:9443/v1/connect", null, "tok", null, false)
+            val relayCfg = FfiRelayConfig("wss://198.51.100.10:9443/v1/connect", null, "tok", null, false, null)
             val host = FfiOnlineHost(
                 roomId = "room-lock-preview",
                 hostName = "WorkPC",
@@ -1318,6 +1391,7 @@ class RustBridgeTest {
                 onlineSinceMs = 1_000uL,
                 locked = false,
                 screenState = FfiHostScreenState.ACTIVE,
+                platform = "windows",
             )
             every { controller.deviceId() } returns "dev-lock-prev"
             every { controller.listPairedHosts() } returns emptyList()
@@ -1408,7 +1482,7 @@ class RustBridgeTest {
         Dispatchers.setMain(mainDispatcher)
         try {
             val controller = mockk<CloseableController>(relaxed = true)
-            val relayCfg = FfiRelayConfig("wss://198.51.100.10:9443/v1/connect", null, "tok", null, false)
+            val relayCfg = FfiRelayConfig("wss://198.51.100.10:9443/v1/connect", null, "tok", null, false, null)
             val hostA = FfiOnlineHost(
                 "room-other",
                 "OtherPC",
@@ -1421,6 +1495,7 @@ class RustBridgeTest {
                 1_000uL,
                 false,
                 FfiHostScreenState.ACTIVE,
+                "windows",
             )
             val hostB = FfiOnlineHost(
                 "room-target",
@@ -1434,6 +1509,7 @@ class RustBridgeTest {
                 1_000uL,
                 false,
                 FfiHostScreenState.ACTIVE,
+                "windows",
             )
             every { controller.deviceId() } returns "dev-lock-cold"
             every { controller.listPairedHosts() } returns emptyList()
@@ -1506,7 +1582,7 @@ class RustBridgeTest {
         Dispatchers.setMain(mainDispatcher)
         try {
             val controller = mockk<CloseableController>(relaxed = true)
-            val relayCfg = FfiRelayConfig("wss://198.51.100.10:9443/v1/connect", null, "tok", null, false)
+            val relayCfg = FfiRelayConfig("wss://198.51.100.10:9443/v1/connect", null, "tok", null, false, null)
             val host = FfiOnlineHost(
                 "room-unsolicited-lock",
                 "LocalPC",
@@ -1519,6 +1595,7 @@ class RustBridgeTest {
                 1_000uL,
                 false,
                 FfiHostScreenState.ACTIVE,
+                "windows",
             )
             every { controller.deviceId() } returns "dev-unsolicited-lock"
             every { controller.listPairedHosts() } returns emptyList()

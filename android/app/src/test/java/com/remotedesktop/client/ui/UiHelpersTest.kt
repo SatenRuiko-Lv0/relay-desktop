@@ -906,6 +906,7 @@ class UiHelpersTest {
             onlineSinceMs = 100uL,
             locked = false,
             screenState = uniffi.core_client_ffi.FfiHostScreenState.ACTIVE,
+            platform = "windows",
         )
         val bmp = io.mockk.mockk<androidx.compose.ui.graphics.ImageBitmap>(relaxed = true)
 
@@ -1039,9 +1040,14 @@ class UiHelpersTest {
         assertEquals("P2P IPv6", formatHistoryTransportLabel(FfiTransportKind.TCP_RELAY, FfiDirectPathKind.P2P_IPV6))
         assertEquals("P2P IPv4", formatHistoryTransportLabel(FfiTransportKind.TCP_RELAY, FfiDirectPathKind.P2P_IPV4))
         assertEquals("LAN 直连", formatHistoryTransportLabel(FfiTransportKind.QUIC_LAN_DIRECT, FfiDirectPathKind.NONE))
+        assertEquals("LAN 直连", formatHistoryTransportLabel(FfiTransportKind.NOISE_UDP_LAN_DIRECT, FfiDirectPathKind.NONE))
+        assertEquals("0-RTT UDP", formatHistoryTransportLabel(FfiTransportKind.NOISE_UDP, FfiDirectPathKind.NONE))
         assertEquals("UDP 中继", formatHistoryTransportLabel(FfiTransportKind.QUIC, FfiDirectPathKind.NONE))
         assertEquals("中继", formatHistoryTransportLabel(FfiTransportKind.TCP_RELAY, FfiDirectPathKind.NONE))
         assertEquals("", formatHistoryTransportLabel(null, FfiDirectPathKind.NONE))
+        assertEquals("0-RTT UDP", formatTransportLabel(FfiTransportKind.NOISE_UDP))
+        assertEquals("LAN 直连", formatTransportLabel(FfiTransportKind.NOISE_UDP_LAN_DIRECT))
+        assertTrue(isLanDirectTransport(FfiTransportKind.NOISE_UDP_LAN_DIRECT))
     }
 
     @Test

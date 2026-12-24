@@ -186,6 +186,7 @@ pub struct RelayHostAcceptor {
     lan_allow_private_self_signed: std::sync::atomic::AtomicBool,
     lan_upgrade_control: std::sync::atomic::AtomicBool,
     stun_servers: RwLock<Vec<String>>,
+    fec_mode: RwLock<core_proto::FecMode>,
 }
 
 impl RelayHostAcceptor {
@@ -212,7 +213,13 @@ impl RelayHostAcceptor {
             lan_allow_private_self_signed: std::sync::atomic::AtomicBool::new(true),
             lan_upgrade_control: std::sync::atomic::AtomicBool::new(true),
             stun_servers: RwLock::new(core_transport::default_stun_servers()),
+            fec_mode: RwLock::new(core_proto::FecMode::Auto),
         }
+    }
+
+    pub fn with_fec_mode(self, fec_mode: core_proto::FecMode) -> Self {
+        *self.fec_mode.write().unwrap() = fec_mode;
+        self
     }
 
     pub fn with_stun_servers(self, stun_servers: Vec<String>) -> Self {
@@ -284,6 +291,7 @@ impl HostTransportAcceptor for RelayHostAcceptor {
                 self.lan_allow_private_self_signed.load(Ordering::Acquire);
             tcfg.lan_upgrade_control = self.lan_upgrade_control.load(Ordering::Acquire);
             tcfg.stun_servers = self.stun_servers.read().unwrap().clone();
+            tcfg.fec_mode = *self.fec_mode.read().unwrap();
 
             let transport = match self.connector.connect_control(tcfg).await {
                 Ok(t) => t,

@@ -121,6 +121,7 @@ async fn run_client_engine(
         tcfg.lan_allow_private_self_signed = config.lan_allow_private_self_signed;
         tcfg.lan_upgrade_control = config.lan_upgrade_control;
         tcfg.stun_servers = config.stun_servers.clone();
+        tcfg.fec_mode = config.fec_mode;
 
         let outcome = run_single_client_attempt(
             &credential,

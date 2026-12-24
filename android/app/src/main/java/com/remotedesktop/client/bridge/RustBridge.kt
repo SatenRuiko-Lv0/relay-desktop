@@ -42,6 +42,7 @@ import uniffi.core_client_ffi.FfiCursorState
 import uniffi.core_client_ffi.FfiDirectPathKind
 import uniffi.core_client_ffi.FfiDisplayConfig
 import uniffi.core_client_ffi.FfiException
+import uniffi.core_client_ffi.FfiFecMode
 import uniffi.core_client_ffi.FfiGeoPolicyMode
 import uniffi.core_client_ffi.FfiHostLockState
 import uniffi.core_client_ffi.FfiHostPreview
@@ -272,6 +273,7 @@ class RustBridge internal constructor(
     companion object {
         private const val TAG = "RustBridge"
         private const val KEY_P2P_ENABLED = "p2p_enabled"
+        private const val KEY_FEC_MODE = "fec_mode"
         private const val NETWORK_CHANGED_DEBOUNCE_MS = 400L
         private const val DROPPABLE_INPUT_QUEUE_CAPACITY = 64
         private const val DEEP_LINK_MAX_ATTEMPTS = 3
@@ -437,6 +439,15 @@ class RustBridge internal constructor(
     private val _p2pEnabled = MutableStateFlow(prefs?.getBoolean(KEY_P2P_ENABLED, true) ?: true)
     val p2pEnabled: StateFlow<Boolean> = _p2pEnabled.asStateFlow()
 
+    private val _fecMode = MutableStateFlow(
+        when (prefs?.getString(KEY_FEC_MODE, "auto")?.lowercase()) {
+            "always" -> FfiFecMode.ALWAYS
+            "off" -> FfiFecMode.OFF
+            else -> FfiFecMode.AUTO
+        },
+    )
+    val fecMode: StateFlow<FfiFecMode> = _fecMode.asStateFlow()
+
     private val _relayGeoPolicy = MutableStateFlow(RelayGeoPolicyUiState())
     val relayGeoPolicy: StateFlow<RelayGeoPolicyUiState> = _relayGeoPolicy.asStateFlow()
 
@@ -507,6 +518,12 @@ class RustBridge internal constructor(
 
     private val _savedRelayUri = MutableStateFlow<String?>(null)
     val savedRelayUri: StateFlow<String?> = _savedRelayUri.asStateFlow()
+
+    private val _savedRelayAddr = MutableStateFlow<String?>(null)
+    val savedRelayAddr: StateFlow<String?> = _savedRelayAddr.asStateFlow()
+
+    private val _savedRelayKeyUri = MutableStateFlow<String?>(null)
+    val savedRelayKeyUri: StateFlow<String?> = _savedRelayKeyUri.asStateFlow()
 
     private val _onlineHosts = MutableStateFlow<List<FfiOnlineHost>>(emptyList())
     val onlineHosts: StateFlow<List<FfiOnlineHost>> = _onlineHosts.asStateFlow()
@@ -1008,6 +1025,7 @@ class RustBridge internal constructor(
                         }
                         created.setCapabilities(capabilities)
                         runCatching { created.setP2pEnabled(_p2pEnabled.value) }
+                        runCatching { created.setFecMode(_fecMode.value) }
                         runCatching { created.setPreviewQuality(desiredPreviewQuality.get()) }
                         synchronized(directPullLock) {
                             if (!closed.get() && directVideoPullEnabled.get()) {
@@ -1025,8 +1043,10 @@ class RustBridge internal constructor(
                         _transportMode.value = FfiTransportMode.FORCE_QUIC
                         _sessionState.value = created.state()
                         val saved = runCatching { created.loadSavedRelayConfig() }.getOrNull()
-                        if (saved != null && saved.uri.startsWith("rp-cfg://")) {
+                        if (saved != null && (saved.uri.startsWith("rp-udp://") || saved.uri.startsWith("rp-cfg://"))) {
                             _savedRelayUri.value = saved.uri
+                            _savedRelayAddr.value = saved.addr.takeIf { it.isNotBlank() }
+                            _savedRelayKeyUri.value = saved.keyUri
                             _importedRelayConfig.value = saved.config
                         }
                     } catch (t: Throwable) {
@@ -1055,7 +1075,7 @@ class RustBridge internal constructor(
     }
 
     /**
-     * Parses a `rp-cfg://` or `rp-pair://` URI into a secret-free user-facing preview without
+     * Parses a `rp-udp://`, `rp-cfg://` or `rp-pair://` URI into a secret-free user-facing preview without
      * persisting configuration, modifying state, or initiating any network connection.
      */
     fun previewDeepLinkUri(uri: String): DeepLinkPreview? {
@@ -1063,16 +1083,19 @@ class RustBridge internal constructor(
         if (trimmed.isEmpty()) return null
         return try {
             when {
-                trimmed.startsWith("rp-cfg://") -> {
+                trimmed.startsWith("rp-udp://") || trimmed.startsWith("rp-cfg://") -> {
                     val cfg = uriParser.parseRelayConfig(trimmed)
+                    val isNoise = trimmed.startsWith("rp-udp://") || cfg.noisePub != null
                     val parts = buildList {
                         add("中继地址: ${sanitizeEndpointForPreview(cfg.wssUrl)}")
-                        cfg.quicAddr?.trim()?.takeIf { it.isNotEmpty() }?.let { add("QUIC: $it") }
+                        cfg.quicAddr?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                            add(if (isNoise) "UDP 0-RTT: $it" else "QUIC: $it")
+                        }
                         if (cfg.allowInsecureLocal) add("注意: 允许本地非加密连接")
                     }
                     DeepLinkPreview(
                         kind = "relay_cfg",
-                        title = "导入 VPS 中继配置",
+                        title = if (isNoise) "导入 Noise-UDP 节点配置" else "导入 VPS 中继配置",
                         summary = parts.joinToString("\n"),
                     )
                 }
@@ -1204,14 +1227,18 @@ class RustBridge internal constructor(
                         }
                     }
 
-                    uri.startsWith("rp-cfg://") -> {
+                    uri.startsWith("rp-udp://") || uri.startsWith("rp-cfg://") -> {
                         val relayCfg = uriParser.parseRelayConfig(uri)
                         sessionOpMutex.withLock {
                             if (closed.get()) return@withLock
                             lastAutoEnrollHost = null
                             autoReEnrollAttemptedForRoom = null
                             runCatching { ctrl.saveRelayConfigUri(uri) }
-                            _savedRelayUri.value = uri
+                            val saved = runCatching { ctrl.loadSavedRelayConfig() }.getOrNull()
+                            _savedRelayUri.value = saved?.uri?.takeIf { it.isNotBlank() } ?: uri
+                            _savedRelayAddr.value = saved?.addr?.takeIf { it.isNotBlank() }
+                                ?: relayCfg.quicAddr?.takeIf { it.isNotBlank() }
+                            _savedRelayKeyUri.value = saved?.keyUri?.takeIf { it.isNotBlank() }
                             _importedRelayConfig.value = relayCfg
                             geoPolicyGen.incrementAndGet()
                             _relayGeoPolicy.value = RelayGeoPolicyUiState()
@@ -1281,14 +1308,18 @@ class RustBridge internal constructor(
                         }
                     }
 
-                    trimmed.startsWith("rp-cfg://") -> {
+                    trimmed.startsWith("rp-udp://") || trimmed.startsWith("rp-cfg://") -> {
                         val relayCfg = uriParser.parseRelayConfig(trimmed)
                         sessionOpMutex.withLock {
                             if (closed.get()) return@withLock
                             lastAutoEnrollHost = null
                             autoReEnrollAttemptedForRoom = null
                             ctrl.saveRelayConfigUri(trimmed)
-                            _savedRelayUri.value = trimmed
+                            val saved = runCatching { ctrl.loadSavedRelayConfig() }.getOrNull()
+                            _savedRelayUri.value = saved?.uri?.takeIf { it.isNotBlank() } ?: trimmed
+                            _savedRelayAddr.value = saved?.addr?.takeIf { it.isNotBlank() }
+                                ?: relayCfg.quicAddr?.takeIf { it.isNotBlank() }
+                            _savedRelayKeyUri.value = saved?.keyUri?.takeIf { it.isNotBlank() }
                             _importedRelayConfig.value = relayCfg
                             geoPolicyGen.incrementAndGet()
                             _relayGeoPolicy.value = RelayGeoPolicyUiState()
@@ -1299,7 +1330,7 @@ class RustBridge internal constructor(
                     }
 
                     else -> {
-                        _lastError.value = "Expected rp-cfg:// or rp-pair:// URI"
+                        _lastError.value = "Expected rp-udp://, rp-cfg:// or rp-pair:// URI"
                     }
                 }
             } catch (t: CancellationException) {
@@ -1315,7 +1346,7 @@ class RustBridge internal constructor(
     fun saveRelayConfigUri(uri: String) {
         val trimmed = uri.trim()
         if (trimmed.isEmpty()) {
-            _lastError.value = "请先粘贴 rp-cfg://v1/... 接入码"
+            _lastError.value = "请先粘贴 rp-udp://v1/... 或 rp-cfg://v1/... 接入码"
             return
         }
         scope.launch {
@@ -1330,7 +1361,11 @@ class RustBridge internal constructor(
                     lastAutoEnrollHost = null
                     autoReEnrollAttemptedForRoom = null
                     val savedCfg = ctrl.saveRelayConfigUri(trimmed)
-                    _savedRelayUri.value = trimmed
+                    val saved = runCatching { ctrl.loadSavedRelayConfig() }.getOrNull()
+                    _savedRelayUri.value = saved?.uri?.takeIf { it.isNotBlank() } ?: trimmed
+                    _savedRelayAddr.value = saved?.addr?.takeIf { it.isNotBlank() }
+                        ?: savedCfg.quicAddr?.takeIf { it.isNotBlank() }
+                    _savedRelayKeyUri.value = saved?.keyUri?.takeIf { it.isNotBlank() }
                     _importedRelayConfig.value = savedCfg
                     geoPolicyGen.incrementAndGet()
                     _relayGeoPolicy.value = RelayGeoPolicyUiState()
@@ -1347,6 +1382,40 @@ class RustBridge internal constructor(
         }
     }
 
+    fun saveRelayAddrAndKey(addr: String, keyUri: String) {
+        scope.launch {
+            val ctrl = controller
+            if (ctrl == null) {
+                _lastError.value = "核心服务尚未就绪"
+                return@launch
+            }
+            try {
+                val cfg = sessionOpMutex.withLock {
+                    if (closed.get()) return@withLock null
+                    lastAutoEnrollHost = null
+                    autoReEnrollAttemptedForRoom = null
+                    val savedCfg = ctrl.saveRelayAddrAndKey(addr.trim(), keyUri.trim())
+                    val saved = runCatching { ctrl.loadSavedRelayConfig() }.getOrNull()
+                    _savedRelayUri.value = saved?.uri?.takeIf { it.isNotBlank() }
+                    _savedRelayAddr.value = saved?.addr?.takeIf { it.isNotBlank() }
+                        ?: savedCfg.quicAddr?.takeIf { it.isNotBlank() }
+                    _savedRelayKeyUri.value = saved?.keyUri?.takeIf { it.isNotBlank() }
+                    _importedRelayConfig.value = savedCfg
+                    geoPolicyGen.incrementAndGet()
+                    _relayGeoPolicy.value = RelayGeoPolicyUiState()
+                    _lastError.value = null
+                    _statusMessage.value = "已更新中继节点，正在扫描在线主机..."
+                    savedCfg
+                } ?: return@launch
+                discoverOnlineHostsInternal(ctrl, cfg)
+            } catch (t: CancellationException) {
+                throw t
+            } catch (t: Throwable) {
+                _lastError.value = t.message ?: "无效的中继域名或密钥"
+            }
+        }
+    }
+
     fun clearSavedRelayConfig() {
         sessionOpGen.incrementAndGet()
         scope.launch {
@@ -1359,6 +1428,8 @@ class RustBridge internal constructor(
                     stopDirectoryWatch()
                     ctrl.clearSavedRelayConfig()
                     _savedRelayUri.value = null
+                    _savedRelayAddr.value = null
+                    _savedRelayKeyUri.value = null
                     _importedRelayConfig.value = null
                     _onlineHosts.value = emptyList()
                     _hostPreviews.value = emptyMap()
@@ -2217,6 +2288,26 @@ class RustBridge internal constructor(
             } catch (t: Throwable) {
                 Log.w(TAG, "setP2pEnabled($enabled) failed: ${t.message}")
                 _lastError.value = t.message ?: "切换 P2P 直连失败"
+            }
+        }
+    }
+
+    fun setFecMode(mode: FfiFecMode) {
+        _fecMode.value = mode
+        val raw = when (mode) {
+            FfiFecMode.AUTO -> "auto"
+            FfiFecMode.ALWAYS -> "always"
+            FfiFecMode.OFF -> "off"
+        }
+        prefs?.edit()?.putString(KEY_FEC_MODE, raw)?.apply()
+        if (closed.get()) return
+        scope.launch {
+            try {
+                controller?.setFecMode(mode)
+                _lastError.value = null
+            } catch (t: Throwable) {
+                Log.w(TAG, "setFecMode($mode) failed: ${t.message}")
+                _lastError.value = t.message ?: "切换 RS-FEC 模式失败"
             }
         }
     }

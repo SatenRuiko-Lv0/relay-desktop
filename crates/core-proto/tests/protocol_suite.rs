@@ -7,6 +7,7 @@ fn sample_relay_cfg(allow_insecure_local: bool, wss_url: &str) -> RelayEndpointC
         relay_token: "tok_0123456789abcdef".to_owned(),
         tls_sha256: Some([0xAB; 32]),
         allow_insecure_local,
+        noise_pub: None,
     }
 }
 

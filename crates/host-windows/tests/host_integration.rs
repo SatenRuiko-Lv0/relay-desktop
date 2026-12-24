@@ -98,6 +98,7 @@ impl RunningTestRelay {
             relay_token: self.token.clone(),
             tls_sha256: Some(self.tls_sha256),
             allow_insecure_local: false,
+            noise_pub: None,
         }
     }
 
@@ -650,6 +651,7 @@ async fn live_sim_net_weak_network_streaming_and_flow_control() {
         relay_token: relay.token.clone(),
         tls_sha256: Some(relay.tls_sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
     let client_ep = RelayEndpointConfig {
         wss_url: format!("wss://{}/v1/connect", leg_b.tcp_listen),
@@ -657,6 +659,7 @@ async fn live_sim_net_weak_network_streaming_and_flow_control() {
         relay_token: relay.token.clone(),
         tls_sha256: Some(relay.tls_sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
 
     let tmp = TempDir::new().unwrap();
@@ -1620,6 +1623,7 @@ async fn sim_net_50ms_rtt_session_replaced_emits_video_config_and_idr_first() {
         relay_token: relay.token.clone(),
         tls_sha256: Some(relay.tls_sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
     let client_ep = RelayEndpointConfig {
         wss_url: format!("wss://{}/v1/connect", leg_client.tcp_listen),
@@ -1627,6 +1631,7 @@ async fn sim_net_50ms_rtt_session_replaced_emits_video_config_and_idr_first() {
         relay_token: relay.token.clone(),
         tls_sha256: Some(relay.tls_sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
 
     let tmp = TempDir::new().unwrap();

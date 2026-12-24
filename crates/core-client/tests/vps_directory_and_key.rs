@@ -54,6 +54,7 @@ async fn start_test_relay(token: &str) -> TestRelay {
         relay_token: token.to_string(),
         tls_sha256: Some(generated.tls_sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
 
     TestRelay {
@@ -123,6 +124,7 @@ async fn vps_directory_announce_discover_vps_key_enroll_block_and_unblock() {
         active_client_name: None,
         locked: false,
         screen_state: core_client::HostScreenState::Unknown,
+        platform: core_proto::HostPlatform::Windows,
     });
     let (ann_stop_tx, ann_stop_rx) = watch::channel(false);
     let ann_ep = relay.endpoint.clone();
@@ -347,6 +349,7 @@ async fn directory_watcher_drives_host_preview_toggle_and_delivers_e2ee_jpeg() {
         active_client_name: None,
         locked: false,
         screen_state: core_client::HostScreenState::Active,
+        platform: core_proto::HostPlatform::Windows,
     });
     let (pw_tx, mut pw_rx) = watch::channel(false);
     let (upload_tx, upload_rx) = watch::channel::<Option<core_client::HostPreviewUpload>>(None);

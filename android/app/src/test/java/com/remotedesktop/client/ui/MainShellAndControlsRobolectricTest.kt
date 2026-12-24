@@ -425,6 +425,7 @@ class MainShellAndControlsRobolectricTest {
             onlineSinceMs = 100uL,
             locked = false,
             screenState = FfiHostScreenState.ACTIVE,
+            platform = "windows",
         )
         val sampleCfg = FfiRelayConfig(
             wssUrl = "wss://203.0.113.142:9443/v1/connect",
@@ -432,6 +433,7 @@ class MainShellAndControlsRobolectricTest {
             relayToken = "tok",
             tlsSha256 = null,
             allowInsecureLocal = false,
+            noisePub = null,
         )
 
         composeRule.setContent {
@@ -538,6 +540,7 @@ class MainShellAndControlsRobolectricTest {
             onlineSinceMs = 1_000uL,
             locked = false,
             screenState = uniffi.core_client_ffi.FfiHostScreenState.ACTIVE,
+            platform = "windows",
         )
         val dualPreview = com.remotedesktop.client.bridge.HostPreviewUiState(
             roomId = host.roomId,
@@ -607,6 +610,7 @@ class MainShellAndControlsRobolectricTest {
             onlineSinceMs = 1_000uL,
             locked = false,
             screenState = FfiHostScreenState.ACTIVE,
+            platform = "windows",
         )
 
         composeRule.setContent {
@@ -659,6 +663,7 @@ class MainShellAndControlsRobolectricTest {
             onlineSinceMs = 1_000uL,
             locked = false,
             screenState = FfiHostScreenState.ACTIVE,
+            platform = "windows",
         )
 
         composeRule.setContent {
@@ -702,6 +707,7 @@ class MainShellAndControlsRobolectricTest {
             relayToken = "0".repeat(32),
             tlsSha256 = ByteArray(32) { 0x0A },
             allowInsecureLocal = false,
+            noisePub = null,
         )
         val host = FfiOnlineHost(
             roomId = "room-compact-01",
@@ -715,6 +721,7 @@ class MainShellAndControlsRobolectricTest {
             onlineSinceMs = 1_000uL,
             locked = false,
             screenState = FfiHostScreenState.ACTIVE,
+            platform = "windows",
         )
         var p2pMode by mutableStateOf(true)
 
@@ -861,6 +868,7 @@ class MainShellAndControlsRobolectricTest {
             onlineSinceMs = 1_000uL,
             locked = false,
             screenState = FfiHostScreenState.ACTIVE,
+            platform = "windows",
         )
         var lockClicks = 0
         var unlockClicks = 0

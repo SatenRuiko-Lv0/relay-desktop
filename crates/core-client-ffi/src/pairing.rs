@@ -50,6 +50,52 @@ fn validate_relay_endpoint_uri(
     cfg: &RelayEndpointConfig,
     allow_empty_token: bool,
 ) -> Result<(), FfiError> {
+    if cfg.is_noise_udp() {
+        cfg.validate().map_err(|e| FfiError::InvalidUri {
+            reason: e.to_string(),
+        })?;
+        let addr = cfg.udp_addr().ok_or_else(|| FfiError::InvalidUri {
+            reason: "Noise-UDP endpoint must include a host:port address".into(),
+        })?;
+        if addr.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(FfiError::InvalidUri {
+                reason: "udp address must not contain whitespace or control characters".into(),
+            });
+        }
+        if let Ok(sock) = addr.parse::<SocketAddr>() {
+            if sock.port() == 0 {
+                return Err(FfiError::InvalidUri {
+                    reason: "udp port must be in 1..=65535".into(),
+                });
+            }
+        } else {
+            let Some((qhost, port_str)) = addr.rsplit_once(':') else {
+                return Err(FfiError::InvalidUri {
+                    reason: format!("invalid udp addr '{addr}'"),
+                });
+            };
+            let port: u16 = port_str.parse().map_err(|_| FfiError::InvalidUri {
+                reason: format!("invalid udp port in '{addr}'"),
+            })?;
+            if port == 0 {
+                return Err(FfiError::InvalidUri {
+                    reason: "udp port must be in 1..=65535".into(),
+                });
+            }
+            if !is_valid_host_str(qhost) {
+                return Err(FfiError::InvalidUri {
+                    reason: format!("invalid udp host in '{addr}'"),
+                });
+            }
+        }
+        if !allow_empty_token && cfg.relay_token.trim().is_empty() {
+            return Err(FfiError::InvalidUri {
+                reason: "relay_token must not be empty".into(),
+            });
+        }
+        return Ok(());
+    }
+
     if cfg
         .wss_url
         .chars()
@@ -184,7 +230,7 @@ pub fn parse_pairing_bundle(uri: String) -> Result<FfiPairingBundle, FfiError> {
     Ok(bundle.into())
 }
 
-/// Converts a raw integer transport mode (`0 = Auto`, `1 = ForceWss`, `2 = ForceQuic`, `3 = TcpRelay`) safely.
+/// Converts a raw integer transport mode (`0 = Auto`, `1 = ForceWss`, `2 = ForceQuic`, `3 = TcpRelay`, `4 = NoiseUdp`) safely.
 #[uniffi::export]
 pub fn parse_transport_mode(raw: i32) -> Result<FfiTransportMode, FfiError> {
     match raw {
@@ -192,6 +238,7 @@ pub fn parse_transport_mode(raw: i32) -> Result<FfiTransportMode, FfiError> {
         1 => Ok(FfiTransportMode::ForceWss),
         2 => Ok(FfiTransportMode::ForceQuic),
         3 => Ok(FfiTransportMode::TcpRelay),
+        4 => Ok(FfiTransportMode::NoiseUdp),
         other => Err(FfiError::InvalidTransportMode { value: other }),
     }
 }

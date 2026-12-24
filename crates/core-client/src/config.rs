@@ -11,7 +11,9 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use core_proto::{ClientCapabilities, IdentityKeypair, RelayEndpointConfig, TrustStore, VideoCodec};
+use core_proto::{
+    ClientCapabilities, FecMode, IdentityKeypair, RelayEndpointConfig, TrustStore, VideoCodec,
+};
 use core_transport::traits::{DEFAULT_P2P_PROBE_TIMEOUT_MS, DEFAULT_P2P_RTT_THRESHOLD_MS};
 use core_transport::{normalize_and_validate_ws_url, TransportMode};
 
@@ -401,7 +403,16 @@ pub fn validate_endpoint_config(
     cfg: &RelayEndpointConfig,
     allow_empty_token_for_test: bool,
 ) -> Result<(), ClientError> {
-    normalize_and_validate_ws_url(cfg)?;
+    if cfg.is_noise_udp() {
+        cfg.validate()?;
+        if cfg.udp_addr().is_none() {
+            return Err(ClientError::InvalidConfig(
+                "Noise-UDP endpoint requires a host:port address".into(),
+            ));
+        }
+    } else {
+        normalize_and_validate_ws_url(cfg)?;
+    }
     if !allow_empty_token_for_test && cfg.relay_token.trim().is_empty() {
         return Err(ClientError::InvalidConfig(
             "relay_token must not be empty".into(),
@@ -442,6 +453,8 @@ pub struct SessionConfig {
     /// Optional initial `SessionModeConfig` sent right after authentication/open_media for
     /// read-only home live video preview sessions (`None` = normal `Interactive` session).
     pub initial_session_mode: Option<core_proto::SessionModeConfig>,
+    /// Adaptive RS-FEC parity mode for unreliable UDP media datagrams (`NoiseUdp`).
+    pub fec_mode: FecMode,
 }
 
 impl Default for SessionConfig {
@@ -474,6 +487,7 @@ impl Default for SessionConfig {
             vps_enroll_relay_token: None,
             stun_servers: core_transport::default_stun_servers(),
             initial_session_mode: None,
+            fec_mode: FecMode::Auto,
         }
     }
 }

@@ -64,6 +64,7 @@ fn make_endpoint_with_cert(token: &str) -> (RelayEndpointConfig, [u8; 32]) {
         relay_token: token.into(),
         tls_sha256: Some(sha),
         allow_insecure_local: false,
+        noise_pub: None,
     };
     (cfg, sha)
 }
@@ -1625,6 +1626,7 @@ async fn host_and_client_lan_upgrade_e2e_over_standby_relay() {
         relay_token: "lan-tok".into(),
         tls_sha256: None,
         allow_insecure_local: true,
+        noise_pub: None,
     };
     let host_id = IdentityKeypair::generate();
     let client_id = IdentityKeypair::generate();
@@ -2200,6 +2202,7 @@ async fn insecure_non_local_rejected_is_fatal_without_retries() {
         relay_token: "tok".into(),
         tls_sha256: None,
         allow_insecure_local: true,
+        noise_pub: None,
     };
     let host_id = IdentityKeypair::generate();
     let client_id = IdentityKeypair::generate();
@@ -3624,6 +3627,7 @@ async fn real_host_session_manager_and_relay_server_quic_first_before_host2_stan
         relay_token: "race-tok".into(),
         tls_sha256: Some(tls_sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
 
     // Signal once `h1` (`conn_id == 0`) has registered on `RelayHub` via `WssTransport`.
@@ -3814,6 +3818,7 @@ async fn probe_6_real_media_eof_vs_control_notice() {
         relay_token: "probe6-tok".into(),
         tls_sha256: Some(tls_sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
 
     struct ControlRecvJitterTransport {
@@ -4658,6 +4663,7 @@ async fn rogue_peer_forged_rr_over_wss_and_quic_cannot_spoof_session_replaced() 
         relay_token: "tok-forged-rr".into(),
         tls_sha256: Some(tls_sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
 
     let forged_rr = RelayReply {
@@ -5638,6 +5644,7 @@ async fn host_does_not_send_unprompted_monitor_list_and_directory_announcer_reco
         relay_token: "tok-dir-stall".into(),
         tls_sha256: Some(sha),
         allow_insecure_local: false,
+        noise_pub: None,
     };
     let (_st_tx, st_rx) = watch::channel(HostAnnounceStatus {
         room_id: "room-dir-stall".into(),
@@ -5650,6 +5657,7 @@ async fn host_does_not_send_unprompted_monitor_list_and_directory_announcer_reco
         active_client_name: None,
         locked: false,
         screen_state: core_client::HostScreenState::Unknown,
+        platform: core_proto::HostPlatform::Windows,
     });
     let (shut_tx, shut_rx) = watch::channel(false);
     let ann_task = tokio::spawn(run_host_directory_announcer_with_timeouts(
@@ -5755,6 +5763,7 @@ fn session_config_and_transport_config_align_p2p_defaults_and_ewma_alpha() {
         relay_token: "tok".into(),
         tls_sha256: None,
         allow_insecure_local: true,
+        noise_pub: None,
     };
     let tc = TransportConnectConfig::new(core_proto::Role::Client, "r-align", 1, ep);
     assert_eq!(sc.lan_probe_timeout_ms, DEFAULT_P2P_PROBE_TIMEOUT_MS);
@@ -6507,6 +6516,7 @@ async fn live_set_p2p_enabled_and_refresh_candidates_toggles_direct_without_disc
         relay_token: "tok-p2p-live".into(),
         tls_sha256: None,
         allow_insecure_local: true,
+        noise_pub: None,
     };
     let host_id = IdentityKeypair::generate();
     let client_id = IdentityKeypair::generate();

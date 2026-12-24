@@ -227,7 +227,8 @@ internal fun resolveDisplayRttMs(stats: FfiSessionStats): Long {
 internal fun isLanDirectTransport(kind: FfiTransportKind?): Boolean =
     kind == FfiTransportKind.WSS_LAN_DIRECT ||
         kind == FfiTransportKind.QUIC_LAN_DIRECT ||
-        kind == FfiTransportKind.TCP_LAN_DIRECT
+        kind == FfiTransportKind.TCP_LAN_DIRECT ||
+        kind == FfiTransportKind.NOISE_UDP_LAN_DIRECT
 
 internal fun isDirectPathActive(
     stats: FfiSessionStats,
@@ -257,12 +258,14 @@ internal fun formatTransportLabel(
     FfiDirectPathKind.P2P_IPV6 -> "P2P IPv6"
     FfiDirectPathKind.P2P_IPV4 -> "P2P IPv4"
     FfiDirectPathKind.NONE -> when (kind) {
+        FfiTransportKind.NOISE_UDP -> "0-RTT UDP"
         FfiTransportKind.QUIC -> "UDP 中继"
         FfiTransportKind.TCP_RELAY -> "TCP 中继"
         FfiTransportKind.WSS -> "WSS 中继"
         FfiTransportKind.TCP_LAN_DIRECT,
         FfiTransportKind.WSS_LAN_DIRECT,
-        FfiTransportKind.QUIC_LAN_DIRECT -> "LAN 直连"
+        FfiTransportKind.QUIC_LAN_DIRECT,
+        FfiTransportKind.NOISE_UDP_LAN_DIRECT -> "LAN 直连"
         FfiTransportKind.MOCK -> "MOCK"
         null -> "--"
     }

@@ -211,6 +211,7 @@ fn tls_pinning_and_local_verifier() {
         relay_token: "tok".into(),
         tls_sha256: Some(cert.sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
     let (u1, _) = normalize_and_validate_ws_url(&cfg_default).unwrap();
     assert_eq!(u1.path(), "/v1/connect");
@@ -225,6 +226,7 @@ fn tls_pinning_and_local_verifier() {
         relay_token: "tok".into(),
         tls_sha256: None,
         allow_insecure_local: true,
+        noise_pub: None,
     };
     assert!(matches!(
         normalize_and_validate_ws_url(&ws_non_local),
@@ -256,6 +258,7 @@ fn tls_pinning_and_local_verifier() {
         relay_token: "tok".into(),
         tls_sha256: None,
         allow_insecure_local: true,
+        noise_pub: None,
     };
     assert!(matches!(
         normalize_and_validate_ws_url(&mapped_bad_ws),
@@ -271,6 +274,7 @@ fn tls_pinning_and_local_verifier() {
             relay_token: "tok".into(),
             tls_sha256: None,
             allow_insecure_local: true,
+            noise_pub: None,
         };
         assert!(matches!(
             QuicTransport::connect_control(TransportConnectConfig::new(
@@ -321,6 +325,7 @@ fn tls_pinning_and_local_verifier() {
                     relay_token: "tok".into(),
                     tls_sha256: None,
                     allow_insecure_local: true,
+                    noise_pub: None,
                 };
                 assert!(matches!(
                     QuicTransport::connect_control(TransportConnectConfig::new(
@@ -510,6 +515,7 @@ async fn wss_dual_channel_framing_and_bounds() {
         relay_token: "good-token".into(),
         tls_sha256: Some(cert.sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
     let cfg = TransportConnectConfig::new(Role::Client, "room-wss", 11, endpoint.clone());
     let wss = WssTransport::connect_control(cfg).await.unwrap();
@@ -579,6 +585,7 @@ async fn wss_dual_channel_framing_and_bounds() {
         relay_token: "good-token".into(),
         tls_sha256: Some(cert.sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
     let n_wss =
         WssTransport::connect_control(TransportConnectConfig::new(Role::Client, "r2", 1, n_ep))
@@ -620,6 +627,7 @@ async fn wss_dual_channel_framing_and_bounds() {
         relay_token: "tok".into(),
         tls_sha256: None,
         allow_insecure_local: true,
+        noise_pub: None,
     };
     let plain_wss =
         WssTransport::connect_control(TransportConnectConfig::new(Role::Client, "r3", 2, ws_ep))
@@ -729,6 +737,7 @@ async fn quic_dual_stream_and_record_framing() {
         relay_token: "tok".into(),
         tls_sha256: Some(cert.sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
     let qt = QuicTransport::connect_control(TransportConnectConfig::new(
         Role::Client,
@@ -907,6 +916,7 @@ async fn lan_probe_rtt_threshold_and_timeout() {
         relay_token: "tok".into(),
         tls_sha256: Some(cert.sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
     let wss = Arc::new(
         WssTransport::connect_control(TransportConnectConfig::new(Role::Client, "r", 1, wss_ep))
@@ -968,6 +978,7 @@ async fn auto_transport_udp_blackhole_500ms_fallback_and_cache() {
         relay_token: "tok".into(),
         tls_sha256: Some(cert.sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
     let cache = NetworkRouteCache::new(Duration::from_secs(600));
 
@@ -1042,6 +1053,7 @@ async fn auto_transport_udp_blackhole_500ms_fallback_and_cache() {
         relay_token: "tok".into(),
         tls_sha256: Some(cert.sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
     let tr_q = AutoTransport::connect(
         TransportConnectConfig::new(Role::Client, "r-q", 7, healthy_ep),
@@ -1105,6 +1117,7 @@ async fn send_stall_ms_measurement_under_backpressure() {
         relay_token: "tok".into(),
         tls_sha256: Some(cert.sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
     let qt = Arc::new(
         QuicTransport::connect_control(TransportConnectConfig::new(
@@ -1197,6 +1210,7 @@ async fn auto_transport_high_rtt_wss_fallback_survives_500ms_quic_cutoff() {
         relay_token: "tok".into(),
         tls_sha256: Some(cert.sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
     let cache = NetworkRouteCache::new(Duration::from_secs(600));
     let mut cfg = TransportConnectConfig::new(Role::Client, "r-high-rtt", 1, endpoint);
@@ -1253,6 +1267,7 @@ async fn lan_transport_end_to_end_try_lan_upgrade() {
         relay_token: "tok".into(),
         tls_sha256: Some(cert.sha256),
         allow_insecure_local: true,
+        noise_pub: None,
     };
 
     let mut host_cfg = TransportConnectConfig::new(Role::Host, "r-lan", 1, endpoint.clone());
@@ -1332,6 +1347,7 @@ async fn lan_transport_end_to_end_try_lan_upgrade() {
             relay_token: "tok".into(),
             tls_sha256: Some(cert.sha256),
             allow_insecure_local: true,
+            noise_pub: None,
         },
     );
     let client_wss_nl = Arc::new(WssTransport::connect_control(client_cfg_nl.clone()).await.unwrap());
@@ -1475,6 +1491,7 @@ async fn quic_close_flushes_final_control_record_before_connection_close() {
         relay_token: "tok".into(),
         tls_sha256: Some(cert.sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
     let qt = QuicTransport::connect_control(TransportConnectConfig::new(
         Role::Host,
@@ -1684,6 +1701,7 @@ async fn auto_transport_hedged_client_uses_distinct_conn_id_without_poisoning_re
         relay_token: "tok".into(),
         tls_sha256: Some(cert.sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
 
     // 1. Role::Client hedged fallback uses a fresh distinct non-zero conn_id != 4242.
@@ -1727,6 +1745,7 @@ async fn auto_transport_hedged_client_uses_distinct_conn_id_without_poisoning_re
         relay_token: "tok".into(),
         tls_sha256: Some(cert.sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
     let mut host_cfg = TransportConnectConfig::new(Role::Host, "r-hedge-host", 0, host_ep);
     host_cfg.mode = TransportMode::Auto;
@@ -1795,6 +1814,7 @@ async fn quic_close_does_not_deadlock_under_stalled_media_send() {
         relay_token: "tok".into(),
         tls_sha256: Some(cert.sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
     let qt = Arc::new(
         QuicTransport::connect_control(TransportConnectConfig::new(
@@ -1910,6 +1930,7 @@ async fn wss_close_does_not_deadlock_under_stalled_media_send() {
         relay_token: "tok".into(),
         tls_sha256: Some(cert.sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
     let wss = Arc::new(
         WssTransport::connect_control(TransportConnectConfig::new(
@@ -2032,6 +2053,7 @@ async fn core_transport_rejects_relay_notice_on_media_channel() {
         relay_token: "tok".into(),
         tls_sha256: Some(cert.sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
     let wss = WssTransport::connect_control(TransportConnectConfig::new(
         Role::Client,
@@ -2096,6 +2118,7 @@ async fn core_transport_rejects_relay_notice_on_media_channel() {
         relay_token: "tok".into(),
         tls_sha256: Some(cert.sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
     let qt = QuicTransport::connect_control(TransportConnectConfig::new(
         Role::Client,
@@ -2212,6 +2235,7 @@ async fn auto_transport_host_hedging_never_prematurely_pairs_and_kicks_pending_c
         relay_token: "tok-hedge-host".into(),
         tls_sha256: Some(cert.sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
 
     let pending_client = WssTransport::connect_control(TransportConnectConfig::new(
@@ -2274,6 +2298,7 @@ async fn auto_transport_host_hedging_never_prematurely_pairs_and_kicks_pending_c
         relay_token: "tok-hedge-host".into(),
         tls_sha256: Some(cert.sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
 
     let pending_client_b = WssTransport::connect_control(TransportConnectConfig::new(
@@ -2370,6 +2395,7 @@ async fn lan_try_upgrade_fails_fast_and_close_completes_immediately_behind_quic_
         relay_token: "tok".into(),
         tls_sha256: Some(cert.sha256),
         allow_insecure_local: true,
+        noise_pub: None,
     };
 
     // Part A: try_lan_upgrade fails fast (<= 2s) when QUIC is blackholed after LanProbeAck.
@@ -2450,6 +2476,7 @@ async fn quic_connect_control_falls_back_across_addrs_and_times_out_stalled_open
         relay_token: "tok".into(),
         tls_sha256: Some(cert.sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
     let qt = tokio::time::timeout(
         Duration::from_secs(2),
@@ -2492,6 +2519,7 @@ async fn quic_connect_control_falls_back_across_addrs_and_times_out_stalled_open
         relay_token: "tok".into(),
         tls_sha256: Some(cert.sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
     let res = tokio::time::timeout(
         Duration::from_secs(7),
@@ -2567,6 +2595,7 @@ async fn auto_transport_host_falls_back_within_budget_on_quic_phase_b_stall() {
         relay_token: "tok".into(),
         tls_sha256: Some(cert.sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
 
     // Case A: Default hedge (350ms) -> QUIC dial_control finishes in Phase 1 (<350ms),
@@ -2679,6 +2708,7 @@ async fn wss_open_media_vs_close_media_race_never_resurrects_media() {
         relay_token: "tok".into(),
         tls_sha256: Some(cert.sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
     let wss = Arc::new(
         WssTransport::connect_control(TransportConnectConfig::new(
@@ -2803,6 +2833,7 @@ async fn quic_open_media_vs_close_media_race_never_resurrects_media() {
         relay_token: "tok".into(),
         tls_sha256: Some(cert.sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
     let qt = Arc::new(
         QuicTransport::connect_control(TransportConnectConfig::new(
@@ -2893,6 +2924,7 @@ async fn wss_connect_localhost_ipv4_only_completes_within_budget() {
         relay_token: "tok".into(),
         tls_sha256: Some(cert.sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
     let t0 = Instant::now();
     let wss_local = tokio::time::timeout(
@@ -2925,6 +2957,7 @@ async fn wss_connect_localhost_ipv4_only_completes_within_budget() {
         relay_token: "tok".into(),
         tls_sha256: Some(cert.sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
     let t1 = Instant::now();
     let wss_addrs = tokio::time::timeout(
@@ -3015,6 +3048,7 @@ async fn lan_private_self_signed_and_dual_stream_control_upgrade() {
         relay_token: "tok".into(),
         tls_sha256: Some(cert.sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
 
     let mut host_cfg = TransportConnectConfig::new(Role::Host, "r-lan-dual", 1, endpoint.clone());
@@ -3185,6 +3219,7 @@ async fn lan_direct_listener_v4_only_and_lan_transport_drop_cleanup() {
         relay_token: "tok-drop".into(),
         tls_sha256: Some(cert.sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
     let mut host_cfg = TransportConnectConfig::new(Role::Host, "r-drop", 7, endpoint);
     host_cfg.lan_listen_addr = Some("127.0.0.1:0".parse().unwrap());
@@ -3310,6 +3345,7 @@ async fn lan_transport_ctrl_commit_preserves_inflight_wss_drains_stale_media_and
         relay_token: "tok".into(),
         tls_sha256: None,
         allow_insecure_local: true,
+        noise_pub: None,
     };
     let mut h_cfg = TransportConnectConfig::new(Role::Host, "r-commit", 1, ep.clone());
     h_cfg.lan_listen_addr = Some("127.0.0.1:0".parse().unwrap());
@@ -3445,6 +3481,7 @@ async fn relay_server_shared_quic_port_stun_reflection_and_quic_coexistence() {
         san: vec![],
         allow_insecure_local: false,
         force: true,
+        udp_only: false,
     })
     .unwrap();
     let running = relay_server::cli::start_relay_server(cfg.clone(), Some(cfg_path))
@@ -3509,6 +3546,7 @@ async fn p2p_cert_pin_mismatch_rejected_and_valid_pin_upgrades() {
         relay_token: "tok-pin".into(),
         tls_sha256: Some(cert.sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
     let client_cfg = TransportConnectConfig::new(Role::Client, "r-pin", 7, endpoint);
     let client_inner = Arc::new(WssTransport::connect_control(client_cfg).await.unwrap());
@@ -3583,6 +3621,7 @@ async fn tcp_relay_mode_zero_copy_pipe_and_legacy_wss_fallback() {
         relay_token: "tok-raw-tcp".into(),
         tls_sha256: Some(cert.sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
 
     let cache = NetworkRouteCache::default();
@@ -3657,6 +3696,7 @@ async fn tcp_relay_mode_zero_copy_pipe_and_legacy_wss_fallback() {
         relay_token: "tok".into(),
         tls_sha256: Some(legacy_cert.sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
     let mut legacy_cfg = TransportConnectConfig::new(Role::Client, "r-legacy", 9, legacy_ep);
     legacy_cfg.mode = TransportMode::TcpRelay;
@@ -3779,6 +3819,7 @@ async fn raw_tcp_slow_cold_handshake_over_4s_succeeds_and_legacy_vs_upgraded_kee
         relay_token: "tok-slow".into(),
         tls_sha256: None,
         allow_insecure_local: true,
+        noise_pub: None,
     };
     let raw_legacy = RawTcpTransport::connect_control(TransportConnectConfig::new(
         Role::Host,
@@ -3820,6 +3861,7 @@ async fn raw_tcp_slow_cold_handshake_over_4s_succeeds_and_legacy_vs_upgraded_kee
         relay_token: "tok-ka-up".into(),
         tls_sha256: Some(cert.sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
     let host_raw = RawTcpTransport::connect_control(TransportConnectConfig::new(
         Role::Host,
@@ -3896,6 +3938,7 @@ async fn lan_fakeip_filtering_multi_probe_rtt_and_stun_socket_recovery_on_failed
         relay_token: "tok".into(),
         tls_sha256: None,
         allow_insecure_local: true,
+        noise_pub: None,
     };
     let tcfg = TransportConnectConfig::new(Role::Client, "r-align", 1, ep.clone());
     assert_eq!(tcfg.lan_probe_timeout_ms, DEFAULT_P2P_PROBE_TIMEOUT_MS);
@@ -3922,6 +3965,7 @@ async fn lan_fakeip_filtering_multi_probe_rtt_and_stun_socket_recovery_on_failed
         relay_token: "tok".into(),
         tls_sha256: Some(cert.sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
     let mut cfg = TransportConnectConfig::new(Role::Client, "r-recover", 5, wss_ep);
     cfg.lan_probe_timeout_ms = 500;
@@ -4029,6 +4073,7 @@ async fn sec01_raw_tcp_rejects_spoofed_server_without_valid_rps1_proof() {
         relay_token: "real-secret-token".into(),
         tls_sha256: None,
         allow_insecure_local: true,
+        noise_pub: None,
     };
 
     // Attempt 1: Bad RPS1 MAC -> rejected with InvalidMac!
@@ -4079,6 +4124,7 @@ async fn net08_auto_transport_dual_failure_does_not_poison_raw_tcp_fallback_cach
         relay_token: "tok-net08".into(),
         tls_sha256: None,
         allow_insecure_local: true,
+        noise_pub: None,
     };
     let mut cfg_dead = TransportConnectConfig::new(Role::Client, "room-net08", 7, ep_dead.clone());
     cfg_dead.mode = TransportMode::TcpRelay;
@@ -4112,6 +4158,7 @@ async fn net08_auto_transport_dual_failure_does_not_poison_raw_tcp_fallback_cach
         relay_token: "tok-net08".into(),
         tls_sha256: Some(cert.sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
     let mut cfg_wss = TransportConnectConfig::new(Role::Client, "room-net08-ok", 8, ep_wss.clone());
     cfg_wss.mode = TransportMode::TcpRelay;
@@ -4153,6 +4200,7 @@ async fn net05_and_net06_lan_reaccept_control_fallback_late_relay_delivery_and_a
         relay_token: "tok-net0506".into(),
         tls_sha256: Some(cert.sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
 
     let mut host_cfg = TransportConnectConfig::new(Role::Host, "r-net0506", 0, endpoint.clone());
@@ -4319,6 +4367,7 @@ async fn cancellation_safe_write_guard_and_media_eof_propagation() {
         relay_token: cfg.relay_token.clone(),
         tls_sha256: Some(relay_sha),
         allow_insecure_local: false,
+        noise_pub: None,
     };
     let host = core_transport::RawTcpTransport::connect_control(TransportConnectConfig {
         mode: TransportMode::TcpRelay,
@@ -4389,6 +4438,7 @@ async fn cancellation_safe_write_guard_and_media_eof_propagation() {
         relay_token: cfg.relay_token.clone(),
         tls_sha256: None,
         allow_insecure_local: true,
+        noise_pub: None,
     };
     let stalled_tcp = core_transport::RawTcpTransport::connect_control(TransportConnectConfig {
         mode: TransportMode::TcpRelay,
@@ -4480,6 +4530,7 @@ async fn cancellation_safe_write_guard_and_media_eof_propagation() {
             relay_token: "tok".into(),
             tls_sha256: Some(cert.sha256),
             allow_insecure_local: false,
+            noise_pub: None,
         },
     ))
     .await
@@ -4512,6 +4563,7 @@ async fn spawn_raw_relay(
         san: vec![],
         allow_insecure_local: false,
         force: true,
+        udp_only: false,
     })
     .unwrap();
     let sha = cfg.tls_sha256_bytes().unwrap();
@@ -4542,6 +4594,7 @@ async fn p2p_persistent_socket_multi_candidate_failover_and_lazy_relay_media_reo
         relay_token: _cfg.relay_token.clone(),
         tls_sha256: Some(relay_sha),
         allow_insecure_local: false,
+        noise_pub: None,
     };
 
     let mut host_cfg = TransportConnectConfig::new(Role::Host, "room-p2p-fb", 0, endpoint.clone());
@@ -4909,6 +4962,7 @@ async fn quic_happy_eyeballs_multi_addr_skips_0rtt_short_circuit() {
         relay_token: "happy-eyeballs-tok".into(),
         tls_sha256: Some(cert.sha256),
         allow_insecure_local: false,
+        noise_pub: None,
     };
 
     // 1. Warm TLS 1.3 0-RTT session ticket cache on the live IPv4 endpoint.
@@ -4951,4 +5005,115 @@ async fn quic_happy_eyeballs_multi_addr_skips_0rtt_short_circuit() {
     assert_eq!(raced.connection().remote_address(), live_v4);
     raced.close().await.unwrap();
     server_task.abort();
+}
+
+#[tokio::test]
+async fn noise_udp_transport_and_directory_0rtt_with_domain_hotswap() {
+    use core_proto::FecMode;
+    use core_transport::{NoiseUdpDirectoryChannel, NoiseUdpTransport, TransportMode};
+    use relay_server::cli::{run_init, start_relay_server, InitArgs};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "rp_noise_transport_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let cfg_path = tmp.join("relay.toml");
+    let mut cfg = run_init(&InitArgs {
+        out: cfg_path.clone(),
+        listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        quic_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)),
+        admin_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+        public_host: Some("127.0.0.1".into()),
+        san: vec![],
+        allow_insecure_local: false,
+        force: true,
+        udp_only: true,
+    })
+    .unwrap();
+    cfg.geo_policy = relay_server::geo::GeoPolicyMode::AllowAll;
+    let running = start_relay_server(cfg.clone(), Some(cfg_path))
+        .await
+        .unwrap();
+    let key_uri = cfg.to_key_uri().unwrap();
+    let port = running.quic_addr.port();
+
+    // Build via decoupled `rp-key://v1/...` + address, then hot-swap address via `with_addr`.
+    let ep_orig = RelayEndpointConfig::from_key_and_addr(&key_uri, &format!("127.0.0.1:{port}"))
+        .unwrap();
+    let ep = ep_orig.with_addr(&format!("localhost:{port}")).unwrap();
+    assert_eq!(ep.noise_pub, ep_orig.noise_pub);
+    assert_eq!(ep.relay_token, ep_orig.relay_token);
+
+    // 1. 0-RTT directory stream announce + 0-RTT list_hosts RPC.
+    let ann_req = r#"{"action":"announce_host","room_id":"r-nu","host_name":"PC-NU","host_id_pub_hex":"2222222222222222222222222222222222222222222222222222222222222222","width":1920,"height":1080,"fps":60,"platform":"windows"}"#;
+    let (mut ann_ch, ann_rep) =
+        NoiseUdpDirectoryChannel::connect_stream_0rtt(&ep, ann_req, Duration::from_secs(3))
+            .await
+            .unwrap();
+    assert!(ann_rep.contains("\"ok\":true"), "got {ann_rep}");
+
+    let list_rep = NoiseUdpDirectoryChannel::request_once_0rtt(
+        &ep_orig,
+        r#"{"action":"list_hosts"}"#,
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    assert!(list_rep.contains("PC-NU"), "got {list_rep}");
+    assert!(list_rep.contains("\"platform\":\"windows\""), "got {list_rep}");
+
+    // 2. Dual-channel NoiseUdpTransport with FecMode::Auto.
+    let mut h_cfg = TransportConnectConfig::new(Role::Host, "r-nu-sess", 42, ep_orig.clone());
+    h_cfg.mode = TransportMode::NoiseUdp;
+    h_cfg.fec_mode = FecMode::Auto;
+    let mut c_cfg = TransportConnectConfig::new(Role::Client, "r-nu-sess", 42, ep_orig);
+    c_cfg.mode = TransportMode::NoiseUdp;
+    c_cfg.fec_mode = FecMode::Auto;
+
+    let host = NoiseUdpTransport::connect_control(h_cfg).await.unwrap();
+    assert_eq!(host.initial_control_status(), RelayStatus::RegisteredWaiting);
+    let client = NoiseUdpTransport::connect_control(c_cfg).await.unwrap();
+    assert_eq!(client.initial_control_status(), RelayStatus::PeerPaired);
+
+    // Control relay round-trip.
+    host.send(Channel::Control, b"noise-ctrl-h2c").await.unwrap();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(2), client.recv(Channel::Control))
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            TransportMessage::RelayNotice(_) => continue,
+            TransportMessage::WireRecord(b) => {
+                assert_eq!(b.as_ref(), b"noise-ctrl-h2c");
+                break;
+            }
+        }
+    }
+
+    // Open Media + unreliable datagram with adaptive RS-FEC (0% parity clean link).
+    let h_open = host.open_media();
+    let c_open = client.open_media();
+    let (hr, cr) = tokio::join!(h_open, c_open);
+    hr.unwrap();
+    cr.unwrap();
+
+    let media_payload = vec![0x5Au8; 4096];
+    host.send_media_unreliable(&media_payload, false).await.unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(2), client.recv(Channel::Media))
+        .await
+        .unwrap()
+        .unwrap();
+    match got {
+        TransportMessage::WireRecord(b) => assert_eq!(b.as_ref(), media_payload.as_slice()),
+        other => panic!("expected media WireRecord, got {other:?}"),
+    }
+
+    host.close().await.unwrap();
+    client.close().await.unwrap();
+    ann_ch.close().await;
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+    let _ = std::fs::remove_dir_all(&tmp);
 }

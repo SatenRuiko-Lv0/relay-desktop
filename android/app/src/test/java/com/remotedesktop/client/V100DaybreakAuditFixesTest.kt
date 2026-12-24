@@ -568,7 +568,7 @@ class V100DaybreakAuditFixesTest {
     fun `RustBridge ignores stale AuthRejected after disconnect and ClipboardBridge skips hash commit on failed send`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val controller = mockk<SessionControllerInterface>(relaxed = true)
-        val relayCfg = FfiRelayConfig("wss://10.0.2.2:9443/v1/connect", null, "tok", null, false)
+        val relayCfg = FfiRelayConfig("wss://10.0.2.2:9443/v1/connect", null, "tok", null, false, null)
         val onlineHost = FfiOnlineHost(
             roomId = "room-alpha",
             hostName = "AlphaPC",
@@ -581,6 +581,7 @@ class V100DaybreakAuditFixesTest {
             onlineSinceMs = 1000uL,
             locked = false,
             screenState = uniffi.core_client_ffi.FfiHostScreenState.ACTIVE,
+            platform = "windows",
         )
         val pairedAlpha = FfiPairedHost("room-alpha", ByteArray(32), relayCfg, 1000uL)
 
