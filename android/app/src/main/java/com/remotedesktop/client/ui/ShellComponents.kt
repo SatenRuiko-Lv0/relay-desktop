@@ -23,7 +23,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
+import com.kyant.capsule.ContinuousCapsule
+import com.kyant.capsule.ContinuousRoundedRectangle
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -471,7 +472,7 @@ internal fun BlurredSecretChip(
     Row(
         modifier = modifier
             .liquidPressScale(pressedScale = 0.96f)
-            .clip(RoundedCornerShape(8.dp))
+            .clip(ContinuousRoundedRectangle(8.dp))
             .clickable {
                 if (!revealed) {
                     remainingSec = revealDurationSec.coerceAtLeast(1)
@@ -499,7 +500,7 @@ internal fun BlurredSecretChip(
         Box(
             modifier = Modifier
                 .weight(1f, fill = false)
-                .clip(RoundedCornerShape(6.dp))
+                .clip(ContinuousRoundedRectangle(6.dp))
                 .background(if (isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.055f))
                 .padding(horizontal = 6.dp, vertical = 1.5.dp),
             contentAlignment = Alignment.Center,
@@ -536,7 +537,7 @@ internal fun BlurredSecretChip(
                     maxLines = 1,
                     softWrap = false,
                     modifier = Modifier
-                        .clip(CircleShape)
+                        .clip(ContinuousCapsule)
                         .background(accent.copy(alpha = if (isDark) 0.20f else 0.12f))
                         .padding(horizontal = 6.dp, vertical = 1.dp),
                 )

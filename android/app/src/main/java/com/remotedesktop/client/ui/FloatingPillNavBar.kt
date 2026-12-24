@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material3.Icon
@@ -370,7 +371,9 @@ fun FloatingPillNavBar(
     val targetBarWidthDp = ((tabsCount * 96).dp).coerceIn(220.dp, 308.dp)
 
     Box(
-        modifier = modifier.width(targetBarWidthDp),
+        modifier = modifier
+            .widthIn(max = targetBarWidthDp)
+            .fillMaxWidth(),
         contentAlignment = Alignment.CenterStart,
     ) {
         Row(

@@ -236,6 +236,34 @@ class AuditUiAndLifecycleFixesTest {
             ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
             controller.onSessionActiveChanged(active = true, autoLandscape = true),
         )
+
+        // Entering freeform/multi-window clears orientation lock and stops re-hiding system bars
+        assertEquals(
+            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED,
+            controller.onMultiWindowModeChanged(inMultiWindow = true, autoLandscape = true),
+        )
+        assertFalse(controller.shouldReapplyImmersiveSystemBarsOnFocus())
+        assertEquals(
+            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED,
+            controller.onSessionActiveChanged(active = true, autoLandscape = true, isMultiWindow = true),
+        )
+
+        // Leaving multi-window restores autoLandscape and immersive bar policy
+        assertEquals(
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
+            controller.onMultiWindowModeChanged(inMultiWindow = false, autoLandscape = true),
+        )
+        assertTrue(controller.shouldReapplyImmersiveSystemBarsOnFocus())
+    }
+
+    @Test
+    fun `compact floating session window detection handles phone mini-window vs fullscreen vs large split`() {
+        assertFalse(isCompactFloatingSessionWindow(840.dp, 390.dp, isMultiWindow = false))
+        assertFalse(isCompactFloatingSessionWindow(390.dp, 840.dp, isMultiWindow = false))
+        assertTrue(isCompactFloatingSessionWindow(360.dp, 260.dp, isMultiWindow = true))
+        assertTrue(isCompactFloatingSessionWindow(280.dp, 480.dp, isMultiWindow = true))
+        assertTrue(isCompactFloatingSessionWindow(260.dp, 460.dp, isMultiWindow = false))
+        assertFalse(isCompactFloatingSessionWindow(600.dp, 420.dp, isMultiWindow = true))
     }
 
     @Test

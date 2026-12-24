@@ -21,7 +21,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
+import com.kyant.capsule.ContinuousCapsule
+import com.kyant.capsule.ContinuousRoundedRectangle
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -443,7 +444,7 @@ internal fun RecordsTabScreen(
                             ) {
                                 Row(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(10.dp))
+                                        .clip(ContinuousRoundedRectangle(10.dp))
                                         .background(if (isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.05f))
                                         .padding(2.dp),
                                     horizontalArrangement = Arrangement.spacedBy(2.dp),
@@ -452,7 +453,7 @@ internal fun RecordsTabScreen(
                                         val active = periodFilter == p
                                         Box(
                                             modifier = Modifier
-                                                .clip(RoundedCornerShape(8.dp))
+                                                .clip(ContinuousRoundedRectangle(8.dp))
                                                 .background(
                                                     if (active) {
                                                         if (isDark) Color.White.copy(alpha = 0.16f) else Color.White
@@ -476,7 +477,7 @@ internal fun RecordsTabScreen(
                                     fontSize = 11.5.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     modifier = Modifier
-                                        .clip(CircleShape)
+                                        .clip(ContinuousCapsule)
                                         .background((if (directPct >= 50) okGreen else accent).copy(alpha = if (isDark) 0.18f else 0.12f))
                                         .padding(horizontal = 8.dp, vertical = 2.5.dp),
                                 )
@@ -522,7 +523,7 @@ internal fun RecordsTabScreen(
                                             modifier = Modifier
                                                 .width(18.dp)
                                                 .height((26f * ratio).dp)
-                                                .clip(RoundedCornerShape(topStart = 5.dp, topEnd = 5.dp, bottomStart = 2.dp, bottomEnd = 2.dp))
+                                                .clip(ContinuousRoundedRectangle(topStart = 5.dp, topEnd = 5.dp, bottomStart = 2.dp, bottomEnd = 2.dp))
                                                 .background(
                                                     when {
                                                         bar.isToday -> accent
@@ -588,7 +589,7 @@ internal fun RecordsTabScreen(
                                             Box(
                                                 modifier = Modifier
                                                     .fillMaxSize()
-                                                    .clip(RoundedCornerShape(11.dp))
+                                                    .clip(ContinuousRoundedRectangle(11.dp))
                                                     .background(
                                                         if (isDark) Color.White.copy(alpha = 0.08f)
                                                         else Color.Black.copy(alpha = 0.045f),
@@ -597,7 +598,7 @@ internal fun RecordsTabScreen(
                                                         0.65.dp,
                                                         if (isDark) Color.White.copy(alpha = 0.16f)
                                                         else Color.Black.copy(alpha = 0.06f),
-                                                        RoundedCornerShape(11.dp),
+                                                        ContinuousRoundedRectangle(11.dp),
                                                     ),
                                                 contentAlignment = Alignment.Center,
                                             ) {
@@ -652,7 +653,7 @@ internal fun RecordsTabScreen(
                                                             fontSize = 10.sp,
                                                             fontWeight = FontWeight.SemiBold,
                                                             modifier = Modifier
-                                                                .clip(CircleShape)
+                                                                .clip(ContinuousCapsule)
                                                                 .background(if (isDark) Color.White.copy(alpha = 0.10f) else Color.Black.copy(alpha = 0.06f))
                                                                 .padding(horizontal = 6.dp, vertical = 1.dp),
                                                         )
@@ -672,12 +673,12 @@ internal fun RecordsTabScreen(
                                             Row(
                                                 modifier = Modifier
                                                     .liquidPressScale()
-                                                    .clip(CircleShape)
+                                                    .clip(ContinuousCapsule)
                                                     .background(accent.copy(alpha = if (isDark) 0.18f else 0.11f))
                                                     .border(
                                                         0.65.dp,
                                                         accent.copy(alpha = if (isDark) 0.36f else 0.26f),
-                                                        CircleShape,
+                                                        ContinuousCapsule,
                                                     )
                                                     .clickable {
                                                         if (onlineHost != null) onConnectOnlineHost(onlineHost)
@@ -726,7 +727,7 @@ internal fun RecordsTabScreen(
                                                 Row(
                                                     modifier = Modifier
                                                         .fillMaxWidth()
-                                                        .clip(RoundedCornerShape(10.dp))
+                                                        .clip(ContinuousRoundedRectangle(10.dp))
                                                         .background(if (isDark) Color.White.copy(alpha = 0.06f) else Color.Black.copy(alpha = 0.04f))
                                                         .padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
                                                     verticalAlignment = Alignment.CenterVertically,
@@ -751,7 +752,7 @@ internal fun RecordsTabScreen(
                                                                 fontSize = 10.sp,
                                                                 fontWeight = FontWeight.SemiBold,
                                                                 modifier = Modifier
-                                                                    .clip(CircleShape)
+                                                                    .clip(ContinuousCapsule)
                                                                     .background(txColor.copy(alpha = if (isDark) 0.16f else 0.11f))
                                                                     .padding(horizontal = 5.5.dp, vertical = 1.dp),
                                                             )
@@ -811,12 +812,12 @@ internal fun RecordsTabScreen(
                     Box(
                         modifier = Modifier
                             .size(36.dp)
-                            .clip(RoundedCornerShape(10.dp))
+                            .clip(ContinuousRoundedRectangle(10.dp))
                             .background(accent.copy(alpha = if (isDark) 0.16f else 0.10f))
                             .border(
                                 0.6.dp,
                                 accent.copy(alpha = if (isDark) 0.30f else 0.22f),
-                                RoundedCornerShape(10.dp),
+                                ContinuousRoundedRectangle(10.dp),
                             ),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -887,7 +888,7 @@ internal fun RecordsTabScreen(
                         Box(
                             modifier = Modifier
                                 .size(36.dp)
-                                .clip(RoundedCornerShape(10.dp))
+                                .clip(ContinuousRoundedRectangle(10.dp))
                                 .background(
                                     if (isDark) Color.White.copy(alpha = 0.08f)
                                     else Color.Black.copy(alpha = 0.045f),
@@ -896,7 +897,7 @@ internal fun RecordsTabScreen(
                                     0.6.dp,
                                     if (isDark) Color.White.copy(alpha = 0.16f)
                                     else Color.Black.copy(alpha = 0.06f),
-                                    RoundedCornerShape(10.dp),
+                                    ContinuousRoundedRectangle(10.dp),
                                 ),
                             contentAlignment = Alignment.Center,
                         ) {

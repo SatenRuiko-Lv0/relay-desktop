@@ -29,7 +29,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
+import com.kyant.capsule.ContinuousCapsule
+import com.kyant.capsule.ContinuousRoundedRectangle
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -46,13 +47,20 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Outline
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathFillType
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -71,6 +79,7 @@ import com.remotedesktop.client.ui.liquid.LiquidGlassDialog
 import com.remotedesktop.client.ui.liquid.LiquidGlassSwitch
 import com.remotedesktop.client.ui.liquid.LiquidGlassTextField
 import com.remotedesktop.client.ui.liquid.liquidPressScale
+import com.remotedesktop.client.ui.theme.LocalEnableLiquidGlass
 import com.remotedesktop.client.ui.theme.appleAccentColor
 import com.remotedesktop.client.ui.theme.isInDarkTheme
 import uniffi.core_client_ffi.FfiHostScreenState
@@ -199,9 +208,9 @@ internal fun HostsTabScreen(
                                     maxLines = 1,
                                     softWrap = false,
                                     modifier = Modifier
-                                        .clip(CircleShape)
+                                        .clip(ContinuousCapsule)
                                         .background(badgeBg)
-                                        .border(0.6.dp, badgeBorder, CircleShape)
+                                        .border(0.6.dp, badgeBorder, ContinuousCapsule)
                                         .padding(horizontal = 7.dp, vertical = 2.dp),
                                 )
                             }
@@ -286,7 +295,7 @@ internal fun HostsTabScreen(
 
         if (!lastError.isNullOrBlank()) {
             item {
-                val shape = RoundedCornerShape(16.dp)
+                val shape = ContinuousRoundedRectangle(16.dp)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -337,14 +346,14 @@ internal fun HostsTabScreen(
                         Box(
                             modifier = Modifier
                                 .size(60.dp)
-                                .clip(RoundedCornerShape(18.dp))
+                                .clip(ContinuousRoundedRectangle(18.dp))
                                 .background(
                                     Color.White.copy(alpha = if (isDark) 0.10f else 0.78f),
                                 )
                                 .border(
                                     0.9.dp,
                                     Color.White.copy(alpha = if (isDark) 0.24f else 0.92f),
-                                    RoundedCornerShape(18.dp),
+                                    ContinuousRoundedRectangle(18.dp),
                                 ),
                             contentAlignment = Alignment.Center,
                         ) {
@@ -785,18 +794,66 @@ private fun captureTextureSnapshot(
     tv: TextureView?,
     dualAtlas: Boolean,
     monitorIndex: Int?,
-    splitFraction: Float = 0.5f,
+    topEndFraction: Float = 0.5f,
+    bottomStartFraction: Float = 0.5f,
 ): ImageBitmap? {
     val bmp = runCatching { tv?.bitmap }.getOrNull() ?: return null
     if (!dualAtlas || monitorIndex == null || bmp.height < 4) {
         return bmp.asImageBitmap()
     }
-    val splitY = (bmp.height * splitFraction).toInt().coerceIn(1, bmp.height - 1)
-    val topY = if (monitorIndex == 1) splitY else 0
-    val cropH = if (monitorIndex == 1) bmp.height - splitY else splitY
+    val topEndY = (bmp.height * topEndFraction).toInt().coerceIn(1, bmp.height - 1)
+    val botStartY = (bmp.height * bottomStartFraction).toInt().coerceIn(topEndY, bmp.height - 1)
+    val topY = if (monitorIndex == 1) botStartY else 0
+    val cropH = if (monitorIndex == 1) bmp.height - botStartY else topEndY
     return runCatching {
-        Bitmap.createBitmap(bmp, 0, topY, bmp.width, cropH).asImageBitmap()
+        Bitmap.createBitmap(bmp, 0, topY, bmp.width, cropH.coerceAtLeast(1)).asImageBitmap()
     }.getOrElse { bmp.asImageBitmap() }
+}
+
+private fun Outline.toComposePath(): Path = when (this) {
+    is Outline.Generic -> path
+    is Outline.Rounded -> Path().apply { addRoundRect(roundRect) }
+    is Outline.Rectangle -> Path().apply { addRect(rect) }
+}
+
+@Composable
+private fun DualAtlasG2MaskOverlay(
+    shape: Shape,
+    dualBounds: DualAtlasTileBounds,
+    seamColor: Color,
+    rimColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    Spacer(
+        modifier = modifier.drawWithCache {
+            val rawGapPx = (dualBounds.bottomStartFraction - dualBounds.topEndFraction) * size.height
+            val minGapPx = 6.dp.toPx()
+            val (topBottomPx, botTopPx) = if (rawGapPx >= minGapPx - 1f) {
+                (dualBounds.topEndFraction * size.height) to (dualBounds.bottomStartFraction * size.height)
+            } else {
+                val centerY = dualBounds.topEndFraction * size.height
+                (centerY - minGapPx * 0.5f) to (centerY + minGapPx * 0.5f)
+            }
+            val topH = topBottomPx.coerceIn(2f, (size.height - 4f).coerceAtLeast(2f))
+            val botY = botTopPx.coerceIn(topH + 1f, (size.height - 2f).coerceAtLeast(topH + 1f))
+            val botH = (size.height - botY).coerceAtLeast(1f)
+            val topPath = shape.createOutline(Size(size.width, topH), layoutDirection, this).toComposePath()
+            val botRawPath = shape.createOutline(Size(size.width, botH), layoutDirection, this).toComposePath()
+            val placedBotPath = Path().apply { addPath(botRawPath, Offset(0f, botY)) }
+            val maskPath = Path().apply {
+                fillType = PathFillType.EvenOdd
+                addRect(Rect(0f, 0f, size.width, size.height))
+                addPath(topPath)
+                addPath(placedBotPath)
+            }
+            val stroke = Stroke(width = 0.75.dp.toPx())
+            onDrawBehind {
+                drawPath(maskPath, color = seamColor)
+                drawPath(topPath, color = rimColor, style = stroke)
+                drawPath(placedBotPath, color = rimColor, style = stroke)
+            }
+        },
+    )
 }
 
 @Composable
@@ -815,9 +872,9 @@ private fun PreviewCornerPill(
     ) {
         Row(
             modifier = modifier
-                .clip(CircleShape)
+                .clip(ContinuousCapsule)
                 .background(Color(0x66101624))
-                .border(0.5.dp, Color.White.copy(alpha = 0.20f), CircleShape)
+                .border(0.5.dp, Color.White.copy(alpha = 0.20f), ContinuousCapsule)
                 .padding(horizontal = 5.5.dp, vertical = 1.5.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(3.5.dp),
@@ -915,14 +972,21 @@ internal fun OnlineHostCard(
     } else {
         null
     }
-    val splitFraction = resolveDualAtlasSplitFraction(
+    val dualBounds = resolveDualAtlasBounds(
         videoSize = if (livePreviewFirstFrame && livePreviewDualAtlas) livePreviewVideoSize else null,
         monitorSizes = effectiveMonitorSizes,
     )
     val colors = MaterialTheme.colorScheme
     val baseDensity = LocalDensity.current
-    val previewShape = RoundedCornerShape(15.dp)
+    val previewShape = remember { ContinuousRoundedRectangle(15.dp) }
     val previewRimColor = if (isDark) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.08f)
+    val cardSeamColor = if (!LocalEnableLiquidGlass.current) {
+        if (isDark) Color(0xFF141518) else Color.White
+    } else if (isDark) {
+        Color(0xFF15171C)
+    } else {
+        Color(0xFFF6F7FA)
+    }
     val compactStatus = when {
         visual.isScreenOff -> "已息屏"
         visual.isLocked -> "已锁屏"
@@ -974,8 +1038,11 @@ internal fun OnlineHostCard(
                         .padding(start = 5.dp, end = 5.dp, top = 5.dp)
                         .aspectRatio(aspect)
                         .clip(previewShape)
-                        .background(Color(0xFF10141C))
-                        .border(0.75.dp, previewRimColor, previewShape),
+                        .background(if (showDualLayout) cardSeamColor else Color(0xFF10141C))
+                        .then(
+                            if (showDualLayout) Modifier
+                            else Modifier.border(0.75.dp, previewRimColor, previewShape),
+                        ),
                 ) {
                     AndroidView(
                         factory = { ctx ->
@@ -1010,33 +1077,49 @@ internal fun OnlineHostCard(
                         modifier = Modifier.fillMaxSize(),
                     ) {
                         if (showDualLayout && multiTiles.size >= 2) {
-                            Column(modifier = Modifier.fillMaxSize()) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(cardSeamColor),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
                                 Image(
                                     bitmap = multiTiles[0].bitmap,
                                     contentDescription = null,
                                     contentScale = ContentScale.Fit,
                                     modifier = Modifier
-                                        .weight(splitFraction)
+                                        .weight(dualBounds.topEndFraction)
                                         .fillMaxWidth()
-                                        .background(Color(0xFF10141C)),
+                                        .clip(previewShape)
+                                        .background(Color(0xFF10141C))
+                                        .border(0.75.dp, previewRimColor, previewShape),
                                 )
                                 Image(
                                     bitmap = multiTiles[1].bitmap,
                                     contentDescription = null,
                                     contentScale = ContentScale.Fit,
                                     modifier = Modifier
-                                        .weight(1f - splitFraction)
+                                        .weight(dualBounds.bottomFraction)
                                         .fillMaxWidth()
-                                        .background(Color(0xFF10141C)),
+                                        .clip(previewShape)
+                                        .background(Color(0xFF10141C))
+                                        .border(0.75.dp, previewRimColor, previewShape),
                                 )
                             }
                         } else if (showDualLayout) {
-                            Column(modifier = Modifier.fillMaxSize()) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(cardSeamColor),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
                                 Box(
                                     modifier = Modifier
-                                        .weight(splitFraction)
+                                        .weight(dualBounds.topEndFraction)
                                         .fillMaxWidth()
-                                        .background(Color(0xFF10141C)),
+                                        .clip(previewShape)
+                                        .background(Color(0xFF10141C))
+                                        .border(0.75.dp, previewRimColor, previewShape),
                                 ) {
                                     if (liveBitmap != null) {
                                         Image(
@@ -1057,8 +1140,10 @@ internal fun OnlineHostCard(
                                     isScreenOff = false,
                                     isPrivacy = false,
                                     modifier = Modifier
-                                        .weight(1f - splitFraction)
-                                        .fillMaxWidth(),
+                                        .weight(dualBounds.bottomFraction)
+                                        .fillMaxWidth()
+                                        .clip(previewShape)
+                                        .border(0.75.dp, previewRimColor, previewShape),
                                 )
                             }
                         } else if (liveBitmap != null) {
@@ -1079,29 +1164,54 @@ internal fun OnlineHostCard(
                         }
                     }
 
+                    if (showDualLayout && livePreviewFirstFrame) {
+                        DualAtlasG2MaskOverlay(
+                            shape = previewShape,
+                            dualBounds = dualBounds,
+                            seamColor = cardSeamColor,
+                            rimColor = previewRimColor,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+
                     if (showDualLayout) {
+                        val useWeightedGap = dualBounds.gapFraction > 0.001f
                         Column(modifier = Modifier.fillMaxSize()) {
                             listOf(
-                                Triple(0, "屏1", splitFraction),
-                                Triple(1, "屏2", 1f - splitFraction),
+                                Triple(0, "屏1", dualBounds.topEndFraction),
+                                Triple(1, "屏2", dualBounds.bottomFraction),
                             ).forEachIndexed { idx, (monIdx, label, tileWeight) ->
                                 if (idx > 0) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(1.dp)
-                                            .background(Color.White.copy(alpha = 0.22f)),
-                                    )
+                                    if (useWeightedGap) {
+                                        Spacer(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .weight(dualBounds.gapFraction),
+                                        )
+                                    } else {
+                                        Spacer(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(6.dp),
+                                        )
+                                    }
                                 }
                                 Box(
                                     modifier = Modifier
                                         .weight(tileWeight)
                                         .fillMaxWidth()
+                                        .clip(previewShape)
                                         .testTag("HostPreviewMonitor_$monIdx")
                                         .clickable {
                                             onPreparePreviewHandoff(
                                                 if (livePreviewFirstFrame) {
-                                                    captureTextureSnapshot(textureViewRef, true, monIdx, splitFraction)
+                                                    captureTextureSnapshot(
+                                                        textureViewRef,
+                                                        true,
+                                                        monIdx,
+                                                        dualBounds.topEndFraction,
+                                                        dualBounds.bottomStartFraction,
+                                                    )
                                                 } else {
                                                     null
                                                 },
@@ -1269,9 +1379,9 @@ internal fun OnlineHostCard(
                         Column(
                             modifier = Modifier
                                 .align(Alignment.Center)
-                                .clip(RoundedCornerShape(14.dp))
+                                .clip(ContinuousRoundedRectangle(14.dp))
                                 .background(Color(0x660B1220))
-                                .border(0.6.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(14.dp))
+                                .border(0.6.dp, Color.White.copy(alpha = 0.22f), ContinuousRoundedRectangle(14.dp))
                                 .padding(horizontal = 13.dp, vertical = 7.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -1341,7 +1451,13 @@ internal fun OnlineHostCard(
                             Modifier.clickable {
                                 onPreparePreviewHandoff(
                                     if (livePreviewFirstFrame && liveDualStream) {
-                                        captureTextureSnapshot(textureViewRef, true, 0, splitFraction)
+                                        captureTextureSnapshot(
+                                            textureViewRef,
+                                            true,
+                                            0,
+                                            dualBounds.topEndFraction,
+                                            dualBounds.bottomStartFraction,
+                                        )
                                     } else {
                                         null
                                     },
@@ -1523,9 +1639,9 @@ private fun HostSettingsDialog(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
+                        .clip(ContinuousRoundedRectangle(14.dp))
                         .background(rowBg)
-                        .border(0.65.dp, rowRim, RoundedCornerShape(14.dp))
+                        .border(0.65.dp, rowRim, ContinuousRoundedRectangle(14.dp))
                         .padding(10.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
@@ -1600,9 +1716,9 @@ private fun HostSettingsDialog(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
+                                .clip(ContinuousRoundedRectangle(10.dp))
                                 .background(tone.copy(alpha = if (isDark) 0.18f else 0.10f))
-                                .border(0.75.dp, tone.copy(alpha = 0.36f), RoundedCornerShape(10.dp))
+                                .border(0.75.dp, tone.copy(alpha = 0.36f), ContinuousRoundedRectangle(10.dp))
                                 .padding(horizontal = 10.dp, vertical = 7.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1639,9 +1755,9 @@ private fun HostSettingsDialog(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
+                        .clip(ContinuousRoundedRectangle(14.dp))
                         .background(rowBg)
-                        .border(0.65.dp, rowRim, RoundedCornerShape(14.dp))
+                        .border(0.65.dp, rowRim, ContinuousRoundedRectangle(14.dp))
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(9.dp),
                 ) {
@@ -1668,7 +1784,7 @@ private fun HostSettingsDialog(
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     modifier = Modifier
-                                        .clip(CircleShape)
+                                        .clip(ContinuousCapsule)
                                         .background(
                                             (if (hasSavedUnlockPassword) okGreen else colors.onSurfaceVariant)
                                                 .copy(alpha = 0.14f),
@@ -1797,7 +1913,7 @@ private fun HostSettingsDialog(
                                 Box(
                                     modifier = Modifier
                                         .weight(1f)
-                                        .clip(RoundedCornerShape(9.dp))
+                                        .clip(ContinuousRoundedRectangle(9.dp))
                                         .background(
                                             if (selected) accent.copy(alpha = if (isDark) 0.24f else 0.14f)
                                             else (if (isDark) Color.White.copy(alpha = 0.06f) else Color.Black.copy(alpha = 0.04f)),
@@ -1805,7 +1921,7 @@ private fun HostSettingsDialog(
                                         .border(
                                             0.7.dp,
                                             if (selected) accent.copy(alpha = 0.45f) else Color.Transparent,
-                                            RoundedCornerShape(9.dp),
+                                            ContinuousRoundedRectangle(9.dp),
                                         )
                                         .clickable { onUpdatePref { it.copy(defaultFpsMode = key) } }
                                         .padding(vertical = 6.dp),
@@ -1905,7 +2021,7 @@ private fun HostSettingsDialog(
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 modifier = Modifier
-                                    .clip(CircleShape)
+                                    .clip(ContinuousCapsule)
                                     .clickable { confirmRemove = true }
                                     .padding(horizontal = 8.dp, vertical = 4.dp),
                             )
@@ -1997,9 +2113,9 @@ private fun PowerActionTile(
     Column(
         modifier = modifier
             .liquidPressScale(enabled = enabled, pressedScale = 0.94f)
-            .clip(RoundedCornerShape(12.dp))
+            .clip(ContinuousRoundedRectangle(12.dp))
             .background(bg)
-            .border(0.7.dp, rim, RoundedCornerShape(12.dp))
+            .border(0.7.dp, rim, ContinuousRoundedRectangle(12.dp))
             .clickable(enabled = enabled, onClick = onClick)
             .padding(vertical = 9.dp, horizontal = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,

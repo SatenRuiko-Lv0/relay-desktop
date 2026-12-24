@@ -60,6 +60,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.kyant.capsule.ContinuousCapsule
 import com.kyant.capsule.ContinuousRoundedRectangle
 import com.remotedesktop.client.bridge.RelayGeoPolicyUiState
 import com.remotedesktop.client.input.InputMode
@@ -585,7 +586,7 @@ private fun SettingsSubPageHeader(
             modifier = Modifier
                 .defaultMinSize(minHeight = 40.dp)
                 .liquidPressScale(pressedScale = 0.96f)
-                .clip(CircleShape)
+                .clip(ContinuousCapsule)
                 .clickable(onClick = onBack)
                 .padding(end = 10.dp, top = 4.dp, bottom = 4.dp)
                 .testTag("SettingsSubPageBack"),
@@ -1567,9 +1568,9 @@ private fun GeoStatusBadge(
     }
     Row(
         modifier = Modifier
-            .clip(CircleShape)
+            .clip(ContinuousCapsule)
             .background(bg)
-            .border(if (liquid) 0.7.dp else 0.dp, rim, CircleShape)
+            .border(if (liquid) 0.7.dp else 0.dp, rim, ContinuousCapsule)
             .padding(horizontal = 10.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),

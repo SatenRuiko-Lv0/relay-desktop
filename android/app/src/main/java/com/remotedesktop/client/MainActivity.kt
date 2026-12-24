@@ -147,8 +147,15 @@ internal class SessionOrientationController {
         private set
     var userOverriddenOrientation: Int? = null
         private set
+    var isMultiWindow: Boolean = false
+        private set
 
-    fun onSessionActiveChanged(active: Boolean, autoLandscape: Boolean): Int? {
+    fun onSessionActiveChanged(
+        active: Boolean,
+        autoLandscape: Boolean,
+        isMultiWindow: Boolean = this.isMultiWindow,
+    ): Int? {
+        this.isMultiWindow = isMultiWindow
         if (!active) {
             sessionActive = false
             userOverriddenOrientation = null
@@ -156,6 +163,9 @@ internal class SessionOrientationController {
         }
         val wasActive = sessionActive
         sessionActive = true
+        if (isMultiWindow) {
+            return ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
         if (!wasActive) {
             userOverriddenOrientation = null
             return if (autoLandscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else null
@@ -164,6 +174,18 @@ internal class SessionOrientationController {
             return null
         }
         return if (autoLandscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else null
+    }
+
+    fun onMultiWindowModeChanged(inMultiWindow: Boolean, autoLandscape: Boolean): Int? {
+        this.isMultiWindow = inMultiWindow
+        if (inMultiWindow) {
+            return ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+        if (!sessionActive) {
+            return null
+        }
+        return userOverriddenOrientation
+            ?: if (autoLandscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else null
     }
 
     fun onUserToggleOrientation(isCurrentlyLandscape: Boolean): Int {
@@ -178,7 +200,7 @@ internal class SessionOrientationController {
         return next
     }
 
-    fun shouldReapplyImmersiveSystemBarsOnFocus(): Boolean = sessionActive
+    fun shouldReapplyImmersiveSystemBarsOnFocus(): Boolean = sessionActive && !isMultiWindow
 }
 
 internal data class DisplayModeCandidate(
@@ -245,6 +267,8 @@ class MainActivity : ComponentActivity() {
     private val touchFeedbackFlow = MutableSharedFlow<TouchFeedbackEvent>(extraBufferCapacity = 16)
     private val decodedVideoSizeFlow = MutableStateFlow<Pair<Int, Int>?>(null)
     private var isLandscapeUi by mutableStateOf(false)
+    private var isInMultiWindowModeUi by mutableStateOf(false)
+    private var lastAutoLandscape: Boolean = true
     private var maxDisplayRefreshHz by mutableStateOf(60)
     private var desiredSessionFps: Int = 60
     private var isSessionActiveForRefresh: Boolean = false
@@ -358,6 +382,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         isLandscapeUi = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        isInMultiWindowModeUi = isInMultiWindowMode
 
         rustBridge = RustBridge(
             prefs = getSharedPreferences("relay_desktop_core_prefs", Context.MODE_PRIVATE),
@@ -631,6 +656,7 @@ class MainActivity : ComponentActivity() {
                 touchFeedbackEvents = touchFeedbackFlow.asSharedFlow(),
                 decodedVideoSizeFlow = decodedVideoSizeFlow.asStateFlow(),
                 isLandscape = isLandscapeUi,
+                isInMultiWindowMode = isInMultiWindowModeUi,
                 maxDisplayRefreshHz = maxDisplayRefreshHz,
                 onTargetFpsChanged = { fps ->
                     desiredSessionFps = fps.coerceIn(1, 240)
@@ -765,11 +791,49 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun refreshTouchEngineDisplayMetrics() {
+        val dm = resources.displayMetrics
+        val scaledTouchSlopPx = maxOf(
+            ViewConfiguration.get(this).scaledTouchSlop * 1.25f,
+            dm.density * 14f,
+        )
+        touchEngine.updateDisplayMetrics(density = dm.density, touchSlopPx = scaledTouchSlopPx)
+    }
+
     private fun applyImmersiveMode(enabled: Boolean, autoLandscape: Boolean) {
         isSessionActiveForRefresh = enabled
-        applySystemBarsImmersive(enabled)
-        applyPreferredDisplayRefreshRate(enabled, desiredSessionFps)
-        val targetOrientation = orientationController.onSessionActiveChanged(enabled, autoLandscape)
+        lastAutoLandscape = autoLandscape
+        val activeFullScreen = enabled && !isInMultiWindowModeUi
+        applySystemBarsImmersive(activeFullScreen)
+        applyPreferredDisplayRefreshRate(activeFullScreen, desiredSessionFps)
+        val targetOrientation = orientationController.onSessionActiveChanged(
+            active = enabled,
+            autoLandscape = autoLandscape,
+            isMultiWindow = isInMultiWindowModeUi,
+        )
+        if (targetOrientation != null && requestedOrientation != targetOrientation) {
+            requestedOrientation = targetOrientation
+        }
+    }
+
+    override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: Configuration) {
+        super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig)
+        isInMultiWindowModeUi = isInMultiWindowMode
+        isLandscapeUi = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE
+        if (::touchEngine.isInitialized) {
+            refreshTouchEngineDisplayMetrics()
+        }
+        if (isInMultiWindowMode) {
+            applySystemBarsImmersive(false)
+            applyPreferredDisplayRefreshRate(false, desiredSessionFps)
+        } else if (isSessionActiveForRefresh) {
+            applySystemBarsImmersive(true)
+            applyPreferredDisplayRefreshRate(true, desiredSessionFps)
+        }
+        val targetOrientation = orientationController.onMultiWindowModeChanged(
+            inMultiWindow = isInMultiWindowMode,
+            autoLandscape = lastAutoLandscape,
+        )
         if (targetOrientation != null && requestedOrientation != targetOrientation) {
             requestedOrientation = targetOrientation
         }
@@ -820,6 +884,10 @@ class MainActivity : ComponentActivity() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         isLandscapeUi = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE
+        isInMultiWindowModeUi = isInMultiWindowMode
+        if (::touchEngine.isInitialized) {
+            refreshTouchEngineDisplayMetrics()
+        }
         // Do NOT request SURFACE_RECREATED here: MediaPipeline.surfaceCreated() is the sole
         // authoritative owner when the underlying Surface is actually rebuilt; font-scale, dark
         // mode, and soft-keyboard changes keep MediaCodec's reference state intact.

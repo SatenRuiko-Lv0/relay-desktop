@@ -63,14 +63,15 @@ fun rememberSafeEdgeInsets(): SafeEdgeInsets {
     val layoutDirection = LocalLayoutDirection.current
     val view = LocalView.current
     val config = LocalConfiguration.current
-    val combined = WindowInsets.displayCutout.union(WindowInsets.systemBars)
+    val isInMultiWindow = (view.context as? android.app.Activity)?.isInMultiWindowMode == true
     val sysBars = WindowInsets.systemBars
+    val combined = if (isInMultiWindow) sysBars else WindowInsets.displayCutout.union(sysBars)
     return with(density) {
         val startDp = combined.getLeft(this, layoutDirection).toDp().coerceAtLeast(0.dp)
         val topDp = combined.getTop(this).toDp().coerceAtLeast(0.dp)
         val endDp = combined.getRight(this, layoutDirection).toDp().coerceAtLeast(0.dp)
         val bottomDp = combined.getBottom(this).toDp().coerceAtLeast(0.dp)
-        val topStartDp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        val topStartDp = if (!isInMultiWindow && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val rects = view.rootWindowInsets?.displayCutout?.boundingRects.orEmpty().map {
                 CutoutRectPx(it.left, it.top, it.right, it.bottom)
             }

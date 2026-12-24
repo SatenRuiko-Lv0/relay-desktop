@@ -75,16 +75,28 @@ internal fun selectEligibleLivePreviewHost(
 
 internal const val PREVIEW_DUAL_ATLAS_W = 832
 internal const val PREVIEW_DUAL_MIN_TILE_H = 128
-internal const val PREVIEW_DUAL_MAX_TILE_H = 768
+internal const val PREVIEW_DUAL_MAX_TILE_H = 760
+internal const val PREVIEW_DUAL_GAP_H = 16
 
 internal data class DualAtlasLayout(
     val atlasW: Int,
     val atlasH: Int,
     val topH: Int,
+    val gapH: Int = PREVIEW_DUAL_GAP_H,
     val bottomH: Int,
 ) {
     val aspectRatio: Float get() = atlasW.toFloat() / atlasH.coerceAtLeast(1).toFloat()
     val topFraction: Float get() = topH.toFloat() / atlasH.coerceAtLeast(1).toFloat()
+    val gapFraction: Float get() = gapH.toFloat() / atlasH.coerceAtLeast(1).toFloat()
+    val bottomStartFraction: Float get() = (topH + gapH).toFloat() / atlasH.coerceAtLeast(1).toFloat()
+}
+
+internal data class DualAtlasTileBounds(
+    val topEndFraction: Float,
+    val bottomStartFraction: Float,
+) {
+    val gapFraction: Float get() = (bottomStartFraction - topEndFraction).coerceAtLeast(0f)
+    val bottomFraction: Float get() = (1f - bottomStartFraction).coerceAtLeast(0.05f)
 }
 
 internal fun computeDualTileHeight(srcW: Int, srcH: Int): Int {
@@ -101,8 +113,9 @@ internal fun computeDualAtlasLayout(topW: Int, topH: Int, botW: Int, botH: Int):
     val bh = computeDualTileHeight(botW, botH)
     return DualAtlasLayout(
         atlasW = PREVIEW_DUAL_ATLAS_W,
-        atlasH = th + bh,
+        atlasH = th + PREVIEW_DUAL_GAP_H + bh,
         topH = th,
+        gapH = PREVIEW_DUAL_GAP_H,
         bottomH = bh,
     )
 }
@@ -114,22 +127,50 @@ internal fun computeMonitorPreviewAspect(width: Int, height: Int): Float {
     return raw.coerceIn(PREVIEW_DUAL_ATLAS_W.toFloat() / PREVIEW_DUAL_MAX_TILE_H.toFloat(), 3.2f)
 }
 
+internal fun resolveDualAtlasBounds(
+    videoSize: Pair<Int, Int>?,
+    monitorSizes: List<Pair<Int, Int>>,
+): DualAtlasTileBounds {
+    if (monitorSizes.size < 2) {
+        return if (videoSize != null &&
+            videoSize.first == PREVIEW_DUAL_ATLAS_W &&
+            kotlin.math.abs(videoSize.second - 1024) <= 4
+        ) {
+            DualAtlasTileBounds(0.5f, 0.5f)
+        } else {
+            val halfGap = (PREVIEW_DUAL_GAP_H.toFloat() / 1024f) * 0.5f
+            DualAtlasTileBounds(0.5f - halfGap, 0.5f + halfGap)
+        }
+    }
+    val (w0, h0) = monitorSizes[0]
+    val (w1, h1) = monitorSizes[1]
+    if (w0 <= 0 || h0 <= 0 || w1 <= 0 || h1 <= 0) {
+        val halfGap = (PREVIEW_DUAL_GAP_H.toFloat() / 1024f) * 0.5f
+        return DualAtlasTileBounds(0.5f - halfGap, 0.5f + halfGap)
+    }
+    val expected = computeDualAtlasLayout(w0, h0, w1, h1)
+    if (videoSize != null && videoSize.first == PREVIEW_DUAL_ATLAS_W) {
+        val zeroGapTotalH = expected.topH + expected.bottomH
+        if (kotlin.math.abs(videoSize.second - 1024) <= 4 &&
+            kotlin.math.abs(expected.atlasH - 1024) > 4 &&
+            kotlin.math.abs(zeroGapTotalH - 1024) > 4
+        ) {
+            // Backward-compatibility with legacy v1.1.0 hosts sending fixed 832x1024 50/50 atlas.
+            return DualAtlasTileBounds(0.5f, 0.5f)
+        }
+        if (kotlin.math.abs(videoSize.second - zeroGapTotalH) <= 4) {
+            // Backward-compatibility with legacy v1.0.0 zero-gap proportional atlas hosts.
+            val split = (expected.topH.toFloat() / zeroGapTotalH.coerceAtLeast(1)).coerceIn(0.15f, 0.85f)
+            return DualAtlasTileBounds(split, split)
+        }
+    }
+    return DualAtlasTileBounds(
+        topEndFraction = expected.topFraction.coerceIn(0.15f, 0.85f),
+        bottomStartFraction = expected.bottomStartFraction.coerceIn(0.15f, 0.88f),
+    )
+}
+
 internal fun resolveDualAtlasSplitFraction(
     videoSize: Pair<Int, Int>?,
     monitorSizes: List<Pair<Int, Int>>,
-): Float {
-    if (monitorSizes.size < 2) return 0.5f
-    val (w0, h0) = monitorSizes[0]
-    val (w1, h1) = monitorSizes[1]
-    if (w0 <= 0 || h0 <= 0 || w1 <= 0 || h1 <= 0) return 0.5f
-    val expected = computeDualAtlasLayout(w0, h0, w1, h1)
-    if (videoSize != null &&
-        videoSize.first == PREVIEW_DUAL_ATLAS_W &&
-        videoSize.second == 1024 &&
-        kotlin.math.abs(expected.atlasH - 1024) > 4
-    ) {
-        // Backward-compatibility with v1.1.0 hosts sending fixed 832x1024 50/50 atlas.
-        return 0.5f
-    }
-    return expected.topFraction.coerceIn(0.15f, 0.85f)
-}
+): Float = resolveDualAtlasBounds(videoSize, monitorSizes).topEndFraction

@@ -157,8 +157,17 @@ class TouchEngine(
             (norm.coerceIn(0f, 1f) * 65535f).roundToInt().coerceIn(0, 65535).toUShort()
     }
 
-    private val touchSlopPx: Float = if (touchSlopPx.isFinite()) touchSlopPx.coerceIn(10f, 96f) else DEFAULT_TOUCH_SLOP_PX
-    private val density: Float = if (density.isFinite() && density > 0f) density else DEFAULT_DENSITY
+    private var touchSlopPx: Float = if (touchSlopPx.isFinite()) touchSlopPx.coerceIn(10f, 96f) else DEFAULT_TOUCH_SLOP_PX
+    private var density: Float = if (density.isFinite() && density > 0f) density else DEFAULT_DENSITY
+
+    fun updateDisplayMetrics(density: Float, touchSlopPx: Float) {
+        if (density.isFinite() && density > 0f) {
+            this.density = density
+        }
+        if (touchSlopPx.isFinite()) {
+            this.touchSlopPx = touchSlopPx.coerceIn(10f, 96f)
+        }
+    }
 
     var mode: InputMode = InputMode.TRACKPAD
         private set

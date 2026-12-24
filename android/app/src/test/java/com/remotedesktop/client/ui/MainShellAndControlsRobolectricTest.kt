@@ -571,7 +571,7 @@ class MainShellAndControlsRobolectricTest {
         mon1.assertIsDisplayed()
         val b0 = mon0.fetchSemanticsNode().boundsInRoot
         val b1 = mon1.fetchSemanticsNode().boundsInRoot
-        assertTrue("Monitor 1 must stack vertically below Monitor 0 (b0=$b0 b1=$b1)", b1.top >= b0.bottom)
+        assertTrue("Monitor 1 must stack vertically below Monitor 0 with visible gap (b0=$b0 b1=$b1)", b1.top > b0.bottom + 2f)
         assertTrue("Both monitors must share equal width (b0=$b0 b1=$b1)", abs(b0.width - b1.width) <= 1f)
         assertTrue("16:10 monitor 0 must be taller than 16:9 monitor 1 at equal width (b0=$b0 b1=$b1)", b0.height > b1.height)
 
@@ -631,7 +631,7 @@ class MainShellAndControlsRobolectricTest {
         mon1.assertIsDisplayed()
         val b0 = mon0.fetchSemanticsNode().boundsInRoot
         val b1 = mon1.fetchSemanticsNode().boundsInRoot
-        assertTrue("Monitor 1 must stack below Monitor 0 while connecting (b0=$b0 b1=$b1)", b1.top >= b0.bottom)
+        assertTrue("Monitor 1 must stack below Monitor 0 with visible gap while connecting (b0=$b0 b1=$b1)", b1.top > b0.bottom + 2f)
         assertTrue("Both monitors must share equal width while connecting (b0=$b0 b1=$b1)", abs(b0.width - b1.width) <= 1f)
         assertTrue("16:10 monitor 0 must be taller than 16:9 monitor 1 while connecting (b0=$b0 b1=$b1)", b0.height > b1.height)
     }
@@ -754,5 +754,38 @@ class MainShellAndControlsRobolectricTest {
 
         moreNode.performClick()
         assertEquals(1, moreCount)
+    }
+
+    @Test
+    fun `FloatingPillNavBar shrinks cleanly inside narrow floating mini-window width`() {
+        val tabs = listOf(
+            PillNavTab("电脑", com.remotedesktop.client.ui.icons.GlassIcons.Display),
+            PillNavTab("记录", com.remotedesktop.client.ui.icons.GlassIcons.History),
+            PillNavTab("设置", com.remotedesktop.client.ui.icons.GlassIcons.Settings),
+        )
+        val containerWidthDp = 260.dp
+        val paddingPx = with(composeRule.density) { containerWidthDp.toPx() }
+        composeRule.setContent {
+            AppTheme(themeMode = ThemeMode.LIGHT, useMonet = false, enableFloatingBottomBar = true, enableLiquidGlass = false) {
+                Box(modifier = Modifier.width(containerWidthDp).height(120.dp)) {
+                    FloatingPillNavBar(
+                        tabs = tabs,
+                        selectedIndex = 0,
+                        pagePosition = 0f,
+                        accentColor = androidx.compose.ui.graphics.Color(0xFF007AFF),
+                        isDark = false,
+                        onSelectTab = {},
+                        modifier = Modifier.align(androidx.compose.ui.Alignment.BottomCenter),
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+        val tabNode = composeRule.onNodeWithContentDescription("设置").assertIsDisplayed()
+        val bounds = tabNode.fetchSemanticsNode().boundsInRoot
+        assertTrue(
+            "Rightmost tab must stay strictly inside 260.dp floating window (bounds=$bounds max=$paddingPx)",
+            bounds.right <= paddingPx + 1f,
+        )
     }
 }

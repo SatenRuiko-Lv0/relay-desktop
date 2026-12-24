@@ -1,11 +1,13 @@
 package com.remotedesktop.client.ui
 
+import android.graphics.Matrix
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.Choreographer
 import android.view.MotionEvent
 import android.view.SurfaceView
+import android.view.TextureView
 import android.view.View
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
@@ -25,7 +27,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.shape.RoundedCornerShape
+import com.kyant.capsule.ContinuousCapsule
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -95,6 +97,16 @@ import uniffi.core_client_ffi.FfiTransportMode
 import uniffi.core_client_ffi.FfiVideoCodec
 import uniffi.core_client_ffi.FfiVideoConfig
 
+internal fun isCompactFloatingSessionWindow(
+    windowWidthDp: Dp,
+    windowHeightDp: Dp,
+    isMultiWindow: Boolean,
+): Boolean {
+    if (windowWidthDp <= 0.dp || windowHeightDp <= 0.dp) return isMultiWindow
+    if (isMultiWindow && (windowWidthDp < 540.dp || windowHeightDp < 320.dp)) return true
+    return windowWidthDp < 300.dp || windowHeightDp < 240.dp
+}
+
 @Composable
 fun RemoteDesktopApp(
     rustBridge: RustBridge,
@@ -105,6 +117,7 @@ fun RemoteDesktopApp(
     touchFeedbackEvents: SharedFlow<TouchFeedbackEvent>,
     decodedVideoSizeFlow: StateFlow<Pair<Int, Int>?>,
     isLandscape: Boolean,
+    isInMultiWindowMode: Boolean = false,
     maxDisplayRefreshHz: Int = 60,
     onTargetFpsChanged: (Int) -> Unit = {},
     onToggleOrientation: () -> Unit,
@@ -217,6 +230,7 @@ fun RemoteDesktopApp(
                 sessionState = sessionState,
                 transportMode = transportMode,
                 isLandscape = isLandscape,
+                isInMultiWindowMode = isInMultiWindowMode,
                 maxDisplayRefreshHz = maxDisplayRefreshHz,
                 onTargetFpsChanged = onTargetFpsChanged,
                 onToggleOrientation = onToggleOrientation,
@@ -485,6 +499,7 @@ private fun RemoteSessionScreen(
     sessionState: FfiSessionState,
     transportMode: FfiTransportMode,
     isLandscape: Boolean,
+    isInMultiWindowMode: Boolean = false,
     maxDisplayRefreshHz: Int = 60,
     onTargetFpsChanged: (Int) -> Unit = {},
     onToggleOrientation: () -> Unit,
@@ -557,6 +572,12 @@ private fun RemoteSessionScreen(
     var lastBackPressMs by remember { mutableLongStateOf(0L) }
     val cursorUnshiftedPosState = remember { mutableStateOf(touchEngine.currentCursorUnliftedScreenPos()) }
     var surfaceViewRef by remember { mutableStateOf<SurfaceView?>(null) }
+    var sessionTextureViewRef by remember { mutableStateOf<TextureView?>(null) }
+    val prevMultiWindowMode = remember { booleanArrayOf(isInMultiWindowMode) }
+    if (prevMultiWindowMode[0] != isInMultiWindowMode) {
+        prevMultiWindowMode[0] = isInMultiWindowMode
+        mediaPipeline.beginSurfaceHandoff(1_500L)
+    }
     var cursorViewRef by remember { mutableStateOf<LocalCursorOverlayView?>(null) }
     var bannerText by remember { mutableStateOf<String?>(null) }
     var isUnlocking by remember { mutableStateOf(false) }
@@ -584,7 +605,17 @@ private fun RemoteSessionScreen(
         sv.translationY = svt.translationY - fit.top.roundToInt()
     }
 
-    // Synchronous zero-lag transform propagation directly into SurfaceView & CursorView:
+    fun applySessionTextureViewTransform(tv: TextureView, vp: ViewportTransform) {
+        if (tv.width <= 0 || tv.height <= 0) return
+        val tvt = vp.textureViewTransform()
+        val matrix = Matrix().apply {
+            setScale(tvt.scaleX, tvt.scaleY)
+            postTranslate(tvt.translateX, tvt.translateY)
+        }
+        tv.setTransform(matrix)
+    }
+
+    // Synchronous zero-lag transform propagation directly into SurfaceView/TextureView & CursorView:
     // avoids whole-screen Compose recompositions during 120Hz cursor/pan/zoom/drag updates.
     fun syncTransformAndCursorImmediately() {
         val vp = touchEngine.viewportTransform
@@ -597,7 +628,11 @@ private fun RemoteSessionScreen(
                 cursorUnshiftedPosState.value = nextCursorPos
             }
         }
-        surfaceViewRef?.let { sv -> applySurfaceViewTransform(sv, vp) }
+        if (isInMultiWindowMode) {
+            sessionTextureViewRef?.let { tv -> applySessionTextureViewTransform(tv, vp) }
+        } else {
+            surfaceViewRef?.let { sv -> applySurfaceViewTransform(sv, vp) }
+        }
         cursorViewRef?.invalidateNow()
     }
 
@@ -610,7 +645,11 @@ private fun RemoteSessionScreen(
         val targetY = minOf(wheelY, imeLiftYState)
         touchEngine.setCanvasEdgeOffsets(targetX, targetY)
         val vp = touchEngine.viewportTransform
-        surfaceViewRef?.let { sv -> applySurfaceViewTransform(sv, vp) }
+        if (isInMultiWindowMode) {
+            sessionTextureViewRef?.let { tv -> applySessionTextureViewTransform(tv, vp) }
+        } else {
+            surfaceViewRef?.let { sv -> applySurfaceViewTransform(sv, vp) }
+        }
         cursorViewRef?.invalidateNow()
     }
 
@@ -988,18 +1027,39 @@ private fun RemoteSessionScreen(
     val density = LocalDensity.current
     val topLeftStartDp = maxOf(4.dp, safeInsets.topStart)
     val isLandscapeCanvas = viewSizeW > viewSizeH && viewSizeW > 0f
-    val contentInsetLeftDp = if (isLandscapeCanvas) {
+    val viewWidthDp = with(density) { viewSizeW.toDp() }
+    val viewHeightDp = with(density) { viewSizeH.toDp() }
+    val isCompactFloating = isCompactFloatingSessionWindow(
+        windowWidthDp = viewWidthDp,
+        windowHeightDp = viewHeightDp,
+        isMultiWindow = isInMultiWindowMode,
+    )
+    val reserveLandscapeSidebars = isLandscapeCanvas && !isCompactFloating
+    val contentInsetLeftDp = if (reserveLandscapeSidebars) {
         topLeftStartDp + (if (showConnectionHud) 60.dp else 56.dp) + 4.dp
     } else {
         0.dp
     }
-    val contentInsetRightDp = if (isLandscapeCanvas) {
+    val contentInsetRightDp = if (reserveLandscapeSidebars) {
         if (sidebarVisible) 58.dp else (COLLAPSED_SIDEBAR_RESERVED_END_DP + safeInsets.end)
     } else {
         0.dp
     }
     val contentInsetLeftPx = with(density) { contentInsetLeftDp.toPx() }
     val contentInsetRightPx = with(density) { contentInsetRightDp.toPx() }
+
+    LaunchedEffect(isCompactFloating) {
+        if (isCompactFloating) {
+            drawerExpanded = false
+            leftQuickRailExpanded = false
+            keyboardBarVisible = false
+            virtualMouseExpanded = false
+            virtualMouseBtnPressed = false
+            resetVirtualMouseShift()
+            touchEngine.resetZoom()
+            syncTransformAndCursorImmediately()
+        }
+    }
 
     DisposableEffect(viewSizeW, viewSizeH, videoWidth, videoHeight, contentInsetLeftPx, contentInsetRightPx) {
         touchEngine.updateViewportAndVideo(
@@ -1046,8 +1106,14 @@ private fun RemoteSessionScreen(
                     viewSizeW = sz.width.toFloat()
                     viewSizeH = sz.height.toFloat()
                     val landNow = viewSizeW > viewSizeH
-                    val insL = if (landNow) contentInsetLeftPx else 0f
-                    val insR = if (landNow) contentInsetRightPx else 0f
+                    val compactNow = isCompactFloatingSessionWindow(
+                        windowWidthDp = with(density) { sz.width.toDp() },
+                        windowHeightDp = with(density) { sz.height.toDp() },
+                        isMultiWindow = isInMultiWindowMode,
+                    )
+                    val reserveNow = landNow && !compactNow
+                    val insL = if (reserveNow) with(density) { (topLeftStartDp + (if (showConnectionHud) 60.dp else 56.dp) + 4.dp).toPx() } else 0f
+                    val insR = if (reserveNow) with(density) { (if (sidebarVisible) 58.dp else (COLLAPSED_SIDEBAR_RESERVED_END_DP + safeInsets.end)).toPx() } else 0f
                     touchEngine.updateViewportAndVideo(
                         viewWidth = viewSizeW,
                         viewHeight = viewSizeH,
@@ -1060,25 +1126,61 @@ private fun RemoteSessionScreen(
                 }
             },
     ) {
-        // Zero-copy hardware MediaCodec SurfaceView laid out directly at rounded aspectFitRect
-        AndroidView(
-            factory = { ctx ->
-                SurfaceView(ctx).apply {
-                    contentDescription = "RemoteSurfaceView"
-                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
-                    holder.addCallback(mediaPipeline)
-                    surfaceViewRef = this
-                }
-            },
-            update = { sv ->
-                surfaceViewRef = sv
-                applySurfaceViewTransform(sv, touchEngine.viewportTransform)
-            },
-            modifier = Modifier
-                .offset { IntOffset(fitRect.left.roundToInt(), fitRect.top.roundToInt()) }
-                .size(svWidthDp, svHeightDp)
-                .zIndex(0f),
-        )
+        if (isInMultiWindowMode) {
+            // Use TextureView in freeform/multi-window mode so OEM window-scaling matrices and
+            // rounded corners scale the live video frame accurately without HWC child-layer drift.
+            AndroidView(
+                factory = { ctx ->
+                    TextureView(ctx).apply {
+                        contentDescription = "RemoteSurfaceView"
+                        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+                        isOpaque = false
+                        surfaceTextureListener = mediaPipeline
+                        addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                            applySessionTextureViewTransform(v as TextureView, touchEngine.viewportTransform)
+                        }
+                        sessionTextureViewRef = this
+                        surfaceViewRef = null
+                    }
+                },
+                update = { tv ->
+                    sessionTextureViewRef = tv
+                    surfaceViewRef = null
+                    if (tv.surfaceTextureListener !== mediaPipeline) {
+                        tv.surfaceTextureListener = mediaPipeline
+                    }
+                    applySessionTextureViewTransform(tv, touchEngine.viewportTransform)
+                },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(0f),
+            )
+        } else {
+            // Zero-copy hardware MediaCodec SurfaceView laid out directly at rounded aspectFitRect
+            AndroidView(
+                factory = { ctx ->
+                    SurfaceView(ctx).apply {
+                        contentDescription = "RemoteSurfaceView"
+                        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+                        holder.addCallback(mediaPipeline)
+                        addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                            applySurfaceViewTransform(v as SurfaceView, touchEngine.viewportTransform)
+                        }
+                        surfaceViewRef = this
+                        sessionTextureViewRef = null
+                    }
+                },
+                update = { sv ->
+                    surfaceViewRef = sv
+                    sessionTextureViewRef = null
+                    applySurfaceViewTransform(sv, touchEngine.viewportTransform)
+                },
+                modifier = Modifier
+                    .offset { IntOffset(fitRect.left.roundToInt(), fitRect.top.roundToInt()) }
+                    .size(svWidthDp, svHeightDp)
+                    .zIndex(0f),
+            )
+        }
 
         SessionTransitionOverlay(
             rustBridge = rustBridge,
@@ -1164,6 +1266,7 @@ private fun RemoteSessionScreen(
             mediaPipeline = mediaPipeline,
             sessionState = sessionState,
             isConnected = isConnected,
+            isCompactFloating = isCompactFloating,
             videoHeight = videoHeight,
             fitLeftPx = fitRect.left,
             showConnectionHud = showConnectionHud,
@@ -1202,7 +1305,7 @@ private fun RemoteSessionScreen(
 
         // Mode A Wujie 5-zone radial virtual mouse wheel at z = 7.5f (above RightRemoteSidebar at z = 7f,
         // below RightControlDrawer at z = 8f). Remains mounted so drawer open/close never tears down state.
-        if (isConnected && showVirtualMouseWheel) {
+        if (isConnected && showVirtualMouseWheel && !isCompactFloating) {
             RadialVirtualMouseOverlay(
                 containerWidthPx = viewSizeW,
                 containerHeightPx = viewSizeH,
@@ -1272,6 +1375,7 @@ private fun RemoteSessionScreen(
         }
 
         // Right Sidebar, Slide-Over Drawer & Toast (z = 7f) in isolated telemetry scope
+        if (!isCompactFloating) {
         SessionRightControlsLayer(
             rustBridge = rustBridge,
             mediaPipeline = mediaPipeline,
@@ -1451,8 +1555,9 @@ private fun RemoteSessionScreen(
                 showUnlockPasswordDialog = true
             },
         )
+        }
 
-        if (isConnected) {
+        if (isConnected && !isCompactFloating) {
             DirectRemoteImeBridge(
                 visible = keyboardBarVisible && !drawerExpanded && !leftQuickRailExpanded,
                 keySender = keySender,
@@ -1465,7 +1570,7 @@ private fun RemoteSessionScreen(
         }
 
         // Upper-Left Edge Horizontal Swipe-Out Quick Shortcut Rail (hidden handle while left mouse triggers show)
-        if (isConnected) {
+        if (isConnected && !isCompactFloating) {
             val shortcutPressTracker = remember(keySender) { ShortcutPressTracker(keySender) }
             LeftQuickShortcutEdgeAndRail(
                 expanded = leftQuickRailExpanded,
@@ -1561,6 +1666,7 @@ private fun SessionStatusAndTelemetryLayer(
     mediaPipeline: MediaPipeline,
     sessionState: FfiSessionState,
     isConnected: Boolean,
+    isCompactFloating: Boolean = false,
     videoHeight: Int,
     fitLeftPx: Float,
     showConnectionHud: Boolean,
@@ -1598,7 +1704,7 @@ private fun SessionStatusAndTelemetryLayer(
                             .align(Alignment.TopCenter)
                             .zIndex(4f)
                             .padding(top = safeInsets.top + 10.dp),
-                        shape = RoundedCornerShape(999.dp),
+                        shape = ContinuousCapsule,
                         color = Color(0xCC0C1018),
                     ) {
                         Text(
@@ -1611,6 +1717,7 @@ private fun SessionStatusAndTelemetryLayer(
                     }
                 }
             }
+            if (!isCompactFloating) {
             val leftBlackBarDp = with(density) { fitLeftPx.toDp() }
             val topLeftStartDp = maxOf(4.dp, safeInsets.topStart)
             val maxHudWidthDp = (leftBlackBarDp - topLeftStartDp - 4.dp).coerceIn(50.dp, 60.dp)
@@ -1667,6 +1774,7 @@ private fun SessionStatusAndTelemetryLayer(
                             end = rightReservedEndDp + 10.dp,
                         ),
                 )
+            }
             }
         }
     }

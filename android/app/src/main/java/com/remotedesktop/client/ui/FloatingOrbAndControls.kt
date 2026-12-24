@@ -17,8 +17,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -389,19 +387,19 @@ fun FloatingOrbAndControls(
                         .padding(end = rightReservedEndDp - 2.dp)
                         .offset { IntOffset(0, thumbTopPx.roundToInt()) }
                         .size(width = 6.dp, height = thumbHeightDp)
-                        .clip(RoundedCornerShape(3.dp))
+                        .clip(ContinuousCapsule)
                         .background(Color.White.copy(alpha = 0.94f))
-                        .border(0.5.dp, Color(0x55000000), RoundedCornerShape(3.dp))
+                        .border(0.5.dp, Color(0x55000000), ContinuousCapsule)
                         .semantics { contentDescription = "RightBarScrollThumb" },
                 )
 
                 Surface(
-                    shape = CircleShape,
+                    shape = ContinuousCapsule,
                     color = Color(0xB02B303A),
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .padding(top = safeInsets.top + 8.dp)
-                        .border(0.6.dp, Color.White.copy(alpha = 0.22f), CircleShape)
+                        .border(0.6.dp, Color.White.copy(alpha = 0.22f), ContinuousCapsule)
                         .semantics { contentDescription = "TransientScrollPill" },
                 ) {
                     Text(

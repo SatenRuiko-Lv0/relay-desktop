@@ -17,9 +17,14 @@ pub const PREVIEW_SINGLE_MAX_H: u16 = 600;
 /// Fixed CTU-aligned width for dual-monitor stacked preview atlases (`13 * 64`).
 pub const PREVIEW_DUAL_ATLAS_W: u16 = 832;
 
-/// Minimum/maximum per-tile height bounds (caps combined atlas height at `1536` for HW encoders).
+/// Minimum/maximum per-tile height bounds (caps combined atlas height at `1536` for HW encoders:
+/// `760 + 16 + 760 = 1536`).
 pub const PREVIEW_DUAL_MIN_TILE_H: u16 = 128;
-pub const PREVIEW_DUAL_MAX_TILE_H: u16 = 768;
+pub const PREVIEW_DUAL_MAX_TILE_H: u16 = 760;
+
+/// Macroblock-aligned vertical gap separating Screen 1 and Screen 2 inside a dual-monitor atlas
+/// so zero pixels of Screen 1's taskbar or Screen 2's top edge are ever obscured by rounding/gaps.
+pub const PREVIEW_DUAL_GAP_H: u16 = 16;
 
 /// Legacy fallback constants kept for compatibility with fixed-height references.
 pub const PREVIEW_DUAL_TILE_W: u16 = PREVIEW_DUAL_ATLAS_W;
@@ -35,6 +40,7 @@ pub struct DualAtlasLayout {
     pub atlas_w: u16,
     pub atlas_h: u16,
     pub top_h: u16,
+    pub gap_h: u16,
     pub bottom_h: u16,
 }
 
@@ -60,8 +66,9 @@ pub fn compute_dual_atlas_layout(
     let bh = compute_dual_tile_height(bot_w, bot_h);
     DualAtlasLayout {
         atlas_w: PREVIEW_DUAL_ATLAS_W,
-        atlas_h: th.saturating_add(bh),
+        atlas_h: th.saturating_add(PREVIEW_DUAL_GAP_H).saturating_add(bh),
         top_h: th,
+        gap_h: PREVIEW_DUAL_GAP_H,
         bottom_h: bh,
     }
 }
@@ -260,6 +267,7 @@ pub fn compose_dual_vertical_atlas_into(
     let atlas_w = layout.atlas_w as usize;
     let atlas_h = layout.atlas_h as usize;
     let top_h = layout.top_h as usize;
+    let gap_h = layout.gap_h as usize;
     let bot_h = layout.bottom_h as usize;
     let dst_stride = atlas_w * 4;
     let required = dst_stride * atlas_h;
@@ -268,7 +276,16 @@ pub fn compose_dual_vertical_atlas_into(
     }
 
     blit_tile_fit_bgra(top, out_bgra, dst_stride, 0, atlas_w, top_h, x_spans_scratch);
-    blit_tile_fit_bgra(bottom, out_bgra, dst_stride, top_h, atlas_w, bot_h, x_spans_scratch);
+    fill_tile_fallback(out_bgra, dst_stride, top_h, atlas_w, gap_h);
+    blit_tile_fit_bgra(
+        bottom,
+        out_bgra,
+        dst_stride,
+        top_h + gap_h,
+        atlas_w,
+        bot_h,
+        x_spans_scratch,
+    );
 
     (layout, combine_dual_hash(top, bottom))
 }
@@ -364,13 +381,16 @@ mod tests {
         assert_eq!(PREVIEW_DUAL_ATLAS_W % 64, 0);
         assert_eq!(PREVIEW_DUAL_MIN_TILE_H % 2, 0);
         assert_eq!(PREVIEW_DUAL_MAX_TILE_H % 2, 0);
+        assert_eq!(PREVIEW_DUAL_GAP_H % 16, 0);
+        const { assert!(PREVIEW_DUAL_MAX_TILE_H * 2 + PREVIEW_DUAL_GAP_H <= 1536) };
 
         assert_eq!(
             compute_dual_atlas_layout(2560, 1600, 1920, 1080),
             DualAtlasLayout {
                 atlas_w: 832,
-                atlas_h: 988,
+                atlas_h: 1004,
                 top_h: 520,
+                gap_h: 16,
                 bottom_h: 468,
             }
         );
@@ -407,7 +427,7 @@ mod tests {
 
         assert!(atlas.is_dual_atlas);
         assert_eq!(atlas.width, PREVIEW_DUAL_ATLAS_W);
-        assert_eq!(atlas.height, 988);
+        assert_eq!(atlas.height, 1004);
         assert_eq!(atlas.stride, PREVIEW_DUAL_ATLAS_W as usize * 4);
         assert_eq!(atlas.bgra.len(), atlas.stride * atlas.height as usize);
 
@@ -415,8 +435,14 @@ mod tests {
         let top_px_off = 519 * atlas.stride + 416 * 4;
         assert_eq!(&atlas.bgra[top_px_off..top_px_off + 4], &[0x00, 0x00, 0xFF, 0xFF]);
 
-        // Bottom tile first row (y = 520) must be pure blue.
-        let bot_px_off = 520 * atlas.stride + 416 * 4;
+        // Gap rows (y = 520..536) must be FALLBACK_BGRA.
+        for gy in 520usize..536usize {
+            let gap_px_off = gy * atlas.stride + 416 * 4;
+            assert_eq!(&atlas.bgra[gap_px_off..gap_px_off + 4], &FALLBACK_BGRA);
+        }
+
+        // Bottom tile first row (y = 536) must be pure blue.
+        let bot_px_off = 536 * atlas.stride + 416 * 4;
         assert_eq!(&atlas.bgra[bot_px_off..bot_px_off + 4], &[0xFF, 0x00, 0x00, 0xFF]);
     }
 
@@ -440,8 +466,9 @@ mod tests {
         assert_eq!(&atlas.bgra[top_left..top_left + 4], &edge_green);
         assert_eq!(&atlas.bgra[top_right..top_right + 4], &edge_green);
 
-        // Bottom portrait tile is clamped to 768 px high -> fit_w = 432 centered at x = 200.
-        let bot_mid_y = layout.top_h as usize + (layout.bottom_h / 2) as usize;
+        // Bottom portrait tile is clamped to 760 px high -> offset vertically by top_h + gap_h.
+        let bot_y_off = layout.top_h as usize + layout.gap_h as usize;
+        let bot_mid_y = bot_y_off + (layout.bottom_h / 2) as usize;
         let pillar_px = bot_mid_y * atlas.stride;
         assert_eq!(&atlas.bgra[pillar_px..pillar_px + 4], &FALLBACK_BGRA);
 
@@ -453,9 +480,9 @@ mod tests {
         assert_eq!(&atlas.bgra[bot_fit_right..bot_fit_right + 4], &edge_green);
 
         // Top and bottom edges of portrait tile must also remain green (zero vertical crop).
-        let bot_top_edge = layout.top_h as usize * atlas.stride + (fit_x + fit_w / 2) * 4;
+        let bot_top_edge = bot_y_off * atlas.stride + (fit_x + fit_w / 2) * 4;
         let bot_bot_edge =
-            (layout.top_h as usize + layout.bottom_h as usize - 1) * atlas.stride + (fit_x + fit_w / 2) * 4;
+            (bot_y_off + layout.bottom_h as usize - 1) * atlas.stride + (fit_x + fit_w / 2) * 4;
         assert_eq!(&atlas.bgra[bot_top_edge..bot_top_edge + 4], &edge_green);
         assert_eq!(&atlas.bgra[bot_bot_edge..bot_bot_edge + 4], &edge_green);
     }

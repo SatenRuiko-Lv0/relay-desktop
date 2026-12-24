@@ -129,8 +129,8 @@ fun ConnectingStatusChip(
         is FfiSessionState.Connected -> "等待首帧..."
     }
     Surface(
-        modifier = modifier.border(0.75.dp, Color.White.copy(alpha = 0.20f), CircleShape),
-        shape = CircleShape,
+        modifier = modifier.border(0.75.dp, Color.White.copy(alpha = 0.20f), ContinuousCapsule),
+        shape = ContinuousCapsule,
         color = Color(0xCC0C1018),
         tonalElevation = 6.dp,
     ) {
@@ -715,7 +715,7 @@ fun ZoomResetChip(
     modifier: Modifier = Modifier,
 ) {
     RemoteLiquidGlassSurface(
-        shape = CircleShape,
+        shape = ContinuousCapsule,
         alphaScale = 0.86f,
         modifier = modifier.clickable(onClick = onResetZoom),
     ) {

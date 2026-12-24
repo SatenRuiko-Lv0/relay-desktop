@@ -16,7 +16,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
+import com.kyant.capsule.ContinuousRoundedRectangle
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -75,7 +75,7 @@ private val WheelCursorShadowColor = Color.Black.copy(alpha = 0.28f)
 
 private val LeftTriggerPressedBrush = Brush.verticalGradient(listOf(Color(0xE83B82F6), Color(0xD92563EB)))
 private val LeftTriggerNormalBrush = Brush.verticalGradient(listOf(Color(0xCC161F30), Color(0xB80D1320)))
-private val LeftTriggerShape = RoundedCornerShape(16.dp)
+private val LeftTriggerShape = ContinuousRoundedRectangle(16.dp)
 
 internal class WheelGestureStateHolder {
     var zone: RadialMouseZone = RadialMouseZone.OUTSIDE

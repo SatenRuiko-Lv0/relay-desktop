@@ -28,7 +28,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
+import com.kyant.capsule.ContinuousCapsule
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -442,7 +442,7 @@ internal fun UuRightControlDrawer(
                                             Box(
                                                 modifier = Modifier
                                                     .defaultMinSize(minHeight = 36.dp)
-                                                    .clip(CircleShape)
+                                                    .clip(ContinuousCapsule)
                                                     .background(
                                                         when {
                                                             lockedDisabled -> Color.White.copy(alpha = 0.04f)
@@ -457,7 +457,7 @@ internal fun UuRightControlDrawer(
                                                             selected -> Color.White.copy(alpha = 0.48f)
                                                             else -> Color.White.copy(alpha = 0.14f)
                                                         },
-                                                        CircleShape,
+                                                        ContinuousCapsule,
                                                     )
                                                     .clickable {
                                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -484,9 +484,9 @@ internal fun UuRightControlDrawer(
                                             Box(
                                                 modifier = Modifier
                                                     .defaultMinSize(minHeight = 36.dp)
-                                                    .clip(CircleShape)
+                                                    .clip(ContinuousCapsule)
                                                     .background(Color.White.copy(alpha = 0.08f))
-                                                    .border(0.75.dp, Color.White.copy(alpha = 0.16f), CircleShape)
+                                                    .border(0.75.dp, Color.White.copy(alpha = 0.16f), ContinuousCapsule)
                                                     .clickable { onSwitchHost(host) }
                                                     .padding(horizontal = 12.dp, vertical = 7.dp),
                                                 contentAlignment = Alignment.Center,
@@ -798,12 +798,12 @@ internal fun UuRightControlDrawer(
                                     ) {
                                         pair.forEach { shortcut ->
                                             Surface(
-                                                shape = RoundedCornerShape(12.dp),
+                                                shape = OverlayGlassCardShape12,
                                                 color = Color.White.copy(alpha = 0.08f),
                                                 modifier = Modifier
                                                     .weight(1f)
                                                     .height(44.dp)
-                                                    .border(0.7.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(12.dp))
+                                                    .border(0.7.dp, Color.White.copy(alpha = 0.16f), OverlayGlassCardShape12)
                                                     .clickable {
                                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                         pressTracker.triggerTap(shortcut)
@@ -842,9 +842,9 @@ internal fun UuRightControlDrawer(
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(14.dp))
+                                    .clip(OverlayGlassCardShape14)
                                     .background(Color.White.copy(alpha = 0.07f))
-                                    .border(0.75.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(14.dp))
+                                    .border(0.75.dp, Color.White.copy(alpha = 0.14f), OverlayGlassCardShape14)
                                     .padding(12.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
@@ -977,9 +977,9 @@ internal fun UuRightControlDrawer(
                                     if (stats.directControlActive) {
                                         Box(
                                             modifier = Modifier
-                                                .clip(CircleShape)
+                                                .clip(ContinuousCapsule)
                                                 .background(Color(0xFF10B981).copy(alpha = 0.22f))
-                                                .border(0.6.dp, Color(0xFF34D399).copy(alpha = 0.55f), CircleShape)
+                                                .border(0.6.dp, Color(0xFF34D399).copy(alpha = 0.55f), ContinuousCapsule)
                                                 .padding(horizontal = 8.dp, vertical = 3.dp),
                                         ) {
                                             Text(
@@ -1118,7 +1118,7 @@ private fun DrawerGlassOptionChip(
     modifier: Modifier = Modifier,
     horizontalPadding: Dp = 6.dp,
 ) {
-    val shape = RoundedCornerShape(10.dp)
+    val shape = OverlayGlassCardShape10
     val bg = if (selected) Color.White.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.08f)
     val border = if (selected) Color.White.copy(alpha = 0.62f) else Color.White.copy(alpha = 0.22f)
     val borderWidth = if (selected) 1.dp else 0.75.dp

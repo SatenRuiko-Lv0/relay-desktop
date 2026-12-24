@@ -16,7 +16,8 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
+import com.kyant.capsule.ContinuousCapsule
+import com.kyant.capsule.ContinuousRoundedRectangle
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -402,9 +403,9 @@ fun FloatingKeyboardBar(
                     modifier = Modifier
                         .weight(1f)
                         .height(KEYBOARD_ROW_HEIGHT_DP.dp)
-                        .clip(RoundedCornerShape(9.dp))
+                        .clip(ContinuousRoundedRectangle(9.dp))
                         .background(Color(0xFF1E293B))
-                        .border(1.dp, Color(0xFF334155), RoundedCornerShape(9.dp))
+                        .border(1.dp, Color(0xFF334155), ContinuousRoundedRectangle(9.dp))
                         .padding(horizontal = 10.dp)
                         .testTag("KeyboardImeInputBox"),
                     contentAlignment = Alignment.CenterStart,
@@ -563,7 +564,7 @@ private fun CompactBarButton(
     onClick: () -> Unit,
     content: @Composable () -> Unit,
 ) {
-    val shape = RoundedCornerShape(9.dp)
+    val shape = ContinuousRoundedRectangle(9.dp)
     Box(
         modifier = Modifier
             .size(width = 40.dp, height = KEYBOARD_ROW_HEIGHT_DP.dp)
@@ -586,7 +587,7 @@ private fun KeyCapChip(
     highlightColor: Color = Color(0xFF2563EB),
     onClick: () -> Unit,
 ) {
-    val shape = RoundedCornerShape(8.dp)
+    val shape = ContinuousRoundedRectangle(8.dp)
     Surface(
         shape = shape,
         color = if (highlighted) highlightColor else Color(0xFF1E293B),
