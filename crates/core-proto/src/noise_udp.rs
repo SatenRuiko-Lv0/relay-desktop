@@ -77,8 +77,8 @@ const REL_ACK_HEADER_LEN: usize = 1 + 4 + 8 + 2; // stream_id + cum_ack + sack_b
 
 const REL_FLAG_MSG_START: u8 = 0x01;
 const REL_FLAG_MSG_END: u8 = 0x02;
-const REL_SEND_WINDOW: usize = 128;
-const REL_MAX_REORDER_BUF: usize = 256;
+const REL_SEND_WINDOW: usize = 256;
+const REL_MAX_REORDER_BUF: usize = 512;
 const REL_MIN_RTO: Duration = Duration::from_millis(60);
 const REL_MAX_RTO: Duration = Duration::from_millis(800);
 const REL_DEFAULT_SRTT: Duration = Duration::from_millis(120);
@@ -636,14 +636,16 @@ pub fn accept_0rtt(
     })
 }
 
-/// 256-packet sliding anti-replay window for authenticated `PKT_DATA` nonces (`>= 1`).
+/// 1024-packet sliding anti-replay window for authenticated `PKT_DATA` nonces (`>= 1`).
 #[derive(Debug, Default)]
 struct SlidingNonceWindow {
     highest: u64,
-    bitmap: [u64; 4], // bit i represents `highest - i` for i in 0..256
+    bitmap: [u64; 16], // bit i represents `highest - i` for i in 0..1024
 }
 
 impl SlidingNonceWindow {
+    const WINDOW_SIZE: u64 = 1024;
+
     fn is_duplicate(&self, nonce: u64) -> bool {
         if nonce == 0 {
             return true;
@@ -652,7 +654,7 @@ impl SlidingNonceWindow {
             return false;
         }
         let diff = self.highest - nonce;
-        if diff >= 256 {
+        if diff >= Self::WINDOW_SIZE {
             return true;
         }
         let word = (diff / 64) as usize;
@@ -666,22 +668,24 @@ impl SlidingNonceWindow {
         }
         if self.highest == 0 {
             self.highest = nonce;
-            self.bitmap = [1, 0, 0, 0];
+            self.bitmap = [0u64; 16];
+            self.bitmap[0] = 1;
             return;
         }
         if nonce > self.highest {
             let shift = nonce - self.highest;
-            if shift >= 256 {
-                self.bitmap = [1, 0, 0, 0];
+            if shift >= Self::WINDOW_SIZE {
+                self.bitmap = [0u64; 16];
+                self.bitmap[0] = 1;
             } else {
                 let word_shift = (shift / 64) as usize;
                 let bit_shift = (shift % 64) as u32;
-                let mut next = [0u64; 4];
-                for i in 0..4 {
+                let mut next = [0u64; 16];
+                for i in 0..16 {
                     let src_idx = i + word_shift;
-                    if src_idx < 4 {
+                    if src_idx < 16 {
                         next[src_idx] |= self.bitmap[i] << bit_shift;
-                        if bit_shift > 0 && src_idx + 1 < 4 {
+                        if bit_shift > 0 && src_idx + 1 < 16 {
                             next[src_idx + 1] |= self.bitmap[i] >> (64 - bit_shift);
                         }
                     }
@@ -692,7 +696,7 @@ impl SlidingNonceWindow {
             self.highest = nonce;
         } else {
             let diff = self.highest - nonce;
-            if diff < 256 {
+            if diff < Self::WINDOW_SIZE {
                 let word = (diff / 64) as usize;
                 let bit = diff % 64;
                 self.bitmap[word] |= 1u64 << bit;
@@ -707,6 +711,8 @@ struct RxLossTracker {
     window_start: Instant,
     window_min_nonce: Option<u64>,
     window_max_nonce: u64,
+    prev_window_max_nonce: Option<u64>,
+    last_rx_at: Option<Instant>,
     window_received: u64,
     last_permille: u16,
 }
@@ -717,6 +723,8 @@ impl Default for RxLossTracker {
             window_start: Instant::now(),
             window_min_nonce: None,
             window_max_nonce: 0,
+            prev_window_max_nonce: None,
+            last_rx_at: None,
             window_received: 0,
             last_permille: 0,
         }
@@ -728,6 +736,7 @@ impl RxLossTracker {
         if now.saturating_duration_since(self.window_start) >= LOSS_WINDOW_DURATION {
             self.flush(now);
         }
+        self.last_rx_at = Some(now);
         match self.window_min_nonce {
             None => {
                 self.window_min_nonce = Some(nonce);
@@ -747,7 +756,17 @@ impl RxLossTracker {
 
     fn flush(&mut self, now: Instant) {
         if let Some(min_n) = self.window_min_nonce {
-            let expected = self.window_max_nonce.saturating_sub(min_n).saturating_add(1);
+            let expected = match self.prev_window_max_nonce {
+                Some(pm)
+                    if min_n > pm
+                        && self
+                            .last_rx_at
+                            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(2)) =>
+                {
+                    self.window_max_nonce.saturating_sub(pm)
+                }
+                _ => self.window_max_nonce.saturating_sub(min_n).saturating_add(1),
+            };
             if expected >= 8 {
                 let lost = expected.saturating_sub(self.window_received);
                 let pm = ((lost.saturating_mul(1000)) / expected).min(1000) as u16;
@@ -755,6 +774,7 @@ impl RxLossTracker {
             } else {
                 self.last_permille = 0;
             }
+            self.prev_window_max_nonce = Some(self.window_max_nonce);
         }
         self.window_start = now;
         self.window_min_nonce = None;
@@ -881,7 +901,7 @@ impl NoiseDataCipher {
     }
 }
 
-/// Adaptive RS-FEC parity selector with 5-second hold-down hysteresis.
+/// Adaptive RS-FEC parity selector with 10-second hold-down hysteresis.
 #[derive(Debug)]
 pub struct AdaptiveFecSelector {
     mode: FecMode,
@@ -896,7 +916,7 @@ impl AdaptiveFecSelector {
             mode,
             active_parity_pct: 0,
             last_elevated_at: None,
-            hold_down: Duration::from_secs(5),
+            hold_down: Duration::from_secs(10),
         }
     }
 
@@ -909,6 +929,15 @@ impl AdaptiveFecSelector {
         if mode == FecMode::Off {
             self.active_parity_pct = 0;
             self.last_elevated_at = None;
+        }
+    }
+
+    /// Explicitly escalates parity immediately upon receiving a downstream `PacketLoss` signal
+    /// (e.g. `RequestIdr(PacketLoss)`) without waiting for a rolling loss window flush.
+    pub fn record_packet_loss(&mut self, now: Instant) {
+        if self.mode == FecMode::Auto {
+            self.active_parity_pct = self.active_parity_pct.max(20);
+            self.last_elevated_at = Some(now);
         }
     }
 
@@ -929,14 +958,14 @@ impl AdaptiveFecSelector {
                 pct
             }
             FecMode::Auto => {
-                let target = if rx_loss_permille >= 30 {
+                let target = if rx_loss_permille >= 20 {
                     25
-                } else if rx_loss_permille >= 5 {
+                } else if rx_loss_permille >= 2 {
                     if high_redundancy { 25 } else { 15 }
                 } else {
                     0
                 };
-                if target > 0 {
+                let effective = if target > 0 {
                     self.active_parity_pct = target.max(self.active_parity_pct);
                     self.last_elevated_at = Some(now);
                     self.active_parity_pct
@@ -951,6 +980,12 @@ impl AdaptiveFecSelector {
                     self.active_parity_pct
                 } else {
                     0
+                };
+                // Keyframes (IDR) and audio always keep >= 15% RS-FEC parity in Auto mode.
+                if high_redundancy {
+                    effective.max(15)
+                } else {
+                    effective
                 }
             }
         }
@@ -1051,6 +1086,8 @@ pub struct ReliableStreamEndpoint {
     pub stream_id: u8,
     max_msg_len: usize,
     next_tx_seq: u32,
+    last_tx_seq: u32,
+    highest_cum_ack: u32,
     tx_queue: VecDeque<RelDataFrame>,
     inflight: BTreeMap<u32, SentChunk>,
     next_rx_seq: u32,
@@ -1073,6 +1110,8 @@ impl ReliableStreamEndpoint {
             stream_id,
             max_msg_len: max_msg_len.max(MAX_DIRECTORY_WIRE_MSG_LEN),
             next_tx_seq: 1,
+            last_tx_seq: 0,
+            highest_cum_ack: 0,
             tx_queue: VecDeque::new(),
             inflight: BTreeMap::new(),
             next_rx_seq: 1,
@@ -1084,6 +1123,14 @@ impl ReliableStreamEndpoint {
             ack_dirty: false,
             last_rx_loss_permille: 0,
         }
+    }
+
+    pub fn last_queued_seq(&self) -> u32 {
+        self.last_tx_seq
+    }
+
+    pub fn cum_acked_seq(&self) -> u32 {
+        self.highest_cum_ack
     }
 
     pub fn rto(&self) -> Duration {
@@ -1120,6 +1167,7 @@ impl ReliableStreamEndpoint {
         let total_chunks = framed.len().div_ceil(NOISE_REL_MAX_CHUNK_BYTES);
         for (idx, chunk) in framed.chunks(NOISE_REL_MAX_CHUNK_BYTES).enumerate() {
             let seq = self.next_tx_seq;
+            self.last_tx_seq = seq;
             self.next_tx_seq = self.next_tx_seq.wrapping_add(1);
             if self.next_tx_seq == 0 {
                 self.next_tx_seq = 1;
@@ -1188,6 +1236,12 @@ impl ReliableStreamEndpoint {
             return Vec::new();
         }
         self.last_rx_loss_permille = ack.rx_loss_permille;
+        if ack.cum_ack != 0
+            && (self.highest_cum_ack == 0
+                || ack.cum_ack.wrapping_sub(self.highest_cum_ack) < (u32::MAX / 2))
+        {
+            self.highest_cum_ack = ack.cum_ack;
+        }
 
         let mut acked_seqs = Vec::new();
         for &seq in self.inflight.keys() {
@@ -1407,15 +1461,24 @@ mod tests {
     fn adaptive_fec_and_loss_tracker_behave_accurately() {
         let mut sel = AdaptiveFecSelector::new(FecMode::Auto);
         let t0 = Instant::now();
-        // Zero-loss VLESS Reality starts at 0% overhead.
+        // Zero-loss P-frame starts at 0% overhead; high-redundancy (IDR/audio) stays >= 15%.
         assert_eq!(sel.select_parity_pct(0, false, t0), 0);
-        // 1.5% loss ramps to 15% (normal) or 25% (high).
-        assert_eq!(sel.select_parity_pct(15, false, t0 + Duration::from_secs(1)), 15);
-        // 4% loss ramps to 25%.
-        assert_eq!(sel.select_parity_pct(40, false, t0 + Duration::from_secs(2)), 25);
-        // Hold-down keeps FEC alive for 5s before dropping back to 0%.
-        assert_eq!(sel.select_parity_pct(0, false, t0 + Duration::from_secs(5)), 25);
-        assert_eq!(sel.select_parity_pct(0, false, t0 + Duration::from_secs(8)), 0);
+        assert_eq!(sel.select_parity_pct(0, true, t0), 15);
+        // 0.3% (3 permille) loss ramps to 15% (normal) or 25% (high).
+        assert_eq!(sel.select_parity_pct(3, false, t0 + Duration::from_secs(1)), 15);
+        assert_eq!(sel.select_parity_pct(3, true, t0 + Duration::from_secs(1)), 25);
+        // 2.5% (25 permille) loss ramps to 25%.
+        assert_eq!(sel.select_parity_pct(25, false, t0 + Duration::from_secs(2)), 25);
+        // Hold-down keeps FEC alive for 10s before dropping back to 0% on P-frames.
+        assert_eq!(sel.select_parity_pct(0, false, t0 + Duration::from_secs(9)), 25);
+        assert_eq!(sel.select_parity_pct(0, false, t0 + Duration::from_secs(13)), 0);
+        assert_eq!(sel.select_parity_pct(0, true, t0 + Duration::from_secs(13)), 15);
+
+        // Explicit packet loss signal immediately escalates Auto mode to >= 20%.
+        sel.record_packet_loss(t0 + Duration::from_secs(14));
+        assert_eq!(sel.select_parity_pct(0, false, t0 + Duration::from_secs(14)), 20);
+        assert_eq!(sel.select_parity_pct(0, true, t0 + Duration::from_secs(14)), 20);
+        assert_eq!(sel.select_parity_pct(0, false, t0 + Duration::from_secs(25)), 0);
 
         sel.set_mode(FecMode::Always);
         assert_eq!(sel.select_parity_pct(0, false, t0), 15);
@@ -1429,6 +1492,40 @@ mod tests {
         }
         // Expected 1..=10 (10 pkts), received 8 -> 200 permille (20%) loss.
         assert_eq!(tracker.loss_permille(t0 + Duration::from_millis(1200)), 200);
+        // Window boundary loss: prev max was 10, next window receives 14..=20 (3 dropped across boundary).
+        let t1 = t0 + Duration::from_millis(1300);
+        for n in 14u64..=20 {
+            tracker.record(n, t1);
+        }
+        assert_eq!(tracker.loss_permille(t1 + Duration::from_millis(1100)), 300);
+    }
+
+    #[test]
+    fn sliding_nonce_window_supports_1024_packets_and_tracks_stream_seqs() {
+        let mut win = SlidingNonceWindow::default();
+        win.mark_seen(1);
+        win.mark_seen(1000);
+        assert!(!win.is_duplicate(500), "nonce within 1024 window must be accepted");
+        win.mark_seen(500);
+        assert!(win.is_duplicate(500), "replayed nonce must be rejected");
+        assert!(!win.is_duplicate(2), "nonce 998 behind highest must still be accepted");
+        win.mark_seen(1025);
+        assert!(win.is_duplicate(1), "nonce >= 1024 behind highest must be rejected");
+
+        let mut tx = ReliableStreamEndpoint::new(NOISE_STREAM_RELIABLE_MEDIA);
+        let mut rx = ReliableStreamEndpoint::new(NOISE_STREAM_RELIABLE_MEDIA);
+        assert_eq!(tx.last_queued_seq(), 0);
+        assert_eq!(tx.cum_acked_seq(), 0);
+        tx.queue_message(&[7u8; 2500]).unwrap();
+        let last_seq = tx.last_queued_seq();
+        assert_eq!(last_seq, 3);
+        let now = Instant::now();
+        for raw in tx.drain_send_packets(now, 8) {
+            rx.on_data(RelDataFrame::decode(&raw).unwrap()).unwrap();
+        }
+        let ack = rx.take_ack_if_dirty(0).unwrap();
+        tx.on_ack(ack, now);
+        assert_eq!(tx.cum_acked_seq(), last_seq);
     }
 
     #[test]

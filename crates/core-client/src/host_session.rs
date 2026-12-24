@@ -91,6 +91,10 @@ impl Transport for PairedHostTransport {
         self.inner.send_media_unreliable(record, high_redundancy).await
     }
 
+    fn notify_media_packet_loss(&self) {
+        self.inner.notify_media_packet_loss();
+    }
+
     async fn recv(&self, channel: Channel) -> Result<TransportMessage, TransportError> {
         self.inner.recv(channel).await
     }
@@ -2281,6 +2285,9 @@ where
             let _ = shared.event_tx.try_send(SessionEvent::MediaAck(ack));
         }
         FramePayload::RequestIdr(req) => {
+            if req.reason == core_proto::IdrReason::PacketLoss {
+                transport.notify_media_packet_loss();
+            }
             send_critical_event(
                 &shared.event_tx,
                 SessionEvent::IdrRequested { reason: req.reason },

@@ -1103,6 +1103,8 @@ async fn run_active_client_loop(
     let mut video_discontinuity_pending = false;
     let mut last_drop_ack_at: Option<Instant> = None;
     let mut last_discontinuity_idr_at: Option<Instant> = None;
+    let mut last_loss_idr_at: Option<Instant> = Some(Instant::now());
+    let mut video_guard = VideoContinuityGuard::new();
 
     let res = loop {
         tokio::select! {
@@ -1122,6 +1124,8 @@ async fn run_active_client_loop(
                 )
                 .await
                 {
+                    video_guard.on_transport_switch();
+                    last_loss_idr_at = Some(Instant::now());
                     // Request a fresh IDR immediately after switching onto direct LAN QUIC or falling
                     // back to relay so Host emits a fresh VideoConfig + IDR on the active transport.
                     queue_ctrl(
@@ -1147,12 +1151,56 @@ async fn run_active_client_loop(
                 )
                 .await
                 {
+                    video_guard.on_transport_switch();
+                    last_loss_idr_at = Some(Instant::now());
                     queue_ctrl(
                         FramePayload::RequestIdr(RequestIdr {
                             reason: IdrReason::Recovery,
                         }),
                         None,
                     );
+                }
+            }
+
+            _ = async {
+                if let Some(deadline) = video_guard.next_timeout_deadline() {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if video_guard.next_timeout_deadline().is_some() => {
+                let now = Instant::now();
+                if let Some(last_seq_id) = video_guard.poll_timeout(now) {
+                    video_discontinuity_pending = true;
+                    send_critical_event(
+                        event_tx,
+                        SessionEvent::VideoDiscontinuity { last_seq_id },
+                    )
+                    .await;
+                    if last_drop_ack_at
+                        .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(80))
+                    {
+                        last_drop_ack_at = Some(now);
+                        queue_ctrl(
+                            FramePayload::MediaAck(core_proto::MediaAck {
+                                last_decoded_seq: last_seq_id,
+                                decode_ms: 0,
+                                recv_queue_depth: 0,
+                            }),
+                            None,
+                        );
+                    }
+                    if last_loss_idr_at
+                        .is_none_or(|t| now.saturating_duration_since(t) >= VIDEO_LOSS_IDR_COOLDOWN)
+                    {
+                        last_loss_idr_at = Some(now);
+                        queue_ctrl(
+                            FramePayload::RequestIdr(RequestIdr {
+                                reason: IdrReason::PacketLoss,
+                            }),
+                            None,
+                        );
+                    }
                 }
             }
 
@@ -1247,6 +1295,8 @@ async fn run_active_client_loop(
                         )
                         .await
                         {
+                            video_guard.on_transport_switch();
+                            last_loss_idr_at = Some(Instant::now());
                             queue_ctrl(
                                 FramePayload::RequestIdr(RequestIdr {
                                     reason: IdrReason::Recovery,
@@ -1310,6 +1360,8 @@ async fn run_active_client_loop(
                 )
                 .await
                 {
+                    video_guard.on_transport_switch();
+                    last_loss_idr_at = Some(Instant::now());
                     queue_ctrl(
                         FramePayload::RequestIdr(RequestIdr {
                             reason: IdrReason::Recovery,
@@ -1418,6 +1470,8 @@ async fn run_active_client_loop(
                 )
                 .await
                 {
+                    video_guard.on_transport_switch();
+                    last_loss_idr_at = Some(Instant::now());
                     queue_ctrl(
                         FramePayload::RequestIdr(RequestIdr {
                             reason: IdrReason::Recovery,
@@ -1445,6 +1499,8 @@ async fn run_active_client_loop(
                 )
                 .await
                 {
+                    video_guard.on_transport_switch();
+                    last_loss_idr_at = Some(Instant::now());
                     queue_ctrl(
                         FramePayload::RequestIdr(RequestIdr {
                             reason: IdrReason::Recovery,
@@ -1511,36 +1567,127 @@ async fn run_active_client_loop(
                         break Err(e);
                     }
                 };
-                if let Some(dropped_seq) = dispatch_client_media_frame(
-                    frame,
-                    event_tx,
-                    stats,
-                    &mut video_discontinuity_pending,
-                )
-                .await
-                {
-                    let now = Instant::now();
-                    if last_drop_ack_at.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(80)) {
-                        last_drop_ack_at = Some(now);
-                        queue_ctrl(
-                            FramePayload::MediaAck(core_proto::MediaAck {
-                                last_decoded_seq: dropped_seq,
-                                decode_ms: 0,
-                                recv_queue_depth: 512,
-                            }),
-                            None,
-                        );
+                let now = Instant::now();
+                match &frame.payload {
+                    FramePayload::VideoConfig(_) => {
+                        video_guard.on_video_config(now);
+                        let _ = dispatch_client_media_frame(
+                            frame,
+                            event_tx,
+                            stats,
+                            &mut video_discontinuity_pending,
+                        )
+                        .await;
                     }
-                    if last_discontinuity_idr_at
-                        .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(1_500))
-                    {
-                        last_discontinuity_idr_at = Some(now);
-                        queue_ctrl(
-                            FramePayload::RequestIdr(RequestIdr {
-                                reason: IdrReason::Recovery,
-                            }),
-                            None,
-                        );
+                    FramePayload::VideoFrame(_) => match video_guard.on_video_frame(frame, now) {
+                        VideoGuardDecision::Emit(frames) => {
+                            for f in frames {
+                                if let Some(dropped_seq) = dispatch_client_media_frame(
+                                    f,
+                                    event_tx,
+                                    stats,
+                                    &mut video_discontinuity_pending,
+                                )
+                                .await
+                                {
+                                    let dnow = Instant::now();
+                                    if last_drop_ack_at.is_none_or(|t| {
+                                        dnow.saturating_duration_since(t)
+                                            >= Duration::from_millis(80)
+                                    }) {
+                                        last_drop_ack_at = Some(dnow);
+                                        queue_ctrl(
+                                            FramePayload::MediaAck(core_proto::MediaAck {
+                                                last_decoded_seq: dropped_seq,
+                                                decode_ms: 0,
+                                                recv_queue_depth: 512,
+                                            }),
+                                            None,
+                                        );
+                                    }
+                                    if last_discontinuity_idr_at.is_none_or(|t| {
+                                        dnow.saturating_duration_since(t)
+                                            >= Duration::from_millis(1_500)
+                                    }) {
+                                        last_discontinuity_idr_at = Some(dnow);
+                                        queue_ctrl(
+                                            FramePayload::RequestIdr(RequestIdr {
+                                                reason: IdrReason::Recovery,
+                                            }),
+                                            None,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        VideoGuardDecision::Discontinuity { last_seq_id } => {
+                            video_discontinuity_pending = true;
+                            send_critical_event(
+                                event_tx,
+                                SessionEvent::VideoDiscontinuity { last_seq_id },
+                            )
+                            .await;
+                            if last_drop_ack_at.is_none_or(|t| {
+                                now.saturating_duration_since(t) >= Duration::from_millis(80)
+                            }) {
+                                last_drop_ack_at = Some(now);
+                                queue_ctrl(
+                                    FramePayload::MediaAck(core_proto::MediaAck {
+                                        last_decoded_seq: last_seq_id,
+                                        decode_ms: 0,
+                                        recv_queue_depth: 0,
+                                    }),
+                                    None,
+                                );
+                            }
+                            if last_loss_idr_at.is_none_or(|t| {
+                                now.saturating_duration_since(t) >= VIDEO_LOSS_IDR_COOLDOWN
+                            }) {
+                                last_loss_idr_at = Some(now);
+                                queue_ctrl(
+                                    FramePayload::RequestIdr(RequestIdr {
+                                        reason: IdrReason::PacketLoss,
+                                    }),
+                                    None,
+                                );
+                            }
+                        }
+                        VideoGuardDecision::NeedIdr { seq_id } => {
+                            if last_drop_ack_at.is_none_or(|t| {
+                                now.saturating_duration_since(t) >= Duration::from_millis(80)
+                            }) {
+                                last_drop_ack_at = Some(now);
+                                queue_ctrl(
+                                    FramePayload::MediaAck(core_proto::MediaAck {
+                                        last_decoded_seq: seq_id,
+                                        decode_ms: 0,
+                                        recv_queue_depth: 0,
+                                    }),
+                                    None,
+                                );
+                            }
+                            if last_loss_idr_at.is_none_or(|t| {
+                                now.saturating_duration_since(t) >= VIDEO_LOSS_IDR_COOLDOWN
+                            }) {
+                                last_loss_idr_at = Some(now);
+                                queue_ctrl(
+                                    FramePayload::RequestIdr(RequestIdr {
+                                        reason: IdrReason::PacketLoss,
+                                    }),
+                                    None,
+                                );
+                            }
+                        }
+                        VideoGuardDecision::Buffered | VideoGuardDecision::DropSilent => {}
+                    },
+                    _ => {
+                        let _ = dispatch_client_media_frame(
+                            frame,
+                            event_tx,
+                            stats,
+                            &mut video_discontinuity_pending,
+                        )
+                        .await;
                     }
                 }
             }
@@ -1559,6 +1706,8 @@ async fn run_active_client_loop(
                 )
                 .await
                 {
+                    video_guard.on_transport_switch();
+                    last_loss_idr_at = Some(Instant::now());
                     queue_ctrl(
                         FramePayload::RequestIdr(RequestIdr {
                             reason: IdrReason::Recovery,
@@ -1746,5 +1895,317 @@ async fn dispatch_client_media_frame(
             None
         }
         _ => None,
+    }
+}
+
+const VIDEO_REORDER_WINDOW: i32 = 6;
+const VIDEO_REORDER_HOLD: Duration = Duration::from_millis(45);
+const VIDEO_LOSS_IDR_COOLDOWN: Duration = Duration::from_millis(350);
+
+#[inline]
+fn vseq_next(s: u16) -> u16 {
+    if s == u16::MAX { 1 } else { s + 1 }
+}
+
+/// Signed ring distance from `from` to `to` over `1..=65535` (mod 65535).
+#[inline]
+fn vseq_distance(from: u16, to: u16) -> i32 {
+    let a = (from - 1) as i32;
+    let b = (to - 1) as i32;
+    let mut d = b - a;
+    if d > 32_767 {
+        d -= 65_535;
+    } else if d < -32_767 {
+        d += 65_535;
+    }
+    d
+}
+
+#[derive(Debug)]
+enum VideoGuardDecision {
+    Emit(Vec<Frame>),
+    Buffered,
+    DropSilent,
+    NeedIdr { seq_id: u32 },
+    Discontinuity { last_seq_id: u32 },
+}
+
+/// Per-video-frame continuity & bounded reorder guard keyed by `FrameHeader::reserved`
+/// (`1..=65535` non-zero sequence stamped by `MediaSendCipher`).
+///
+/// Guarantees that lost/missing P-frames NEVER enter `MediaCodec` (preventing persistent
+/// macroblock corruption/"花屏") while absorbing brief out-of-order UDP delivery (up to
+/// `6` frames / `45ms`) seamlessly.
+struct VideoContinuityGuard {
+    awaiting_idr: bool,
+    expected_vseq: Option<u16>,
+    reorder_buf: Vec<(u16, Frame, Instant)>,
+    gap_since: Option<Instant>,
+}
+
+impl VideoContinuityGuard {
+    fn new() -> Self {
+        Self {
+            awaiting_idr: true,
+            expected_vseq: None,
+            reorder_buf: Vec::with_capacity(VIDEO_REORDER_WINDOW as usize + 1),
+            gap_since: None,
+        }
+    }
+
+    fn on_video_config(&mut self, now: Instant) {
+        self.awaiting_idr = true;
+        self.gap_since = None;
+        self.reorder_buf
+            .retain(|(_, _, ts)| now.saturating_duration_since(*ts) < VIDEO_REORDER_HOLD);
+    }
+
+    fn on_transport_switch(&mut self) {
+        self.awaiting_idr = true;
+        self.expected_vseq = None;
+        self.gap_since = None;
+        self.reorder_buf.clear();
+    }
+
+    fn next_timeout_deadline(&self) -> Option<Instant> {
+        if self.awaiting_idr {
+            None
+        } else {
+            self.gap_since.map(|t| t + VIDEO_REORDER_HOLD)
+        }
+    }
+
+    fn drain_consecutive(&mut self, out: &mut Vec<Frame>) {
+        while let Some(exp) = self.expected_vseq {
+            if let Some(pos) = self.reorder_buf.iter().position(|(vs, _, _)| *vs == exp) {
+                let (_, next_frame, _) = self.reorder_buf.swap_remove(pos);
+                self.expected_vseq = Some(vseq_next(exp));
+                out.push(next_frame);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn refresh_gap_since(&mut self, now: Instant) {
+        if self.reorder_buf.is_empty() {
+            self.gap_since = None;
+        } else {
+            self.gap_since = Some(now);
+        }
+    }
+
+    fn on_video_frame(&mut self, frame: Frame, now: Instant) -> VideoGuardDecision {
+        let vseq = frame.header.reserved;
+        if vseq == 0 {
+            return VideoGuardDecision::Emit(vec![frame]);
+        }
+        let is_idr = matches!(frame.payload, FramePayload::VideoFrame(ref vf) if vf.is_idr);
+        if is_idr {
+            if let Some(exp) = self.expected_vseq {
+                if vseq_distance(exp, vseq) < 0 {
+                    return VideoGuardDecision::DropSilent;
+                }
+            }
+            self.awaiting_idr = false;
+            self.expected_vseq = Some(vseq_next(vseq));
+            self.reorder_buf
+                .retain(|(k, _, _)| vseq_distance(vseq, *k) > 0);
+            let mut out = vec![frame];
+            self.drain_consecutive(&mut out);
+            self.refresh_gap_since(now);
+            return VideoGuardDecision::Emit(out);
+        }
+
+        // Non-IDR (P-frame).
+        if self.awaiting_idr {
+            let seq_id = frame.header.seq_id;
+            self.reorder_buf
+                .retain(|(_, _, ts)| now.saturating_duration_since(*ts) < VIDEO_REORDER_HOLD);
+            if let Some(pos) = self.reorder_buf.iter().position(|(k, _, _)| *k == vseq) {
+                self.reorder_buf[pos] = (vseq, frame, now);
+            } else {
+                if self.reorder_buf.len() >= VIDEO_REORDER_WINDOW as usize {
+                    if let Some(oldest_pos) = self
+                        .reorder_buf
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, (_, _, ts))| *ts)
+                        .map(|(i, _)| i)
+                    {
+                        self.reorder_buf.swap_remove(oldest_pos);
+                    }
+                }
+                self.reorder_buf.push((vseq, frame, now));
+            }
+            return VideoGuardDecision::NeedIdr { seq_id };
+        }
+
+        let Some(exp) = self.expected_vseq else {
+            return VideoGuardDecision::NeedIdr {
+                seq_id: frame.header.seq_id,
+            };
+        };
+        let dist = vseq_distance(exp, vseq);
+        if dist == 0 {
+            self.expected_vseq = Some(vseq_next(exp));
+            let mut out = vec![frame];
+            self.drain_consecutive(&mut out);
+            self.refresh_gap_since(now);
+            VideoGuardDecision::Emit(out)
+        } else if dist < 0 {
+            VideoGuardDecision::DropSilent
+        } else if dist <= VIDEO_REORDER_WINDOW {
+            if !self.reorder_buf.iter().any(|(k, _, _)| *k == vseq) {
+                self.reorder_buf.push((vseq, frame, now));
+            }
+            self.gap_since.get_or_insert(now);
+            VideoGuardDecision::Buffered
+        } else {
+            let last_seq_id = frame.header.seq_id;
+            self.reorder_buf.clear();
+            self.gap_since = None;
+            self.awaiting_idr = true;
+            self.expected_vseq = Some(vseq_next(vseq));
+            VideoGuardDecision::Discontinuity { last_seq_id }
+        }
+    }
+
+    fn poll_timeout(&mut self, now: Instant) -> Option<u32> {
+        if self.awaiting_idr {
+            return None;
+        }
+        let started = self.gap_since?;
+        if now.saturating_duration_since(started) < VIDEO_REORDER_HOLD {
+            return None;
+        }
+        let exp = self.expected_vseq?;
+        let mut best_vseq = exp;
+        let mut best_dist = -1i32;
+        let mut last_seq_id = 0u32;
+        for (vs, f, _) in &self.reorder_buf {
+            let d = vseq_distance(exp, *vs);
+            if d > best_dist {
+                best_dist = d;
+                best_vseq = *vs;
+                last_seq_id = f.header.seq_id;
+            }
+        }
+        self.reorder_buf.clear();
+        self.gap_since = None;
+        self.awaiting_idr = true;
+        self.expected_vseq = Some(vseq_next(best_vseq));
+        Some(last_seq_id)
+    }
+}
+
+#[cfg(test)]
+mod video_continuity_tests {
+    use super::*;
+    use core_proto::VideoFrame;
+
+    fn make_vf(seq_id: u32, vseq: u16, is_idr: bool) -> Frame {
+        let mut f = Frame::new(
+            seq_id,
+            seq_id as u64 * 16_000,
+            FramePayload::VideoFrame(VideoFrame {
+                is_idr,
+                data: vec![0, 0, 0, 1, if is_idr { 0x65 } else { 0x41 }, vseq as u8],
+            }),
+        )
+        .unwrap();
+        f.header.reserved = vseq;
+        f
+    }
+
+    fn emitted_vseqs(dec: VideoGuardDecision) -> Vec<u16> {
+        match dec {
+            VideoGuardDecision::Emit(frames) => frames.into_iter().map(|f| f.header.reserved).collect(),
+            other => panic!("expected Emit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reorders_within_window_and_drops_stale_frames() {
+        let t0 = Instant::now();
+        let mut g = VideoContinuityGuard::new();
+
+        // Pre-IDR P-frame requests IDR instead of entering decoder.
+        assert!(matches!(
+            g.on_video_frame(make_vf(1, 2, false), t0),
+            VideoGuardDecision::NeedIdr { seq_id: 1 }
+        ));
+        // IDR(1) arrives and drains buffered P(2)!
+        assert_eq!(emitted_vseqs(g.on_video_frame(make_vf(2, 1, true), t0)), vec![1, 2]);
+        // P(4) arrives before P(3) -> buffered.
+        assert!(matches!(
+            g.on_video_frame(make_vf(4, 4, false), t0 + Duration::from_millis(5)),
+            VideoGuardDecision::Buffered
+        ));
+        // P(5) arrives -> buffered.
+        assert!(matches!(
+            g.on_video_frame(make_vf(5, 5, false), t0 + Duration::from_millis(8)),
+            VideoGuardDecision::Buffered
+        ));
+        // P(3) arrives within 45ms -> emits [3, 4, 5] seamlessly!
+        assert_eq!(
+            emitted_vseqs(g.on_video_frame(make_vf(3, 3, false), t0 + Duration::from_millis(12))),
+            vec![3, 4, 5]
+        );
+        // Stale P(4) and stale IDR(2) dropped silently.
+        assert!(matches!(
+            g.on_video_frame(make_vf(6, 4, false), t0 + Duration::from_millis(15)),
+            VideoGuardDecision::DropSilent
+        ));
+        assert!(matches!(
+            g.on_video_frame(make_vf(7, 2, true), t0 + Duration::from_millis(16)),
+            VideoGuardDecision::DropSilent
+        ));
+        // Legacy untagged frame (reserved=0) passes straight through.
+        assert_eq!(
+            emitted_vseqs(g.on_video_frame(make_vf(8, 0, false), t0 + Duration::from_millis(17))),
+            vec![0]
+        );
+    }
+
+    #[test]
+    fn confirms_loss_on_timeout_or_large_gap_and_handles_wraparound() {
+        let t0 = Instant::now();
+        let mut g = VideoContinuityGuard::new();
+        assert_eq!(emitted_vseqs(g.on_video_frame(make_vf(1, 65534, true), t0)), vec![65534]);
+        // P(65535) lost, P(1) arrives (wrapped!).
+        assert!(matches!(
+            g.on_video_frame(make_vf(2, 1, false), t0 + Duration::from_millis(2)),
+            VideoGuardDecision::Buffered
+        ));
+        assert!(g.poll_timeout(t0 + Duration::from_millis(20)).is_none());
+        // After 45ms hold timeout -> confirms discontinuity with last_seq_id=2.
+        assert_eq!(g.poll_timeout(t0 + Duration::from_millis(50)), Some(2));
+        // Subsequent P(2) cannot pass until fresh IDR!
+        assert!(matches!(
+            g.on_video_frame(make_vf(3, 2, false), t0 + Duration::from_millis(55)),
+            VideoGuardDecision::NeedIdr { seq_id: 3 }
+        ));
+        // VideoConfig preserves fresh buffered post-IDR P(4) while awaiting IDR(3).
+        g.on_video_config(t0 + Duration::from_millis(60));
+        assert!(matches!(
+            g.on_video_frame(make_vf(5, 4, false), t0 + Duration::from_millis(61)),
+            VideoGuardDecision::NeedIdr { seq_id: 5 }
+        ));
+        assert_eq!(
+            emitted_vseqs(g.on_video_frame(make_vf(4, 3, true), t0 + Duration::from_millis(62))),
+            vec![3, 4]
+        );
+        // Jump > 6 frames immediately emits Discontinuity.
+        assert!(matches!(
+            g.on_video_frame(make_vf(20, 20, false), t0 + Duration::from_millis(70)),
+            VideoGuardDecision::Discontinuity { last_seq_id: 20 }
+        ));
+        // Transport switch resets state completely so a new smaller vseq IDR is accepted.
+        g.on_transport_switch();
+        assert_eq!(
+            emitted_vseqs(g.on_video_frame(make_vf(1, 1, true), t0 + Duration::from_millis(80))),
+            vec![1]
+        );
     }
 }

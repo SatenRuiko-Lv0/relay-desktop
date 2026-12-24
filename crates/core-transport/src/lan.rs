@@ -3753,6 +3753,10 @@ impl Transport for LanTransport {
         self.inner.send_media_unreliable(record, high_redundancy).await
     }
 
+    fn notify_media_packet_loss(&self) {
+        self.inner.notify_media_packet_loss();
+    }
+
     async fn recv(&self, channel: Channel) -> Result<TransportMessage, TransportError> {
         let mut notify_rx = self.state.media_notify_tx.subscribe();
         if channel == Channel::Media {

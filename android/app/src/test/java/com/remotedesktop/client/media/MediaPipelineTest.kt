@@ -1364,4 +1364,52 @@ class MediaPipelineTest {
             pipeline.stop()
         }
     }
+
+    @Test
+    fun `adaptive playback VideoConfig change drops P-frames until fresh IDR arrives`() {
+        val feedback = RecordingFeedback()
+        val trackedAdapters = CopyOnWriteArrayList<FakeCodecAdapter>()
+        val adaptivePipeline = MediaPipeline(
+            feedback = feedback,
+            codecFactory = VideoCodecFactory { cfg, _ ->
+                val base = FakeCodecAdapter(cfg)
+                trackedAdapters.add(base)
+                object : VideoCodecAdapter by base {
+                    override val supportsAdaptivePlayback: Boolean = true
+                    override val adaptiveMaxWidth: Int = 2560
+                    override val adaptiveMaxHeight: Int = 1600
+                }
+            },
+            surfaceValidator = { true },
+            clockMs = { 1_000L },
+        )
+        try {
+            val (holder, _) = mockHolderWithSurface()
+            val cfg1 = FfiVideoConfig(FfiVideoCodec.H264, 1280u, 720u, 60u, ByteArray(0))
+            val cfg2 = FfiVideoConfig(FfiVideoCodec.H264, 1920u, 1080u, 60u, ByteArray(0))
+            val idr = byteArrayOf(0, 0, 0, 1, 0x65, 1, 2, 3)
+            val pFrame = byteArrayOf(0, 0, 0, 1, 0x41, 4, 5, 6)
+
+            adaptivePipeline.setSessionConnected(true)
+            adaptivePipeline.surfaceCreated(holder)
+            adaptivePipeline.onVideoConfig(cfg1)
+            adaptivePipeline.onVideoFrame(FfiVideoFrame(1u, 100uL, true, idr))
+            waitUntil { trackedAdapters.isNotEmpty() && trackedAdapters[0].queuedFrames.size == 1 }
+
+            // Adaptive-playback config switch reuses the codec instance without tearing it down,
+            // AND must drop non-IDR frames until a fresh IDR arrives.
+            adaptivePipeline.onVideoConfig(cfg2)
+            adaptivePipeline.onVideoFrame(FfiVideoFrame(2u, 200uL, false, pFrame))
+            Thread.sleep(60L)
+            assertEquals(1, trackedAdapters.size)
+            assertEquals(1, trackedAdapters[0].queuedFrames.size)
+
+            adaptivePipeline.onVideoFrame(FfiVideoFrame(3u, 300uL, true, idr))
+            waitUntil { trackedAdapters[0].queuedFrames.size == 2 }
+            assertEquals(1, trackedAdapters.size)
+            assertEquals(MediaCodec.BUFFER_FLAG_KEY_FRAME, trackedAdapters[0].queuedFrames[1].first)
+        } finally {
+            adaptivePipeline.stop()
+        }
+    }
 }

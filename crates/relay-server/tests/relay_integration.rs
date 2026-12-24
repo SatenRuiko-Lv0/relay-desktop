@@ -4107,6 +4107,31 @@ async fn noise_only_single_port_0rtt_silent_drop_dir_preview_migration_and_dgram
     }
     assert!(got_ka, "relay-server must echo NOISE_INNER_KEEPALIVE to refresh idle standby last_rx");
 
+    // 2-byte keepalive loss telemetry: peer-reported loss permille must propagate end-to-end.
+    let loss_ka_pkt = h_cipher
+        .encrypt_packet(core_proto::NOISE_INNER_KEEPALIVE, &125u16.to_be_bytes())
+        .unwrap();
+    roamed_host_sock.send_to(&loss_ka_pkt, srv_v4).await.unwrap();
+    let mut got_loss_echo = false;
+    let loss_deadline = Instant::now() + Duration::from_secs(2);
+    while !got_loss_echo && Instant::now() < loss_deadline {
+        if let Ok(Ok((len, _))) =
+            tokio::time::timeout(Duration::from_millis(100), roamed_host_sock.recv_from(&mut buf))
+                .await
+        {
+            if let Ok((core_proto::NOISE_INNER_KEEPALIVE, body)) =
+                h_cipher.decrypt_packet(&buf[..len], Instant::now())
+            {
+                if body.len() == 2 {
+                    let reported = u16::from_be_bytes([body[0], body[1]]);
+                    assert!(reported == 0 || reported >= 125, "unexpected loss echo {reported}");
+                    got_loss_echo = true;
+                }
+            }
+        }
+    }
+    assert!(got_loss_echo, "relay-server must reply with 2-byte loss telemetry for telemetry keepalives");
+
     let _ = running.shutdown_tx.send(true);
     let _ = running.join_handle.await;
 }

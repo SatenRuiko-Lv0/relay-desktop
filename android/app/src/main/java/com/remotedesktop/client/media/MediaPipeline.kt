@@ -1856,6 +1856,7 @@ class MediaPipeline internal constructor(
                                     applySurfaceFrameRateHint(surf, item.config.fps.toFloat())
                                 }
                             } else if (isCodecCompatible(liveCodec, codecConfig, item.config)) {
+                                awaitingIdrAfterReset = true
                                 applySurfaceFrameRateHint(surf, item.config.fps.toFloat())
                             } else {
                                 ensureConfigured(item.config, surf)

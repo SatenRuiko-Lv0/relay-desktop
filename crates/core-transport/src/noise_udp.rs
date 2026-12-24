@@ -8,7 +8,7 @@
 //! - Selective-ACK reliable streams for `Control` (`stream 0`), directory RPC (`stream 0`),
 //!   and reliable media headers / >96 KiB keyframes (`stream 1`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
@@ -47,6 +47,74 @@ const NOISE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 const NOISE_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 const NOISE_ACTOR_TICK: Duration = Duration::from_millis(15);
 const NOISE_MAX_DATAGRAM_RX: usize = 2048;
+const NOISE_TX_BURST_PKTS: usize = 6;
+const NOISE_TX_PACE_INTERVAL: Duration = Duration::from_millis(1);
+const MAX_PACED_TX_PKTS: usize = 1024;
+const NOISE_TELEMETRY_INTERVAL: Duration = Duration::from_secs(1);
+const NOISE_RELIABLE_BARRIER_MAX_HOLD: Duration = Duration::from_millis(400);
+
+#[inline]
+fn wrapping_seq_ge(a: u32, b: u32) -> bool {
+    a == b || a.wrapping_sub(b) < (u32::MAX / 2)
+}
+
+fn push_paced_pkt(queue: &mut VecDeque<(bool, Vec<u8>)>, is_reliable: bool, pkt: Vec<u8>) {
+    if queue.len() >= MAX_PACED_TX_PKTS {
+        if is_reliable {
+            if let Some(pos) = queue.iter().position(|(rel, _)| !*rel) {
+                queue.remove(pos);
+            }
+        } else if let Some(pos) = queue.iter().position(|(rel, _)| !*rel) {
+            queue.remove(pos);
+        } else {
+            return;
+        }
+    }
+    queue.push_back((is_reliable, pkt));
+}
+
+async fn flush_paced_tx(
+    socket: &UdpSocket,
+    remote: SocketAddr,
+    queue: &mut VecDeque<(bool, Vec<u8>)>,
+    next_pace_at: &mut Option<tokio::time::Instant>,
+    last_tx: &mut Instant,
+) {
+    let mut sent = 0usize;
+    while sent < NOISE_TX_BURST_PKTS {
+        let Some((_, pkt)) = queue.pop_front() else {
+            break;
+        };
+        let _ = socket.send_to(&pkt, remote).await;
+        *last_tx = Instant::now();
+        sent += 1;
+    }
+    if queue.is_empty() {
+        *next_pace_at = None;
+    } else {
+        *next_pace_at = Some(tokio::time::Instant::now() + NOISE_TX_PACE_INTERVAL);
+    }
+}
+
+async fn flush_paced_tx_if_due(
+    socket: &UdpSocket,
+    remote: SocketAddr,
+    queue: &mut VecDeque<(bool, Vec<u8>)>,
+    next_pace_at: &mut Option<tokio::time::Instant>,
+    last_tx: &mut Instant,
+) {
+    if queue.is_empty() {
+        *next_pace_at = None;
+        return;
+    }
+    let due = match *next_pace_at {
+        None => true,
+        Some(dl) => tokio::time::Instant::now() >= dl,
+    };
+    if due {
+        flush_paced_tx(socket, remote, queue, next_pace_at, last_tx).await;
+    }
+}
 
 fn unix_now_ms() -> u64 {
     SystemTime::now()
@@ -360,6 +428,7 @@ enum NoiseCmd {
         done: Option<oneshot::Sender<Result<(), TransportError>>>,
     },
     ResetMediaStream,
+    RecordPeerPacketLoss,
     Keepalive,
     Close,
 }
@@ -396,9 +465,26 @@ fn spawn_noise_session_actor(
         let mut msg_seq: u32 = 1;
         let mut last_rx = Instant::now();
         let mut last_tx = Instant::now();
+        let mut last_telemetry_tx = Instant::now();
+        let mut reported_e2e_loss_pm: u16 = 0;
+        let mut reliable_barrier: Option<(u32, Instant)> = None;
+        let mut paced_tx: VecDeque<(bool, Vec<u8>)> = VecDeque::new();
+        let mut next_pace_at: Option<tokio::time::Instant> = None;
+        let has_media_channel = media_in_tx.is_some();
         let mut rx_buf = vec![0u8; NOISE_MAX_DATAGRAM_RX];
         let mut tick = tokio::time::interval(NOISE_ACTOR_TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let clear_barrier_if_done = |barrier: &mut Option<(u32, Instant)>,
+                                     stream: &ReliableStreamEndpoint,
+                                     now: Instant| {
+            if let Some((seq, deadline)) = *barrier {
+                let acked = stream.cum_acked_seq();
+                if now >= deadline || (acked != 0 && wrapping_seq_ge(acked, seq)) {
+                    *barrier = None;
+                }
+            }
+        };
 
         let send_encrypted = |sock: &UdpSocket,
                               c: &mut NoiseDataCipher,
@@ -414,37 +500,59 @@ fn spawn_noise_session_actor(
         loop {
             tokio::select! {
                 biased;
+                _ = async {
+                    if let Some(dl) = next_pace_at {
+                        tokio::time::sleep_until(dl).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }, if next_pace_at.is_some() => {
+                    flush_paced_tx(&socket, remote, &mut paced_tx, &mut next_pace_at, &mut last_tx).await;
+                }
                 cmd_opt = cmd_rx.recv() => {
                     match cmd_opt {
                         Some(NoiseCmd::SendReliable { stream_id, data, done }) => {
+                            let now = Instant::now();
                             let res = if stream_id == NOISE_STREAM_CONTROL_OR_DIR {
                                 ctrl_stream.queue_message(&data)
                             } else {
-                                media_stream.queue_message(&data)
+                                let r = media_stream.queue_message(&data);
+                                if r.is_ok() {
+                                    reliable_barrier = Some((
+                                        media_stream.last_queued_seq(),
+                                        now + NOISE_RELIABLE_BARRIER_MAX_HOLD,
+                                    ));
+                                }
+                                r
                             };
                             if let Some(tx) = done {
                                 let _ = tx.send(res.map_err(TransportError::from));
                             }
-                            let now = Instant::now();
-                            let batch = if stream_id == NOISE_STREAM_CONTROL_OR_DIR {
-                                ctrl_stream.drain_send_packets(now, 64)
-                            } else {
-                                media_stream.drain_send_packets(now, 64)
-                            };
-                            for raw in batch {
-                                if let Ok(pkt) = send_encrypted(&socket, &mut cipher, NOISE_INNER_REL_DATA, &raw) {
-                                    let _ = socket.send_to(&pkt, remote).await;
-                                    last_tx = now;
+                            if stream_id == NOISE_STREAM_CONTROL_OR_DIR {
+                                for raw in ctrl_stream.drain_send_packets(now, 64) {
+                                    if let Ok(pkt) = send_encrypted(&socket, &mut cipher, NOISE_INNER_REL_DATA, &raw) {
+                                        let _ = socket.send_to(&pkt, remote).await;
+                                        last_tx = now;
+                                    }
                                 }
+                            } else {
+                                for raw in media_stream.drain_send_packets(now, 64) {
+                                    if let Ok(pkt) = send_encrypted(&socket, &mut cipher, NOISE_INNER_REL_DATA, &raw) {
+                                        push_paced_pkt(&mut paced_tx, true, pkt);
+                                    }
+                                }
+                                flush_paced_tx_if_due(&socket, remote, &mut paced_tx, &mut next_pace_at, &mut last_tx).await;
                             }
                         }
                         Some(NoiseCmd::SendMediaDgram { payload, high_redundancy, done }) => {
                             let now = Instant::now();
+                            clear_barrier_if_done(&mut reliable_barrier, &media_stream, now);
                             let peer_loss = media_stream
                                 .peer_rx_loss_permille()
-                                .max(ctrl_stream.peer_rx_loss_permille());
+                                .max(ctrl_stream.peer_rx_loss_permille())
+                                .max(reported_e2e_loss_pm);
                             let parity_pct = fec_selector.select_parity_pct(peer_loss, high_redundancy, now);
-                            if payload.len() <= UDP_FEC_MAX_MSG_BYTES {
+                            if reliable_barrier.is_none() && payload.len() <= UDP_FEC_MAX_MSG_BYTES {
                                 let id = msg_seq;
                                 msg_seq = msg_seq.wrapping_add(1);
                                 if msg_seq == 0 {
@@ -460,38 +568,59 @@ fn spawn_noise_session_actor(
                                         // 13B header + 1B inner_type + 16B AEAD tag = 30B overhead.
                                         if shard.len() + 30 <= NOISE_UDP_MAX_PACKET_BYTES {
                                             if let Ok(pkt) = send_encrypted(&socket, &mut cipher, NOISE_INNER_MEDIA_DGRAM, &shard) {
-                                                let _ = socket.send_to(&pkt, remote).await;
-                                                last_tx = now;
+                                                push_paced_pkt(&mut paced_tx, false, pkt);
                                             }
                                         }
                                     }
+                                    flush_paced_tx_if_due(&socket, remote, &mut paced_tx, &mut next_pace_at, &mut last_tx).await;
                                     if let Some(tx) = done {
                                         let _ = tx.send(Ok(()));
                                     }
                                     continue;
                                 }
                             }
-                            // Fallback for oversized IDR (> 96 KiB): send reliably over stream 1.
+                            // Oversized IDR (> 96 KiB) or behind an active reliable barrier: send ordered over stream 1.
+                            let starts_new_barrier = payload.len() > UDP_FEC_MAX_MSG_BYTES;
                             let res = media_stream.queue_message(&payload).map_err(TransportError::from);
+                            if res.is_ok() && starts_new_barrier {
+                                reliable_barrier = Some((
+                                    media_stream.last_queued_seq(),
+                                    now + NOISE_RELIABLE_BARRIER_MAX_HOLD,
+                                ));
+                            }
                             if let Some(tx) = done {
                                 let _ = tx.send(res);
                             }
                             for raw in media_stream.drain_send_packets(now, 64) {
                                 if let Ok(pkt) = send_encrypted(&socket, &mut cipher, NOISE_INNER_REL_DATA, &raw) {
-                                    let _ = socket.send_to(&pkt, remote).await;
-                                    last_tx = now;
+                                    push_paced_pkt(&mut paced_tx, true, pkt);
                                 }
                             }
+                            flush_paced_tx_if_due(&socket, remote, &mut paced_tx, &mut next_pace_at, &mut last_tx).await;
                         }
                         Some(NoiseCmd::ResetMediaStream) => {
                             media_stream = ReliableStreamEndpoint::new(NOISE_STREAM_RELIABLE_MEDIA);
                             fec_rx = FecReassembler::new();
+                            reliable_barrier = None;
+                            paced_tx.clear();
+                            next_pace_at = None;
+                        }
+                        Some(NoiseCmd::RecordPeerPacketLoss) => {
+                            fec_selector.record_packet_loss(Instant::now());
                         }
                         Some(NoiseCmd::Keepalive) => {
                             let now = Instant::now();
-                            if let Ok(pkt) = send_encrypted(&socket, &mut cipher, NOISE_INNER_KEEPALIVE, &[]) {
+                            let body = if has_media_channel {
+                                cipher.rx_loss_permille(now).to_be_bytes().to_vec()
+                            } else {
+                                Vec::new()
+                            };
+                            if let Ok(pkt) = send_encrypted(&socket, &mut cipher, NOISE_INNER_KEEPALIVE, &body) {
                                 let _ = socket.send_to(&pkt, remote).await;
                                 last_tx = now;
+                                if has_media_channel {
+                                    last_telemetry_tx = now;
+                                }
                             }
                         }
                         Some(NoiseCmd::Close) | None => {
@@ -543,7 +672,15 @@ fn spawn_noise_session_actor(
                                             if media_stream.on_data(frame).is_ok() {
                                                 if let Some(ref mtx) = media_in_tx {
                                                     while let Some(msg) = media_stream.pop_message() {
-                                                        let _ = mtx.try_send(msg);
+                                                        if let Err(mpsc::error::TrySendError::Full(m)) =
+                                                            mtx.try_send(msg)
+                                                        {
+                                                            let _ = tokio::time::timeout(
+                                                                Duration::from_millis(200),
+                                                                mtx.send(m),
+                                                            )
+                                                            .await;
+                                                        }
                                                     }
                                                 }
                                             }
@@ -559,17 +696,24 @@ fn spawn_noise_session_actor(
                                 }
                                 NOISE_INNER_REL_ACK => {
                                     if let Some(ack) = RelAckFrame::decode(&body) {
-                                        let fast = if ack.stream_id == NOISE_STREAM_CONTROL_OR_DIR {
-                                            ctrl_stream.on_ack(ack, now)
+                                        if ack.stream_id == NOISE_STREAM_CONTROL_OR_DIR {
+                                            let fast = ctrl_stream.on_ack(ack, now);
+                                            for raw in fast {
+                                                if let Ok(pkt) = send_encrypted(&socket, &mut cipher, NOISE_INNER_REL_DATA, &raw) {
+                                                    let _ = socket.send_to(&pkt, remote).await;
+                                                    last_tx = now;
+                                                }
+                                            }
                                         } else if ack.stream_id == NOISE_STREAM_RELIABLE_MEDIA {
-                                            media_stream.on_ack(ack, now)
-                                        } else {
-                                            Vec::new()
-                                        };
-                                        for raw in fast {
-                                            if let Ok(pkt) = send_encrypted(&socket, &mut cipher, NOISE_INNER_REL_DATA, &raw) {
-                                                let _ = socket.send_to(&pkt, remote).await;
-                                                last_tx = now;
+                                            let fast = media_stream.on_ack(ack, now);
+                                            clear_barrier_if_done(&mut reliable_barrier, &media_stream, now);
+                                            if !fast.is_empty() {
+                                                for raw in fast {
+                                                    if let Ok(pkt) = send_encrypted(&socket, &mut cipher, NOISE_INNER_REL_DATA, &raw) {
+                                                        push_paced_pkt(&mut paced_tx, true, pkt);
+                                                    }
+                                                }
+                                                flush_paced_tx_if_due(&socket, remote, &mut paced_tx, &mut next_pace_at, &mut last_tx).await;
                                             }
                                         }
                                     }
@@ -581,7 +725,11 @@ fn spawn_noise_session_actor(
                                         }
                                     }
                                 }
-                                NOISE_INNER_KEEPALIVE => {}
+                                NOISE_INNER_KEEPALIVE => {
+                                    if body.len() >= 2 {
+                                        reported_e2e_loss_pm = u16::from_be_bytes([body[0], body[1]]);
+                                    }
+                                }
                                 NOISE_INNER_CLOSE => {
                                     closing = true;
                                     break;
@@ -616,11 +764,14 @@ fn spawn_noise_session_actor(
                     }
                     let mut m_out = media_stream.drain_send_packets(now, 48);
                     m_out.extend(media_stream.collect_retransmits(now, 48));
-                    for raw in m_out {
-                        if let Ok(pkt) = send_encrypted(&socket, &mut cipher, NOISE_INNER_REL_DATA, &raw) {
-                            let _ = socket.send_to(&pkt, remote).await;
-                            last_tx = now;
+                    clear_barrier_if_done(&mut reliable_barrier, &media_stream, now);
+                    if !m_out.is_empty() {
+                        for raw in m_out {
+                            if let Ok(pkt) = send_encrypted(&socket, &mut cipher, NOISE_INNER_REL_DATA, &raw) {
+                                push_paced_pkt(&mut paced_tx, true, pkt);
+                            }
                         }
+                        flush_paced_tx_if_due(&socket, remote, &mut paced_tx, &mut next_pace_at, &mut last_tx).await;
                     }
                     let loss_pm = cipher.rx_loss_permille(now);
                     if let Some(ack) = ctrl_stream.take_ack_if_dirty(loss_pm) {
@@ -635,7 +786,16 @@ fn spawn_noise_session_actor(
                             last_tx = now;
                         }
                     }
-                    if now.saturating_duration_since(last_tx) >= NOISE_KEEPALIVE_INTERVAL {
+                    if has_media_channel
+                        && now.saturating_duration_since(last_telemetry_tx) >= NOISE_TELEMETRY_INTERVAL
+                    {
+                        let body = loss_pm.to_be_bytes();
+                        if let Ok(pkt) = send_encrypted(&socket, &mut cipher, NOISE_INNER_KEEPALIVE, &body) {
+                            let _ = socket.send_to(&pkt, remote).await;
+                            last_telemetry_tx = now;
+                            last_tx = now;
+                        }
+                    } else if now.saturating_duration_since(last_tx) >= NOISE_KEEPALIVE_INTERVAL {
                         if let Ok(pkt) = send_encrypted(&socket, &mut cipher, NOISE_INNER_KEEPALIVE, &[]) {
                             let _ = socket.send_to(&pkt, remote).await;
                             last_tx = now;
@@ -1002,6 +1162,10 @@ impl Transport for NoiseUdpTransport {
 
     fn take_media_peak_stall_ms(&self) -> u64 {
         self.media_stall.take_peak_ms()
+    }
+
+    fn notify_media_packet_loss(&self) {
+        let _ = self.shared.cmd_tx.try_send(NoiseCmd::RecordPeerPacketLoss);
     }
 
     async fn send_keepalive(&self) -> Result<(), TransportError> {

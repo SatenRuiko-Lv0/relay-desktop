@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -16,7 +16,7 @@ use crate::geo::{GeoAccessGuard, GeoPolicyMode, GeoPolicyStatus};
 const CONTROL_OUTBOUND_CAP: usize = 128;
 /// Tight anti-bufferbloat media queue cap aligned with `MAX_EARLY_HOST_MEDIA_FRAMES` (32 frames)
 /// so early buffered host media frames never drop mid-GOP when a client attaches.
-const MEDIA_OUTBOUND_CAP: usize = 32;
+const MEDIA_OUTBOUND_CAP: usize = 128;
 const MAX_PENDING_CLIENTS_PER_ROOM: usize = 16;
 const MAX_EXTRA_PAIRS_PER_ROOM: usize = 16;
 const MAX_EARLY_HOST_MEDIA_FRAMES: usize = 32;
@@ -451,6 +451,7 @@ pub struct RelayHub {
     quic_media_peers: Mutex<HashMap<u64, (u64, quinn::Connection)>>,
     noise_conns: Mutex<HashMap<u64, mpsc::Sender<Bytes>>>,
     noise_media_peers: Mutex<HashMap<u64, (u64, mpsc::Sender<Bytes>)>>,
+    noise_rx_loss_pm: Mutex<HashMap<u64, Arc<AtomicU16>>>,
     global_conn_sem: Arc<Semaphore>,
     per_ip_sems: Mutex<HashMap<IpAddr, Arc<Semaphore>>>,
     max_conns_per_ip: usize,
@@ -524,6 +525,7 @@ impl RelayHub {
             quic_media_peers: Mutex::new(HashMap::new()),
             noise_conns: Mutex::new(HashMap::new()),
             noise_media_peers: Mutex::new(HashMap::new()),
+            noise_rx_loss_pm: Mutex::new(HashMap::new()),
             global_conn_sem: Arc::new(Semaphore::new(max_global_conns.max(1))),
             per_ip_sems: Mutex::new(HashMap::new()),
             max_conns_per_ip: max_conns_per_ip.max(1),
@@ -939,11 +941,16 @@ impl RelayHub {
     pub fn register_noise_dgram_conn(&self, tx: mpsc::Sender<Bytes>) -> u64 {
         let id = self.next_quic_id.fetch_add(1, Ordering::Relaxed);
         self.noise_conns.lock().unwrap().insert(id, tx);
+        self.noise_rx_loss_pm
+            .lock()
+            .unwrap()
+            .insert(id, Arc::new(AtomicU16::new(0)));
         id
     }
 
     pub fn unregister_noise_dgram_conn(&self, id: u64) {
         self.noise_conns.lock().unwrap().remove(&id);
+        self.noise_rx_loss_pm.lock().unwrap().remove(&id);
         let peer_opt = self.noise_media_peers.lock().unwrap().remove(&id).map(|(p, _)| p);
         if let Some(peer_id) = peer_opt {
             let mut mp = self.noise_media_peers.lock().unwrap();
@@ -951,6 +958,30 @@ impl RelayHub {
                 mp.remove(&peer_id);
             }
         }
+    }
+
+    pub fn update_noise_rx_loss(&self, conn_id: u64, loss_pm: u16) {
+        let slot = self.noise_rx_loss_pm.lock().unwrap().get(&conn_id).cloned();
+        if let Some(atom) = slot {
+            atom.store(loss_pm, Ordering::Release);
+        }
+    }
+
+    pub fn lookup_noise_peer_rx_loss(&self, conn_id: u64) -> u16 {
+        let peer_id = self
+            .noise_media_peers
+            .lock()
+            .unwrap()
+            .get(&conn_id)
+            .map(|(p, _)| *p);
+        let Some(pid) = peer_id else {
+            return 0;
+        };
+        self.noise_rx_loss_pm
+            .lock()
+            .unwrap()
+            .get(&pid)
+            .map_or(0, |a| a.load(Ordering::Acquire))
     }
 
     pub fn lookup_noise_media_peer(&self, conn_id: u64) -> Option<mpsc::Sender<Bytes>> {
@@ -1070,6 +1101,7 @@ impl RelayHub {
         }
         self.quic_media_peers.lock().unwrap().clear();
         self.noise_media_peers.lock().unwrap().clear();
+        self.noise_rx_loss_pm.lock().unwrap().clear();
         let quic_list: Vec<quinn::Connection> = {
             let mut q = self.quic_conns.lock().unwrap();
             q.drain().map(|(_, c)| c).collect()

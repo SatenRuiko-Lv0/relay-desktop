@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -184,6 +184,7 @@ impl AeadSession {
             nonce,
             session_epoch: self.session_epoch,
             next_seq: AtomicU32::new(seq),
+            next_video_seq: AtomicU16::new(1),
         }
     }
 
@@ -261,6 +262,21 @@ pub(crate) struct MediaSendCipher {
     nonce: NonceCounter,
     session_epoch: Instant,
     next_seq: AtomicU32,
+    next_video_seq: AtomicU16,
+}
+
+fn next_nonzero_u16(counter: &AtomicU16) -> u16 {
+    loop {
+        let cur = counter.load(Ordering::Relaxed);
+        let val = if cur == 0 { 1 } else { cur };
+        let next = if val == u16::MAX { 1 } else { val + 1 };
+        if counter
+            .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return val;
+        }
+    }
 }
 
 impl MediaSendCipher {
@@ -276,9 +292,13 @@ impl MediaSendCipher {
                 actual: Channel::Media,
             });
         }
+        let is_video_frame = matches!(payload, FramePayload::VideoFrame(_));
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let ts = self.session_epoch.elapsed().as_micros() as u64;
-        let frame = Frame::new(seq, ts, payload)?;
+        let mut frame = Frame::new(seq, ts, payload)?;
+        if is_video_frame {
+            frame.header.reserved = next_nonzero_u16(&self.next_video_seq);
+        }
         let record = encrypt_record_with_cipher(
             &self.cipher,
             Channel::Media,

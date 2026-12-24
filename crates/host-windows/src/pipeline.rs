@@ -135,6 +135,52 @@ impl<T> BoundedDropOldestChannel<T> {
         Ok(evicted)
     }
 
+    /// GOP-safe bounded enqueue for encoded video packets:
+    /// - When full and `item` is non-priority (P-frame): drops `item` itself (`Ok(Some(item))`)
+    ///   instead of evicting the oldest queued P-frame, preventing broken GOP references from
+    ///   escaping before `drop_p_until_idr` is observed.
+    /// - When full and `item` is priority (`VideoConfig` or `IDR`): evicts the newest tail
+    ///   non-priority item if present (otherwise oldest priority item) and pushes `item`.
+    pub fn push_gop_safe<F>(&self, item: T, is_priority: F) -> Result<Option<T>, T>
+    where
+        F: Fn(&T) -> bool,
+    {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(item);
+        }
+        let item_is_prio = is_priority(&item);
+        let evicted;
+        {
+            let mut q = self.queue.lock().unwrap();
+            if self.closed.load(Ordering::Acquire) {
+                return Err(item);
+            }
+            if q.len() >= self.cap {
+                if !item_is_prio {
+                    self.dropped_count.fetch_add(1, Ordering::Relaxed);
+                    return Ok(Some(item));
+                }
+                if let Some(pos) = q.iter().rposition(|existing| !is_priority(existing)) {
+                    evicted = q.remove(pos);
+                } else {
+                    evicted = q.pop_front();
+                }
+                self.dropped_count.fetch_add(1, Ordering::Relaxed);
+                q.push_back(item);
+            } else {
+                evicted = None;
+                q.push_back(item);
+            }
+            self.pushed_count.fetch_add(1, Ordering::Relaxed);
+            let depth = q.len();
+            self.queued_len.store(depth, Ordering::Release);
+            self.max_observed_depth.fetch_max(depth, Ordering::Relaxed);
+        }
+        self.notify.notify_one();
+        self.condvar.notify_one();
+        Ok(evicted)
+    }
+
     /// Drops all currently queued items without closing the channel (used on disconnect or live
     /// monitor switch to prevent stale frames from crossing session/display boundaries).
     pub fn clear(&self) {
@@ -710,5 +756,29 @@ mod tests {
         ch.clear();
         assert_eq!(ch.len(), 0);
         assert!(ch.is_empty());
+    }
+
+    #[test]
+    fn push_gop_safe_drops_incoming_pframe_and_evicts_tail_pframe_for_idr() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct Pkt {
+            id: u32,
+            priority: bool,
+        }
+        let ch = BoundedDropOldestChannel::new(2);
+        assert_eq!(ch.push_gop_safe(Pkt { id: 1, priority: false }, |p| p.priority), Ok(None));
+        assert_eq!(ch.push_gop_safe(Pkt { id: 2, priority: false }, |p| p.priority), Ok(None));
+        // Incoming P(3) must be dropped itself rather than evicting head P(1).
+        assert_eq!(
+            ch.push_gop_safe(Pkt { id: 3, priority: false }, |p| p.priority),
+            Ok(Some(Pkt { id: 3, priority: false }))
+        );
+        // Incoming IDR(10) evicts tail P(2), preserving head P(1).
+        assert_eq!(
+            ch.push_gop_safe(Pkt { id: 10, priority: true }, |p| p.priority),
+            Ok(Some(Pkt { id: 2, priority: false }))
+        );
+        assert_eq!(ch.try_pop(), Some(Pkt { id: 1, priority: false }));
+        assert_eq!(ch.try_pop(), Some(Pkt { id: 10, priority: true }));
     }
 }

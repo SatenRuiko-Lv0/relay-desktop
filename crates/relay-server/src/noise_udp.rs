@@ -7,7 +7,7 @@
 //!   directory RPC/streams AND early `"RP"` session registration right inside `0x10`/`0x11`
 //! - `0x12` (`PKT_DATA`): per-session encrypted frames with seamless NAT roaming on valid AEAD tag
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -45,6 +45,60 @@ const PREVIEW_WATCH_INTERVAL_MS: u64 = 1_500;
 const MAX_DIRECTORY_NAME_CHARS: usize = 64;
 const MAX_DIR_PREAUTH_BYTES: usize = 8 * 1024;
 const MAX_NOISE_SESSIONS: usize = 2048;
+const RELAY_TX_BURST_PKTS: usize = 8;
+const RELAY_TX_PACE_INTERVAL: Duration = Duration::from_millis(1);
+const MAX_RELAY_PACED_PKTS: usize = 1024;
+
+fn push_relay_paced(queue: &mut VecDeque<(bool, Vec<u8>)>, is_reliable: bool, pkt: Vec<u8>) {
+    if queue.len() >= MAX_RELAY_PACED_PKTS {
+        if let Some(pos) = queue.iter().position(|(rel, _)| !*rel) {
+            queue.remove(pos);
+        } else if !is_reliable {
+            return;
+        }
+    }
+    queue.push_back((is_reliable, pkt));
+}
+
+async fn flush_relay_paced(
+    socket: &UdpSocket,
+    peer: SocketAddr,
+    queue: &mut VecDeque<(bool, Vec<u8>)>,
+    next_pace_at: &mut Option<tokio::time::Instant>,
+) {
+    let mut sent = 0usize;
+    while sent < RELAY_TX_BURST_PKTS {
+        let Some((_, pkt)) = queue.pop_front() else {
+            break;
+        };
+        let _ = socket.send_to(&pkt, peer).await;
+        sent += 1;
+    }
+    *next_pace_at = if queue.is_empty() {
+        None
+    } else {
+        Some(tokio::time::Instant::now() + RELAY_TX_PACE_INTERVAL)
+    };
+}
+
+async fn flush_relay_paced_if_due(
+    socket: &UdpSocket,
+    peer: SocketAddr,
+    queue: &mut VecDeque<(bool, Vec<u8>)>,
+    next_pace_at: &mut Option<tokio::time::Instant>,
+) {
+    if queue.is_empty() {
+        *next_pace_at = None;
+        return;
+    }
+    let due = match *next_pace_at {
+        None => true,
+        Some(dl) => tokio::time::Instant::now() >= dl,
+    };
+    if due {
+        flush_relay_paced(socket, peer, queue, next_pace_at).await;
+    }
+}
 
 fn unix_now_ms() -> u64 {
     SystemTime::now()
@@ -428,7 +482,7 @@ async fn handle_accepted_session(
     }
 
     // Register session in dispatch table for subsequent `0x12` packets.
-    let (pkt_tx, mut pkt_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(1024);
+    let (pkt_tx, mut pkt_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(2048);
     sessions.lock().unwrap().insert(server_sid, pkt_tx);
     let _sess_guard = SessionTableGuard {
         sessions: Arc::clone(&sessions),
@@ -439,7 +493,7 @@ async fn handle_accepted_session(
     let mut initial_ctrl_peer = None;
     let mut early_resp_bytes = Vec::new();
     let dgram_conn_id_opt;
-    let (dgram_out_tx, mut dgram_out_rx) = mpsc::channel::<Bytes>(512);
+    let (dgram_out_tx, mut dgram_out_rx) = mpsc::channel::<Bytes>(1024);
     let _dgram_guard;
 
     if early_payload.len() >= 7 && &early_payload[..2] == b"RP" {
@@ -516,6 +570,8 @@ async fn handle_accepted_session(
     let mut _media_guard: Option<PeerRegistrationGuard> = None;
 
     let mut last_rx = Instant::now();
+    let mut paced_tx: VecDeque<(bool, Vec<u8>)> = VecDeque::new();
+    let mut next_pace_at: Option<tokio::time::Instant> = None;
     let mut tick = tokio::time::interval(NOISE_ACTOR_TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut token_epoch_rx = hub.subscribe_token_epoch();
@@ -527,6 +583,15 @@ async fn handle_accepted_session(
             biased;
             _ = token_epoch_rx.changed(), if *token_epoch_rx.borrow() != initial_epoch => {
                 break;
+            }
+            _ = async {
+                if let Some(dl) = next_pace_at {
+                    tokio::time::sleep_until(dl).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if next_pace_at.is_some() => {
+                flush_relay_paced(&socket, peer, &mut paced_tx, &mut next_pace_at).await;
             }
             out_opt = async {
                 match ctrl_rx.as_mut() {
@@ -568,12 +633,22 @@ async fn handle_accepted_session(
                     Some(RelayOutbound::InitialReply(r)) | Some(RelayOutbound::NoticeReply(r)) => {
                         if let Ok(enc) = r.encode() {
                             let _ = stream1.queue_message(&enc);
-                            flush_reliable_stream(&socket, peer, &mut cipher, &mut stream1, 48).await;
+                            for raw in stream1.drain_send_packets(Instant::now(), 48) {
+                                if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_DATA, &raw) {
+                                    push_relay_paced(&mut paced_tx, true, pkt);
+                                }
+                            }
+                            flush_relay_paced_if_due(&socket, peer, &mut paced_tx, &mut next_pace_at).await;
                         }
                     }
                     Some(RelayOutbound::Data(bytes)) => {
                         let _ = stream1.queue_message(&bytes);
-                        flush_reliable_stream(&socket, peer, &mut cipher, &mut stream1, 48).await;
+                        for raw in stream1.drain_send_packets(Instant::now(), 48) {
+                            if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_DATA, &raw) {
+                                push_relay_paced(&mut paced_tx, true, pkt);
+                            }
+                        }
+                        flush_relay_paced_if_due(&socket, peer, &mut paced_tx, &mut next_pace_at).await;
                     }
                     Some(RelayOutbound::Close(_)) | None => {
                         media_rx = None;
@@ -585,8 +660,9 @@ async fn handle_accepted_session(
             dgram_opt = dgram_out_rx.recv() => {
                 if let Some(dgram) = dgram_opt {
                     if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_MEDIA_DGRAM, &dgram) {
-                        let _ = socket.send_to(&pkt, peer).await;
+                        push_relay_paced(&mut paced_tx, false, pkt);
                     }
+                    flush_relay_paced_if_due(&socket, peer, &mut paced_tx, &mut next_pace_at).await;
                 }
             }
             in_opt = pkt_rx.recv() => {
@@ -705,7 +781,15 @@ async fn handle_accepted_session(
                                             break;
                                         }
                                         if let Some(peer_tx) = hub.take_forward_target(target, &payload) {
-                                            let _ = peer_tx.try_send(RelayOutbound::Data(payload));
+                                            if let Err(mpsc::error::TrySendError::Full(m)) =
+                                                peer_tx.try_send(RelayOutbound::Data(payload))
+                                            {
+                                                let _ = tokio::time::timeout(
+                                                    Duration::from_millis(50),
+                                                    peer_tx.send(m),
+                                                )
+                                                .await;
+                                            }
                                         }
                                         continue;
                                     }
@@ -749,16 +833,21 @@ async fn handle_accepted_session(
                     }
                     NOISE_INNER_REL_ACK => {
                         if let Some(ack) = RelAckFrame::decode(&body) {
-                            let fast = if ack.stream_id == NOISE_STREAM_CONTROL_OR_DIR {
-                                stream0.on_ack(ack, now)
+                            if ack.stream_id == NOISE_STREAM_CONTROL_OR_DIR {
+                                for raw in stream0.on_ack(ack, now) {
+                                    if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_DATA, &raw) {
+                                        let _ = socket.send_to(&pkt, peer).await;
+                                    }
+                                }
                             } else if ack.stream_id == NOISE_STREAM_RELIABLE_MEDIA {
-                                stream1.on_ack(ack, now)
-                            } else {
-                                Vec::new()
-                            };
-                            for raw in fast {
-                                if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_DATA, &raw) {
-                                    let _ = socket.send_to(&pkt, peer).await;
+                                let fast = stream1.on_ack(ack, now);
+                                if !fast.is_empty() {
+                                    for raw in fast {
+                                        if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_DATA, &raw) {
+                                            push_relay_paced(&mut paced_tx, true, pkt);
+                                        }
+                                    }
+                                    flush_relay_paced_if_due(&socket, peer, &mut paced_tx, &mut next_pace_at).await;
                                 }
                             }
                         }
@@ -772,7 +861,21 @@ async fn handle_accepted_session(
                         }
                     }
                     NOISE_INNER_KEEPALIVE => {
-                        if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_KEEPALIVE, &[]) {
+                        let reply_body = if body.len() >= 2 {
+                            let peer_loss = u16::from_be_bytes([body[0], body[1]]);
+                            let combined = if let Some(cid) = ctrl_conn_id {
+                                hub.update_noise_rx_loss(cid, peer_loss);
+                                cipher
+                                    .rx_loss_permille(now)
+                                    .max(hub.lookup_noise_peer_rx_loss(cid))
+                            } else {
+                                cipher.rx_loss_permille(now).max(peer_loss)
+                            };
+                            combined.to_be_bytes().to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_KEEPALIVE, &reply_body) {
                             let _ = socket.send_to(&pkt, peer).await;
                         }
                     }
@@ -797,10 +900,13 @@ async fn handle_accepted_session(
                 }
                 let mut m_out = stream1.drain_send_packets(now, 48);
                 m_out.extend(stream1.collect_retransmits(now, 48));
-                for raw in m_out {
-                    if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_DATA, &raw) {
-                        let _ = socket.send_to(&pkt, peer).await;
+                if !m_out.is_empty() {
+                    for raw in m_out {
+                        if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_DATA, &raw) {
+                            push_relay_paced(&mut paced_tx, true, pkt);
+                        }
                     }
+                    flush_relay_paced_if_due(&socket, peer, &mut paced_tx, &mut next_pace_at).await;
                 }
                 let loss_pm = cipher.rx_loss_permille(now);
                 if let Some(ack) = stream0.take_ack_if_dirty(loss_pm) {

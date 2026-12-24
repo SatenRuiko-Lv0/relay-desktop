@@ -386,6 +386,10 @@ pub trait Transport: Send + Sync {
         Ok(())
     }
 
+    /// Signals measured downstream media packet loss (e.g., from `RequestIdr(PacketLoss)`) so
+    /// adaptive FEC transports can escalate parity immediately without waiting for rolling loss windows.
+    fn notify_media_packet_loss(&self) {}
+
     /// Gracefully shuts down both `Control` and `Media` channels.
     async fn close(&self) -> Result<(), TransportError>;
 }

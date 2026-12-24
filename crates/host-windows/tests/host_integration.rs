@@ -2202,6 +2202,13 @@ fn adaptive_idr_cooldown_and_60fps_pre_encode_pacing_math() {
     assert_eq!(recovery_idr_cooldown_ms(1500), 1500);
     assert_eq!(recovery_idr_cooldown_ms(3000), 1500);
 
+    // 1b. PacketLoss-specific IDR cooldown bounds: max(250ms, clamp(ewma_rtt_ms, 200..=800)ms)
+    use host_windows::packet_loss_idr_cooldown_ms;
+    assert_eq!(packet_loss_idr_cooldown_ms(0), 250);
+    assert_eq!(packet_loss_idr_cooldown_ms(160), 250);
+    assert_eq!(packet_loss_idr_cooldown_ms(400), 400);
+    assert_eq!(packet_loss_idr_cooldown_ms(1500), 800);
+
     // 2. Adaptive static-frame IDR resend cooldown: >= max(350ms, ewma_rtt_ms + 100ms)
     assert_eq!(static_idr_resend_cooldown_ms(0), 350);
     assert_eq!(static_idr_resend_cooldown_ms(160), 350);

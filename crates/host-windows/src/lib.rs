@@ -281,6 +281,13 @@ pub fn recovery_idr_cooldown_ms(ewma_rtt_ms: u64) -> u64 {
     ewma_rtt_ms.clamp(200, 1_500).max(500)
 }
 
+/// Faster adaptive cooldown (ms) dedicated to confirmed `IdrReason::PacketLoss` requests
+/// (`max(250ms, clamp(ewma_rtt_ms, 200..=800)ms)`), recovering UDP frame drops quickly without
+/// causing IDR storms.
+pub fn packet_loss_idr_cooldown_ms(ewma_rtt_ms: u64) -> u64 {
+    ewma_rtt_ms.clamp(200, 800).max(250)
+}
+
 /// Adaptive cooldown (ms) before re-sending a cached static frame for an unacknowledged keyframe
 /// (`>= max(350ms, ewma_rtt_ms + 100ms)`), replacing the old 40ms resend loop.
 pub fn static_idr_resend_cooldown_ms(ewma_rtt_ms: u64) -> u64 {
@@ -2251,8 +2258,11 @@ impl HostRuntime {
                                 | IdrReason::DecodeError
                                 | IdrReason::PacketLoss => {
                                     let ewma_rtt = flow_ref.lock().unwrap().ewma_rtt_ms();
-                                    let cooldown =
-                                        Duration::from_millis(recovery_idr_cooldown_ms(ewma_rtt));
+                                    let cooldown = if reason == IdrReason::PacketLoss {
+                                        Duration::from_millis(packet_loss_idr_cooldown_ms(ewma_rtt))
+                                    } else {
+                                        Duration::from_millis(recovery_idr_cooldown_ms(ewma_rtt))
+                                    };
                                     if last_recovery_idr_at
                                         .is_some_and(|t| t.elapsed() < cooldown)
                                     {
@@ -5078,7 +5088,7 @@ fn run_encode_thread(
                             data: encoded.data,
                         },
                     };
-                    match enc_tx.push_preserving_priority(pkt, |p| {
+                    match enc_tx.push_gop_safe(pkt, |p| {
                         p.video_frame.is_idr || p.video_config.is_some()
                     }) {
                         Ok(Some(evicted)) => {
