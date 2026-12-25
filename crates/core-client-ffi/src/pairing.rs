@@ -360,7 +360,11 @@ pub async fn execute_pair_with_code(
         let mut tcfg =
             TransportConnectConfig::new(Role::Client, room_id.clone(), conn_id, endpoint.clone());
         tcfg.mode = if endpoint.is_noise_udp() {
-            core_transport::TransportMode::NoiseUdp
+            if config.transport_mode == core_transport::TransportMode::NoiseUdp {
+                core_transport::TransportMode::NoiseUdp
+            } else {
+                core_transport::TransportMode::Auto
+            }
         } else {
             config.transport_mode
         };

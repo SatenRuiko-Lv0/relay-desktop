@@ -850,5 +850,5 @@ fi
 if [[ "$NEEDS_INIT" -eq 0 ]]; then
   echo "Update complete (existing relay.toml preserved; previous binary/config backed up as .prev)."
 fi
-echo "Firewall reminder (single-port UDP, IPv4 & IPv6 dual-stack): open UDP ${QUIC_PORT} (TCP ${WSS_PORT} is NO longer needed); keep TCP ${ADMIN_PORT} localhost-only."
+echo "Firewall reminder (single-port TCP+UDP dual-mode, IPv4 & IPv6): open TCP+UDP ${QUIC_PORT} (legacy TCP ${WSS_PORT} is NO longer needed); keep TCP ${ADMIN_PORT} localhost-only."
 echo "Rotate token anytime: sudo -u ${RELAY_USER} ${TARGET_BIN} rotate-token --config ${TARGET_CONFIG_FILE} --kick-existing"

@@ -375,9 +375,18 @@ pub async fn handle_viewer_websocket(
     };
 
     let transport_mode = if relay_cfg.is_noise_udp() {
-        TransportMode::NoiseUdp
+        let cur = state
+            .relay_transport_mode
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if cur.eq_ignore_ascii_case("udp") {
+            TransportMode::NoiseUdp
+        } else {
+            TransportMode::Auto
+        }
     } else {
-        TransportMode::ForceQuic
+        TransportMode::Auto
     };
     let cfg = SessionConfig {
         transport_mode,

@@ -22,8 +22,8 @@ use core_proto::{
     RelayEndpointConfig, RelayRegisterPacket, RelayRegisterPayload, RelayReply, RelayStatus,
     ReliableStreamEndpoint, RELAY_REPLY_MAGIC, NOISE_DIR_EARLY_PREFIX, NOISE_INIT_MAX_EARLY_PAYLOAD,
     NOISE_INNER_CLOSE, NOISE_INNER_KEEPALIVE, NOISE_INNER_MEDIA_DGRAM, NOISE_INNER_REL_ACK,
-    NOISE_INNER_REL_DATA, NOISE_MEDIA_MAX_DGRAM_BYTES, NOISE_STREAM_CONTROL_OR_DIR,
-    NOISE_STREAM_RELIABLE_MEDIA, NOISE_UDP_MAX_PACKET_BYTES,
+    NOISE_INNER_REL_DATA, NOISE_MEDIA_MAX_DGRAM_BYTES, NOISE_NO_DGRAM_CAP_TAG,
+    NOISE_STREAM_CONTROL_OR_DIR, NOISE_STREAM_RELIABLE_MEDIA, NOISE_UDP_MAX_PACKET_BYTES,
 };
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
@@ -250,7 +250,7 @@ fn drain_stream_to_channel(
     }
 }
 
-fn unix_now_ms() -> u64 {
+pub(crate) fn unix_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -333,7 +333,7 @@ fn handshake_retry_delays(hint_rtt: Option<Duration>) -> [Duration; 3] {
     ]
 }
 
-async fn resolve_noise_addrs(addr_str: &str) -> Result<Vec<SocketAddr>, TransportError> {
+pub(crate) async fn resolve_noise_addrs(addr_str: &str) -> Result<Vec<SocketAddr>, TransportError> {
     let trimmed = addr_str.trim();
     if let Ok(sa) = trimmed.parse::<SocketAddr>() {
         return Ok(vec![sa]);
@@ -364,7 +364,7 @@ async fn bind_udp_for_remote(remote: SocketAddr) -> Result<UdpSocket, TransportE
     Ok(UdpSocket::from_std(std_sock)?)
 }
 
-fn extract_noise_key_and_addr(
+pub(crate) fn extract_noise_key_and_addr(
     endpoint: &RelayEndpointConfig,
 ) -> Result<(String, [u8; 32], [u8; 32]), TransportError> {
     endpoint.validate()?;
@@ -737,6 +737,164 @@ struct ReliableBarrier {
         loop {
             tokio::select! {
                 biased;
+                _ = tick.tick() => {
+                    let now = Instant::now();
+                    if now.saturating_duration_since(last_rx) >= NOISE_IDLE_TIMEOUT {
+                        let _ = send_plaintext_now(
+                            &socket,
+                            remote,
+                            &mut cipher,
+                            &mut tx_scratch,
+                            NOISE_INNER_CLOSE,
+                            &[],
+                            &mut last_tx,
+                            &mut consecutive_send_errs,
+                        )
+                        .await;
+                        break;
+                    }
+                    // Retry draining any backpressured Control / Media messages before sending ACKs.
+                    if ctrl_stream.has_ready_messages() {
+                        drain_stream_to_channel(&mut ctrl_stream, &ctrl_in_tx);
+                    }
+                    if media_stream.has_ready_messages() {
+                        if let Some(ref mtx) = media_in_tx {
+                            drain_stream_to_channel(&mut media_stream, mtx);
+                        }
+                    }
+                    // Drain queued chunks + RTO retransmits.
+                    let mut c_out = ctrl_stream.drain_send_packets(now, 32);
+                    c_out.extend(ctrl_stream.collect_retransmits(now, 32));
+                    let mut fatal = false;
+                    for raw in c_out {
+                        if send_plaintext_now(
+                            &socket,
+                            remote,
+                            &mut cipher,
+                            &mut tx_scratch,
+                            NOISE_INNER_REL_DATA,
+                            &raw,
+                            &mut last_tx,
+                            &mut consecutive_send_errs,
+                        )
+                        .await
+                        {
+                            fatal = true;
+                            break;
+                        }
+                    }
+                    if fatal {
+                        break;
+                    }
+                    let room = MAX_PACED_RELIABLE_PKTS.saturating_sub(paced_reliable_tx.len());
+                    if room > 0 {
+                        let drain_cap = room.min(192);
+                        let mut m_out = media_stream.drain_send_packets(now, drain_cap);
+                        let rem = room.saturating_sub(m_out.len()).min(48);
+                        if rem > 0 {
+                            m_out.extend(media_stream.collect_retransmits(now, rem));
+                        }
+                        for raw in m_out {
+                            push_paced_reliable(&mut paced_reliable_tx, NOISE_INNER_REL_DATA, raw, now);
+                        }
+                    }
+                    clear_barrier_if_done(
+                        &mut reliable_barrier,
+                        &media_stream,
+                        paced_reliable_tx.is_empty(),
+                        now,
+                    );
+                    if !(paced_reliable_tx.is_empty() && paced_dgram_tx.is_empty())
+                        && flush_paced_tx(
+                            &socket,
+                            remote,
+                            &mut cipher,
+                            &mut tx_scratch,
+                            &mut paced_reliable_tx,
+                            &mut paced_dgram_tx,
+                            &mut tx_bucket,
+                            &mut next_pace_at,
+                            &mut last_tx,
+                            media_stall.as_ref(),
+                            &mut consecutive_send_errs,
+                        )
+                        .await
+                    {
+                        break;
+                    }
+                    let loss_pm = cipher.rx_loss_permille(now);
+                    if !ctrl_stream.has_ready_messages() {
+                        if let Some(ack) = ctrl_stream.take_ack_if_dirty(loss_pm) {
+                            if send_plaintext_now(
+                                &socket,
+                                remote,
+                                &mut cipher,
+                                &mut tx_scratch,
+                                NOISE_INNER_REL_ACK,
+                                &ack.encode(),
+                                &mut last_tx,
+                                &mut consecutive_send_errs,
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    if !media_stream.has_ready_messages() {
+                        if let Some(ack) = media_stream.take_ack_if_dirty(loss_pm) {
+                            if send_plaintext_now(
+                                &socket,
+                                remote,
+                                &mut cipher,
+                                &mut tx_scratch,
+                                NOISE_INNER_REL_ACK,
+                                &ack.encode(),
+                                &mut last_tx,
+                                &mut consecutive_send_errs,
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    let media_active = media_open_flag.load(Ordering::Acquire);
+                    if media_active
+                        && now.saturating_duration_since(last_telemetry_tx) >= NOISE_TELEMETRY_INTERVAL
+                    {
+                        let body = loss_pm.to_be_bytes();
+                        if send_plaintext_now(
+                            &socket,
+                            remote,
+                            &mut cipher,
+                            &mut tx_scratch,
+                            NOISE_INNER_KEEPALIVE,
+                            &body,
+                            &mut last_tx,
+                            &mut consecutive_send_errs,
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                        last_telemetry_tx = now;
+                    } else if now.saturating_duration_since(last_tx) >= NOISE_KEEPALIVE_INTERVAL
+                        && send_plaintext_now(
+                            &socket,
+                            remote,
+                            &mut cipher,
+                            &mut tx_scratch,
+                            NOISE_INNER_KEEPALIVE,
+                            &[],
+                            &mut last_tx,
+                            &mut consecutive_send_errs,
+                        )
+                        .await
+                    {
+                        break;
+                    }
+                }
                 _ = async {
                     if let Some(dl) = next_pace_at {
                         tokio::time::sleep_until(dl).await;
@@ -793,8 +951,12 @@ struct ReliableBarrier {
                                     break;
                                 }
                             } else {
-                                let res = media_stream.queue_message(&data).map_err(TransportError::from);
-                                if res.is_ok() {
+                                let res = media_stream.queue_message(&data);
+                                let queue_full_backpressure = matches!(
+                                    &res,
+                                    Err(core_proto::ProtoError::InvalidPayload(_))
+                                );
+                                if res.is_ok() && media_stream.queued_chunks() < 256 {
                                     let seq = media_stream.last_queued_seq();
                                     reliable_barrier = Some(ReliableBarrier {
                                         trigger_seq: seq,
@@ -810,7 +972,12 @@ struct ReliableBarrier {
                                     paced_reliable_tx.len() + paced_dgram_tx.len(),
                                 );
                                 if let Some(tx) = done {
-                                    let _ = tx.send(res.map(|()| est_backlog_ms));
+                                    let reply = if queue_full_backpressure {
+                                        Ok(1500)
+                                    } else {
+                                        res.map(|()| est_backlog_ms).map_err(TransportError::from)
+                                    };
+                                    let _ = tx.send(reply);
                                 }
                                 if flush_paced_tx(
                                     &socket,
@@ -1085,9 +1252,10 @@ struct ReliableBarrier {
                                 NOISE_INNER_REL_ACK => {
                                     if let Some(ack) = RelAckFrame::decode(body) {
                                         if ack.stream_id == NOISE_STREAM_CONTROL_OR_DIR {
-                                            let fast = ctrl_stream.on_ack(ack, now);
+                                            let mut out = ctrl_stream.on_ack(ack, now);
+                                            out.extend(ctrl_stream.drain_send_packets(now, 64));
                                             let mut fatal = false;
-                                            for raw in fast {
+                                            for raw in out {
                                                 if send_plaintext_now(
                                                     &socket,
                                                     remote,
@@ -1172,164 +1340,6 @@ struct ReliableBarrier {
                         }
                     }
                 }
-                _ = tick.tick() => {
-                    let now = Instant::now();
-                    if now.saturating_duration_since(last_rx) >= NOISE_IDLE_TIMEOUT {
-                        let _ = send_plaintext_now(
-                            &socket,
-                            remote,
-                            &mut cipher,
-                            &mut tx_scratch,
-                            NOISE_INNER_CLOSE,
-                            &[],
-                            &mut last_tx,
-                            &mut consecutive_send_errs,
-                        )
-                        .await;
-                        break;
-                    }
-                    // Retry draining any backpressured Control / Media messages before sending ACKs.
-                    if ctrl_stream.has_ready_messages() {
-                        drain_stream_to_channel(&mut ctrl_stream, &ctrl_in_tx);
-                    }
-                    if media_stream.has_ready_messages() {
-                        if let Some(ref mtx) = media_in_tx {
-                            drain_stream_to_channel(&mut media_stream, mtx);
-                        }
-                    }
-                    // Drain queued chunks + RTO retransmits.
-                    let mut c_out = ctrl_stream.drain_send_packets(now, 32);
-                    c_out.extend(ctrl_stream.collect_retransmits(now, 32));
-                    let mut fatal = false;
-                    for raw in c_out {
-                        if send_plaintext_now(
-                            &socket,
-                            remote,
-                            &mut cipher,
-                            &mut tx_scratch,
-                            NOISE_INNER_REL_DATA,
-                            &raw,
-                            &mut last_tx,
-                            &mut consecutive_send_errs,
-                        )
-                        .await
-                        {
-                            fatal = true;
-                            break;
-                        }
-                    }
-                    if fatal {
-                        break;
-                    }
-                    let room = MAX_PACED_RELIABLE_PKTS.saturating_sub(paced_reliable_tx.len());
-                    if room > 0 {
-                        let drain_cap = room.min(192);
-                        let mut m_out = media_stream.drain_send_packets(now, drain_cap);
-                        let rem = room.saturating_sub(m_out.len()).min(48);
-                        if rem > 0 {
-                            m_out.extend(media_stream.collect_retransmits(now, rem));
-                        }
-                        for raw in m_out {
-                            push_paced_reliable(&mut paced_reliable_tx, NOISE_INNER_REL_DATA, raw, now);
-                        }
-                    }
-                    clear_barrier_if_done(
-                        &mut reliable_barrier,
-                        &media_stream,
-                        paced_reliable_tx.is_empty(),
-                        now,
-                    );
-                    if !(paced_reliable_tx.is_empty() && paced_dgram_tx.is_empty())
-                        && flush_paced_tx(
-                            &socket,
-                            remote,
-                            &mut cipher,
-                            &mut tx_scratch,
-                            &mut paced_reliable_tx,
-                            &mut paced_dgram_tx,
-                            &mut tx_bucket,
-                            &mut next_pace_at,
-                            &mut last_tx,
-                            media_stall.as_ref(),
-                            &mut consecutive_send_errs,
-                        )
-                        .await
-                    {
-                        break;
-                    }
-                    let loss_pm = cipher.rx_loss_permille(now);
-                    if !ctrl_stream.has_ready_messages() {
-                        if let Some(ack) = ctrl_stream.take_ack_if_dirty(loss_pm) {
-                            if send_plaintext_now(
-                                &socket,
-                                remote,
-                                &mut cipher,
-                                &mut tx_scratch,
-                                NOISE_INNER_REL_ACK,
-                                &ack.encode(),
-                                &mut last_tx,
-                                &mut consecutive_send_errs,
-                            )
-                            .await
-                            {
-                                break;
-                            }
-                        }
-                    }
-                    if !media_stream.has_ready_messages() {
-                        if let Some(ack) = media_stream.take_ack_if_dirty(loss_pm) {
-                            if send_plaintext_now(
-                                &socket,
-                                remote,
-                                &mut cipher,
-                                &mut tx_scratch,
-                                NOISE_INNER_REL_ACK,
-                                &ack.encode(),
-                                &mut last_tx,
-                                &mut consecutive_send_errs,
-                            )
-                            .await
-                            {
-                                break;
-                            }
-                        }
-                    }
-                    let media_active = media_open_flag.load(Ordering::Acquire);
-                    if media_active
-                        && now.saturating_duration_since(last_telemetry_tx) >= NOISE_TELEMETRY_INTERVAL
-                    {
-                        let body = loss_pm.to_be_bytes();
-                        if send_plaintext_now(
-                            &socket,
-                            remote,
-                            &mut cipher,
-                            &mut tx_scratch,
-                            NOISE_INNER_KEEPALIVE,
-                            &body,
-                            &mut last_tx,
-                            &mut consecutive_send_errs,
-                        )
-                        .await
-                        {
-                            break;
-                        }
-                        last_telemetry_tx = now;
-                    } else if now.saturating_duration_since(last_tx) >= NOISE_KEEPALIVE_INTERVAL
-                        && send_plaintext_now(
-                            &socket,
-                            remote,
-                            &mut cipher,
-                            &mut tx_scratch,
-                            NOISE_INNER_KEEPALIVE,
-                            &[],
-                            &mut last_tx,
-                            &mut consecutive_send_errs,
-                        )
-                        .await
-                    {
-                        break;
-                    }
-                }
             }
         }
 
@@ -1366,6 +1376,7 @@ pub struct NoiseUdpTransport {
     ctrl_rx: Mutex<mpsc::Receiver<Vec<u8>>>,
     media_rx: Mutex<mpsc::Receiver<Vec<u8>>>,
     media_open: Arc<AtomicBool>,
+    dgram_disabled: Arc<AtomicBool>,
     media_closed_tx: watch::Sender<bool>,
     _media_closed_rx: watch::Receiver<bool>,
     media_init_lock: Mutex<()>,
@@ -1452,6 +1463,9 @@ impl NoiseUdpTransport {
         }
 
         let initial_peer_conn_id = reply.peer_conn_id();
+        let dgram_disabled = Arc::new(AtomicBool::new(
+            reply.reason.contains(NOISE_NO_DGRAM_CAP_TAG),
+        ));
         let (media_closed_tx, media_closed_rx) = watch::channel(true);
 
         Ok(Self {
@@ -1464,6 +1478,7 @@ impl NoiseUdpTransport {
             ctrl_rx: Mutex::new(ctrl_in_rx),
             media_rx: Mutex::new(media_in_rx),
             media_open,
+            dgram_disabled,
             media_closed_tx,
             _media_closed_rx: media_closed_rx,
             media_init_lock: Mutex::new(()),
@@ -1560,6 +1575,9 @@ impl Transport for NoiseUdpTransport {
 
         match reply.status {
             RelayStatus::MediaBound | RelayStatus::RegisteredWaiting | RelayStatus::PeerPaired => {
+                if reply.reason.contains(NOISE_NO_DGRAM_CAP_TAG) {
+                    self.dgram_disabled.store(true, Ordering::Release);
+                }
                 self.media_open.store(true, Ordering::Release);
                 let _ = self.media_closed_tx.send(false);
                 Ok(())
@@ -1630,6 +1648,9 @@ impl Transport for NoiseUdpTransport {
         if !self.media_open.load(Ordering::Acquire) {
             return Err(TransportError::MediaNotOpen);
         }
+        if self.dgram_disabled.load(Ordering::Acquire) {
+            return self.send(Channel::Media, record).await;
+        }
         let started = Instant::now();
         let (tx, rx) = oneshot::channel();
         self.shared
@@ -1665,6 +1686,13 @@ impl Transport for NoiseUdpTransport {
                                 continue;
                             }
                             if let Some(reply) = parse_relay_reply_if_matches(&raw) {
+                                if matches!(
+                                    reply.status,
+                                    RelayStatus::PeerPaired | RelayStatus::MediaBound
+                                ) && reply.reason.contains(NOISE_NO_DGRAM_CAP_TAG)
+                                {
+                                    self.dgram_disabled.store(true, Ordering::Release);
+                                }
                                 return Ok(TransportMessage::RelayNotice(reply));
                             }
                             return Ok(TransportMessage::WireRecord(Bytes::from(raw)));
@@ -2395,5 +2423,127 @@ mod tests {
         srv_task.await.unwrap();
         assert!(!out.used_early_payload);
         assert!(out.early_resp.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stream1_queue_full_returns_nonfatal_backpressure_and_tick_not_starved() {
+        let (srv_priv, srv_pub) = generate_noise_static_keypair();
+        let psk = derive_psk_bytes("test-stream1-bp-token");
+        let server_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server_sock.local_addr().unwrap();
+        let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        let (pending, init_pkt) =
+            initiate_0rtt(&srv_pub, &psk, 2002, unix_now_ms(), &[]).unwrap();
+        let mut replay = NoiseInitReplayCache::new();
+        let accepted = accept_0rtt(
+            &srv_priv,
+            &srv_pub,
+            &psk,
+            &mut replay,
+            &init_pkt,
+            unix_now_ms(),
+            Instant::now(),
+        )
+        .unwrap();
+        let resp_pkt = accepted.encode_init_resp(unix_now_ms(), &[]).unwrap();
+        let (client_keys, _, _) = pending.complete_handshake(&resp_pkt).unwrap();
+        let mut srv_cipher = NoiseDataCipher::new(accepted.into_session_keys());
+
+        let (ctrl_in_tx, _ctrl_in_rx) = mpsc::channel::<Vec<u8>>(16);
+        let (media_in_tx, _media_in_rx) = mpsc::channel::<Vec<u8>>(16);
+        let (shared, actor) = spawn_noise_session_actor(
+            HandshakeOutcome {
+                socket: client_sock,
+                remote: server_addr,
+                keys: client_keys,
+                early_resp: Vec::new(),
+                used_early_payload: false,
+                rtt: Duration::from_millis(50),
+            },
+            core_proto::FecMode::Off,
+            ctrl_in_tx,
+            Some(media_in_tx),
+            Arc::new(AtomicBool::new(true)),
+            None,
+        );
+
+        // 1. Overflow Stream-1 tx queue (> 2048 chunks) via SendReliable and verify non-fatal Ok(1500).
+        let big = vec![0xABu8; 256 * 1024];
+        let mut saw_stall = false;
+        for _ in 0..16 {
+            let (tx, rx) = oneshot::channel();
+            shared
+                .cmd_tx
+                .send(NoiseCmd::SendReliable {
+                    stream_id: NOISE_STREAM_RELIABLE_MEDIA,
+                    data: big.clone(),
+                    done: Some(tx),
+                })
+                .await
+                .unwrap();
+            let ms = rx.await.unwrap().expect("queue-full must NOT fail fatally");
+            if ms == 1500 {
+                saw_stall = true;
+                break;
+            }
+        }
+        assert!(saw_stall, "expected non-fatal 1500ms backpressure stall");
+        assert!(!*shared.closed_rx.borrow(), "actor must stay alive after Stream-1 queue full");
+
+        // 2. Send a Control message on Stream 0 without ACKing, while flooding media dgrams;
+        //    tick.tick() must NOT be starved and must retransmit Stream 0!
+        let (ctx, crx) = oneshot::channel();
+        shared
+            .cmd_tx
+            .send(NoiseCmd::SendReliable {
+                stream_id: NOISE_STREAM_CONTROL_OR_DIR,
+                data: b"must-retransmit".to_vec(),
+                done: Some(ctx),
+            })
+            .await
+            .unwrap();
+        crx.await.unwrap().unwrap();
+
+        let flood_tx = shared.cmd_tx.clone();
+        let flood_task = tokio::spawn(async move {
+            let d = Bytes::from_static(&[1u8; 100]);
+            for _ in 0..120 {
+                let _ = flood_tx.try_send(NoiseCmd::SendMediaDgram {
+                    payload: d.clone(),
+                    high_redundancy: false,
+                    done: None,
+                });
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+
+        let mut buf = [0u8; 2048];
+        let mut ctrl_rx_count = 0usize;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while ctrl_rx_count < 2 && tokio::time::Instant::now() < deadline {
+            if let Ok(Ok((n, _))) =
+                tokio::time::timeout(Duration::from_millis(200), server_sock.recv_from(&mut buf))
+                    .await
+            {
+                if let Ok((NOISE_INNER_REL_DATA, body)) =
+                    srv_cipher.decrypt_packet(&buf[..n], Instant::now())
+                {
+                    if let Some(frame) = RelDataFrame::decode(&body) {
+                        if frame.stream_id == NOISE_STREAM_CONTROL_OR_DIR {
+                            ctrl_rx_count += 1;
+                        }
+                    }
+                }
+            }
+        }
+        flood_task.abort();
+        assert!(
+            ctrl_rx_count >= 2,
+            "expected Stream-0 retransmit under media flood, got {ctrl_rx_count}"
+        );
+
+        let _ = shared.cmd_tx.send(NoiseCmd::Close).await;
+        let _ = actor.await;
     }
 }

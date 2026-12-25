@@ -376,6 +376,8 @@ fun MainShell(
                             },
                             savedUnlockHostCount = savedUnlockHostCount,
                             onClearAllUnlockCredentials = onClearAllUnlockCredentials,
+                            transportMode = transportMode,
+                            onSetTransportMode = onSetTransportMode,
                             fecMode = fecMode,
                             onSelectFecMode = onSelectFecMode,
                             isActiveTab = pagerState.currentPage == 2,

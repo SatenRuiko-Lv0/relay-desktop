@@ -788,7 +788,11 @@ impl HostRuntime {
                 NetworkRouteCache::default(),
             )));
             let effective_mode = if ep.is_noise_udp() {
-                TransportMode::NoiseUdp
+                if config.transport_mode == TransportMode::NoiseUdp {
+                    TransportMode::NoiseUdp
+                } else {
+                    TransportMode::Auto
+                }
             } else {
                 config.transport_mode
             };
@@ -978,7 +982,11 @@ impl HostRuntime {
                 .as_ref()
                 .map(|ep| {
                     if ep.is_noise_udp() {
-                        TransportMode::NoiseUdp
+                        if config.transport_mode == TransportMode::NoiseUdp {
+                            TransportMode::NoiseUdp
+                        } else {
+                            TransportMode::Auto
+                        }
                     } else {
                         config.transport_mode
                     }
@@ -1066,6 +1074,13 @@ impl HostRuntime {
             relay_cfg_uri,
             relay_config_error,
             fec_mode: RwLock::new(config.fec_mode),
+            relay_transport_mode: RwLock::new(
+                if config.transport_mode == TransportMode::NoiseUdp {
+                    "udp".to_owned()
+                } else {
+                    "auto".to_owned()
+                },
+            ),
             device_audit: Arc::clone(&device_audit),
             announce_status_tx: announce_status_tx.clone(),
             restart_notify: Arc::clone(&restart_notify),

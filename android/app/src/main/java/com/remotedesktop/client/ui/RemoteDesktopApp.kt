@@ -1709,7 +1709,7 @@ private fun RemoteSessionScreen(
             hevcSupported = hevcSupported,
             onSelectNetworkMode = { p2pDirect ->
                 rustBridge.selectSimplifiedNetworkMode(p2pDirect)
-                showBanner(if (p2pDirect) "已切换为智能直连（优先 LAN/P2P，失败无感回退 UDP 中继）" else "已切换为仅走 UDP 中继")
+                showBanner(if (p2pDirect) "已切换为智能直连（优先 LAN/P2P，失败无感回退零证书中继）" else "已切换为仅走零证书中继")
             },
             onToggleZoomEnabled = { enabled ->
                 zoomEnabled = enabled

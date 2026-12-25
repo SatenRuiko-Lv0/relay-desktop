@@ -1043,7 +1043,7 @@ class UiHelpersTest {
         assertEquals("LAN 直连", formatHistoryTransportLabel(FfiTransportKind.NOISE_UDP_LAN_DIRECT, FfiDirectPathKind.NONE))
         assertEquals("0-RTT UDP", formatHistoryTransportLabel(FfiTransportKind.NOISE_UDP, FfiDirectPathKind.NONE))
         assertEquals("UDP 中继", formatHistoryTransportLabel(FfiTransportKind.QUIC, FfiDirectPathKind.NONE))
-        assertEquals("中继", formatHistoryTransportLabel(FfiTransportKind.TCP_RELAY, FfiDirectPathKind.NONE))
+        assertEquals("0-RTT TCP", formatHistoryTransportLabel(FfiTransportKind.TCP_RELAY, FfiDirectPathKind.NONE))
         assertEquals("", formatHistoryTransportLabel(null, FfiDirectPathKind.NONE))
         assertEquals("0-RTT UDP", formatTransportLabel(FfiTransportKind.NOISE_UDP))
         assertEquals("LAN 直连", formatTransportLabel(FfiTransportKind.NOISE_UDP_LAN_DIRECT))

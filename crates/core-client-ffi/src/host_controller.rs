@@ -474,7 +474,7 @@ impl AndroidHostController {
         });
 
         let transport_mode = if endpoint.is_noise_udp() {
-            TransportMode::NoiseUdp
+            TransportMode::Auto
         } else {
             TransportMode::ForceQuic
         };

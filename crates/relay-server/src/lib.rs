@@ -4,6 +4,7 @@ pub mod cli;
 pub mod config;
 pub mod geo;
 pub mod hub;
+pub mod noise_tcp;
 pub mod noise_udp;
 pub mod quic;
 pub mod tcp_relay;

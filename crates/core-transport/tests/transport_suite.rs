@@ -5117,3 +5117,264 @@ async fn noise_udp_transport_and_directory_0rtt_with_domain_hotswap() {
     let _ = running.join_handle.await;
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn noise_tcp_and_dual_mode_interop_and_fallback_cache() {
+    use core_proto::FecMode;
+    use core_transport::{
+        AutoTransport, NetworkRouteCache, NoiseTcpDirectoryChannel, NoiseTcpTransport,
+        NoiseUdpTransport, RouteCacheKey, TransportMode,
+    };
+    use relay_server::cli::{run_init, start_relay_server, InitArgs};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "rp_noise_dual_mode_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let cfg_path = tmp.join("relay.toml");
+    let mut cfg = run_init(&InitArgs {
+        out: cfg_path.clone(),
+        listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        quic_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)),
+        admin_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+        public_host: Some("127.0.0.1".into()),
+        san: vec![],
+        allow_insecure_local: false,
+        force: true,
+        udp_only: true,
+    })
+    .unwrap();
+    cfg.geo_policy = relay_server::geo::GeoPolicyMode::AllowAll;
+    let running = start_relay_server(cfg.clone(), Some(cfg_path))
+        .await
+        .unwrap();
+    let key_uri = cfg.to_key_uri().unwrap();
+    let port = running.quic_addr.port();
+    assert_eq!(running.wss_addr.port(), port, "TCP and UDP must share port");
+
+    let ep = RelayEndpointConfig::from_key_and_addr(&key_uri, &format!("127.0.0.1:{port}"))
+        .unwrap();
+
+    // 1. Unauthorized / bad-mac1 TCP client silently closed with 0 bytes written.
+    {
+        let mut raw = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let bad = vec![0x10u8; 96];
+        raw.write_all(&(bad.len() as u16).to_be_bytes())
+            .await
+            .unwrap();
+        raw.write_all(&bad).await.unwrap();
+        let mut out = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_secs(2), raw.read(&mut out))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 0, "bad mac1 TCP client must receive 0 bytes");
+    }
+
+    // 2. NoiseTcpDirectoryChannel: announce + watch + list_hosts.
+    let ann_req = r#"{"action":"announce_host","room_id":"r-nt","host_name":"PC-NT","host_id_pub_hex":"3333333333333333333333333333333333333333333333333333333333333333","width":2560,"height":1600,"fps":60,"platform":"windows"}"#;
+    let (mut ann_ch, ann_rep) =
+        NoiseTcpDirectoryChannel::connect_stream_0rtt(&ep, ann_req, Duration::from_secs(3))
+            .await
+            .unwrap();
+    assert!(ann_rep.contains("\"ok\":true"), "got {ann_rep}");
+
+    let list_rep = NoiseTcpDirectoryChannel::request_once_0rtt(
+        &ep,
+        r#"{"action":"list_hosts"}"#,
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    assert!(list_rep.contains("PC-NT"), "got {list_rep}");
+
+    let (mut watch_ch, watch_init) = NoiseTcpDirectoryChannel::connect_stream_0rtt(
+        &ep,
+        r#"{"action":"watch_directory","preview_quality":"hd"}"#,
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    assert!(watch_init.contains("PC-NT"), "got {watch_init}");
+    ann_ch
+        .send_text(r#"{"action":"keepalive"}"#)
+        .await
+        .unwrap();
+    let ka_rep = tokio::time::timeout(Duration::from_secs(2), ann_ch.recv_text())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(ka_rep.contains("\"ok\":true"), "got {ka_rep}");
+
+    // 3. AutoTransport dual-mode picks NoiseTcp (`TransportKind::TcpRelay`) when TCP port is open.
+    let cache = NetworkRouteCache::default();
+    let mut h_cfg = TransportConnectConfig::new(Role::Host, "r-nt-splice", 101, ep.clone());
+    h_cfg.mode = TransportMode::Auto;
+    let mut c_cfg = TransportConnectConfig::new(Role::Client, "r-nt-splice", 101, ep.clone());
+    c_cfg.mode = TransportMode::Auto;
+    let host = AutoTransport::connect(h_cfg, &cache).await.unwrap();
+    let client = AutoTransport::connect(c_cfg, &cache).await.unwrap();
+    assert_eq!(host.kind(), TransportKind::TcpRelay);
+    assert_eq!(client.kind(), TransportKind::TcpRelay);
+
+    host.send(Channel::Control, b"nt-ctrl-h2c").await.unwrap();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(2), client.recv(Channel::Control))
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            TransportMessage::RelayNotice(_) => continue,
+            TransportMessage::WireRecord(b) => {
+                assert_eq!(b.as_ref(), b"nt-ctrl-h2c");
+                break;
+            }
+        }
+    }
+    let (hr, cr) = tokio::join!(host.open_media(), client.open_media());
+    hr.unwrap();
+    cr.unwrap();
+    let payload = vec![0xA5u8; 64 * 1024];
+    host.send_media_unreliable(&payload, true).await.unwrap();
+    match tokio::time::timeout(Duration::from_secs(2), client.recv(Channel::Media))
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        TransportMessage::WireRecord(b) => assert_eq!(b.as_ref(), payload.as_slice()),
+        other => panic!("expected media WireRecord, got {other:?}"),
+    }
+    host.close().await.unwrap();
+    client.close().await.unwrap();
+
+    // 4. Cross-transport interop: NoiseTcp Host <-> NoiseUdp Client.
+    {
+        let mut h_cfg = TransportConnectConfig::new(Role::Host, "r-cross-1", 201, ep.clone());
+        h_cfg.mode = TransportMode::Auto;
+        let mut c_cfg = TransportConnectConfig::new(Role::Client, "r-cross-1", 201, ep.clone());
+        c_cfg.mode = TransportMode::NoiseUdp;
+        c_cfg.fec_mode = FecMode::Auto;
+        let host = NoiseTcpTransport::connect_control(h_cfg).await.unwrap();
+        let client = NoiseUdpTransport::connect_control(c_cfg).await.unwrap();
+        let (hr, cr) = tokio::join!(host.open_media(), client.open_media());
+        hr.unwrap();
+        cr.unwrap();
+        let data = vec![0x33u8; 8192];
+        host.send(Channel::Media, &data).await.unwrap();
+        match tokio::time::timeout(Duration::from_secs(2), client.recv(Channel::Media))
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            TransportMessage::WireRecord(b) => assert_eq!(b.as_ref(), data.as_slice()),
+            other => panic!("expected cross media WireRecord h->c, got {other:?}"),
+        }
+        client.send_media_unreliable(&data, false).await.unwrap();
+        match tokio::time::timeout(Duration::from_secs(2), host.recv(Channel::Media))
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            TransportMessage::WireRecord(b) => assert_eq!(b.as_ref(), data.as_slice()),
+            other => panic!("expected cross media WireRecord c->h, got {other:?}"),
+        }
+        host.close().await.unwrap();
+        client.close().await.unwrap();
+    }
+
+    // 5. Cross-transport interop: NoiseUdp Host <-> NoiseTcp Client (Host gets no-dgram=1!).
+    {
+        let mut h_cfg = TransportConnectConfig::new(Role::Host, "r-cross-2", 202, ep.clone());
+        h_cfg.mode = TransportMode::NoiseUdp;
+        h_cfg.fec_mode = FecMode::Auto;
+        let mut c_cfg = TransportConnectConfig::new(Role::Client, "r-cross-2", 202, ep.clone());
+        c_cfg.mode = TransportMode::Auto;
+        let host = NoiseUdpTransport::connect_control(h_cfg).await.unwrap();
+        let client = NoiseTcpTransport::connect_control(c_cfg).await.unwrap();
+        // Wait for Host to receive PeerPaired notice carrying no-dgram=1 before open_media.
+        match tokio::time::timeout(Duration::from_secs(2), host.recv(Channel::Control))
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            TransportMessage::RelayNotice(rr) => {
+                assert_eq!(rr.status, RelayStatus::PeerPaired);
+                assert!(
+                    rr.reason.contains(core_proto::NOISE_NO_DGRAM_CAP_TAG),
+                    "expected no-dgram=1 tag, got {}",
+                    rr.reason
+                );
+            }
+            other => panic!("expected PeerPaired notice, got {other:?}"),
+        }
+        let (hr, cr) = tokio::join!(host.open_media(), client.open_media());
+        hr.unwrap();
+        cr.unwrap();
+        let data = vec![0x77u8; 8192];
+        host.send_media_unreliable(&data, false).await.unwrap();
+        match tokio::time::timeout(Duration::from_secs(2), client.recv(Channel::Media))
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            TransportMessage::WireRecord(b) => assert_eq!(b.as_ref(), data.as_slice()),
+            other => panic!("expected cross media WireRecord udp->tcp, got {other:?}"),
+        }
+        host.close().await.unwrap();
+        client.close().await.unwrap();
+    }
+
+    // 6. AutoTransport strictly uses NoiseUdp when mode == TransportMode::NoiseUdp.
+    {
+        let mut h_cfg = TransportConnectConfig::new(Role::Host, "r-udp-only", 301, ep.clone());
+        h_cfg.mode = TransportMode::NoiseUdp;
+        let host = AutoTransport::connect(h_cfg, &cache).await.unwrap();
+        assert_eq!(host.kind(), TransportKind::NoiseUdp);
+        host.close().await.unwrap();
+    }
+
+    watch_ch.close().await;
+    ann_ch.close().await;
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+
+    // 7. AutoTransport fallback to NoiseUdp + 60s cache when TCP port is closed (v1.1.2 VPS window).
+    {
+        let (srv_priv, srv_pub) = cfg.noise_keypair().unwrap();
+        let udp_sock = relay_server::noise_udp::bind_noise_udp_socket(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        )
+        .unwrap();
+        let udp_port = udp_sock.local_addr().unwrap().port();
+        let hub = relay_server::hub::RelayHub::with_geo_guard(
+            cfg.relay_token.clone(),
+            std::sync::Arc::new(relay_server::geo::GeoAccessGuard::default_local()),
+        );
+        let (stx, srx) = tokio::sync::watch::channel(false);
+        let udp_task = tokio::spawn(relay_server::noise_udp::run_noise_udp_listener(
+            udp_sock, srv_priv, srv_pub, hub, srx,
+        ));
+        let udp_ep = RelayEndpointConfig::from_key_and_addr(
+            &key_uri,
+            &format!("127.0.0.1:{udp_port}"),
+        )
+        .unwrap();
+        let fb_cache = NetworkRouteCache::default();
+        let mut fb_cfg = TransportConnectConfig::new(Role::Host, "r-fb", 401, udp_ep);
+        fb_cfg.mode = TransportMode::Auto;
+        let route_key = RouteCacheKey::from_config(&fb_cfg);
+        let t = AutoTransport::connect(fb_cfg, &fb_cache).await.unwrap();
+        assert_eq!(t.kind(), TransportKind::NoiseUdp);
+        assert!(fb_cache.should_skip_noise_tcp(&route_key, std::time::Instant::now()));
+        t.close().await.unwrap();
+        let _ = stx.send(true);
+        let _ = udp_task.await;
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

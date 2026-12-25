@@ -66,6 +66,7 @@ pub struct HostIpcState {
     pub relay_cfg_uri: Option<String>,
     pub relay_config_error: Option<String>,
     pub fec_mode: RwLock<core_proto::FecMode>,
+    pub relay_transport_mode: RwLock<String>,
     pub device_audit: Arc<SharedDeviceAuditStore>,
     pub announce_status_tx: watch::Sender<HostAnnounceStatus>,
     pub restart_notify: Arc<Notify>,
@@ -143,6 +144,8 @@ struct UpdateConfigReq {
     relay_key_uri: Option<String>,
     #[serde(default)]
     fec_mode: Option<core_proto::FecMode>,
+    #[serde(default)]
+    relay_transport_mode: Option<String>,
     #[serde(default)]
     host_name: Option<String>,
     #[serde(default)]
@@ -237,6 +240,7 @@ pub struct HostStateSnapshot {
     pub relay_addr: Option<String>,
     pub relay_key_uri: Option<String>,
     pub relay_protocol: &'static str,
+    pub relay_transport_mode: String,
     pub fec_mode: core_proto::FecMode,
     pub relay_cfg_uri: Option<String>,
     pub relay_config_error: Option<String>,
@@ -416,10 +420,15 @@ impl HostIpcState {
             relay_addr: self.relay_config.as_ref().and_then(|r| r.udp_addr()),
             relay_key_uri: self.relay_config.as_ref().and_then(|r| r.to_key_uri().ok()),
             relay_protocol: match self.relay_config.as_ref() {
-                Some(r) if r.is_noise_udp() => "noise_udp_0rtt",
+                Some(r) if r.is_noise_udp() => "noise_dual_0rtt",
                 Some(_) => "legacy_quic",
                 None => "none",
             },
+            relay_transport_mode: self
+                .relay_transport_mode
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
             fec_mode: *self.fec_mode.read().unwrap_or_else(|e| e.into_inner()),
             relay_cfg_uri: self.relay_cfg_uri.clone(),
             relay_config_error: self.relay_config_error.clone(),
@@ -1505,6 +1514,22 @@ async fn handle_http_conn(
                 if settings.fec_mode != fm {
                     settings.fec_mode = fm;
                     *state.fec_mode.write().unwrap_or_else(|e| e.into_inner()) = fm;
+                    needs_restart = true;
+                }
+            }
+
+            if let Some(ref mode_raw) = parsed.relay_transport_mode {
+                let normalized = if mode_raw.trim().eq_ignore_ascii_case("udp") {
+                    "udp".to_owned()
+                } else {
+                    "auto".to_owned()
+                };
+                if settings.relay_transport_mode != normalized {
+                    settings.relay_transport_mode = normalized.clone();
+                    *state
+                        .relay_transport_mode
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner()) = normalized;
                     needs_restart = true;
                 }
             }

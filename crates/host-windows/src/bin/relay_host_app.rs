@@ -433,6 +433,15 @@ mod win_app {
         preferred_ipc: SocketAddr,
     ) -> Result<HostRuntime> {
         let settings = HostSettings::load(data_dir);
+        let transport_mode = if settings
+            .relay_transport_mode
+            .trim()
+            .eq_ignore_ascii_case("udp")
+        {
+            core_transport::TransportMode::NoiseUdp
+        } else {
+            core_transport::TransportMode::Auto
+        };
         let mut cfg = HostConfig {
             ipc_listen: preferred_ipc,
             relay_cfg: settings.relay_cfg_uri.clone(),
@@ -442,6 +451,7 @@ mod win_app {
             allow_vps_key_connect: settings.allow_vps_key_connect,
             lan_probe: settings.lan_probe,
             fec_mode: settings.fec_mode,
+            transport_mode,
             ..HostConfig::default()
         };
 

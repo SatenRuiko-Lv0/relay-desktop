@@ -65,6 +65,11 @@ pub const NOISE_REPLAY_CACHE_MAX_ENTRIES: usize = 16_384;
 /// Early-payload / stream-0 prefix marking JSON directory RPC commands on the single UDP port.
 pub const NOISE_DIR_EARLY_PREFIX: &[u8] = b"DIR:";
 
+/// Capability tag appended to `RelayReply.reason` when a `NoiseUdp` session is paired with a
+/// stream-only peer (e.g., `NoiseTcp`), instructing `NoiseUdpTransport` to send media over
+/// reliable Stream 1 instead of unreliable `NOISE_INNER_MEDIA_DGRAM` datagrams.
+pub const NOISE_NO_DGRAM_CAP_TAG: &str = "no-dgram=1";
+
 const INIT_HEADER_BEFORE_MAC_LEN: usize = 1 + 4 + 32; // 37
 const INIT_MAC1_LEN: usize = 16;
 const INIT_HEADER_LEN: usize = INIT_HEADER_BEFORE_MAC_LEN + INIT_MAC1_LEN; // 53
@@ -840,43 +845,14 @@ impl RxLossTracker {
     }
 }
 
-/// Authenticated bidirectional `PKT_DATA` (`0x12`) cipher wrapper using `ring::aead`
-/// (`CHACHA20_POLY1305`) in-place with replay protection & loss tracking.
-pub struct NoiseDataCipher {
+/// Transmit half of a split [`NoiseDataCipher`], safe to move onto an independent writer task.
+pub struct NoiseTxCipher {
     tx_cipher: LessSafeKey,
-    rx_cipher: LessSafeKey,
-    pub local_sid: u32,
     pub remote_sid: u32,
     tx_nonce: u64,
-    replay: SlidingNonceWindow,
-    loss: RxLossTracker,
 }
 
-impl NoiseDataCipher {
-    pub fn new(keys: NoiseSessionKeys) -> Self {
-        let tx_unbound = UnboundKey::new(&CHACHA20_POLY1305, &*keys.tx_key)
-            .expect("32-byte ChaCha20Poly1305 key");
-        let rx_unbound = UnboundKey::new(&CHACHA20_POLY1305, &*keys.rx_key)
-            .expect("32-byte ChaCha20Poly1305 key");
-        Self {
-            tx_cipher: LessSafeKey::new(tx_unbound),
-            rx_cipher: LessSafeKey::new(rx_unbound),
-            local_sid: keys.local_sid,
-            remote_sid: keys.remote_sid,
-            tx_nonce: 1,
-            replay: SlidingNonceWindow::default(),
-            loss: RxLossTracker::default(),
-        }
-    }
-
-    pub fn rx_loss_permille(&mut self, now: Instant) -> u16 {
-        self.loss.loss_permille(now)
-    }
-
-    pub fn highest_rx_nonce(&self) -> u64 {
-        self.replay.highest
-    }
-
+impl NoiseTxCipher {
     /// Encrypts `(inner_type, payload)` directly into `out` (reusing `out`'s allocation).
     pub fn encrypt_packet_into(
         &mut self,
@@ -910,6 +886,24 @@ impl NoiseDataCipher {
         let mut out = Vec::with_capacity(DATA_HEADER_LEN + 1 + payload.len() + AEAD_TAG_BYTES);
         self.encrypt_packet_into(inner_type, payload, &mut out)?;
         Ok(out)
+    }
+}
+
+/// Receive half of a split [`NoiseDataCipher`], safe to move onto an independent reader task.
+pub struct NoiseRxCipher {
+    rx_cipher: LessSafeKey,
+    pub local_sid: u32,
+    replay: SlidingNonceWindow,
+    loss: RxLossTracker,
+}
+
+impl NoiseRxCipher {
+    pub fn rx_loss_permille(&mut self, now: Instant) -> u16 {
+        self.loss.loss_permille(now)
+    }
+
+    pub fn highest_rx_nonce(&self) -> u64 {
+        self.replay.highest
     }
 
     /// Decrypts `packet` in-place, returning `(inner_type, payload_slice)` with zero heap allocations.
@@ -963,6 +957,83 @@ impl NoiseDataCipher {
         let mut buf = packet.to_vec();
         let (inner_type, body) = self.decrypt_packet_in_place(&mut buf, now)?;
         Ok((inner_type, body.to_vec()))
+    }
+}
+
+/// Authenticated bidirectional `PKT_DATA` (`0x12`) cipher wrapper using `ring::aead`
+/// (`CHACHA20_POLY1305`) in-place with replay protection & loss tracking.
+pub struct NoiseDataCipher {
+    tx: NoiseTxCipher,
+    rx: NoiseRxCipher,
+    pub local_sid: u32,
+    pub remote_sid: u32,
+}
+
+impl NoiseDataCipher {
+    pub fn new(keys: NoiseSessionKeys) -> Self {
+        let tx_unbound = UnboundKey::new(&CHACHA20_POLY1305, &*keys.tx_key)
+            .expect("32-byte ChaCha20Poly1305 key");
+        let rx_unbound = UnboundKey::new(&CHACHA20_POLY1305, &*keys.rx_key)
+            .expect("32-byte ChaCha20Poly1305 key");
+        Self {
+            tx: NoiseTxCipher {
+                tx_cipher: LessSafeKey::new(tx_unbound),
+                remote_sid: keys.remote_sid,
+                tx_nonce: 1,
+            },
+            rx: NoiseRxCipher {
+                rx_cipher: LessSafeKey::new(rx_unbound),
+                local_sid: keys.local_sid,
+                replay: SlidingNonceWindow::default(),
+                loss: RxLossTracker::default(),
+            },
+            local_sid: keys.local_sid,
+            remote_sid: keys.remote_sid,
+        }
+    }
+
+    /// Splits this bidirectional cipher into independent TX and RX halves for full-duplex TCP tasks.
+    pub fn into_split(self) -> (NoiseTxCipher, NoiseRxCipher) {
+        (self.tx, self.rx)
+    }
+
+    pub fn rx_loss_permille(&mut self, now: Instant) -> u16 {
+        self.rx.rx_loss_permille(now)
+    }
+
+    pub fn highest_rx_nonce(&self) -> u64 {
+        self.rx.highest_rx_nonce()
+    }
+
+    /// Encrypts `(inner_type, payload)` directly into `out` (reusing `out`'s allocation).
+    pub fn encrypt_packet_into(
+        &mut self,
+        inner_type: u8,
+        payload: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), ProtoError> {
+        self.tx.encrypt_packet_into(inner_type, payload, out)
+    }
+
+    pub fn encrypt_packet(&mut self, inner_type: u8, payload: &[u8]) -> Result<Vec<u8>, ProtoError> {
+        self.tx.encrypt_packet(inner_type, payload)
+    }
+
+    /// Decrypts `packet` in-place, returning `(inner_type, payload_slice)` with zero heap allocations.
+    pub fn decrypt_packet_in_place<'a>(
+        &mut self,
+        packet: &'a mut [u8],
+        now: Instant,
+    ) -> Result<(u8, &'a [u8]), ProtoError> {
+        self.rx.decrypt_packet_in_place(packet, now)
+    }
+
+    pub fn decrypt_packet(
+        &mut self,
+        packet: &[u8],
+        now: Instant,
+    ) -> Result<(u8, Vec<u8>), ProtoError> {
+        self.rx.decrypt_packet(packet, now)
     }
 }
 

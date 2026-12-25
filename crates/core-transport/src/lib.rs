@@ -5,6 +5,7 @@
 pub mod auto;
 pub mod error;
 pub mod lan;
+pub mod noise_tcp;
 pub mod noise_udp;
 pub mod quic;
 pub mod stun;
@@ -22,6 +23,7 @@ pub use lan::{
     LanDirectCert, LanDirectListener, LanMediaOverlay, LanProbeHit, LanProber, LanResponderHandle,
     LanTransport, LanUpgradeConfig, QuicDirectMedia, STUN_REQ_MAGIC, STUN_RESP_MAGIC,
 };
+pub use noise_tcp::{NoiseTcpDirectoryChannel, NoiseTcpTransport};
 pub use noise_udp::{NoiseUdpDirectoryChannel, NoiseUdpTransport};
 pub use quic::QuicTransport;
 pub use stun::{

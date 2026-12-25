@@ -691,7 +691,7 @@
             <div>
               <label for="chkLanProbe" style="font-weight:700;font-size:14px;cursor:pointer;display:inline-block;">P2P 自动直连加速（局域网 / IPv6 / IPv4，失败自动回退中继）</label>
               <div id="p2pModeDesc" style="font-size:12px;color:var(--sub);margin-top:2px;">
-                网络传输策略：UDP 0-RTT 中继 + 自动 P2P 直连 (推荐) — 优先尝试局域网与 P2P 打洞直连，失败自动无缝回退 UDP 中继
+                网络传输策略：9444 端口零证书 TCP + UDP 双模中继 + 自动 P2P 直连 (推荐) — 优先尝试局域网与 P2P 打洞直连，失败自动无缝回退中继
               </div>
             </div>
             <label class="switch">
@@ -701,10 +701,17 @@
           </div>
           <div class="row" style="justify-content:space-between;">
             <div class="seg-group" role="group" aria-label="网络传输策略">
-              <button type="button" class="seg-btn active" id="btnNetSmart" aria-pressed="true" onclick="setP2pMode(true)">智能直连（自动 P2P，失败无缝回退 UDP 中继）</button>
-              <button type="button" class="seg-btn" id="btnNetRelayOnly" aria-pressed="false" onclick="setP2pMode(false)">仅走 UDP 中继（跳过 P2P 探测）</button>
+              <button type="button" class="seg-btn active" id="btnNetSmart" aria-pressed="true" onclick="setP2pMode(true)">智能直连（自动 P2P，失败无缝回退中继）</button>
+              <button type="button" class="seg-btn" id="btnNetRelayOnly" aria-pressed="false" onclick="setP2pMode(false)">仅走中继（跳过 P2P 探测）</button>
             </div>
-            <span style="font-size:11.5px;color:var(--sub);" id="netModeSummary">UDP 0-RTT 中继 + 自动 P2P 直连 (推荐)</span>
+            <span style="font-size:11.5px;color:var(--sub);" id="netModeSummary">零证书 0-RTT 双模中继 + 自动 P2P 直连 (推荐)</span>
+          </div>
+          <div class="row" style="justify-content:space-between;margin-top:4px;">
+            <div class="seg-group" role="group" aria-label="中继协议">
+              <button type="button" class="seg-btn active" id="btnRelayAuto" aria-pressed="true" onclick="setRelayTransportMode('auto')">中继协议：零证书 TCP 优先 (推荐)</button>
+              <button type="button" class="seg-btn" id="btnRelayUdp" aria-pressed="false" onclick="setRelayTransportMode('udp')">纯 UDP 0-RTT</button>
+            </div>
+            <span style="font-size:11.5px;color:var(--sub);" id="relayProtoSummary">VLESS/代理环境下推荐 TCP 优先，旧服务端自动回退 UDP</span>
           </div>
         </div>
 
@@ -1383,7 +1390,21 @@ function syncNetworkModeUi(lanProbeEnabled) {
     relayBtn.setAttribute('aria-pressed', !enabled ? 'true' : 'false');
   }
   if (summary) {
-    summary.textContent = enabled ? 'UDP 0-RTT 中继 + 自动 P2P 直连 (推荐)' : '仅走 UDP 中继（跳过 P2P 探测）';
+    summary.textContent = enabled ? '零证书 0-RTT 双模中继 + 自动 P2P 直连 (推荐)' : '仅走中继（跳过 P2P 探测）';
+  }
+}
+
+function syncRelayProtoUi(mode) {
+  const isUdp = String(mode || 'auto').toLowerCase() === 'udp';
+  const autoBtn = document.getElementById('btnRelayAuto');
+  const udpBtn = document.getElementById('btnRelayUdp');
+  if (autoBtn) {
+    autoBtn.classList.toggle('active', !isUdp);
+    autoBtn.setAttribute('aria-pressed', !isUdp ? 'true' : 'false');
+  }
+  if (udpBtn) {
+    udpBtn.classList.toggle('active', isUdp);
+    udpBtn.setAttribute('aria-pressed', isUdp ? 'true' : 'false');
   }
 }
 
@@ -1797,6 +1818,7 @@ async function refresh() {
 
     document.getElementById('chkVpsAuto').checked = !!st.allow_vps_key_connect;
     syncNetworkModeUi(st.lan_probe);
+    syncRelayProtoUi(st.relay_transport_mode);
     document.getElementById('chkPrivacy').checked = !!dc.privacy_screen;
     document.getElementById('fps30Btn').className = 'btn ' + (dc.fps <= 30 ? 'primary' : 'ghost');
     document.getElementById('fps60Btn').className = 'btn ' + (dc.fps > 30 ? 'primary' : 'ghost');
@@ -1907,14 +1929,31 @@ async function setP2pMode(enabled) {
   syncNetworkModeUi(val);
   const r = await apiFetch('/host/config', {
     method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({ lan_probe: val, transport_mode: 'quic' })
+    body: JSON.stringify({ lan_probe: val })
   });
   const j = await r.json();
   if (j.ok) {
-    showToast(val ? '已启用智能直连（自动 P2P + UDP 中继）' : '已切换为仅走 UDP 中继模式');
+    showToast(val ? '已启用智能直连（自动 P2P + 零证书中继）' : '已切换为仅走中继模式');
     setTimeout(refresh, 700);
   } else {
     showToast(j.error || '更新网络传输策略失败');
+    refresh();
+  }
+}
+
+async function setRelayTransportMode(mode) {
+  const normalized = mode === 'udp' ? 'udp' : 'auto';
+  syncRelayProtoUi(normalized);
+  const r = await apiFetch('/host/config', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ relay_transport_mode: normalized })
+  });
+  const j = await r.json();
+  if (j.ok) {
+    showToast(normalized === 'udp' ? '已切换为纯 UDP 0-RTT（正在应用...）' : '已切换为零证书 TCP 优先（正在应用...）');
+    setTimeout(refresh, 700);
+  } else {
+    showToast(j.error || '更新中继协议失败');
     refresh();
   }
 }

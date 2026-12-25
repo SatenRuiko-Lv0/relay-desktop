@@ -17,10 +17,50 @@ use zeroize::Zeroizing;
 use core_proto::{
     HostPlatform, IdentityKeypair, PairingBundle, RelayEndpointConfig, VPS_KEY_AUTO_PAIR_CODE,
 };
-use core_transport::{NoiseUdpDirectoryChannel, TransportConnector, WssTextChannel};
+use core_transport::{
+    NoiseTcpDirectoryChannel, NoiseUdpDirectoryChannel, TransportConnector, WssTextChannel,
+};
+
+const NOISE_DIR_TCP_FALLBACK_TTL: Duration = Duration::from_secs(60);
+
+fn dir_tcp_fallback_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn should_skip_dir_noise_tcp(key: &str) -> bool {
+    let now = std::time::Instant::now();
+    let mut map = dir_tcp_fallback_cache().lock().unwrap();
+    match map.get(key).copied() {
+        Some(until) if now < until => true,
+        Some(_) => {
+            map.remove(key);
+            false
+        }
+        None => false,
+    }
+}
+
+fn record_dir_noise_tcp_fallback(key: &str) {
+    let now = std::time::Instant::now();
+    let mut map = dir_tcp_fallback_cache().lock().unwrap();
+    if map.len() >= 128 && !map.contains_key(key) {
+        map.retain(|_, until| now < *until);
+        if map.len() >= 128 {
+            map.clear();
+        }
+    }
+    map.insert(key.to_owned(), now + NOISE_DIR_TCP_FALLBACK_TTL);
+}
+
+fn clear_dir_noise_tcp_fallback(key: &str) {
+    dir_tcp_fallback_cache().lock().unwrap().remove(key);
+}
 
 enum DirChannel {
     Wss(Box<WssTextChannel>),
+    NoiseTcp(Box<NoiseTcpDirectoryChannel>),
     Noise(NoiseUdpDirectoryChannel),
 }
 
@@ -28,6 +68,7 @@ impl DirChannel {
     async fn send_text(&mut self, text: impl Into<String>) -> Result<(), core_transport::TransportError> {
         match self {
             Self::Wss(ch) => ch.send_text(text).await,
+            Self::NoiseTcp(ch) => ch.send_text(text).await,
             Self::Noise(ch) => ch.send_text(text).await,
         }
     }
@@ -35,6 +76,7 @@ impl DirChannel {
     async fn recv_text(&mut self) -> Result<Option<String>, core_transport::TransportError> {
         match self {
             Self::Wss(ch) => ch.recv_text().await,
+            Self::NoiseTcp(ch) => ch.recv_text().await,
             Self::Noise(ch) => ch.recv_text().await,
         }
     }
@@ -42,6 +84,7 @@ impl DirChannel {
     async fn close(&mut self) {
         match self {
             Self::Wss(ch) => ch.close().await,
+            Self::NoiseTcp(ch) => ch.close().await,
             Self::Noise(ch) => ch.close().await,
         }
     }
@@ -54,6 +97,32 @@ async fn open_dir_stream_with_first_req(
     io_timeout: Duration,
 ) -> Result<(DirChannel, Option<String>), ClientError> {
     if endpoint.is_noise_udp() {
+        let key = endpoint.udp_addr().unwrap_or_default();
+        if !key.is_empty() && !should_skip_dir_noise_tcp(&key) {
+            let tcp_timeout = connect_timeout.min(Duration::from_secs(3));
+            match NoiseTcpDirectoryChannel::connect_stream_0rtt(endpoint, req_json, tcp_timeout)
+                .await
+            {
+                Ok((ch, reply)) => {
+                    clear_dir_noise_tcp_fallback(&key);
+                    return Ok((DirChannel::NoiseTcp(Box::new(ch)), Some(reply)));
+                }
+                Err(e @ core_transport::TransportError::RelayAuthRejected { .. })
+                | Err(e @ core_transport::TransportError::InsecureNonLocalRejected(_)) => {
+                    return Err(e.into());
+                }
+                Err(_) => {
+                    let (ch, reply) = NoiseUdpDirectoryChannel::connect_stream_0rtt(
+                        endpoint,
+                        req_json,
+                        connect_timeout,
+                    )
+                    .await?;
+                    record_dir_noise_tcp_fallback(&key);
+                    return Ok((DirChannel::Noise(ch), Some(reply)));
+                }
+            }
+        }
         let (ch, reply) =
             NoiseUdpDirectoryChannel::connect_stream_0rtt(endpoint, req_json, connect_timeout)
                 .await?;
@@ -89,6 +158,29 @@ async fn dir_request_once(
     timeout: Duration,
 ) -> Result<String, ClientError> {
     if endpoint.is_noise_udp() {
+        let key = endpoint.udp_addr().unwrap_or_default();
+        if !key.is_empty() && !should_skip_dir_noise_tcp(&key) {
+            let tcp_timeout = timeout.min(Duration::from_secs(3));
+            match NoiseTcpDirectoryChannel::request_once_0rtt(endpoint, &req_json, tcp_timeout)
+                .await
+            {
+                Ok(resp) => {
+                    clear_dir_noise_tcp_fallback(&key);
+                    return Ok(resp);
+                }
+                Err(e @ core_transport::TransportError::RelayAuthRejected { .. })
+                | Err(e @ core_transport::TransportError::InsecureNonLocalRejected(_)) => {
+                    return Err(e.into());
+                }
+                Err(_) => {
+                    let resp =
+                        NoiseUdpDirectoryChannel::request_once_0rtt(endpoint, &req_json, timeout)
+                            .await?;
+                    record_dir_noise_tcp_fallback(&key);
+                    return Ok(resp);
+                }
+            }
+        }
         return Ok(
             NoiseUdpDirectoryChannel::request_once_0rtt(endpoint, &req_json, timeout).await?,
         );

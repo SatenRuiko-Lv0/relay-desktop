@@ -96,11 +96,11 @@ where
     Ok(())
 }
 
-struct RawTcpMediaGuard {
-    hub: Arc<RelayHub>,
-    room_id: String,
-    eff_conn_id: u64,
-    role: Role,
+pub(crate) struct RawTcpMediaGuard {
+    pub(crate) hub: Arc<RelayHub>,
+    pub(crate) room_id: String,
+    pub(crate) eff_conn_id: u64,
+    pub(crate) role: Role,
 }
 impl Drop for RawTcpMediaGuard {
     fn drop(&mut self) {
@@ -319,7 +319,7 @@ async fn copy_half_splice(
     }
 }
 
-async fn relay_bidirectional_media(a: &mut TcpStream, b: &mut TcpStream) -> u64 {
+pub(crate) async fn relay_bidirectional_media(a: &mut TcpStream, b: &mut TcpStream) -> u64 {
     let total = std::sync::atomic::AtomicU64::new(0);
     #[cfg(target_os = "linux")]
     {

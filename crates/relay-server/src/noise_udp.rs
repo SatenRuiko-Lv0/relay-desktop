@@ -43,12 +43,12 @@ const STUN_RESP_MAGIC: [u8; 4] = [0x01, b'R', b'P', b'S'];
 const STUN_REQ_LEN: usize = 12;
 const STUN_BUCKET_BURST: f64 = 64.0;
 const STUN_BUCKET_PER_SEC: f64 = 128.0;
-const NOISE_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(70);
+pub(crate) const NOISE_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(70);
 const NOISE_PRE_REG_TIMEOUT: Duration = Duration::from_secs(5);
 const NOISE_ACTOR_TICK: Duration = Duration::from_millis(15);
-const PREVIEW_WATCH_INTERVAL_MS: u64 = 1_500;
-const MAX_DIRECTORY_NAME_CHARS: usize = 64;
-const MAX_DIR_PREAUTH_BYTES: usize = 8 * 1024;
+pub(crate) const PREVIEW_WATCH_INTERVAL_MS: u64 = 1_500;
+pub(crate) const MAX_DIRECTORY_NAME_CHARS: usize = 64;
+pub(crate) const MAX_DIR_PREAUTH_BYTES: usize = 8 * 1024;
 const MAX_NOISE_SESSIONS: usize = 2048;
 const MAX_RELAY_RELIABLE_PKTS: usize = 512;
 const MAX_RELAY_DGRAM_PKTS: usize = 256;
@@ -230,7 +230,7 @@ impl RelayTxPacer {
 /// 0-RTT replay, enforcing global session caps atomically before DH, and isolating spoofable
 /// pre-`mac1` UDP drops from TCP/QUIC auth rate-limit tables.
 pub struct NoiseSharedState {
-    replay_cache: StdMutex<NoiseInitReplayCache>,
+    pub(crate) replay_cache: StdMutex<NoiseInitReplayCache>,
     active_sessions: AtomicUsize,
     init_fail_limiter: StdMutex<AuthFailLimiter>,
     max_sessions: usize,
@@ -252,18 +252,18 @@ impl NoiseSharedState {
         }
     }
 
-    fn is_init_rate_limited(&self, ip: IpAddr, now: Instant) -> bool {
+    pub(crate) fn is_init_rate_limited(&self, ip: IpAddr, now: Instant) -> bool {
         self.init_fail_limiter.lock().unwrap().is_limited(ip, now)
     }
 
-    fn record_init_failure(&self, ip: IpAddr, now: Instant) {
+    pub(crate) fn record_init_failure(&self, ip: IpAddr, now: Instant) {
         self.init_fail_limiter
             .lock()
             .unwrap()
             .record_failure(ip, now);
     }
 
-    fn try_reserve_session(&self) -> bool {
+    pub(crate) fn try_reserve_session(&self) -> bool {
         self.active_sessions
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 if cur < self.max_sessions {
@@ -275,7 +275,7 @@ impl NoiseSharedState {
             .is_ok()
     }
 
-    fn release_session(&self) {
+    pub(crate) fn release_session(&self) {
         self.active_sessions.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -293,7 +293,7 @@ impl Drop for SessionSlotGuard {
     }
 }
 
-fn unix_now_ms() -> u64 {
+pub(crate) fn unix_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -357,10 +357,10 @@ pub fn bind_companion_ipv6_noise_udp_socket(port: u16) -> Option<Arc<UdpSocket>>
 }
 
 #[derive(Debug, Deserialize)]
-struct DirectoryRequest {
+pub(crate) struct DirectoryRequest {
     #[serde(default)]
-    relay_token: String,
-    action: String,
+    pub(crate) relay_token: String,
+    pub(crate) action: String,
     #[serde(default)]
     room_id: String,
     #[serde(default)]
@@ -416,7 +416,7 @@ fn geo_status_json(st: &crate::geo::GeoPolicyStatus) -> serde_json::Value {
     })
 }
 
-fn token_matches_noise_psk(hub: &RelayHub, provided: &str) -> bool {
+pub(crate) fn token_matches_noise_psk(hub: &RelayHub, provided: &str) -> bool {
     if provided.trim().is_empty() {
         return true; // Caller already passed constant-time Noise PSK mac1 gate!
     }
@@ -442,7 +442,7 @@ impl Drop for NoiseDgramGuard {
     }
 }
 
-struct DirectoryAnnounceGuard {
+pub(crate) struct DirectoryAnnounceGuard {
     hub: Arc<RelayHub>,
     room_id: String,
     dir_id: u64,
@@ -453,7 +453,7 @@ impl Drop for DirectoryAnnounceGuard {
     }
 }
 
-struct DirectoryWatcherGuard {
+pub(crate) struct DirectoryWatcherGuard {
     hub: Arc<RelayHub>,
     watcher_id: u64,
 }
@@ -666,7 +666,7 @@ pub async fn run_noise_udp_listener_with_shared(
     Ok(())
 }
 
-async fn execute_oneshot_dir_action(
+pub(crate) async fn execute_oneshot_dir_action(
     req: DirectoryRequest,
     hub: &Arc<RelayHub>,
 ) -> serde_json::Value {
@@ -886,6 +886,48 @@ async fn handle_accepted_session(
                 }
             }
             _ = async {
+                if let Some(dl) = retransmit_deadline {
+                    tokio::time::sleep_until(dl).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if retransmit_deadline.is_some() => {
+                retransmit_deadline = None;
+                let now = Instant::now();
+                let mut c_out = stream0.drain_send_packets(now, 64);
+                c_out.extend(stream0.collect_retransmits(now, 32));
+                for raw in c_out {
+                    if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_DATA, &raw) {
+                        let _ = socket.try_send_to(&pkt, peer);
+                    }
+                }
+                let mut m_out = stream1.drain_send_packets(now, 192);
+                m_out.extend(stream1.collect_retransmits(now, 48));
+                if !m_out.is_empty() {
+                    for raw in m_out {
+                        if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_DATA, &raw) {
+                            if !pacer.push_reliable(pkt) {
+                                warn!("closing Noise-UDP session: reliable TX pacer full on retransmit");
+                                send_close_on_exit = true;
+                                break 'actor;
+                            }
+                        }
+                    }
+                    pacer.flush_if_due(&socket, peer, now);
+                }
+                let loss_pm = cipher.rx_loss_permille(now);
+                if let Some(ack) = stream0.take_ack_if_dirty(loss_pm) {
+                    if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_ACK, &ack.encode()) {
+                        let _ = socket.try_send_to(&pkt, peer);
+                    }
+                }
+                if let Some(ack) = stream1.take_ack_if_dirty(loss_pm) {
+                    if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_ACK, &ack.encode()) {
+                        let _ = socket.try_send_to(&pkt, peer);
+                    }
+                }
+            }
+            _ = async {
                 if let Some(dl) = pace_deadline {
                     tokio::time::sleep_until(dl).await;
                 } else {
@@ -958,7 +1000,7 @@ async fn handle_accepted_session(
                                 break 'actor;
                             }
                             let now = Instant::now();
-                            for raw in stream1.drain_send_packets(now, 48) {
+                            for raw in stream1.drain_send_packets(now, 192) {
                                 if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_DATA, &raw) {
                                     if !pacer.push_reliable(pkt) {
                                         warn!("closing Noise-UDP session: reliable TX pacer full");
@@ -977,7 +1019,7 @@ async fn handle_accepted_session(
                             break 'actor;
                         }
                         let now = Instant::now();
-                        for raw in stream1.drain_send_packets(now, 48) {
+                        for raw in stream1.drain_send_packets(now, 192) {
                             if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_DATA, &raw) {
                                 if !pacer.push_reliable(pkt) {
                                     warn!("closing Noise-UDP session: reliable TX pacer full");
@@ -1034,8 +1076,23 @@ async fn handle_accepted_session(
                                             let len = payload.len();
                                             match peer_tx.try_send(RelayOutbound::Data(payload)) {
                                                 Ok(()) => hub.record_bytes_relayed(len),
-                                                Err(_) => {
-                                                    warn!("disconnecting peer on saturated Control channel instead of ACK-and-drop");
+                                                Err(mpsc::error::TrySendError::Full(m)) => {
+                                                    match tokio::time::timeout(
+                                                        Duration::from_millis(500),
+                                                        peer_tx.send(m),
+                                                    )
+                                                    .await
+                                                    {
+                                                        Ok(Ok(())) => hub.record_bytes_relayed(len),
+                                                        _ => {
+                                                            warn!("disconnecting peer on saturated Control channel instead of ACK-and-drop");
+                                                            send_close_on_exit = true;
+                                                            break 'actor;
+                                                        }
+                                                    }
+                                                }
+                                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                                    warn!("disconnecting peer on closed Control channel");
                                                     send_close_on_exit = true;
                                                     break 'actor;
                                                 }
@@ -1207,13 +1264,16 @@ async fn handle_accepted_session(
                     NOISE_INNER_REL_ACK => {
                         if let Some(ack) = RelAckFrame::decode(&body) {
                             if ack.stream_id == NOISE_STREAM_CONTROL_OR_DIR {
-                                for raw in stream0.on_ack(ack, now) {
+                                let mut out = stream0.on_ack(ack, now);
+                                out.extend(stream0.drain_send_packets(now, 64));
+                                for raw in out {
                                     if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_DATA, &raw) {
                                         let _ = socket.try_send_to(&pkt, peer);
                                     }
                                 }
                             } else if ack.stream_id == NOISE_STREAM_RELIABLE_MEDIA {
-                                let fast = stream1.on_ack(ack, now);
+                                let mut fast = stream1.on_ack(ack, now);
+                                fast.extend(stream1.drain_send_packets(now, 192));
                                 if !fast.is_empty() {
                                     for raw in fast {
                                         if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_DATA, &raw) {
@@ -1267,48 +1327,6 @@ async fn handle_accepted_session(
                     _ => {}
                 }
             }
-            _ = async {
-                if let Some(dl) = retransmit_deadline {
-                    tokio::time::sleep_until(dl).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            }, if retransmit_deadline.is_some() => {
-                retransmit_deadline = None;
-                let now = Instant::now();
-                let mut c_out = stream0.drain_send_packets(now, 32);
-                c_out.extend(stream0.collect_retransmits(now, 32));
-                for raw in c_out {
-                    if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_DATA, &raw) {
-                        let _ = socket.try_send_to(&pkt, peer);
-                    }
-                }
-                let mut m_out = stream1.drain_send_packets(now, 48);
-                m_out.extend(stream1.collect_retransmits(now, 48));
-                if !m_out.is_empty() {
-                    for raw in m_out {
-                        if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_DATA, &raw) {
-                            if !pacer.push_reliable(pkt) {
-                                warn!("closing Noise-UDP session: reliable TX pacer full on retransmit");
-                                send_close_on_exit = true;
-                                break 'actor;
-                            }
-                        }
-                    }
-                    pacer.flush_if_due(&socket, peer, now);
-                }
-                let loss_pm = cipher.rx_loss_permille(now);
-                if let Some(ack) = stream0.take_ack_if_dirty(loss_pm) {
-                    if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_ACK, &ack.encode()) {
-                        let _ = socket.try_send_to(&pkt, peer);
-                    }
-                }
-                if let Some(ack) = stream1.take_ack_if_dirty(loss_pm) {
-                    if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_ACK, &ack.encode()) {
-                        let _ = socket.try_send_to(&pkt, peer);
-                    }
-                }
-            }
         }
     }
 
@@ -1317,7 +1335,7 @@ async fn handle_accepted_session(
     }
 }
 
-enum PersistentDirMode {
+pub(crate) enum PersistentDirMode {
     Watch {
         watcher_id: u64,
         _guard: DirectoryWatcherGuard,
@@ -1330,7 +1348,99 @@ enum PersistentDirMode {
     },
 }
 
-fn begin_persistent_dir_stream(
+pub(crate) fn process_persistent_dir_request(
+    hub: &RelayHub,
+    mode: &mut PersistentDirMode,
+    req: DirectoryRequest,
+) -> Option<String> {
+    match mode {
+        PersistentDirMode::Announce {
+            dir_id,
+            room_id,
+            current,
+            ..
+        } => match req.action.as_str() {
+            "announce_host" => {
+                if !req.host_name.trim().is_empty() {
+                    current.host_name = req
+                        .host_name
+                        .trim()
+                        .chars()
+                        .take(MAX_DIRECTORY_NAME_CHARS)
+                        .collect();
+                }
+                if req.width > 0 {
+                    current.width = req.width;
+                }
+                if req.height > 0 {
+                    current.height = req.height;
+                }
+                if req.fps > 0 {
+                    current.fps = req.fps;
+                }
+                current.in_session = req.in_session;
+                current.active_client_name = sanitize_opt_client_name(req.active_client_name);
+                current.locked = req.locked;
+                if let Some(ref ss) = req.screen_state {
+                    current.screen_state = sanitize_screen_state(ss);
+                }
+                if req.platform.is_some() {
+                    current.platform = sanitize_host_platform(req.platform.as_deref());
+                }
+                let _ = hub.announce_host(*dir_id, current.as_ref().clone());
+                Some(json!({ "ok": true }).to_string())
+            }
+            "preview_frame" => {
+                if req
+                    .preview_b64
+                    .as_ref()
+                    .is_some_and(|b| b.len() > MAX_PREVIEW_B64_LEN)
+                {
+                    return Some(json!({ "ok": false, "error": "preview payload too large" }).to_string());
+                }
+                let screen_state =
+                    sanitize_screen_state(req.screen_state.as_deref().unwrap_or("unknown"));
+                let snap = HostPreviewSnapshot {
+                    room_id: room_id.clone(),
+                    host_id_pub_hex: current.host_id_pub_hex.clone(),
+                    screen_state: screen_state.clone(),
+                    locked: req.locked,
+                    width: req.width,
+                    height: req.height,
+                    captured_at_ms: if req.captured_at_ms == 0 {
+                        unix_now_ms()
+                    } else {
+                        req.captured_at_ms
+                    },
+                    preview_b64: req
+                        .preview_b64
+                        .filter(|s| !s.is_empty())
+                        .map(Arc::from),
+                };
+                current.locked = req.locked;
+                current.screen_state = screen_state;
+                let _ = hub.update_host_preview(*dir_id, snap);
+                Some(json!({ "ok": true }).to_string())
+            }
+            "keepalive" => Some(json!({ "ok": true }).to_string()),
+            _ => None,
+        },
+        PersistentDirMode::Watch { watcher_id, .. } => match req.action.as_str() {
+            "ping" => Some(json!({ "ok": true, "event": "pong" }).to_string()),
+            "set_preview_quality" => {
+                hub.update_preview_watcher_quality(
+                    *watcher_id,
+                    req.preview_quality.as_deref().unwrap_or("hd"),
+                );
+                Some(json!({ "ok": true }).to_string())
+            }
+            "keepalive" => Some(json!({ "ok": true }).to_string()),
+            _ => None,
+        },
+    }
+}
+
+pub(crate) fn begin_persistent_dir_stream(
     req: DirectoryRequest,
     hub: &Arc<RelayHub>,
 ) -> (String, Option<PersistentDirMode>) {
@@ -1579,100 +1689,9 @@ async fn run_persistent_dir_loop_with_stream(
                                         send_close_on_exit = true;
                                         break 'dir;
                                     }
-                                    match &mut mode {
-                                        PersistentDirMode::Announce { dir_id, room_id, current, .. } => {
-                                            match req.action.as_str() {
-                                                "announce_host" => {
-                                                    if !req.host_name.trim().is_empty() {
-                                                        current.host_name = req.host_name.trim().chars().take(MAX_DIRECTORY_NAME_CHARS).collect();
-                                                    }
-                                                    if req.width > 0 { current.width = req.width; }
-                                                    if req.height > 0 { current.height = req.height; }
-                                                    if req.fps > 0 { current.fps = req.fps; }
-                                                    current.in_session = req.in_session;
-                                                    current.active_client_name = sanitize_opt_client_name(req.active_client_name);
-                                                    current.locked = req.locked;
-                                                    if let Some(ref ss) = req.screen_state {
-                                                        current.screen_state = sanitize_screen_state(ss);
-                                                    }
-                                                    if req.platform.is_some() {
-                                                        current.platform = sanitize_host_platform(req.platform.as_deref());
-                                                    }
-                                                    let _ = hub.announce_host(*dir_id, current.as_ref().clone());
-                                                    let ack = json!({ "ok": true }).to_string();
-                                                    let _ = stream0.queue_message(ack.as_bytes());
-                                                    flush_reliable_stream(&socket, *peer, cipher, stream0, 32).await;
-                                                }
-                                                "preview_frame" => {
-                                                    if req
-                                                        .preview_b64
-                                                        .as_ref()
-                                                        .is_some_and(|b| b.len() > MAX_PREVIEW_B64_LEN)
-                                                    {
-                                                        let err = json!({ "ok": false, "error": "preview payload too large" }).to_string();
-                                                        let _ = stream0.queue_message(err.as_bytes());
-                                                        flush_reliable_stream(&socket, *peer, cipher, stream0, 16).await;
-                                                        continue;
-                                                    }
-                                                    let screen_state = sanitize_screen_state(
-                                                        req.screen_state.as_deref().unwrap_or("unknown"),
-                                                    );
-                                                    let snap = HostPreviewSnapshot {
-                                                        room_id: room_id.clone(),
-                                                        host_id_pub_hex: current.host_id_pub_hex.clone(),
-                                                        screen_state: screen_state.clone(),
-                                                        locked: req.locked,
-                                                        width: req.width,
-                                                        height: req.height,
-                                                        captured_at_ms: if req.captured_at_ms == 0 {
-                                                            unix_now_ms()
-                                                        } else {
-                                                            req.captured_at_ms
-                                                        },
-                                                        preview_b64: req
-                                                            .preview_b64
-                                                            .filter(|s| !s.is_empty())
-                                                            .map(Arc::from),
-                                                    };
-                                                    current.locked = req.locked;
-                                                    current.screen_state = screen_state;
-                                                    let _ = hub.update_host_preview(*dir_id, snap);
-                                                    let ack = json!({ "ok": true }).to_string();
-                                                    let _ = stream0.queue_message(ack.as_bytes());
-                                                    flush_reliable_stream(&socket, *peer, cipher, stream0, 32).await;
-                                                }
-                                                "keepalive" => {
-                                                    let ack = json!({ "ok": true }).to_string();
-                                                    let _ = stream0.queue_message(ack.as_bytes());
-                                                    flush_reliable_stream(&socket, *peer, cipher, stream0, 32).await;
-                                                }
-                                                _ => {}
-                                            }
-                                        }
-                                        PersistentDirMode::Watch { watcher_id, .. } => {
-                                            match req.action.as_str() {
-                                                "ping" => {
-                                                    let ack = json!({ "ok": true, "event": "pong" }).to_string();
-                                                    let _ = stream0.queue_message(ack.as_bytes());
-                                                    flush_reliable_stream(&socket, *peer, cipher, stream0, 16).await;
-                                                }
-                                                "set_preview_quality" => {
-                                                    hub.update_preview_watcher_quality(
-                                                        *watcher_id,
-                                                        req.preview_quality.as_deref().unwrap_or("hd"),
-                                                    );
-                                                    let ack = json!({ "ok": true }).to_string();
-                                                    let _ = stream0.queue_message(ack.as_bytes());
-                                                    flush_reliable_stream(&socket, *peer, cipher, stream0, 16).await;
-                                                }
-                                                "keepalive" => {
-                                                    let ack = json!({ "ok": true }).to_string();
-                                                    let _ = stream0.queue_message(ack.as_bytes());
-                                                    flush_reliable_stream(&socket, *peer, cipher, stream0, 16).await;
-                                                }
-                                                _ => {}
-                                            }
-                                        }
+                                    if let Some(resp) = process_persistent_dir_request(&hub, &mut mode, req) {
+                                        let _ = stream0.queue_message(resp.as_bytes());
+                                        flush_reliable_stream(&socket, *peer, cipher, stream0, 32).await;
                                     }
                                 }
                             }

@@ -82,6 +82,14 @@ async fn set_state(
     send_critical_event(event_tx, SessionEvent::StateChanged(new_state)).await;
 }
 
+fn normalize_noise_mode(mode: TransportMode) -> TransportMode {
+    if mode == TransportMode::NoiseUdp {
+        TransportMode::NoiseUdp
+    } else {
+        TransportMode::Auto
+    }
+}
+
 const CLIENT_CTRL_WRITE_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[allow(clippy::too_many_arguments)]
@@ -97,7 +105,7 @@ async fn run_client_engine(
 ) {
     let is_noise_udp = credential.relay_config.is_noise_udp();
     let mut current_mode = if is_noise_udp {
-        TransportMode::NoiseUdp
+        normalize_noise_mode(config.transport_mode)
     } else {
         config.transport_mode
     };
@@ -289,7 +297,7 @@ async fn handle_attempt_error(
                     }
                     Some(SessionCommand::SwitchTransportMode(new_mode)) => {
                         let effective = if is_noise_udp {
-                            TransportMode::NoiseUdp
+                            normalize_noise_mode(new_mode)
                         } else {
                             new_mode
                         };
@@ -632,11 +640,12 @@ async fn drain_disconnect_while_connecting(
                 return Some(TransportModeOrDisconnect::Disconnect);
             }
             Some(SessionCommand::SwitchTransportMode(m)) => {
-                if is_noise_udp && m != TransportMode::NoiseUdp {
-                    tracing::debug!(requested = ?m, "ignoring incompatible transport mode switch on Noise-UDP endpoint");
-                    continue;
-                }
-                return Some(TransportModeOrDisconnect::Mode(m));
+                let effective = if is_noise_udp {
+                    normalize_noise_mode(m)
+                } else {
+                    m
+                };
+                return Some(TransportModeOrDisconnect::Mode(effective));
             }
             Some(SessionCommand::SetP2pEnabled(en)) => {
                 *p2p_enabled = en;
@@ -1386,10 +1395,13 @@ async fn run_active_client_loop(
                         break Ok(LoopExit::Disconnect);
                     }
                     Some(SessionCommand::SwitchTransportMode(new_mode)) => {
-                        if is_noise_udp && new_mode != TransportMode::NoiseUdp {
-                            tracing::debug!(requested = ?new_mode, "ignoring incompatible transport mode switch on Noise-UDP session");
-                        } else if *current_mode != new_mode {
-                            *current_mode = new_mode;
+                        let effective = if is_noise_udp {
+                            normalize_noise_mode(new_mode)
+                        } else {
+                            new_mode
+                        };
+                        if *current_mode != effective {
+                            *current_mode = effective;
                             break Ok(LoopExit::SwitchMode);
                         }
                     }

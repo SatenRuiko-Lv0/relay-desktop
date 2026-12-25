@@ -90,7 +90,7 @@ impl Default for HostConfig {
             capture_mode: CaptureMode::Auto,
             encoder_preference: EncoderPreference::Auto,
             input_mode: InputMode::Auto,
-            transport_mode: TransportMode::ForceQuic,
+            transport_mode: TransportMode::Auto,
             lan_probe: true,
             lan_listen: None,
             lan_include_loopback: false,
@@ -179,6 +179,12 @@ pub struct HostSettings {
     pub lan_probe: bool,
     #[serde(default)]
     pub fec_mode: FecMode,
+    #[serde(default = "default_relay_transport_mode")]
+    pub relay_transport_mode: String,
+}
+
+fn default_relay_transport_mode() -> String {
+    "auto".to_owned()
 }
 
 fn default_fps_60() -> u8 {
@@ -198,6 +204,7 @@ impl Default for HostSettings {
             allow_vps_key_connect: true,
             lan_probe: true,
             fec_mode: FecMode::Auto,
+            relay_transport_mode: default_relay_transport_mode(),
         }
     }
 }
@@ -211,6 +218,15 @@ impl HostSettings {
                     parsed.host_name = default_host_name();
                 }
                 parsed.fps = parsed.fps.clamp(15, 120);
+                parsed.relay_transport_mode = if parsed
+                    .relay_transport_mode
+                    .trim()
+                    .eq_ignore_ascii_case("udp")
+                {
+                    "udp".to_owned()
+                } else {
+                    "auto".to_owned()
+                };
                 return parsed;
             }
         }

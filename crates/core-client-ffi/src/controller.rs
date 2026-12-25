@@ -257,7 +257,11 @@ impl SessionController {
 
         let mut cfg = self.config.read().unwrap().clone();
         if cred.relay_config.is_noise_udp() {
-            cfg.transport_mode = core_transport::TransportMode::NoiseUdp;
+            cfg.transport_mode = if cfg.transport_mode == core_transport::TransportMode::NoiseUdp {
+                core_transport::TransportMode::NoiseUdp
+            } else {
+                core_transport::TransportMode::Auto
+            };
         }
         cfg.initial_session_mode = initial_session_mode;
         if is_preview {
@@ -869,6 +873,7 @@ impl SessionController {
     pub fn set_transport_mode(&self, mode: FfiTransportMode) -> Result<(), FfiError> {
         let transport_mode: core_transport::TransportMode = mode.into();
         self.config.write().unwrap().transport_mode = transport_mode;
+        self.connector.clear_route_cache();
 
         if let Some(handle) = self.active_session_handle() {
             let _ = bridge::block_on(async move {

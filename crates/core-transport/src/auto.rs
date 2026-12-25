@@ -10,6 +10,7 @@ use rand::Rng;
 
 use crate::error::TransportError;
 use crate::lan::LanTransport;
+use crate::noise_tcp::NoiseTcpTransport;
 use crate::noise_udp::NoiseUdpTransport;
 use crate::quic::{DialedQuicControl, QuicTransport};
 use crate::tcp_relay::RawTcpTransport;
@@ -44,6 +45,7 @@ const MAX_ROUTE_CACHE_ENTRIES: usize = 128;
 struct CachedRoute {
     prefer_wss_until: Option<Instant>,
     prefer_wss_for_tcp_until: Option<Instant>,
+    prefer_noise_udp_until: Option<Instant>,
     raw_tcp_fallback_reason: Option<String>,
     last_updated: Instant,
 }
@@ -53,6 +55,7 @@ impl CachedRoute {
         Self {
             prefer_wss_until: None,
             prefer_wss_for_tcp_until: None,
+            prefer_noise_udp_until: None,
             raw_tcp_fallback_reason: None,
             last_updated: now,
         }
@@ -61,6 +64,7 @@ impl CachedRoute {
     fn is_expired(&self, now: Instant) -> bool {
         self.prefer_wss_until.is_none_or(|exp| now >= exp)
             && self.prefer_wss_for_tcp_until.is_none_or(|exp| now >= exp)
+            && self.prefer_noise_udp_until.is_none_or(|exp| now >= exp)
     }
 }
 
@@ -134,7 +138,9 @@ impl NetworkRouteCache {
         let mut guard = self.entries.lock().unwrap();
         if let Some(entry) = guard.get_mut(key) {
             entry.prefer_wss_until = None;
-            if entry.prefer_wss_for_tcp_until.is_none() {
+            if entry.prefer_wss_for_tcp_until.is_none()
+                && entry.prefer_noise_udp_until.is_none()
+            {
                 guard.remove(key);
             }
         }
@@ -148,7 +154,9 @@ impl NetworkRouteCache {
                 Some(exp) if now < exp => true,
                 Some(_) => {
                     entry.prefer_wss_until = None;
-                    if entry.prefer_wss_for_tcp_until.is_none() {
+                    if entry.prefer_wss_for_tcp_until.is_none()
+                        && entry.prefer_noise_udp_until.is_none()
+                    {
                         guard.remove(key);
                     }
                     false
@@ -179,7 +187,7 @@ impl NetworkRouteCache {
         if let Some(entry) = guard.get_mut(key) {
             entry.prefer_wss_for_tcp_until = None;
             entry.raw_tcp_fallback_reason = None;
-            if entry.prefer_wss_until.is_none() {
+            if entry.prefer_wss_until.is_none() && entry.prefer_noise_udp_until.is_none() {
                 guard.remove(key);
             }
         }
@@ -194,7 +202,53 @@ impl NetworkRouteCache {
                 Some(_) => {
                     entry.prefer_wss_for_tcp_until = None;
                     entry.raw_tcp_fallback_reason = None;
-                    if entry.prefer_wss_until.is_none() {
+                    if entry.prefer_wss_until.is_none()
+                        && entry.prefer_noise_udp_until.is_none()
+                    {
+                        guard.remove(key);
+                    }
+                    false
+                }
+                None => false,
+            },
+            None => false,
+        }
+    }
+
+    /// Records that zero-cert `NoiseTcpTransport` (`9444/tcp`) fell back to `NoiseUdpTransport`
+    /// for `tcp_fallback_ttl` (60s default) so legacy UDP-only servers are not stalled per retry.
+    pub fn record_noise_tcp_fallback(&self, key: &RouteCacheKey, now: Instant) {
+        let expires_at = now + self.tcp_fallback_ttl;
+        let mut guard = self.entries.lock().unwrap();
+        evict_route_cache_if_full(&mut guard, key, now);
+        let entry = guard
+            .entry(key.clone())
+            .or_insert_with(|| CachedRoute::new(now));
+        entry.prefer_noise_udp_until = Some(expires_at);
+        entry.last_updated = now;
+    }
+
+    /// Clears any cached `NoiseTcp -> NoiseUdp` fallback entry after a healthy `NoiseTcp` connect.
+    pub fn record_noise_tcp_ok(&self, key: &RouteCacheKey) {
+        let mut guard = self.entries.lock().unwrap();
+        if let Some(entry) = guard.get_mut(key) {
+            entry.prefer_noise_udp_until = None;
+            if entry.prefer_wss_until.is_none() && entry.prefer_wss_for_tcp_until.is_none() {
+                guard.remove(key);
+            }
+        }
+    }
+
+    /// Returns `true` iff `key` has an unexpired `prefer_noise_udp_until` entry at `now`.
+    pub fn should_skip_noise_tcp(&self, key: &RouteCacheKey, now: Instant) -> bool {
+        let mut guard = self.entries.lock().unwrap();
+        match guard.get_mut(key) {
+            Some(entry) => match entry.prefer_noise_udp_until {
+                Some(exp) if now < exp => true,
+                Some(_) => {
+                    entry.prefer_noise_udp_until = None;
+                    if entry.prefer_wss_until.is_none() && entry.prefer_wss_for_tcp_until.is_none()
+                    {
                         guard.remove(key);
                     }
                     false
@@ -261,7 +315,41 @@ impl AutoTransport {
         cache: &NetworkRouteCache,
     ) -> Result<Box<dyn Transport>, TransportError> {
         let key = RouteCacheKey::from_config(&config);
-        if config.endpoint.is_noise_udp() || config.mode == TransportMode::NoiseUdp {
+        if config.endpoint.is_noise_udp() {
+            let lan_cfg = config.clone();
+            if config.mode == TransportMode::NoiseUdp {
+                let noise = NoiseUdpTransport::connect_control(config).await?;
+                return Ok(wrap_lan(noise, &lan_cfg));
+            }
+            if !cache.should_skip_noise_tcp(&key, Instant::now()) {
+                let tcp_cfg = config.clone();
+                match NoiseTcpTransport::connect_control_with_timeout(
+                    tcp_cfg,
+                    Duration::from_millis(3000),
+                )
+                .await
+                {
+                    Ok(tcp) => {
+                        cache.record_noise_tcp_ok(&key);
+                        return Ok(wrap_lan(tcp, &lan_cfg));
+                    }
+                    Err(e @ TransportError::RelayAuthRejected { .. })
+                    | Err(e @ TransportError::InsecureNonLocalRejected(_)) => return Err(e),
+                    Err(tcp_err) => {
+                        tracing::warn!(
+                            error = %tcp_err,
+                            "NoiseTcpTransport unavailable on port; falling back to NoiseUdpTransport"
+                        );
+                        let noise = NoiseUdpTransport::connect_control(config).await?;
+                        cache.record_noise_tcp_fallback(&key, Instant::now());
+                        return Ok(wrap_lan(noise, &lan_cfg));
+                    }
+                }
+            }
+            let noise = NoiseUdpTransport::connect_control(config).await?;
+            return Ok(wrap_lan(noise, &lan_cfg));
+        }
+        if config.mode == TransportMode::NoiseUdp {
             let lan_cfg = config.clone();
             let noise = NoiseUdpTransport::connect_control(config).await?;
             return Ok(wrap_lan(noise, &lan_cfg));

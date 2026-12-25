@@ -278,7 +278,7 @@ internal fun formatHistoryTransportLabel(
         FfiTransportKind.NOISE_UDP_LAN_DIRECT -> "LAN 直连"
         FfiTransportKind.NOISE_UDP -> "0-RTT UDP"
         FfiTransportKind.QUIC -> "UDP 中继"
-        FfiTransportKind.TCP_RELAY,
+        FfiTransportKind.TCP_RELAY -> "0-RTT TCP"
         FfiTransportKind.WSS -> "中继"
         FfiTransportKind.MOCK,
         null -> ""

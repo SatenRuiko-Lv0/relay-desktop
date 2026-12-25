@@ -1097,17 +1097,75 @@ internal fun UuRightControlDrawer(
                                     ) {
                                         Column(modifier = Modifier.weight(1f)) {
                                             Text(
-                                                text = "仅走 UDP 中继",
+                                                text = "仅走中继",
                                                 color = Color.White,
                                                 fontSize = 12.5.sp,
                                                 fontWeight = FontWeight.SemiBold,
                                             )
                                             Text(
-                                                text = "跳过 P2P 探测，全程走 UDP 0-RTT 中继（即时生效）",
+                                                text = "跳过 P2P 探测，全程走零证书 0-RTT 中继（即时生效）",
                                                 color = if (!p2pEnabled) Color(0xFFE5E7EB) else Color(0xFFA1A1AA),
                                                 fontSize = 10.sp,
                                             )
                                         }
+                                    }
+                                }
+                            }
+
+                            Text("中继协议", color = Color(0xFFA1A1AA), fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                val isUdpMode = transportMode == FfiTransportMode.NOISE_UDP
+                                RemoteGlassTileSurface(
+                                    active = !isUdpMode,
+                                    accentColor = Color.White,
+                                    shape = OverlayGlassCardShape14,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 38.dp)
+                                        .testTag("DrawerRelayProtoTcp")
+                                        .clickable {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            onSetTransportMode(FfiTransportMode.AUTO)
+                                        },
+                                ) {
+                                    Box(
+                                        modifier = Modifier.fillMaxWidth().padding(vertical = 9.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = "0-RTT TCP",
+                                            color = Color.White,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
+                                }
+                                RemoteGlassTileSurface(
+                                    active = isUdpMode,
+                                    accentColor = Color.White,
+                                    shape = OverlayGlassCardShape14,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 38.dp)
+                                        .testTag("DrawerRelayProtoUdp")
+                                        .clickable {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            onSetTransportMode(FfiTransportMode.NOISE_UDP)
+                                        },
+                                ) {
+                                    Box(
+                                        modifier = Modifier.fillMaxWidth().padding(vertical = 9.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = "0-RTT UDP",
+                                            color = Color.White,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
                                     }
                                 }
                             }

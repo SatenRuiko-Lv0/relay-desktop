@@ -260,7 +260,7 @@ internal fun formatTransportLabel(
     FfiDirectPathKind.NONE -> when (kind) {
         FfiTransportKind.NOISE_UDP -> "0-RTT UDP"
         FfiTransportKind.QUIC -> "UDP 中继"
-        FfiTransportKind.TCP_RELAY -> "TCP 中继"
+        FfiTransportKind.TCP_RELAY -> "0-RTT TCP"
         FfiTransportKind.WSS -> "WSS 中继"
         FfiTransportKind.TCP_LAN_DIRECT,
         FfiTransportKind.WSS_LAN_DIRECT,

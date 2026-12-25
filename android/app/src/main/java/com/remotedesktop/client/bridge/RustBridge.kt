@@ -285,6 +285,7 @@ class RustBridge internal constructor(
         private const val TAG = "RustBridge"
         private const val KEY_P2P_ENABLED = "p2p_enabled"
         private const val KEY_FEC_MODE = "fec_mode"
+        private const val KEY_RELAY_PROTOCOL_MODE = "relay_protocol_mode"
         private const val NETWORK_CHANGED_DEBOUNCE_MS = 400L
         private const val DROPPABLE_INPUT_QUEUE_CAPACITY = 64
         private const val DEEP_LINK_MAX_ATTEMPTS = 3
@@ -454,7 +455,12 @@ class RustBridge internal constructor(
     private val _deviceId = MutableStateFlow("")
     val deviceId: StateFlow<String> = _deviceId.asStateFlow()
 
-    private val _transportMode = MutableStateFlow(FfiTransportMode.FORCE_QUIC)
+    private val _transportMode = MutableStateFlow(
+        when (prefs?.getString(KEY_RELAY_PROTOCOL_MODE, "auto")?.lowercase()) {
+            "udp" -> FfiTransportMode.NOISE_UDP
+            else -> FfiTransportMode.AUTO
+        },
+    )
     val transportMode: StateFlow<FfiTransportMode> = _transportMode.asStateFlow()
 
     private val _p2pEnabled = MutableStateFlow(prefs?.getBoolean(KEY_P2P_ENABLED, true) ?: true)
@@ -1091,10 +1097,11 @@ class RustBridge internal constructor(
                                 }
                                 _deviceId.value = created.deviceId()
                                 _pairedHosts.value = created.listPairedHosts()
-                                if (created.transportMode() != FfiTransportMode.FORCE_QUIC) {
-                                    runCatching { created.setTransportMode(FfiTransportMode.FORCE_QUIC) }
+                                val desiredMode = _transportMode.value
+                                if (created.transportMode() != desiredMode) {
+                                    runCatching { created.setTransportMode(desiredMode) }
                                 }
-                                _transportMode.value = FfiTransportMode.FORCE_QUIC
+                                _transportMode.value = desiredMode
                                 _sessionState.value = created.state()
                                 val saved = runCatching { created.loadSavedRelayConfig() }.getOrNull()
                                 if (saved != null && (saved.uri.startsWith("rp-udp://") || saved.uri.startsWith("rp-cfg://"))) {
@@ -2422,9 +2429,14 @@ class RustBridge internal constructor(
     }
 
     fun setTransportMode(mode: FfiTransportMode) {
+        val persisted = if (mode == FfiTransportMode.NOISE_UDP) "udp" else "auto"
+        _transportMode.value = mode
+        prefs?.edit()?.putString(KEY_RELAY_PROTOCOL_MODE, persisted)?.apply()
+        if (closed.get()) return
         scope.launch {
             val ctrl = controller ?: return@launch
             try {
+                runCatching { ctrl.clearRouteCache() }
                 ctrl.setTransportMode(mode)
                 _transportMode.value = ctrl.transportMode()
                 _lastError.value = null
@@ -2472,15 +2484,10 @@ class RustBridge internal constructor(
     fun selectSimplifiedNetworkMode(p2pDirect: Boolean) {
         _p2pEnabled.value = p2pDirect
         prefs?.edit()?.putBoolean(KEY_P2P_ENABLED, p2pDirect)?.apply()
-        _transportMode.value = FfiTransportMode.FORCE_QUIC
         if (closed.get()) return
         scope.launch {
             val ctrl = controller ?: return@launch
             try {
-                if (ctrl.transportMode() != FfiTransportMode.FORCE_QUIC) {
-                    ctrl.setTransportMode(FfiTransportMode.FORCE_QUIC)
-                }
-                _transportMode.value = ctrl.transportMode()
                 ctrl.setP2pEnabled(p2pDirect)
                 _lastError.value = null
             } catch (t: Throwable) {

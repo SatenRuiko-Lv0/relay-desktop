@@ -5,7 +5,10 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use core_proto::{Channel, RelayRegisterPacket, RelayReply, RelayStatus, Role, RELAY_REPLY_MAGIC};
+use core_proto::{
+    Channel, RelayRegisterPacket, RelayReply, RelayStatus, Role, NOISE_NO_DGRAM_CAP_TAG,
+    RELAY_REPLY_MAGIC,
+};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpStream;
@@ -13,7 +16,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch, OwnedSemaphorePermit, Semapho
 
 use crate::geo::{GeoAccessGuard, GeoPolicyMode, GeoPolicyStatus};
 
-const CONTROL_OUTBOUND_CAP: usize = 128;
+const CONTROL_OUTBOUND_CAP: usize = 512;
 /// Tight anti-bufferbloat media queue cap aligned with `MAX_EARLY_HOST_MEDIA_FRAMES` (32 frames)
 /// so early buffered host media frames never drop mid-GOP when a client attaches.
 const MEDIA_OUTBOUND_CAP: usize = 128;
@@ -288,9 +291,9 @@ impl PeerHandle {
         }
     }
 
-    fn send_peer_paired_notice(&self, peer_conn_id: u64) {
+    fn send_peer_paired_notice(&self, peer_conn_id: u64, no_dgram: bool) {
         if self.channel == Channel::Control {
-            let reply = if self.role == Role::Host {
+            let mut reply = if self.role == Role::Host {
                 RelayReply::with_peer_conn_id(RelayStatus::PeerPaired, "peer paired", peer_conn_id)
             } else {
                 RelayReply {
@@ -298,6 +301,9 @@ impl PeerHandle {
                     reason: "peer paired".to_string(),
                 }
             };
+            if no_dgram && self.quic_conn_id.is_some() {
+                append_no_dgram_tag(&mut reply.reason);
+            }
             let _ = self.tx.try_send(RelayOutbound::NoticeReply(reply));
         }
     }
@@ -314,6 +320,19 @@ impl PeerHandle {
         };
         let _ = self.tx.try_send(RelayOutbound::Close(reply));
     }
+}
+
+fn append_no_dgram_tag(reason: &mut String) {
+    if !reason.contains(NOISE_NO_DGRAM_CAP_TAG) {
+        if !reason.is_empty() {
+            reason.push(';');
+        }
+        reason.push_str(NOISE_NO_DGRAM_CAP_TAG);
+    }
+}
+
+fn is_cross_transport_no_dgram(a: &PeerHandle, b: &PeerHandle) -> bool {
+    a.quic_conn_id.is_some() != b.quic_conn_id.is_some()
 }
 
 struct ControlPair {
@@ -1689,7 +1708,8 @@ impl RelayHub {
                         if let Some(client) = room.pop_non_colliding_pending_client() {
                             handle.link_with(&client, bytes_relayed);
                             let conn_id = client.conn_id;
-                            client.send_peer_paired_notice(conn_id);
+                            let no_dgram = is_cross_transport_no_dgram(&handle, &client);
+                            client.send_peer_paired_notice(conn_id, no_dgram);
                             let pair = ControlPair {
                                 host: handle,
                                 client,
@@ -1697,16 +1717,21 @@ impl RelayHub {
                                 from_standby: true,
                                 media_ever_bound: false,
                             };
+                            let host_is_dgram = pair.host.quic_conn_id.is_some();
                             if room.active_pair.is_none() {
                                 room.active_pair = Some(pair);
                             } else {
                                 room.extra_pairs.insert(conn_id, pair);
                             }
-                            return RelayReply::with_peer_conn_id(
+                            let mut reply = RelayReply::with_peer_conn_id(
                                 RelayStatus::PeerPaired,
                                 "peer paired",
                                 conn_id,
                             );
+                            if no_dgram && host_is_dgram {
+                                append_no_dgram_tag(&mut reply.reason);
+                            }
+                            return reply;
                         }
                     }
                     if let Some(old) = room.host_standby.replace(handle) {
@@ -1739,7 +1764,8 @@ impl RelayHub {
                             let client = room.pending_clients.remove(pos).expect("position valid");
                             handle.link_with(&client, bytes_relayed);
                             let conn_id = handle.conn_id;
-                            client.send_peer_paired_notice(conn_id);
+                            let no_dgram = is_cross_transport_no_dgram(&handle, &client);
+                            client.send_peer_paired_notice(conn_id, no_dgram);
                             let pair = ControlPair {
                                 host: handle,
                                 client,
@@ -1747,6 +1773,7 @@ impl RelayHub {
                                 from_standby: false,
                                 media_ever_bound: false,
                             };
+                            let host_is_dgram = pair.host.quic_conn_id.is_some();
                             if room.active_pair.is_none() {
                                 room.active_pair = Some(pair);
                             } else {
@@ -1765,11 +1792,15 @@ impl RelayHub {
                                 }
                                 room.extra_pairs.insert(conn_id, pair);
                             }
-                            return RelayReply::with_peer_conn_id(
+                            let mut reply = RelayReply::with_peer_conn_id(
                                 RelayStatus::PeerPaired,
                                 "peer paired",
                                 conn_id,
                             );
+                            if no_dgram && host_is_dgram {
+                                append_no_dgram_tag(&mut reply.reason);
+                            }
+                            return reply;
                         }
                     }
                     if !room.host_by_conn.contains_key(&handle.conn_id)
@@ -1808,7 +1839,8 @@ impl RelayHub {
                     if let Some(host) = room.host_by_conn.remove(&handle.conn_id) {
                         handle.link_with(&host, bytes_relayed);
                         let conn_id = handle.conn_id;
-                        host.send_peer_paired_notice(conn_id);
+                        let no_dgram = is_cross_transport_no_dgram(&handle, &host);
+                        host.send_peer_paired_notice(conn_id, no_dgram);
                         let pair = ControlPair {
                             host,
                             client: handle,
@@ -1816,6 +1848,7 @@ impl RelayHub {
                             from_standby: false,
                             media_ever_bound: false,
                         };
+                        let client_is_dgram = pair.client.quic_conn_id.is_some();
                         if room.active_pair.is_none() {
                             room.active_pair = Some(pair);
                         } else {
@@ -1834,10 +1867,14 @@ impl RelayHub {
                             }
                             room.extra_pairs.insert(conn_id, pair);
                         }
-                        return RelayReply {
+                        let mut reply = RelayReply {
                             status: RelayStatus::PeerPaired,
                             reason: "peer paired".to_string(),
                         };
+                        if no_dgram && client_is_dgram {
+                            append_no_dgram_tag(&mut reply.reason);
+                        }
+                        return reply;
                     }
                 }
 
@@ -1854,7 +1891,8 @@ impl RelayHub {
                     if let Some(host) = room.host_standby.take() {
                         handle.link_with(&host, bytes_relayed);
                         let conn_id = handle.conn_id;
-                        host.send_peer_paired_notice(conn_id);
+                        let no_dgram = is_cross_transport_no_dgram(&handle, &host);
+                        host.send_peer_paired_notice(conn_id, no_dgram);
                         let pair = ControlPair {
                             host,
                             client: handle,
@@ -1862,15 +1900,20 @@ impl RelayHub {
                             from_standby: true,
                             media_ever_bound: false,
                         };
+                        let client_is_dgram = pair.client.quic_conn_id.is_some();
                         if room.active_pair.is_none() {
                             room.active_pair = Some(pair);
                         } else {
                             room.extra_pairs.insert(conn_id, pair);
                         }
-                        return RelayReply {
+                        let mut reply = RelayReply {
                             status: RelayStatus::PeerPaired,
                             reason: "peer paired".to_string(),
                         };
+                        if no_dgram && client_is_dgram {
+                            append_no_dgram_tag(&mut reply.reason);
+                        }
+                        return reply;
                     }
                 }
 
@@ -1945,13 +1988,19 @@ impl RelayHub {
                 }
                 if let Some(host_m) = room.waiting_host_media.remove(&handle.conn_id) {
                     let cid = handle.conn_id;
+                    let no_dgram = is_cross_transport_no_dgram(&handle, &host_m);
+                    let client_is_dgram = handle.quic_conn_id.is_some();
                     handle.link_with(&host_m, bytes_relayed);
                     room.media_pairs.insert(cid, (host_m, handle));
                     room.mark_media_bound(cid);
-                    RelayReply {
+                    let mut reply = RelayReply {
                         status: RelayStatus::MediaBound,
                         reason: "media bound".to_string(),
+                    };
+                    if no_dgram && client_is_dgram {
+                        append_no_dgram_tag(&mut reply.reason);
                     }
+                    reply
                 } else {
                     let cid = handle.conn_id;
                     room.waiting_client_media.insert(cid, handle);
@@ -2014,13 +2063,19 @@ impl RelayHub {
                 };
 
                 if let Some(client_m) = room.waiting_client_media.remove(&eff_conn_id) {
+                    let no_dgram = is_cross_transport_no_dgram(&handle, &client_m);
+                    let host_is_dgram = handle.quic_conn_id.is_some();
                     handle.link_with(&client_m, bytes_relayed);
                     room.media_pairs.insert(eff_conn_id, (handle, client_m));
                     room.mark_media_bound(eff_conn_id);
-                    RelayReply {
+                    let mut reply = RelayReply {
                         status: RelayStatus::MediaBound,
                         reason: "media bound".to_string(),
+                    };
+                    if no_dgram && host_is_dgram {
+                        append_no_dgram_tag(&mut reply.reason);
                     }
+                    reply
                 } else {
                     room.waiting_host_media.insert(eff_conn_id, handle);
                     room.mark_media_bound(eff_conn_id);
@@ -2049,8 +2104,9 @@ impl RelayHub {
                         "client disconnected",
                     )));
                     fresh_host.link_with(&next_client, bytes_relayed);
-                    fresh_host.send_peer_paired_notice(next_conn_id);
-                    next_client.send_peer_paired_notice(next_conn_id);
+                    let no_dgram = is_cross_transport_no_dgram(&fresh_host, &next_client);
+                    fresh_host.send_peer_paired_notice(next_conn_id, no_dgram);
+                    next_client.send_peer_paired_notice(next_conn_id, no_dgram);
                     let new_pair = ControlPair {
                         host: fresh_host,
                         client: next_client,
@@ -2067,8 +2123,9 @@ impl RelayHub {
                     pair.host
                         .send_notice(RelayStatus::PeerDisconnected, "client disconnected");
                     pair.host.link_with(&next_client, bytes_relayed);
-                    pair.host.send_peer_paired_notice(next_conn_id);
-                    next_client.send_peer_paired_notice(next_conn_id);
+                    let no_dgram = is_cross_transport_no_dgram(&pair.host, &next_client);
+                    pair.host.send_peer_paired_notice(next_conn_id, no_dgram);
+                    next_client.send_peer_paired_notice(next_conn_id, no_dgram);
                     let new_pair = ControlPair {
                         host: pair.host,
                         client: next_client,
@@ -2103,8 +2160,9 @@ impl RelayHub {
             {
                 let next_client = room.pending_clients.remove(pos).unwrap();
                 pair.host.link_with(&next_client, bytes_relayed);
-                pair.host.send_peer_paired_notice(pair.conn_id);
-                next_client.send_peer_paired_notice(pair.conn_id);
+                let no_dgram = is_cross_transport_no_dgram(&pair.host, &next_client);
+                pair.host.send_peer_paired_notice(pair.conn_id, no_dgram);
+                next_client.send_peer_paired_notice(pair.conn_id, no_dgram);
                 let new_pair = ControlPair {
                     host: pair.host,
                     client: next_client,

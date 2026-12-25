@@ -81,6 +81,7 @@ import kotlin.math.roundToInt
 import uniffi.core_client_ffi.FfiFecMode
 import uniffi.core_client_ffi.FfiGeoPolicyMode
 import uniffi.core_client_ffi.FfiRelayConfig
+import uniffi.core_client_ffi.FfiTransportMode
 import uniffi.core_client_ffi.FfiVpsRegion
 
 private val NetworkModeCardShape = ContinuousRoundedRectangle(15.dp)
@@ -119,6 +120,8 @@ internal fun SettingsTabScreen(
     onClearRelayUri: () -> Unit,
     savedUnlockHostCount: Int = 0,
     onClearAllUnlockCredentials: () -> Unit = {},
+    transportMode: FfiTransportMode = FfiTransportMode.AUTO,
+    onSetTransportMode: (FfiTransportMode) -> Unit = {},
     fecMode: FfiFecMode = FfiFecMode.AUTO,
     onSelectFecMode: (FfiFecMode) -> Unit = {},
     isActiveTab: Boolean = true,
@@ -315,6 +318,8 @@ internal fun SettingsTabScreen(
                     onOpenVpsConfig = onOpenVpsConfig,
                     onClearRelayUri = onClearRelayUri,
                     onClearAllUnlockCredentials = onClearAllUnlockCredentials,
+                    transportMode = transportMode,
+                    onSetTransportMode = onSetTransportMode,
                     fecMode = fecMode,
                     onSelectFecMode = onSelectFecMode,
                 )
@@ -1019,6 +1024,8 @@ private fun SettingsNetworkNodeSubPage(
     onOpenVpsConfig: () -> Unit,
     onClearRelayUri: () -> Unit,
     onClearAllUnlockCredentials: () -> Unit,
+    transportMode: FfiTransportMode = FfiTransportMode.AUTO,
+    onSetTransportMode: (FfiTransportMode) -> Unit = {},
     fecMode: FfiFecMode = FfiFecMode.AUTO,
     onSelectFecMode: (FfiFecMode) -> Unit = {},
 ) {
@@ -1075,7 +1082,7 @@ private fun SettingsNetworkNodeSubPage(
                     }
                     SimplifiedNetworkModeOption(
                         title = "智能直连 (推荐)",
-                        subtitle = "自动探测局域网 / IPv6 / IPv4 直连，失败无感回退 UDP 0-RTT 中继",
+                        subtitle = "自动探测局域网 / IPv6 / IPv4 直连，失败无感回退零证书 0-RTT 中继",
                         selected = p2pEnabled,
                         accent = accent,
                         isDark = isDark,
@@ -1083,13 +1090,33 @@ private fun SettingsNetworkNodeSubPage(
                         onClick = { onSelectNetworkMode(true) },
                     )
                     SimplifiedNetworkModeOption(
-                        title = "仅走 UDP 中继",
-                        subtitle = "跳过 P2P 探测，全程走单端口 Noise-IKpsk2 UDP 0-RTT（9444/UDP）",
+                        title = "仅走中继",
+                        subtitle = "跳过 P2P 探测，全程走单端口零证书 0-RTT 中继（9444 端口）",
                         selected = !p2pEnabled,
                         accent = accent,
                         isDark = isDark,
                         modifier = Modifier.testTag("SettingsNetworkModeRelay"),
                         onClick = { onSelectNetworkMode(false) },
+                    )
+                    HorizontalDivider(color = colors.outlineVariant, modifier = Modifier.padding(top = 4.dp))
+                    Text(
+                        text = "中继传输协议",
+                        color = colors.onSurface,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    val relayModes = remember { listOf(FfiTransportMode.AUTO, FfiTransportMode.NOISE_UDP) }
+                    SegmentedOptionRow(
+                        options = listOf("零证书 TCP (推荐)", "纯 UDP 0-RTT"),
+                        selectedIndex = if (transportMode == FfiTransportMode.NOISE_UDP) 1 else 0,
+                        accent = accent,
+                        onSelect = { idx -> onSetTransportMode(relayModes.getOrElse(idx) { FfiTransportMode.AUTO }) },
+                    )
+                    Text(
+                        text = "VLESS/代理环境下推荐零证书 TCP，避免 XUDP 丢包；旧服务端会自动无感回退 UDP",
+                        color = colors.onSurfaceVariant,
+                        fontSize = 11.5.sp,
+                        lineHeight = 16.sp,
                     )
                     HorizontalDivider(color = colors.outlineVariant, modifier = Modifier.padding(top = 4.dp))
                     Text(

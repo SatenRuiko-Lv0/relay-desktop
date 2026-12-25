@@ -232,7 +232,11 @@ pub async fn pair_with_bundle(
             bundle.relay_config.clone(),
         );
         tcfg.mode = if bundle.relay_config.is_noise_udp() {
-            core_transport::TransportMode::NoiseUdp
+            if config.transport_mode == core_transport::TransportMode::NoiseUdp {
+                core_transport::TransportMode::NoiseUdp
+            } else {
+                core_transport::TransportMode::Auto
+            }
         } else {
             config.transport_mode
         };

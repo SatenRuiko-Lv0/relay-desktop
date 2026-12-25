@@ -293,10 +293,15 @@ impl HostTransportAcceptor for RelayHostAcceptor {
                 conn_id,
                 self.endpoint.clone(),
             );
+            let requested_mode = *self.mode.read().unwrap();
             tcfg.mode = if self.endpoint.is_noise_udp() {
-                TransportMode::NoiseUdp
+                if requested_mode == TransportMode::NoiseUdp {
+                    TransportMode::NoiseUdp
+                } else {
+                    TransportMode::Auto
+                }
             } else {
-                *self.mode.read().unwrap()
+                requested_mode
             };
             tcfg.lan_listen_addr = *self.lan_listen_addr.read().unwrap();
             tcfg.lan_include_loopback = self

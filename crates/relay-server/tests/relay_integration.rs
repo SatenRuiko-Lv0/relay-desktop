@@ -3854,7 +3854,10 @@ async fn noise_only_single_port_0rtt_silent_drop_dir_preview_migration_and_dgram
     let running = start_relay_server(cfg.clone(), Some(cfg_path.clone()))
         .await
         .expect("start_relay_server noise_only succeeds");
-    assert!(running.wss_v6_addr.is_none());
+    assert_eq!(running.wss_addr.port(), running.quic_addr.port());
+    if let Some(wss_v6) = running.wss_v6_addr {
+        assert_eq!(wss_v6.port(), running.quic_addr.port());
+    }
 
     let (_, server_pub) = cfg.noise_keypair().unwrap();
     let psk = derive_psk_bytes(&cfg.relay_token);

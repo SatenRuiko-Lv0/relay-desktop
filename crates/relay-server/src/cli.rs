@@ -21,6 +21,10 @@ use crate::config::{
 };
 use crate::geo::{detect_vps_region_async, GeoAccessGuard, GeoPolicyMode, VpsRegion};
 use crate::hub::RelayHub;
+use crate::noise_tcp::{
+    bind_companion_ipv6_noise_tcp_listener, bind_noise_tcp_listener,
+    run_noise_tcp_listener_with_shared,
+};
 use crate::noise_udp::{
     bind_companion_ipv6_noise_udp_socket, bind_noise_udp_socket,
     run_noise_udp_listener_with_shared, NoiseSharedState,
@@ -415,6 +419,23 @@ pub async fn start_relay_server(
         };
         let udp_v6_addr = udp_v6_sock.as_ref().and_then(|s| s.local_addr().ok());
 
+        let tcp_bind_addr = SocketAddr::new(cfg.quic_listen.ip(), udp_addr.port());
+        let tcp_listener = bind_noise_tcp_listener(tcp_bind_addr)?;
+        let tcp_addr = tcp_listener.local_addr()?;
+        let tcp_v6_listener = if tcp_addr.is_ipv4() && tcp_addr.ip().is_unspecified() {
+            let v6 = bind_companion_ipv6_noise_tcp_listener(tcp_addr.port());
+            if v6.is_none() {
+                info!(
+                    port = tcp_addr.port(),
+                    "companion IPv6 Noise-TCP socket unavailable on this host; continuing IPv4-only"
+                );
+            }
+            v6
+        } else {
+            None
+        };
+        let tcp_v6_addr = tcp_v6_listener.as_ref().and_then(|s| s.local_addr().ok());
+
         let admin_listener = TcpListener::bind(cfg.admin_listen)
             .await
             .with_context(|| format!("failed to bind admin_listen {}", cfg.admin_listen))?;
@@ -453,6 +474,28 @@ pub async fn start_relay_server(
                 }
             })
         });
+        let hub_tv4 = std::sync::Arc::clone(&hub);
+        let rx_tv4 = shutdown_rx.clone();
+        let ns_tv4 = std::sync::Arc::clone(&noise_shared);
+        let tcp_v4_task = tokio::spawn(async move {
+            if let Err(err) =
+                run_noise_tcp_listener_with_shared(tcp_listener, server_priv, server_pub, hub_tv4, ns_tv4, rx_tv4).await
+            {
+                tracing::error!(error = %err, "noise_tcp listener exited with error");
+            }
+        });
+        let tcp_v6_task = tcp_v6_listener.map(|s| {
+            let hub_tv6 = std::sync::Arc::clone(&hub);
+            let rx_tv6 = shutdown_rx.clone();
+            let ns_tv6 = std::sync::Arc::clone(&noise_shared);
+            tokio::spawn(async move {
+                if let Err(err) =
+                    run_noise_tcp_listener_with_shared(s, server_priv, server_pub, hub_tv6, ns_tv6, rx_tv6).await
+                {
+                    tracing::error!(error = %err, "ipv6 noise_tcp listener exited with error");
+                }
+            })
+        });
         let geo_task = spawn_geo_refresh(geo_guard, cfg.public_host.clone(), shutdown_rx.clone());
         let admin_rx = shutdown_rx;
         let admin_task = tokio::spawn(async move {
@@ -466,28 +509,35 @@ pub async fn start_relay_server(
                     let _ = t.await;
                 }
             };
+            let tv6_fut = async {
+                if let Some(t) = tcp_v6_task {
+                    let _ = t.await;
+                }
+            };
             let geo_fut = async {
                 if let Some(t) = geo_task {
                     let _ = t.await;
                 }
             };
-            let _ = tokio::join!(v4_task, v6_fut, geo_fut, admin_task);
+            let _ = tokio::join!(v4_task, v6_fut, tcp_v4_task, tv6_fut, geo_fut, admin_task);
         });
 
         info!(
-            mode = "noise_udp_0rtt",
+            mode = "noise_dual_0rtt",
+            tcp = %tcp_addr,
+            tcp_v6 = ?tcp_v6_addr,
             udp = %udp_addr,
             udp_v6 = ?udp_v6_addr,
             admin = %admin_addr,
             vps_region = %geo_status.vps_region,
             geo_policy_configured = %geo_status.configured,
             geo_policy_effective = %geo_status.effective,
-            "relay-server listening (single-port zero-cert Noise-IKpsk2 0-RTT UDP)"
+            "relay-server listening (single-port zero-cert Noise-IKpsk2 0-RTT TCP+UDP dual-mode)"
         );
 
         return Ok(RunningRelay {
-            wss_addr: cfg.wss_listen,
-            wss_v6_addr: None,
+            wss_addr: tcp_addr,
+            wss_v6_addr: tcp_v6_addr,
             quic_addr: udp_addr,
             quic_v6_addr: udp_v6_addr,
             admin_addr,
