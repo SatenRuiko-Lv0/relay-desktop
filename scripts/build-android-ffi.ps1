@@ -171,6 +171,22 @@ try {
         throw "Missing or empty generated Kotlin file: $ktFile"
     }
 
+    if ($Profile -eq "release") {
+        $llvmStrip = Join-Path $env:ANDROID_NDK_HOME "toolchains\llvm\prebuilt\windows-x86_64\bin\llvm-strip.exe"
+        if (-not (Test-Path -LiteralPath $llvmStrip)) {
+            throw "Missing NDK llvm-strip: $llvmStrip"
+        }
+        foreach ($so in $builtLibs) {
+            $beforeBytes = (Get-Item -LiteralPath $so).Length
+            & $llvmStrip --strip-all $so
+            if ($LASTEXITCODE -ne 0) {
+                throw "llvm-strip failed for $so with exit code $LASTEXITCODE"
+            }
+            $afterBytes = (Get-Item -LiteralPath $so).Length
+            Write-Host "[build-android-ffi] Stripped $so : $beforeBytes -> $afterBytes bytes"
+        }
+    }
+
     Write-Host "[build-android-ffi] Generated artifacts:"
     foreach ($so in $builtLibs) {
         Write-Host "  - $so"

@@ -537,7 +537,7 @@ object RootHostDaemon {
                     codec.configure(tunedFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 } catch (_: Throwable) {
                     // Release the faulted instance and recreate cleanly before configuring baseFormat
-                    runCatching { codec?.release() }
+                    runCatching { codec.release() }
                     val fallbackCodec = MediaCodec.createEncoderByType(mime)
                     codec = fallbackCodec
                     fallbackCodec.configure(baseFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)

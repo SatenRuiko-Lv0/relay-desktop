@@ -424,6 +424,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
         )
+        rustBridge.setDirectPullDetachHook { mediaPipeline.detachDirectPull() }
         audioPipeline = AudioPipeline().apply {
             setMuted(!appPreferences.settings.value.enableRemoteAudio)
         }
@@ -950,6 +951,7 @@ class MainActivity : ComponentActivity() {
         mediaPipeline.detachDirectPull()
         mediaPipeline.stop()
         audioPipeline.stop()
+        rustBridge.setDirectPullDetachHook(null)
         rustBridge.close()
         super.onDestroy()
     }
