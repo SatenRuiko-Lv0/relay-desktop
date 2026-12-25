@@ -1301,7 +1301,9 @@ impl AsyncUdpSocket for LanProbeDemuxSocket {
     }
 
     fn max_receive_segments(&self) -> usize {
-        self.inner.max_receive_segments()
+        // Disable UDP GRO coalescing on the demux socket so coalesced `LanProbe` datagrams
+        // (`len > 64`) never bypass `is_non_quic_packet` and get dropped.
+        1
     }
 
     fn may_fragment(&self) -> bool {
@@ -2840,7 +2842,6 @@ impl QuicDirectMedia {
             }
             .into());
         }
-        let framed = encode_quic_record(record)?;
         let mut closed_rx = self.closed_tx.subscribe();
         if *closed_rx.borrow() {
             return Err(TransportError::Closed);
@@ -2864,7 +2865,10 @@ impl QuicDirectMedia {
         let write_outcome: Result<(), TransportError> = tokio::select! {
             biased;
             _ = wait_watch_true(&mut closed_rx) => Err(TransportError::Closed),
-            timed = tokio::time::timeout(LAN_CONTROL_WRITE_TIMEOUT, send.write_all(&framed)) => {
+            timed = tokio::time::timeout(
+                LAN_CONTROL_WRITE_TIMEOUT,
+                crate::tcp_relay::write_length_prefixed_vectored(send, record),
+            ) => {
                 match timed {
                     Ok(Ok(())) => Ok(()),
                     Ok(Err(e)) => Err(TransportError::Quic(e.to_string())),
@@ -2924,7 +2928,6 @@ impl QuicDirectMedia {
     }
 
     pub async fn send(&self, record: &[u8]) -> Result<SendMetrics, TransportError> {
-        let framed = encode_quic_record(record)?;
         let mut closed_rx = self.closed_tx.subscribe();
         if *closed_rx.borrow() {
             return Err(TransportError::MediaNotOpen);
@@ -2947,7 +2950,10 @@ impl QuicDirectMedia {
         let write_outcome: Result<(), TransportError> = tokio::select! {
             biased;
             _ = wait_watch_true(&mut closed_rx) => Err(TransportError::MediaNotOpen),
-            timed = tokio::time::timeout(LAN_MEDIA_WRITE_TIMEOUT, send.write_all(&framed)) => {
+            timed = tokio::time::timeout(
+                LAN_MEDIA_WRITE_TIMEOUT,
+                crate::tcp_relay::write_length_prefixed_vectored(send, record),
+            ) => {
                 match timed {
                     Ok(Ok(())) => Ok(()),
                     Ok(Err(e)) => Err(TransportError::Quic(e.to_string())),
@@ -3157,17 +3163,21 @@ impl ClientPunchState {
         let mut probe_token = [0u8; 16];
         rand::rngs::OsRng.fill_bytes(&mut probe_token);
 
-        let std_v4 =
-            std::net::UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
-                .ok()?;
-        configure_high_throughput_udp_socket(&std_v4);
-        let v4 = Self::wrap_std_socket(std_v4, probe_token, Arc::clone(&runtime))?;
+        let v4 = std::net::UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
+            .ok()
+            .and_then(|std_v4| {
+                configure_high_throughput_udp_socket(&std_v4);
+                Self::wrap_std_socket(std_v4, probe_token, Arc::clone(&runtime))
+            });
         let v6 = bind_ipv6_only_udp()
             .ok()
             .and_then(|s| Self::wrap_std_socket(s, probe_token, runtime));
+        if v4.is_none() && v6.is_none() {
+            return None;
+        }
 
         Some(Self {
-            v4: Some(v4),
+            v4,
             v6,
             probe_token,
             include_loopback,
@@ -3547,7 +3557,13 @@ impl LanTransport {
             upgrade_control: config.lan_upgrade_control,
             server_name: config.lan_direct_server_name.clone(),
             local_candidates: None,
-            relay_quic_addr: config.endpoint.quic_addr.clone(),
+            // Noise-UDP endpoints share `quic_addr` for Noise packets (not RPS STUN); skip
+            // RPS STUN probing so P2P discovery never wastes 450ms waiting for a silent port.
+            relay_quic_addr: if config.endpoint.is_noise_udp() {
+                None
+            } else {
+                config.endpoint.quic_addr.clone()
+            },
             include_loopback: config.lan_include_loopback,
         };
 
@@ -3715,11 +3731,18 @@ impl Transport for LanTransport {
                     Err(err) => {
                         tracing::warn!(
                             error = %err,
-                            "direct LAN Control send failed; reverting seamlessly to relay Control"
+                            "direct LAN Control send failed; resending over relay Control before async Media revert"
                         );
+                        // Resend urgent Control immediately over relay before awaiting up to 3s
+                        // of Media reopen inside `revert_to_relay_media()`.
+                        let relay_res = if !self.state.transport_closed.load(Ordering::Acquire) {
+                            Some(self.inner.send(Channel::Control, record).await)
+                        } else {
+                            None
+                        };
                         self.revert_to_relay_media().await;
-                        if !self.state.transport_closed.load(Ordering::Acquire) {
-                            return self.inner.send(Channel::Control, record).await;
+                        if let Some(res) = relay_res {
+                            return res;
                         }
                         return Err(err);
                     }
@@ -4022,6 +4045,19 @@ impl Transport for LanTransport {
         }
         if self.is_lan_direct_active() {
             return Ok(Some(self.kind()));
+        }
+
+        // Let Phase-2 WAN/STUN `LanCandidates` immediately supersede an in-flight Phase-1
+        // LAN-only Host hole-punch instead of waiting 1000ms for `upgrade_attempt_lock`.
+        if self.listener.is_some()
+            && !self.is_lan_direct_active()
+            && candidates
+                .addrs
+                .iter()
+                .filter_map(|raw| raw.parse::<SocketAddr>().ok())
+                .any(|sa| path_tier(sa.ip()) > 0)
+        {
+            self.state.cancel_in_flight_upgrades();
         }
 
         let epoch = self.state.upgrade_epoch.load(Ordering::Acquire);

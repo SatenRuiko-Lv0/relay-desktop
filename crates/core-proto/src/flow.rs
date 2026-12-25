@@ -435,6 +435,7 @@ pub struct ExcessDelayQos {
     last_excess_ms: u64,
     last_eval_ms: Option<u64>,
     last_bitrate_adjust_ms: Option<u64>,
+    last_bitrate_cut_ms: Option<u64>,
     last_stall_check_ms: Option<u64>,
     startup_ramping: bool,
     bitrate_startup_ramping: bool,
@@ -494,6 +495,7 @@ impl ExcessDelayQos {
             last_excess_ms: 0,
             last_eval_ms: None,
             last_bitrate_adjust_ms: None,
+            last_bitrate_cut_ms: None,
             last_stall_check_ms: None,
             startup_ramping: !cfg.is_lan_direct && startup < ceiling,
             bitrate_startup_ramping: !cfg.is_lan_direct && init_br < max_br,
@@ -562,6 +564,7 @@ impl ExcessDelayQos {
         self.last_rtt_ms = 0;
         self.last_excess_ms = 0;
         self.last_eval_ms = None;
+        self.last_bitrate_cut_ms = None;
         self.consecutive_bad = 0;
         self.fps_bad_streak = 0;
         self.cut_bitrate_this_episode = false;
@@ -600,6 +603,7 @@ impl ExcessDelayQos {
         self.excess_count_window = 0;
         self.dynamic_frames_since_adjust = 0;
         self.last_bitrate_adjust_ms = None;
+        self.last_bitrate_cut_ms = None;
         self.tier = FlowTier::Green;
     }
 
@@ -923,10 +927,10 @@ impl ExcessDelayQos {
             self.good_restore_streak = 0;
             self.consecutive_bad = self.consecutive_bad.saturating_add(1);
 
-            let can_adjust_br = self
-                .last_bitrate_adjust_ms
+            let can_cut_br = self
+                .last_bitrate_cut_ms
                 .is_none_or(|t| now_ms.saturating_sub(t) >= Self::ADJUST_BITRATE_INTERVAL_MS);
-            if self.consecutive_bad >= 2 && can_adjust_br {
+            if self.consecutive_bad >= 2 && can_cut_br {
                 let pct: u64 = if excess_ms >= Self::EXCESS_SEVERE_MS {
                     60
                 } else if excess_ms >= 600 {
@@ -939,6 +943,7 @@ impl ExcessDelayQos {
                 self.target_bitrate_kbps = ((self.target_bitrate_kbps as u64 * pct) / 100)
                     .max(self.min_bitrate_kbps as u64) as u32;
                 self.cut_bitrate_this_episode = true;
+                self.last_bitrate_cut_ms = Some(now_ms);
                 self.last_bitrate_adjust_ms = Some(now_ms);
                 self.excess_sum_window = 0;
                 self.excess_count_window = 0;
@@ -1175,5 +1180,33 @@ mod excess_delay_tests {
 
         let high = ExcessDelayQosConfig::p2p_wan_default(120);
         assert_eq!(high.ceiling_fps, 120);
+    }
+
+    #[test]
+    fn severe_congestion_cuts_bitrate_immediately_after_upward_ramp() {
+        let mut qos = ExcessDelayQos::new(ExcessDelayQosConfig::wan_default(60));
+        let mut t = 0u64;
+        // Seed baseline at 50ms and trigger an upward bitrate ramp.
+        for _ in 0..5 {
+            for _ in 0..8 {
+                qos.record_dynamic_frame();
+            }
+            qos.on_rtt_sample(50, t);
+            t += 1_100;
+        }
+        let br_after_ramp = qos.target_bitrate_kbps();
+        assert!(br_after_ramp > 4_000, "expected ramp above 4000, got {br_after_ramp}");
+
+        // Immediately inject 2 severe congestion samples within 3s of the upward ramp.
+        // Bitrate cut must NOT be blocked by the upward ramp cooldown.
+        qos.on_rtt_sample(1_200, t);
+        t += 1_050;
+        let dec = qos.on_rtt_sample(1_200, t);
+        assert!(
+            dec.target_bitrate_kbps < br_after_ramp,
+            "expected immediate bitrate cut after ramp ({} -> {})",
+            br_after_ramp,
+            dec.target_bitrate_kbps
+        );
     }
 }

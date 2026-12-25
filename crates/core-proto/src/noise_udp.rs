@@ -23,6 +23,7 @@ use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use rand::rngs::OsRng;
 use rand::RngCore;
+use ring::aead::{Aad, LessSafeKey, Nonce as RingNonce, UnboundKey, CHACHA20_POLY1305};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -77,7 +78,8 @@ const REL_ACK_HEADER_LEN: usize = 1 + 4 + 8 + 2; // stream_id + cum_ack + sack_b
 
 const REL_FLAG_MSG_START: u8 = 0x01;
 const REL_FLAG_MSG_END: u8 = 0x02;
-const REL_SEND_WINDOW: usize = 256;
+const REL_SEND_WINDOW: usize = 64;
+const MAX_REL_TX_QUEUE_CHUNKS: usize = 2048;
 const REL_MAX_REORDER_BUF: usize = 512;
 const REL_MIN_RTO: Duration = Duration::from_millis(60);
 const REL_MAX_RTO: Duration = Duration::from_millis(800);
@@ -86,6 +88,38 @@ const REL_FAST_RTX_SACK_GAPS: u8 = 2;
 
 const MAX_DIRECTORY_WIRE_MSG_LEN: usize = 512 * 1024;
 const LOSS_WINDOW_DURATION: Duration = Duration::from_secs(1);
+
+#[inline]
+fn seq_after(a: u32, b: u32) -> bool {
+    a != 0 && b != 0 && a != b && a.wrapping_sub(b) < (u32::MAX / 2)
+}
+
+#[inline]
+fn seq_after_or_eq(a: u32, b: u32) -> bool {
+    a != 0 && b != 0 && (a == b || a.wrapping_sub(b) < (u32::MAX / 2))
+}
+
+#[inline]
+fn seq_dist(hi: u32, lo: u32) -> Option<u32> {
+    if hi == 0 || lo == 0 || hi == lo {
+        return None;
+    }
+    let raw = hi.wrapping_sub(lo);
+    if raw >= (u32::MAX / 2) {
+        return None;
+    }
+    // Skip sequence number 0 when wrapping from u32::MAX -> 1.
+    Some(if hi < lo { raw - 1 } else { raw })
+}
+
+#[inline]
+fn prev_nonzero_seq(seq: u32) -> u32 {
+    if seq <= 1 {
+        u32::MAX
+    } else {
+        seq - 1
+    }
+}
 
 /// User-configurable RS-FEC mode for UDP media datagrams.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -268,10 +302,12 @@ fn nonce96_from_u64(n: u64) -> [u8; 12] {
     out
 }
 
-/// Bounded anti-replay cache storing recently accepted `client_ephem_pub` values for `65s`.
+/// Bounded anti-replay cache storing recently accepted `client_ephem_pub` values for `65s`
+/// with O(1) amortized FIFO TTL pruning.
 #[derive(Debug)]
 pub struct NoiseInitReplayCache {
     seen: HashMap<[u8; 32], Instant>,
+    order: VecDeque<([u8; 32], Instant)>,
     ttl: Duration,
     max_entries: usize,
 }
@@ -286,6 +322,7 @@ impl NoiseInitReplayCache {
     pub fn new() -> Self {
         Self {
             seen: HashMap::new(),
+            order: VecDeque::new(),
             ttl: Duration::from_secs(NOISE_REPLAY_CACHE_TTL_SECS),
             max_entries: NOISE_REPLAY_CACHE_MAX_ENTRIES,
         }
@@ -293,14 +330,20 @@ impl NoiseInitReplayCache {
 
     pub fn prune(&mut self, now: Instant) {
         let ttl = self.ttl;
-        self.seen
-            .retain(|_, ts| now.saturating_duration_since(*ts) <= ttl);
+        while let Some(&(key, ts)) = self.order.front() {
+            if now.checked_duration_since(ts).is_some_and(|age| age > ttl) {
+                self.order.pop_front();
+                if self.seen.get(&key).copied() == Some(ts) {
+                    self.seen.remove(&key);
+                }
+            } else {
+                break;
+            }
+        }
     }
 
     pub fn contains(&mut self, ephem_pub: &[u8; 32], now: Instant) -> bool {
-        if self.seen.len() >= self.max_entries / 2 {
-            self.prune(now);
-        }
+        self.prune(now);
         matches!(
             self.seen.get(ephem_pub),
             Some(ts) if now.saturating_duration_since(*ts) <= self.ttl
@@ -308,20 +351,19 @@ impl NoiseInitReplayCache {
     }
 
     pub fn insert(&mut self, ephem_pub: [u8; 32], now: Instant) {
-        if self.seen.len() >= self.max_entries {
-            self.prune(now);
-            if self.seen.len() >= self.max_entries {
-                if let Some(oldest) = self
-                    .seen
-                    .iter()
-                    .min_by_key(|(_, ts)| **ts)
-                    .map(|(k, _)| *k)
-                {
+        self.prune(now);
+        if !self.seen.contains_key(&ephem_pub) {
+            while self.seen.len() >= self.max_entries {
+                let Some((oldest, ts)) = self.order.pop_front() else {
+                    break;
+                };
+                if self.seen.get(&oldest).copied() == Some(ts) {
                     self.seen.remove(&oldest);
                 }
             }
         }
         self.seen.insert(ephem_pub, now);
+        self.order.push_back((ephem_pub, now));
     }
 }
 
@@ -709,11 +751,12 @@ impl SlidingNonceWindow {
 #[derive(Debug)]
 struct RxLossTracker {
     window_start: Instant,
-    window_min_nonce: Option<u64>,
+    window_min_new_nonce: Option<u64>,
     window_max_nonce: u64,
     prev_window_max_nonce: Option<u64>,
-    last_rx_at: Option<Instant>,
-    window_received: u64,
+    prev_window_last_rx_at: Option<Instant>,
+    window_last_rx_at: Option<Instant>,
+    window_new_received: u64,
     last_permille: u16,
 }
 
@@ -721,11 +764,12 @@ impl Default for RxLossTracker {
     fn default() -> Self {
         Self {
             window_start: Instant::now(),
-            window_min_nonce: None,
+            window_min_new_nonce: None,
             window_max_nonce: 0,
             prev_window_max_nonce: None,
-            last_rx_at: None,
-            window_received: 0,
+            prev_window_last_rx_at: None,
+            window_last_rx_at: None,
+            window_new_received: 0,
             last_permille: 0,
         }
     }
@@ -736,50 +780,56 @@ impl RxLossTracker {
         if now.saturating_duration_since(self.window_start) >= LOSS_WINDOW_DURATION {
             self.flush(now);
         }
-        self.last_rx_at = Some(now);
-        match self.window_min_nonce {
+        // Ignore late reordered packets already belonging to an earlier window so a single
+        // straggler crossing a 1s boundary cannot inflate `expected` and pin max FEC for 10s.
+        if self.prev_window_max_nonce.is_some_and(|pm| nonce <= pm) {
+            return;
+        }
+        self.window_last_rx_at = Some(now);
+        match self.window_min_new_nonce {
             None => {
-                self.window_min_nonce = Some(nonce);
+                self.window_min_new_nonce = Some(nonce);
                 self.window_max_nonce = nonce;
             }
             Some(min_n) => {
                 if nonce < min_n {
-                    self.window_min_nonce = Some(nonce);
+                    self.window_min_new_nonce = Some(nonce);
                 }
                 if nonce > self.window_max_nonce {
                     self.window_max_nonce = nonce;
                 }
             }
         }
-        self.window_received += 1;
+        self.window_new_received += 1;
     }
 
     fn flush(&mut self, now: Instant) {
-        if let Some(min_n) = self.window_min_nonce {
+        if let Some(min_n) = self.window_min_new_nonce {
+            let continuous = self
+                .prev_window_last_rx_at
+                .is_some_and(|t| self.window_start.saturating_duration_since(t) < Duration::from_secs(2));
             let expected = match self.prev_window_max_nonce {
-                Some(pm)
-                    if min_n > pm
-                        && self
-                            .last_rx_at
-                            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(2)) =>
-                {
-                    self.window_max_nonce.saturating_sub(pm)
-                }
+                Some(pm) if continuous && min_n > pm => self.window_max_nonce.saturating_sub(pm),
                 _ => self.window_max_nonce.saturating_sub(min_n).saturating_add(1),
             };
             if expected >= 8 {
-                let lost = expected.saturating_sub(self.window_received);
+                let lost = expected.saturating_sub(self.window_new_received);
                 let pm = ((lost.saturating_mul(1000)) / expected).min(1000) as u16;
                 self.last_permille = pm;
             } else {
                 self.last_permille = 0;
             }
             self.prev_window_max_nonce = Some(self.window_max_nonce);
+            self.prev_window_last_rx_at = self.window_last_rx_at;
+        } else {
+            // Reset stale loss on idle windows so recovery isn't stuck forever.
+            self.last_permille = 0;
         }
         self.window_start = now;
-        self.window_min_nonce = None;
+        self.window_min_new_nonce = None;
         self.window_max_nonce = 0;
-        self.window_received = 0;
+        self.window_last_rx_at = None;
+        self.window_new_received = 0;
     }
 
     fn loss_permille(&mut self, now: Instant) -> u16 {
@@ -790,10 +840,11 @@ impl RxLossTracker {
     }
 }
 
-/// Authenticated bidirectional `PKT_DATA` (`0x12`) cipher wrapper with replay protection & loss tracking.
+/// Authenticated bidirectional `PKT_DATA` (`0x12`) cipher wrapper using `ring::aead`
+/// (`CHACHA20_POLY1305`) in-place with replay protection & loss tracking.
 pub struct NoiseDataCipher {
-    tx_cipher: ChaCha20Poly1305,
-    rx_cipher: ChaCha20Poly1305,
+    tx_cipher: LessSafeKey,
+    rx_cipher: LessSafeKey,
     pub local_sid: u32,
     pub remote_sid: u32,
     tx_nonce: u64,
@@ -803,13 +854,13 @@ pub struct NoiseDataCipher {
 
 impl NoiseDataCipher {
     pub fn new(keys: NoiseSessionKeys) -> Self {
-        let tx_cipher =
-            ChaCha20Poly1305::new_from_slice(&*keys.tx_key).expect("32-byte ChaCha20Poly1305 key");
-        let rx_cipher =
-            ChaCha20Poly1305::new_from_slice(&*keys.rx_key).expect("32-byte ChaCha20Poly1305 key");
+        let tx_unbound = UnboundKey::new(&CHACHA20_POLY1305, &*keys.tx_key)
+            .expect("32-byte ChaCha20Poly1305 key");
+        let rx_unbound = UnboundKey::new(&CHACHA20_POLY1305, &*keys.rx_key)
+            .expect("32-byte ChaCha20Poly1305 key");
         Self {
-            tx_cipher,
-            rx_cipher,
+            tx_cipher: LessSafeKey::new(tx_unbound),
+            rx_cipher: LessSafeKey::new(rx_unbound),
             local_sid: keys.local_sid,
             remote_sid: keys.remote_sid,
             tx_nonce: 1,
@@ -822,42 +873,51 @@ impl NoiseDataCipher {
         self.loss.loss_permille(now)
     }
 
-    pub fn encrypt_packet(&mut self, inner_type: u8, payload: &[u8]) -> Result<Vec<u8>, ProtoError> {
+    pub fn highest_rx_nonce(&self) -> u64 {
+        self.replay.highest
+    }
+
+    /// Encrypts `(inner_type, payload)` directly into `out` (reusing `out`'s allocation).
+    pub fn encrypt_packet_into(
+        &mut self,
+        inner_type: u8,
+        payload: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), ProtoError> {
         let nonce_val = self.tx_nonce;
         self.tx_nonce = self.tx_nonce.checked_add(1).ok_or(ProtoError::NonceOverflow)?;
 
-        let mut header = [0u8; DATA_HEADER_LEN];
-        header[0] = NOISE_UDP_PKT_DATA;
-        header[1..5].copy_from_slice(&self.remote_sid.to_be_bytes());
-        header[5..13].copy_from_slice(&nonce_val.to_be_bytes());
+        out.clear();
+        out.reserve(DATA_HEADER_LEN + 1 + payload.len() + AEAD_TAG_BYTES);
+        out.push(NOISE_UDP_PKT_DATA);
+        out.extend_from_slice(&self.remote_sid.to_be_bytes());
+        out.extend_from_slice(&nonce_val.to_be_bytes());
+        out.push(inner_type);
+        out.extend_from_slice(payload);
 
-        let mut plaintext = Vec::with_capacity(1 + payload.len());
-        plaintext.push(inner_type);
-        plaintext.extend_from_slice(payload);
+        let nonce = RingNonce::assume_unique_for_key(nonce96_from_u64(nonce_val));
+        let tag = {
+            let (header, pt) = out.split_at_mut(DATA_HEADER_LEN);
+            self.tx_cipher
+                .seal_in_place_separate_tag(nonce, Aad::from(&*header), pt)
+                .map_err(|_| ProtoError::AeadError)?
+        };
+        out.extend_from_slice(tag.as_ref());
+        Ok(())
+    }
 
-        let nonce = nonce96_from_u64(nonce_val);
-        let ct = self
-            .tx_cipher
-            .encrypt(
-                Nonce::from_slice(&nonce),
-                Payload {
-                    msg: &plaintext,
-                    aad: &header,
-                },
-            )
-            .map_err(|_| ProtoError::AeadError)?;
-
-        let mut out = Vec::with_capacity(DATA_HEADER_LEN + ct.len());
-        out.extend_from_slice(&header);
-        out.extend_from_slice(&ct);
+    pub fn encrypt_packet(&mut self, inner_type: u8, payload: &[u8]) -> Result<Vec<u8>, ProtoError> {
+        let mut out = Vec::with_capacity(DATA_HEADER_LEN + 1 + payload.len() + AEAD_TAG_BYTES);
+        self.encrypt_packet_into(inner_type, payload, &mut out)?;
         Ok(out)
     }
 
-    pub fn decrypt_packet(
+    /// Decrypts `packet` in-place, returning `(inner_type, payload_slice)` with zero heap allocations.
+    pub fn decrypt_packet_in_place<'a>(
         &mut self,
-        packet: &[u8],
+        packet: &'a mut [u8],
         now: Instant,
-    ) -> Result<(u8, Vec<u8>), ProtoError> {
+    ) -> Result<(u8, &'a [u8]), ProtoError> {
         if packet.len() < DATA_HEADER_LEN + 1 + AEAD_TAG_BYTES {
             return Err(ProtoError::Truncated {
                 expected: DATA_HEADER_LEN + 1 + AEAD_TAG_BYTES,
@@ -878,16 +938,11 @@ impl NoiseDataCipher {
                 last: self.replay.highest,
             });
         }
-        let nonce = nonce96_from_u64(pkt_nonce);
+        let nonce = RingNonce::assume_unique_for_key(nonce96_from_u64(pkt_nonce));
+        let (header, ct_and_tag) = packet.split_at_mut(DATA_HEADER_LEN);
         let plaintext = self
             .rx_cipher
-            .decrypt(
-                Nonce::from_slice(&nonce),
-                Payload {
-                    msg: &packet[DATA_HEADER_LEN..],
-                    aad: &packet[..DATA_HEADER_LEN],
-                },
-            )
+            .open_in_place(nonce, Aad::from(&*header), ct_and_tag)
             .map_err(|_| ProtoError::AeadError)?;
         if plaintext.is_empty() {
             return Err(ProtoError::Truncated {
@@ -897,7 +952,17 @@ impl NoiseDataCipher {
         }
         self.replay.mark_seen(pkt_nonce);
         self.loss.record(pkt_nonce, now);
-        Ok((plaintext[0], plaintext[1..].to_vec()))
+        Ok((plaintext[0], &plaintext[1..]))
+    }
+
+    pub fn decrypt_packet(
+        &mut self,
+        packet: &[u8],
+        now: Instant,
+    ) -> Result<(u8, Vec<u8>), ProtoError> {
+        let mut buf = packet.to_vec();
+        let (inner_type, body) = self.decrypt_packet_in_place(&mut buf, now)?;
+        Ok((inner_type, body.to_vec()))
     }
 }
 
@@ -1070,7 +1135,6 @@ impl RelAckFrame {
 }
 
 struct SentChunk {
-    frame: RelDataFrame,
     wire: Vec<u8>,
     first_sent: Instant,
     last_sent: Instant,
@@ -1091,6 +1155,7 @@ pub struct ReliableStreamEndpoint {
     tx_queue: VecDeque<RelDataFrame>,
     inflight: BTreeMap<u32, SentChunk>,
     next_rx_seq: u32,
+    last_in_order_rx_seq: u32,
     rx_reorder: BTreeMap<u32, RelDataFrame>,
     rx_partial: Vec<u8>,
     rx_msg_expected: Option<usize>,
@@ -1115,6 +1180,7 @@ impl ReliableStreamEndpoint {
             tx_queue: VecDeque::new(),
             inflight: BTreeMap::new(),
             next_rx_seq: 1,
+            last_in_order_rx_seq: 0,
             rx_reorder: BTreeMap::new(),
             rx_partial: Vec::new(),
             rx_msg_expected: None,
@@ -1123,6 +1189,35 @@ impl ReliableStreamEndpoint {
             ack_dirty: false,
             last_rx_loss_permille: 0,
         }
+    }
+
+    /// Drops unsent queued chunks and rewinds `next_tx_seq` to the first discarded chunk,
+    /// preserving strict sequence continuity for already-sent/inflight chunks across `close_media()`.
+    pub fn flush_unsent_tx_queue(&mut self) {
+        if let Some(first_unsent) = self.tx_queue.front().map(|f| f.seq) {
+            self.tx_queue.clear();
+            self.next_tx_seq = first_unsent;
+            if first_unsent == 1 && self.inflight.is_empty() && self.highest_cum_ack == 0 {
+                self.last_tx_seq = 0;
+            } else {
+                self.last_tx_seq = prev_nonzero_seq(first_unsent);
+            }
+        }
+    }
+
+    /// Discards any completely reassembled inbound messages waiting to be popped.
+    pub fn clear_ready_msgs(&mut self) {
+        self.ready_msgs.clear();
+    }
+
+    /// Pushes a previously popped inbound message back to the front (for consumer backpressure).
+    pub fn push_front_message(&mut self, msg: Vec<u8>) {
+        self.ready_msgs.push_front(msg);
+    }
+
+    /// Returns `true` when at least one inbound message is waiting for delivery.
+    pub fn has_ready_messages(&self) -> bool {
+        !self.ready_msgs.is_empty()
     }
 
     pub fn last_queued_seq(&self) -> u32 {
@@ -1160,11 +1255,16 @@ impl ReliableStreamEndpoint {
             len: msg.len(),
             max: self.max_msg_len,
         })?;
+        let total_chunks = (4 + msg.len()).div_ceil(NOISE_REL_MAX_CHUNK_BYTES);
+        if self.tx_queue.len().saturating_add(total_chunks) > MAX_REL_TX_QUEUE_CHUNKS {
+            return Err(ProtoError::InvalidPayload(
+                "reliable stream tx queue full".into(),
+            ));
+        }
         let mut framed = Vec::with_capacity(4 + msg.len());
         framed.extend_from_slice(&len_u32.to_be_bytes());
         framed.extend_from_slice(msg);
 
-        let total_chunks = framed.len().div_ceil(NOISE_REL_MAX_CHUNK_BYTES);
         for (idx, chunk) in framed.chunks(NOISE_REL_MAX_CHUNK_BYTES).enumerate() {
             let seq = self.next_tx_seq;
             self.last_tx_seq = seq;
@@ -1196,7 +1296,6 @@ impl ReliableStreamEndpoint {
             self.inflight.insert(
                 seq,
                 SentChunk {
-                    frame,
                     wire,
                     first_sent: now,
                     last_sent: now,
@@ -1237,17 +1336,19 @@ impl ReliableStreamEndpoint {
         }
         self.last_rx_loss_permille = ack.rx_loss_permille;
         if ack.cum_ack != 0
-            && (self.highest_cum_ack == 0
-                || ack.cum_ack.wrapping_sub(self.highest_cum_ack) < (u32::MAX / 2))
+            && (self.highest_cum_ack == 0 || seq_after(ack.cum_ack, self.highest_cum_ack))
         {
             self.highest_cum_ack = ack.cum_ack;
         }
 
         let mut acked_seqs = Vec::new();
         for &seq in self.inflight.keys() {
-            let cum_ok = seq <= ack.cum_ack && ack.cum_ack.wrapping_sub(seq) < (u32::MAX / 2);
-            let sack_ok = if seq > ack.cum_ack {
-                let offset = seq - ack.cum_ack - 1;
+            let cum_ok = ack.cum_ack != 0 && seq_after_or_eq(ack.cum_ack, seq);
+            let sack_ok = if ack.cum_ack == 0 {
+                let offset = seq.saturating_sub(1);
+                seq != 0 && offset < 64 && (ack.sack_bits & (1u64 << offset)) != 0
+            } else if let Some(dist) = seq_dist(seq, ack.cum_ack) {
+                let offset = dist - 1;
                 offset < 64 && (ack.sack_bits & (1u64 << offset)) != 0
             } else {
                 false
@@ -1257,8 +1358,7 @@ impl ReliableStreamEndpoint {
             }
         }
 
-        let highest_acked = acked_seqs.iter().copied().max();
-        for seq in acked_seqs {
+        for &seq in &acked_seqs {
             if let Some(sent) = self.inflight.remove(&seq) {
                 if sent.retransmits == 0 {
                     let sample = now.saturating_duration_since(sent.first_sent);
@@ -1273,11 +1373,16 @@ impl ReliableStreamEndpoint {
         }
 
         let mut fast_rtx = Vec::new();
-        if let Some(hi) = highest_acked {
+        if !acked_seqs.is_empty() {
             let min_gap = Duration::from_millis(35);
             for (&seq, chunk) in self.inflight.iter_mut() {
-                if seq < hi {
-                    chunk.higher_sacks = chunk.higher_sacks.saturating_add(1);
+                let newly_above = acked_seqs
+                    .iter()
+                    .filter(|&&a| seq_after(a, seq))
+                    .count()
+                    .min(u8::MAX as usize) as u8;
+                if newly_above > 0 {
+                    chunk.higher_sacks = chunk.higher_sacks.saturating_add(newly_above);
                     if chunk.higher_sacks >= REL_FAST_RTX_SACK_GAPS
                         && now.saturating_duration_since(chunk.last_sent) >= min_gap
                     {
@@ -1289,7 +1394,6 @@ impl ReliableStreamEndpoint {
                 }
             }
         }
-        let _ = &self.inflight.values().next().map(|c| &c.frame);
         fast_rtx
     }
 
@@ -1299,7 +1403,10 @@ impl ReliableStreamEndpoint {
             return Ok(());
         }
         self.ack_dirty = true;
-        if frame.seq < self.next_rx_seq {
+        if frame.seq == 0 {
+            return Ok(());
+        }
+        if self.last_in_order_rx_seq != 0 && seq_after_or_eq(self.last_in_order_rx_seq, frame.seq) {
             return Ok(());
         }
         if frame.seq == self.next_rx_seq {
@@ -1314,6 +1421,7 @@ impl ReliableStreamEndpoint {
     }
 
     fn consume_in_order(&mut self, frame: RelDataFrame) -> Result<(), ProtoError> {
+        self.last_in_order_rx_seq = frame.seq;
         self.next_rx_seq = self.next_rx_seq.wrapping_add(1);
         if self.next_rx_seq == 0 {
             self.next_rx_seq = 1;
@@ -1363,11 +1471,15 @@ impl ReliableStreamEndpoint {
             return None;
         }
         self.ack_dirty = false;
-        let cum_ack = self.next_rx_seq.saturating_sub(1);
+        let cum_ack = self.last_in_order_rx_seq;
         let mut sack_bits = 0u64;
         for &seq in self.rx_reorder.keys() {
-            if seq > cum_ack {
-                let off = seq - cum_ack - 1;
+            let off_opt = if cum_ack == 0 {
+                seq.checked_sub(1)
+            } else {
+                seq_dist(seq, cum_ack).map(|d| d - 1)
+            };
+            if let Some(off) = off_opt {
                 if off < 64 {
                     sack_bits |= 1u64 << off;
                 }
@@ -1565,5 +1677,168 @@ mod tests {
             now += Duration::from_millis(30);
         }
         assert_eq!(received.expect("256 KiB message reassembled"), payload);
+    }
+
+    #[test]
+    fn noise_data_cipher_ring_matches_chacha20poly1305_wire_format() {
+        let keys = NoiseSessionKeys {
+            local_sid: 0x1122_3344,
+            remote_sid: 0x5566_7788,
+            tx_key: Zeroizing::new([0x42u8; 32]),
+            rx_key: Zeroizing::new([0x24u8; 32]),
+        };
+        let mut ring_tx = NoiseDataCipher::new(keys.clone());
+        let mut scratch = Vec::new();
+        ring_tx
+            .encrypt_packet_into(NOISE_INNER_REL_DATA, b"wire-compat-check", &mut scratch)
+            .unwrap();
+
+        // Cross-check wire bytes with pure-Rust chacha20poly1305 decryptor.
+        let ref_cipher = ChaCha20Poly1305::new_from_slice(&*keys.tx_key).unwrap();
+        let nonce = nonce96_from_u64(1);
+        let pt = ref_cipher
+            .decrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &scratch[DATA_HEADER_LEN..],
+                    aad: &scratch[..DATA_HEADER_LEN],
+                },
+            )
+            .expect("ring ciphertext decrypts identically under chacha20poly1305");
+        assert_eq!(pt[0], NOISE_INNER_REL_DATA);
+        assert_eq!(&pt[1..], b"wire-compat-check");
+
+        // Cross-check reverse direction in-place decryption.
+        let mut ring_rx = NoiseDataCipher::new(keys.clone());
+        let mut header = [0u8; DATA_HEADER_LEN];
+        header[0] = NOISE_UDP_PKT_DATA;
+        header[1..5].copy_from_slice(&keys.local_sid.to_be_bytes());
+        header[5..13].copy_from_slice(&1u64.to_be_bytes());
+        let rev_ref = ChaCha20Poly1305::new_from_slice(&*keys.rx_key).unwrap();
+        let mut rev_pt = vec![NOISE_INNER_KEEPALIVE];
+        rev_pt.extend_from_slice(&350u16.to_be_bytes());
+        let ct = rev_ref
+            .encrypt(
+                Nonce::from_slice(&nonce96_from_u64(1)),
+                Payload {
+                    msg: &rev_pt,
+                    aad: &header,
+                },
+            )
+            .unwrap();
+        let mut pkt = Vec::with_capacity(header.len() + ct.len());
+        pkt.extend_from_slice(&header);
+        pkt.extend_from_slice(&ct);
+        let (inner, body) = ring_rx.decrypt_packet_in_place(&mut pkt, Instant::now()).unwrap();
+        assert_eq!(inner, NOISE_INNER_KEEPALIVE);
+        assert_eq!(body, &350u16.to_be_bytes());
+        assert_eq!(ring_rx.highest_rx_nonce(), 1);
+    }
+
+    #[test]
+    fn rx_loss_tracker_idle_resets_and_reorder_causes_no_false_loss() {
+        let t0 = Instant::now();
+        let mut tracker = RxLossTracker::default();
+        // Window 1: drop nonces 3 and 7 out of 1..=10 -> 200 permille.
+        for n in [1u64, 2, 4, 5, 6, 8, 9, 10] {
+            tracker.record(n, t0);
+        }
+        let t1 = t0 + Duration::from_millis(1100);
+        assert_eq!(tracker.loss_permille(t1), 200);
+
+        // Window 2: late straggler nonce 7 from window 1 + clean nonces 11..=20 -> 0 permille.
+        tracker.record(7, t1 + Duration::from_millis(50));
+        for n in 11u64..=20 {
+            tracker.record(n, t1 + Duration::from_millis(50));
+        }
+        let t2 = t1 + Duration::from_millis(1100);
+        assert_eq!(tracker.loss_permille(t2), 0);
+
+        // Induce loss again, then verify empty idle window resets loss back to 0.
+        for n in [21u64, 22, 24, 25, 26, 28, 29, 30] {
+            tracker.record(n, t2 + Duration::from_millis(10));
+        }
+        let t3 = t2 + Duration::from_millis(1100);
+        assert_eq!(tracker.loss_permille(t3), 200);
+        let t4 = t3 + Duration::from_millis(1100);
+        assert_eq!(tracker.loss_permille(t4), 0);
+    }
+
+    #[test]
+    fn reliable_stream_wraparound_sack_fast_rtx_and_flush_continuity() {
+        let now = Instant::now();
+        let mut tx = ReliableStreamEndpoint::new(NOISE_STREAM_RELIABLE_MEDIA);
+        let mut rx = ReliableStreamEndpoint::new(NOISE_STREAM_RELIABLE_MEDIA);
+        // Position both endpoints right before u32::MAX -> 1 wraparound.
+        tx.next_tx_seq = u32::MAX - 1;
+        tx.last_tx_seq = u32::MAX - 2;
+        tx.highest_cum_ack = u32::MAX - 2;
+        rx.next_rx_seq = u32::MAX - 1;
+        rx.last_in_order_rx_seq = u32::MAX - 2;
+
+        // 4 chunks spanning seqs: u32::MAX-1, u32::MAX, 1, 2
+        let msg = vec![0xABu8; NOISE_REL_MAX_CHUNK_BYTES * 3 + 100];
+        tx.queue_message(&msg).unwrap();
+        let pkts = tx.drain_send_packets(now, 8);
+        assert_eq!(pkts.len(), 4);
+        assert_eq!(tx.last_queued_seq(), 2);
+
+        // Drop chunk 1 (seq u32::MAX), deliver seqs u32::MAX-1, 1, 2 out of order.
+        rx.on_data(RelDataFrame::decode(&pkts[0]).unwrap()).unwrap();
+        rx.on_data(RelDataFrame::decode(&pkts[2]).unwrap()).unwrap();
+        rx.on_data(RelDataFrame::decode(&pkts[3]).unwrap()).unwrap();
+
+        let ack = rx.take_ack_if_dirty(0).unwrap();
+        assert_eq!(ack.cum_ack, u32::MAX - 1);
+        // Coalesced ACK SACKs both seq 1 (dist 2 -> bit 1) and seq 2 (dist 3 -> bit 2).
+        assert_eq!(ack.sack_bits, 0b110);
+        // Single coalesced ACK triggers fast-retransmit for missing seq u32::MAX after min_gap.
+        let fast = tx.on_ack(ack, now + Duration::from_millis(40));
+        assert_eq!(fast.len(), 1);
+        let rtx_frame = RelDataFrame::decode(&fast[0]).unwrap();
+        assert_eq!(rtx_frame.seq, u32::MAX);
+        rx.on_data(rtx_frame).unwrap();
+        assert_eq!(rx.pop_message().as_deref(), Some(msg.as_slice()));
+        let final_ack = rx.take_ack_if_dirty(0).unwrap();
+        assert_eq!(final_ack.cum_ack, 2);
+        tx.on_ack(final_ack, now + Duration::from_millis(50));
+        assert_eq!(tx.cum_acked_seq(), 2);
+        assert_eq!(tx.inflight_count(), 0);
+
+        // Test flush_unsent_tx_queue rewinds seq cleanly without gaps.
+        tx.queue_message(&vec![1u8; NOISE_REL_MAX_CHUNK_BYTES * 2]).unwrap();
+        assert_eq!(tx.last_queued_seq(), 5);
+        tx.flush_unsent_tx_queue();
+        assert_eq!(tx.queued_chunks(), 0);
+        assert_eq!(tx.last_queued_seq(), 2);
+        tx.queue_message(b"after-reset").unwrap();
+        let next_pkt = tx.drain_send_packets(now, 1);
+        assert_eq!(RelDataFrame::decode(&next_pkt[0]).unwrap().seq, 3);
+
+        // Test bounded tx_queue rejects overflow cleanly without partial enqueue.
+        tx.flush_unsent_tx_queue();
+        let huge_ok = vec![0u8; NOISE_REL_MAX_CHUNK_BYTES * 1500];
+        tx.queue_message(&huge_ok).unwrap();
+        let q_before = tx.queued_chunks();
+        assert!(tx.queue_message(&huge_ok).is_err());
+        assert_eq!(tx.queued_chunks(), q_before);
+    }
+
+    #[test]
+    fn noise_init_replay_cache_o1_fifo_ttl_and_capacity() {
+        let t0 = Instant::now();
+        let mut cache = NoiseInitReplayCache::new();
+        cache.max_entries = 4;
+        for i in 1u8..=4 {
+            cache.insert([i; 32], t0 + Duration::from_secs(u64::from(i)));
+        }
+        assert!(cache.contains(&[1; 32], t0 + Duration::from_secs(10)));
+        // Inserting 5th unexpired entry evicts oldest FIFO entry ([1; 32]).
+        cache.insert([5; 32], t0 + Duration::from_secs(10));
+        assert!(!cache.contains(&[1; 32], t0 + Duration::from_secs(10)));
+        assert!(cache.contains(&[2; 32], t0 + Duration::from_secs(10)));
+        // Advance past TTL of [2; 32] (ts = t0+2, ttl = 65 -> expires after t0+67).
+        assert!(!cache.contains(&[2; 32], t0 + Duration::from_secs(68)));
+        assert!(cache.contains(&[5; 32], t0 + Duration::from_secs(68)));
     }
 }

@@ -41,6 +41,15 @@ pub struct HopConfig {
     pub tcp_fakeip_syn_ack_ms: u64,
     #[serde(default)]
     pub tcp_cold_handshake_stall_ms: u64,
+    /// Optional UDP MTU ceiling (`0` = unlimited); datagrams larger than this are dropped.
+    #[serde(default)]
+    pub max_mtu_bytes: usize,
+    /// Gilbert-Elliott good->bad burst-loss entry probability (`0..=100`, `0` = disabled).
+    #[serde(default)]
+    pub burst_loss_enter_pct: f32,
+    /// Gilbert-Elliott bad->good burst-loss recovery probability (`0..=100`, default `25`).
+    #[serde(default)]
+    pub burst_loss_exit_pct: f32,
 }
 
 fn default_hop_name() -> String {
@@ -68,6 +77,9 @@ impl Default for HopConfig {
             reorder_pct: 0.0,
             tcp_fakeip_syn_ack_ms: 0,
             tcp_cold_handshake_stall_ms: 0,
+            max_mtu_bytes: 0,
+            burst_loss_enter_pct: 0.0,
+            burst_loss_exit_pct: 0.0,
         }
     }
 }
@@ -130,6 +142,22 @@ impl HopConfig {
             anyhow::bail!(
                 "tcp_cold_handshake_stall_ms must be <= {max_rtt_u64} (got {})",
                 self.tcp_cold_handshake_stall_ms
+            );
+        }
+        if !self.burst_loss_enter_pct.is_finite()
+            || !(0.0..=100.0).contains(&self.burst_loss_enter_pct)
+        {
+            anyhow::bail!(
+                "burst_loss_enter_pct must be finite and in 0.0..=100.0 (got {})",
+                self.burst_loss_enter_pct
+            );
+        }
+        if !self.burst_loss_exit_pct.is_finite()
+            || !(0.0..=100.0).contains(&self.burst_loss_exit_pct)
+        {
+            anyhow::bail!(
+                "burst_loss_exit_pct must be finite and in 0.0..=100.0 (got {})",
+                self.burst_loss_exit_pct
             );
         }
         Ok(())
@@ -435,6 +463,7 @@ impl SimNetConfig {
                         reorder_pct: 1.5,
                         tcp_fakeip_syn_ack_ms: 11,
                         tcp_cold_handshake_stall_ms: 2_400,
+                        ..HopConfig::default()
                     }];
                 }
                 if let Some(leg_b) = self.legs.get_mut("leg_b") {
@@ -453,6 +482,7 @@ impl SimNetConfig {
                         reorder_pct: 0.0,
                         tcp_fakeip_syn_ack_ms: 0,
                         tcp_cold_handshake_stall_ms: 0,
+                        ..HopConfig::default()
                     }];
                 }
             }
@@ -473,6 +503,7 @@ impl SimNetConfig {
                         reorder_pct: 4.0,
                         tcp_fakeip_syn_ack_ms: 14,
                         tcp_cold_handshake_stall_ms: 2_800,
+                        ..HopConfig::default()
                     }];
                 }
                 if let Some(leg_b) = self.legs.get_mut("leg_b") {
@@ -491,6 +522,7 @@ impl SimNetConfig {
                         reorder_pct: 0.0,
                         tcp_fakeip_syn_ack_ms: 0,
                         tcp_cold_handshake_stall_ms: 0,
+                        ..HopConfig::default()
                     }];
                 }
             }

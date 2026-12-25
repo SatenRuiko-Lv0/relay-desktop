@@ -125,6 +125,7 @@ pub struct HopRuntime {
     config: RwLock<HopConfig>,
     rng: Mutex<StdRng>,
     spike_until: Mutex<Option<Instant>>,
+    in_burst_loss: AtomicBool,
     uplink: Mutex<PacerState>,
     downlink: Mutex<PacerState>,
     tcp_uplink_flows: Mutex<HashMap<u64, PacerState>>,
@@ -147,6 +148,7 @@ impl HopRuntime {
             config: RwLock::new(cfg),
             rng: Mutex::new(rng),
             spike_until: Mutex::new(None),
+            in_burst_loss: AtomicBool::new(false),
             uplink: Mutex::new(PacerState::new(now)),
             downlink: Mutex::new(PacerState::new(now)),
             tcp_uplink_flows: Mutex::new(HashMap::new()),
@@ -157,6 +159,7 @@ impl HopRuntime {
     pub fn reseed(&self, seed: u64) {
         *self.rng.lock().unwrap() = StdRng::seed_from_u64(seed);
         *self.spike_until.lock().unwrap() = None;
+        self.in_burst_loss.store(false, Ordering::Release);
     }
 
     pub fn config(&self) -> HopConfig {
@@ -364,9 +367,40 @@ impl HopRuntime {
             return UdpSchedule::Drop(UdpDropReason::UdpBlock);
         }
 
+        if cfg.max_mtu_bytes > 0 && len > cfg.max_mtu_bytes {
+            telemetry.packets_dropped.fetch_add(1, Ordering::Relaxed);
+            telemetry
+                .bytes_dropped
+                .fetch_add(len as u64, Ordering::Relaxed);
+            return UdpSchedule::Drop(UdpDropReason::Loss);
+        }
+
         let (drop_loss, reorder, prop_dur) = {
             let mut rng = self.rng.lock().unwrap();
-            if cfg.loss_pct > 0.0 && rng.gen_range(0.0..100.0) < cfg.loss_pct {
+            let burst_drop = if cfg.burst_loss_enter_pct > 0.0 {
+                let in_burst = self.in_burst_loss.load(Ordering::Acquire);
+                if in_burst {
+                    let exit_p = if cfg.burst_loss_exit_pct > 0.0 {
+                        cfg.burst_loss_exit_pct
+                    } else {
+                        25.0
+                    };
+                    if rng.gen_range(0.0f32..100.0f32) < exit_p {
+                        self.in_burst_loss.store(false, Ordering::Release);
+                        false
+                    } else {
+                        true
+                    }
+                } else if rng.gen_range(0.0f32..100.0f32) < cfg.burst_loss_enter_pct {
+                    self.in_burst_loss.store(true, Ordering::Release);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if burst_drop || (cfg.loss_pct > 0.0 && rng.gen_range(0.0..100.0) < cfg.loss_pct) {
                 (true, false, Duration::ZERO)
             } else {
                 let prop_dur = self.sample_one_way_prop_dur(now, &cfg, &mut rng, telemetry);
@@ -958,5 +992,41 @@ mod tests {
         };
 
         assert_eq!(run(1337), run(1337));
+    }
+
+    #[test]
+    fn max_mtu_gate_and_gilbert_elliott_burst_loss() {
+        let cfg = HopConfig {
+            max_mtu_bytes: 1150,
+            ..HopConfig::default()
+        };
+        let hop = HopRuntime::new_seeded(cfg, 7);
+        let tel = Telemetry::default();
+        let now = Instant::now();
+        assert!(matches!(
+            hop.schedule_udp_at(Direction::Downlink, 1150, &tel, now),
+            UdpSchedule::Deliver { .. }
+        ));
+        assert!(matches!(
+            hop.schedule_udp_at(Direction::Downlink, 1151, &tel, now),
+            UdpSchedule::Drop(UdpDropReason::Loss)
+        ));
+
+        let burst_cfg = HopConfig {
+            burst_loss_enter_pct: 100.0,
+            burst_loss_exit_pct: 1.0,
+            ..HopConfig::default()
+        };
+        let bhop = HopRuntime::new_seeded(burst_cfg, 9);
+        let mut drops = 0usize;
+        for _ in 0..10 {
+            if matches!(
+                bhop.schedule_udp_at(Direction::Downlink, 1000, &tel, now),
+                UdpSchedule::Drop(UdpDropReason::Loss)
+            ) {
+                drops += 1;
+            }
+        }
+        assert!(drops >= 8, "expected burst drops, got {drops}");
     }
 }

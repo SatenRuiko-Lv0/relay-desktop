@@ -172,13 +172,27 @@ impl TcpRecvState {
         }
 
         let len = self.target_len.unwrap_or(0);
-        let mut chunk = [0u8; RECORD_READ_CHUNK_BYTES];
+        struct TruncateOnDrop<'a> {
+            buf: &'a mut Vec<u8>,
+            len: usize,
+        }
+        impl Drop for TruncateOnDrop<'_> {
+            fn drop(&mut self) {
+                self.buf.truncate(self.len);
+            }
+        }
         while self.body_buf.len() < len {
-            let remaining = len - self.body_buf.len();
-            let to_read = remaining.min(chunk.len());
-            match self.stream.read(&mut chunk[..to_read]).await {
+            let cur = self.body_buf.len();
+            let remaining = len - cur;
+            let step = remaining.min(RECORD_READ_CHUNK_BYTES);
+            self.body_buf.resize(cur + step, 0);
+            let mut guard = TruncateOnDrop {
+                buf: &mut self.body_buf,
+                len: cur,
+            };
+            match self.stream.read(&mut guard.buf[cur..cur + step]).await {
                 Ok(0) => return Err(TransportError::Closed),
-                Ok(n) => self.body_buf.extend_from_slice(&chunk[..n]),
+                Ok(n) => guard.len = cur + n,
                 Err(e) => return Err(TransportError::Io(e)),
             }
         }
@@ -305,6 +319,22 @@ async fn dial_and_register_raw_tcp(
         let reply = read_raw_relay_reply(&mut tcp).await?;
         if reply.status == RelayStatus::AuthRejected {
             return Err(TransportError::RelayAuthRejected {
+                reason: reply.reason,
+            });
+        }
+        let valid_status = match channel {
+            Channel::Control => matches!(
+                reply.status,
+                RelayStatus::PeerPaired | RelayStatus::RegisteredWaiting
+            ),
+            Channel::Media => matches!(
+                reply.status,
+                RelayStatus::MediaBound | RelayStatus::RegisteredWaiting
+            ),
+        };
+        if !valid_status {
+            return Err(TransportError::UnexpectedRelayStatus {
+                status: reply.status,
                 reason: reply.reason,
             });
         }
@@ -607,7 +637,7 @@ impl Transport for RawTcpTransport {
             return Err(TransportError::Closed);
         }
         if self.media_open.load(Ordering::Acquire) {
-            return Ok(());
+            return Err(TransportError::MediaAlreadyOpen);
         }
 
         let start_epoch = self.media_epoch.load(Ordering::Acquire);
@@ -657,7 +687,7 @@ impl Transport for RawTcpTransport {
         let old_tx = self.media_tx.lock().await.take();
         let old_rx = self.media_rx.lock().await.take();
         if let Some(mut tx) = old_tx {
-            let _ = tx.shutdown().await;
+            let _ = tokio::time::timeout(Duration::from_millis(100), tx.shutdown()).await;
         }
         drop(old_rx);
         Ok(())

@@ -10,7 +10,7 @@
 //! - `[6..10]`: `msg_id` (`u32` big-endian)
 //! - `[10..14]`: `msg_len` (`u32` big-endian, `1..=UDP_FEC_MAX_MSG_BYTES`)
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -29,10 +29,12 @@ const COMPLETED_RING_CAP: usize = 128;
 const INFLIGHT_MAX_AGE: Duration = Duration::from_millis(250);
 const MAX_BEHIND_HIGHEST_COMPLETED: u32 = 16;
 
-/// Precomputed GF(256) log/exp tables with primitive polynomial `0x11D` (`x^8+x^4+x^3+x^2+1`).
+/// Precomputed GF(256) log/exp + 256×256 multiply tables with primitive polynomial `0x11D`
+/// (`x^8+x^4+x^3+x^2+1`).
 struct GfTables {
     exp: [u8; 512],
     log: [u8; 256],
+    mul: Box<[[u8; 256]; 256]>,
 }
 
 fn gf_tables() -> &'static GfTables {
@@ -52,17 +54,16 @@ fn gf_tables() -> &'static GfTables {
         }
         exp[510] = exp[0];
         exp[511] = exp[1];
-        GfTables { exp, log }
+        let mut mul = Box::new([[0u8; 256]; 256]);
+        for a in 1..=255usize {
+            let log_a = log[a] as usize;
+            let row = &mut mul[a];
+            for b in 1..=255usize {
+                row[b] = exp[log_a + log[b] as usize];
+            }
+        }
+        GfTables { exp, log, mul }
     })
-}
-
-#[inline]
-fn gf_mul(a: u8, b: u8) -> u8 {
-    if a == 0 || b == 0 {
-        return 0;
-    }
-    let t = gf_tables();
-    t.exp[t.log[a as usize] as usize + t.log[b as usize] as usize]
 }
 
 #[inline]
@@ -95,12 +96,9 @@ fn mul_acc_slice(dst: &mut [u8], src: &[u8], coeff: u8) {
         }
         return;
     }
-    let t = gf_tables();
-    let log_c = t.log[coeff as usize] as usize;
+    let row = &gf_tables().mul[coeff as usize];
     for (d, &s) in dst.iter_mut().zip(src.iter()) {
-        if s != 0 {
-            *d ^= t.exp[log_c + t.log[s as usize] as usize];
-        }
+        *d ^= row[s as usize];
     }
 }
 
@@ -128,7 +126,7 @@ pub fn encode_fec_datagrams_with_parity_pct(
     let parity_m = if parity_pct == 0 {
         0
     } else if data_k == 1 {
-        usize::from(parity_pct >= 20)
+        usize::from(parity_pct >= 15)
     } else {
         (data_k * usize::from(parity_pct.min(35)))
             .div_ceil(100)
@@ -210,13 +208,15 @@ pub fn encode_fec_datagrams(
     encode_fec_datagrams_with_parity_pct(msg_id, payload, max_datagram_bytes, parity_pct)
 }
 
-/// Solves `A * X = B` in-place over GF(256) via Gauss-Jordan elimination where `A` is `k x k`
-/// (row-major) and `B` holds `k` row slices of length `shard_len`. Returns `false` if singular.
-fn solve_gf256_linear_system(a: &mut [u8], b: &mut [Vec<u8>], k: usize, shard_len: usize) -> bool {
-    for col in 0..k {
+/// Solves `A * X = B` in-place over GF(256) via Gauss-Jordan elimination where `A` is `m x m`
+/// (row-major) and `B` holds `m` row slices of length `shard_len`. Returns `false` if singular.
+fn solve_gf256_linear_system(a: &mut [u8], b: &mut [Vec<u8>], m: usize, shard_len: usize) -> bool {
+    let tables = gf_tables();
+    let mut pivot_b = vec![0u8; shard_len];
+    for col in 0..m {
         let mut pivot_row = None;
-        for row in col..k {
-            if a[row * k + col] != 0 {
+        for row in col..m {
+            if a[row * m + col] != 0 {
                 pivot_row = Some(row);
                 break;
             }
@@ -226,38 +226,45 @@ fn solve_gf256_linear_system(a: &mut [u8], b: &mut [Vec<u8>], k: usize, shard_le
             None => return false,
         };
         if pivot_row != col {
-            for j in col..k {
-                a.swap(col * k + j, pivot_row * k + j);
+            for j in col..m {
+                a.swap(col * m + j, pivot_row * m + j);
             }
             b.swap(col, pivot_row);
         }
-        let pivot = a[col * k + col];
+        let pivot = a[col * m + col];
         if pivot != 1 {
             let inv = gf_inv(pivot);
-            for j in col..k {
-                a[col * k + j] = gf_mul(a[col * k + j], inv);
+            let inv_row = &tables.mul[inv as usize];
+            for j in col..m {
+                a[col * m + j] = inv_row[a[col * m + j] as usize];
             }
             for byte in &mut b[col][..shard_len] {
-                *byte = gf_mul(*byte, inv);
+                *byte = inv_row[*byte as usize];
             }
         }
-        let pivot_b = b[col][..shard_len].to_vec();
-        for row in 0..k {
+        if m == 1 {
+            break;
+        }
+        pivot_b.copy_from_slice(&b[col][..shard_len]);
+        for row in 0..m {
             if row == col {
                 continue;
             }
-            let factor = a[row * k + col];
+            let factor = a[row * m + col];
             if factor == 0 {
                 continue;
             }
-            a[row * k + col] = 0;
-            for j in (col + 1)..k {
-                let p_val = a[col * k + j];
+            a[row * m + col] = 0;
+            let fac_row = &tables.mul[factor as usize];
+            for j in (col + 1)..m {
+                let p_val = a[col * m + j];
                 if p_val != 0 {
-                    a[row * k + j] ^= gf_mul(factor, p_val);
+                    a[row * m + j] ^= fac_row[p_val as usize];
                 }
             }
-            mul_acc_slice(&mut b[row][..shard_len], &pivot_b, factor);
+            for (d, &s) in b[row][..shard_len].iter_mut().zip(pivot_b.iter()) {
+                *d ^= fac_row[s as usize];
+            }
         }
     }
     true
@@ -294,46 +301,57 @@ impl InFlightMsg {
             return (out.len() == self.msg_len).then(|| Bytes::from(out));
         }
 
-        // Recovery path: pick all present data rows (identity) + enough parity rows (Cauchy)
-        // to form a `k x k` invertible system over GF(256).
+        // Recovery path: subtract known data shards from `m_lost` chosen parity rows, then
+        // solve only the small `m_lost x m_lost` Cauchy submatrix over GF(256).
         let k = self.data_k;
-        let mut matrix = vec![0u8; k * k];
-        let mut rhs: Vec<Vec<u8>> = Vec::with_capacity(k);
+        let missing_cols: Vec<usize> = self
+            .data_shards
+            .iter()
+            .enumerate()
+            .filter_map(|(c, opt)| opt.is_none().then_some(c))
+            .collect();
+        let m_lost = missing_cols.len();
+        let mut matrix = vec![0u8; m_lost * m_lost];
+        let mut rhs: Vec<Vec<u8>> = Vec::with_capacity(m_lost);
         let mut row = 0usize;
 
-        for (c, shard_opt) in self.data_shards.iter().enumerate() {
-            if row >= k {
+        for (p_idx, p_opt) in self.parity_shards.iter().enumerate() {
+            if row >= m_lost {
                 break;
             }
-            if let Some(shard) = shard_opt {
-                matrix[row * k + c] = 1;
-                rhs.push(shard.clone());
-                row += 1;
+            let Some(p_shard) = p_opt else {
+                continue;
+            };
+            for (j, &miss_col) in missing_cols.iter().enumerate() {
+                matrix[row * m_lost + j] = cauchy_coeff(p_idx, miss_col);
             }
-        }
-        for (r, p_opt) in self.parity_shards.iter().enumerate() {
-            if row >= k {
-                break;
-            }
-            if let Some(shard) = p_opt {
-                for c in 0..k {
-                    matrix[row * k + c] = cauchy_coeff(r, c);
+            let mut acc = p_shard.clone();
+            for (c, d_opt) in self.data_shards.iter().enumerate() {
+                if let Some(d_shard) = d_opt {
+                    mul_acc_slice(&mut acc[..self.shard_len], &d_shard[..self.shard_len], cauchy_coeff(p_idx, c));
                 }
-                rhs.push(shard.clone());
-                row += 1;
             }
+            rhs.push(acc);
+            row += 1;
         }
-        if row < k {
+        if row < m_lost {
             return None;
         }
-        if !solve_gf256_linear_system(&mut matrix, &mut rhs, k, self.shard_len) {
+        if !solve_gf256_linear_system(&mut matrix, &mut rhs, m_lost, self.shard_len) {
             return None;
         }
 
-        // Because Gauss-Jordan reduced `A` to `I` (column `c` = recovered data shard `c`),
-        // `rhs[c]` holds exact recovered data shard `c` for every `0..k`.
+        // Assemble final output using present data shards and the recovered `missing_cols`.
         let mut out = Vec::with_capacity(self.msg_len);
-        for shard in rhs.iter().take(k) {
+        let mut miss_idx = 0usize;
+        for c in 0..k {
+            let shard = if let Some(ref present) = self.data_shards[c] {
+                present.as_slice()
+            } else {
+                let recovered = rhs[miss_idx].as_slice();
+                miss_idx += 1;
+                recovered
+            };
             let take = (self.msg_len - out.len()).min(shard.len());
             out.extend_from_slice(&shard[..take]);
             if out.len() >= self.msg_len {
@@ -348,6 +366,7 @@ impl InFlightMsg {
 pub struct FecReassembler {
     inflight: HashMap<u32, InFlightMsg>,
     completed_ring: VecDeque<u32>,
+    completed_set: HashSet<u32>,
     highest_completed: Option<u32>,
 }
 
@@ -362,19 +381,22 @@ impl FecReassembler {
         Self {
             inflight: HashMap::new(),
             completed_ring: VecDeque::new(),
+            completed_set: HashSet::new(),
             highest_completed: None,
         }
     }
 
     fn is_completed(&self, msg_id: u32) -> bool {
-        self.completed_ring.contains(&msg_id)
+        self.completed_set.contains(&msg_id)
     }
 
     fn mark_completed(&mut self, msg_id: u32) {
         self.inflight.remove(&msg_id);
-        if !self.is_completed(msg_id) {
+        if self.completed_set.insert(msg_id) {
             if self.completed_ring.len() >= COMPLETED_RING_CAP {
-                self.completed_ring.pop_front();
+                if let Some(evicted) = self.completed_ring.pop_front() {
+                    self.completed_set.remove(&evicted);
+                }
             }
             self.completed_ring.push_back(msg_id);
         }
@@ -644,5 +666,39 @@ mod tests {
             }
         }
         assert_eq!(out.as_deref(), Some(payload.as_slice()));
+    }
+
+    #[test]
+    fn single_shard_parity_15_pct_emits_recovery_shard_for_audio() {
+        let audio = make_payload(120);
+        let dgrams = encode_fec_datagrams_with_parity_pct(9, &audio, 1100, 15).unwrap();
+        assert_eq!(dgrams.len(), 2, "1-shard audio at 15% parity must emit 1 parity shard");
+        assert_eq!(dgrams[0][3], 1);
+        assert_eq!(dgrams[0][4], 1);
+
+        let mut rx = FecReassembler::new();
+        let recovered = rx.push_datagram(&dgrams[1], Instant::now());
+        assert_eq!(recovered.as_deref(), Some(audio.as_slice()));
+    }
+
+    #[test]
+    fn submatrix_recovery_large_frame_scattered_loss() {
+        let payload = make_payload(UDP_FEC_MAX_MSG_BYTES - 123);
+        let dgrams = encode_fec_datagrams_with_parity_pct(55, &payload, 1100, 25).unwrap();
+        let k = dgrams[0][3] as usize;
+        assert!(k >= 80);
+        let mut rx = FecReassembler::new();
+        let now = Instant::now();
+        let mut recovered = None;
+        for (idx, d) in dgrams.iter().enumerate() {
+            if matches!(idx, 0 | 17 | 42 | 63) {
+                continue;
+            }
+            if let Some(b) = rx.push_datagram(d, now) {
+                recovered = Some(b);
+                break;
+            }
+        }
+        assert_eq!(recovered.as_deref(), Some(payload.as_slice()));
     }
 }

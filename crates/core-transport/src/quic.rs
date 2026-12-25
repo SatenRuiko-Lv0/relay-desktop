@@ -215,12 +215,26 @@ impl QuicRecvState {
         }
 
         let len = self.target_len.unwrap_or(0);
-        let mut chunk = [0u8; RECORD_READ_CHUNK_BYTES];
+        struct TruncateOnDrop<'a> {
+            buf: &'a mut Vec<u8>,
+            len: usize,
+        }
+        impl Drop for TruncateOnDrop<'_> {
+            fn drop(&mut self) {
+                self.buf.truncate(self.len);
+            }
+        }
         while self.body_buf.len() < len {
-            let remaining = len - self.body_buf.len();
-            let to_read = remaining.min(chunk.len());
-            match self.stream.read(&mut chunk[..to_read]).await {
-                Ok(Some(n)) => self.body_buf.extend_from_slice(&chunk[..n]),
+            let cur = self.body_buf.len();
+            let remaining = len - cur;
+            let step = remaining.min(RECORD_READ_CHUNK_BYTES);
+            self.body_buf.resize(cur + step, 0);
+            let mut guard = TruncateOnDrop {
+                buf: &mut self.body_buf,
+                len: cur,
+            };
+            match self.stream.read(&mut guard.buf[cur..cur + step]).await {
+                Ok(Some(n)) => guard.len = cur + n,
                 Ok(None) => return Err(TransportError::Closed),
                 Err(e) => return Err(TransportError::Quic(e.to_string())),
             }
@@ -269,17 +283,23 @@ pub(crate) fn spawn_datagram_fec_reader(
     (rx, handle)
 }
 
-pub(crate) fn send_fec_datagrams_on_conn(
+pub(crate) fn send_fec_datagrams_with_mode(
     connection: &quinn::Connection,
     msg_id: u32,
     record: &[u8],
+    fec_mode: core_proto::FecMode,
     high_redundancy: bool,
 ) -> Result<bool, TransportError> {
     let Some(max_dgram) = connection.max_datagram_size() else {
         return Ok(false);
     };
+    let parity_pct = match fec_mode {
+        core_proto::FecMode::Off => 0,
+        core_proto::FecMode::Always => if high_redundancy { 25 } else { 15 },
+        core_proto::FecMode::Auto => if high_redundancy { 15 } else { 0 },
+    };
     let Some(shards) =
-        crate::udp_fec::encode_fec_datagrams(msg_id, record, max_dgram, high_redundancy)
+        crate::udp_fec::encode_fec_datagrams_with_parity_pct(msg_id, record, max_dgram, parity_pct)
     else {
         return Ok(false);
     };
@@ -300,6 +320,21 @@ pub(crate) fn send_fec_datagrams_on_conn(
         }
     }
     Ok(true)
+}
+
+pub(crate) fn send_fec_datagrams_on_conn(
+    connection: &quinn::Connection,
+    msg_id: u32,
+    record: &[u8],
+    high_redundancy: bool,
+) -> Result<bool, TransportError> {
+    send_fec_datagrams_with_mode(
+        connection,
+        msg_id,
+        record,
+        core_proto::FecMode::Auto,
+        high_redundancy,
+    )
 }
 
 pub(crate) struct QuicMediaReceiver {
@@ -435,6 +470,7 @@ async fn connect_single_quic_addr(
 async fn connect_across_addrs(
     addrs: &[SocketAddr],
     config: &TransportConnectConfig,
+    allow_single_0rtt: bool,
 ) -> QuicConnectOutcome {
     if addrs.len() == 1 {
         let remote = addrs[0];
@@ -444,7 +480,7 @@ async fn connect_across_addrs(
             server_name,
             config.endpoint.tls_sha256,
             config.endpoint.allow_insecure_local,
-            true,
+            allow_single_0rtt,
         )
         .await;
     }
@@ -513,6 +549,21 @@ impl QuicTransport {
     pub(crate) async fn dial_control(
         config: TransportConnectConfig,
     ) -> Result<DialedQuicControl, TransportError> {
+        Self::dial_control_inner(config, true).await
+    }
+
+    /// Phase A variant disabling 0-RTT so Auto hedging never leaks a blackholed cached ticket
+    /// into `Registering`.
+    pub(crate) async fn dial_control_no_0rtt(
+        config: TransportConnectConfig,
+    ) -> Result<DialedQuicControl, TransportError> {
+        Self::dial_control_inner(config, false).await
+    }
+
+    async fn dial_control_inner(
+        config: TransportConnectConfig,
+        allow_single_0rtt: bool,
+    ) -> Result<DialedQuicControl, TransportError> {
         config.endpoint.validate()?;
         let quic_addr = config
             .endpoint
@@ -520,12 +571,20 @@ impl QuicTransport {
             .as_deref()
             .ok_or_else(|| TransportError::InvalidConfig("quic_addr is required for QUIC".into()))?;
         let addrs = resolve_quic_addrs(quic_addr).await?;
-        Self::dial_control_with_addrs(config, addrs).await
+        Self::dial_control_with_addrs_inner(config, addrs, allow_single_0rtt).await
     }
 
     pub(crate) async fn dial_control_with_addrs(
         config: TransportConnectConfig,
         addrs: Vec<SocketAddr>,
+    ) -> Result<DialedQuicControl, TransportError> {
+        Self::dial_control_with_addrs_inner(config, addrs, true).await
+    }
+
+    async fn dial_control_with_addrs_inner(
+        config: TransportConnectConfig,
+        addrs: Vec<SocketAddr>,
+        allow_single_0rtt: bool,
     ) -> Result<DialedQuicControl, TransportError> {
         config.endpoint.validate()?;
         if addrs.is_empty() {
@@ -558,7 +617,8 @@ impl QuicTransport {
             }
         }
 
-        let (endpoint, connection, zero_rtt_accepted) = connect_across_addrs(&addrs, &config).await?;
+        let (endpoint, connection, zero_rtt_accepted) =
+            connect_across_addrs(&addrs, &config, allow_single_0rtt).await?;
 
         let (send, recv) = tokio::time::timeout(QUIC_HANDSHAKE_TIMEOUT, connection.open_bi())
             .await
@@ -616,7 +676,15 @@ impl QuicTransport {
 
         let reply = match first_attempt {
             Ok(Ok(r)) => r,
-            other => {
+            Err(_) => {
+                // Do not double the timeout (5s + 5s = 10s) on a dead/blackholed 0-RTT path.
+                connection.close(0u32.into(), b"quic_register_timeout");
+                return Err(TransportError::Timeout {
+                    stage: "quic_register_reply",
+                    timeout_ms: QUIC_HANDSHAKE_TIMEOUT.as_millis() as u64,
+                });
+            }
+            Ok(Err(first_err)) => {
                 if let Some(z) = zero_rtt_accepted {
                     // Server rejected 0-RTT early data; wait for 1-RTT handshake completion and
                     // re-send `"RP"` once on a fresh bidirectional stream.
@@ -631,14 +699,7 @@ impl QuicTransport {
                         })?;
                     tracing::debug!(zero_rtt_accepted = accepted, "retrying QUIC Control registration on 1-RTT stream");
                     if connection.close_reason().is_some() {
-                        return Err(match other {
-                            Ok(Err(e)) => e,
-                            Err(_) => TransportError::Timeout {
-                                stage: "quic_register_reply",
-                                timeout_ms: QUIC_HANDSHAKE_TIMEOUT.as_millis() as u64,
-                            },
-                            Ok(Ok(_)) => unreachable!(),
-                        });
+                        return Err(first_err);
                     }
                     let (mut s2, mut r2) =
                         tokio::time::timeout(QUIC_HANDSHAKE_TIMEOUT, connection.open_bi())
@@ -669,17 +730,7 @@ impl QuicTransport {
                     recv = r2;
                     r
                 } else {
-                    match other {
-                        Ok(Err(e)) => return Err(e),
-                        Err(_) => {
-                            connection.close(0u32.into(), b"quic_register_timeout");
-                            return Err(TransportError::Timeout {
-                                stage: "quic_register_reply",
-                                timeout_ms: QUIC_HANDSHAKE_TIMEOUT.as_millis() as u64,
-                            });
-                        }
-                        Ok(Ok(_)) => unreachable!(),
-                    }
+                    return Err(first_err);
                 }
             }
         };
@@ -901,7 +952,13 @@ impl Transport for QuicTransport {
             return Err(TransportError::MediaNotOpen);
         }
         let msg_id = self.dgram_msg_seq.fetch_add(1, Ordering::Relaxed);
-        if send_fec_datagrams_on_conn(&self.connection, msg_id, record, high_redundancy)? {
+        if send_fec_datagrams_with_mode(
+            &self.connection,
+            msg_id,
+            record,
+            self.config.fec_mode,
+            high_redundancy,
+        )? {
             self.media_stall.record(0);
             return Ok(SendMetrics { send_stall_ms: 0 });
         }

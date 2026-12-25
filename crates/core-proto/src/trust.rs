@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
@@ -7,7 +8,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 use crate::error::AuthRejectCode;
 
 /// Per-device trust record stored by the Host after pairing.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct TrustedDevice {
     #[zeroize(skip)]
     pub device_id: String,
@@ -20,6 +21,19 @@ pub struct TrustedDevice {
     pub paired_at: u64,
     #[zeroize(skip)]
     pub revoked: bool,
+}
+
+impl fmt::Debug for TrustedDevice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TrustedDevice")
+            .field("device_id", &self.device_id)
+            .field("client_id_pub", &self.client_id_pub)
+            .field("trust_secret", &"[REDACTED]")
+            .field("device_name", &self.device_name)
+            .field("paired_at", &self.paired_at)
+            .field("revoked", &self.revoked)
+            .finish()
+    }
 }
 
 /// Host-side registry of paired client devices and revocation state.

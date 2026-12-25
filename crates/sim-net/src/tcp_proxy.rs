@@ -139,7 +139,14 @@ async fn handle_tcp_conn(
         }
     }
 
+    struct ActiveConnGuard(Arc<Telemetry>);
+    impl Drop for ActiveConnGuard {
+        fn drop(&mut self) {
+            self.0.active_tcp_conns.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
     telemetry.active_tcp_conns.fetch_add(1, Ordering::Relaxed);
+    let _active_conn_guard = ActiveConnGuard(Arc::clone(&telemetry));
     let flow_id = NEXT_TCP_FLOW_ID.fetch_add(1, Ordering::Relaxed);
     let _flow_guard = FlowCleanupGuard {
         leg: Arc::clone(&leg),
@@ -181,7 +188,6 @@ async fn handle_tcp_conn(
     });
 
     let _ = tokio::join!(uplink, downlink);
-    telemetry.active_tcp_conns.fetch_sub(1, Ordering::Relaxed);
     Ok(())
 }
 

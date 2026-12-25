@@ -562,7 +562,7 @@ impl AutoTransport {
         type DialFut =
             Pin<Box<dyn Future<Output = Result<DialedQuicControl, TransportError>> + Send>>;
         type RegFut = Pin<Box<dyn Future<Output = Result<QuicTransport, TransportError>> + Send>>;
-        enum HostQuicState {
+        enum HostQuicInner {
             Dialing(DialFut),
             Registering {
                 fut: RegFut,
@@ -570,16 +570,23 @@ impl AutoTransport {
             },
             Done,
         }
+        struct HostQuicState(HostQuicInner);
         impl HostQuicState {
+            fn dialing(fut: DialFut) -> Self {
+                Self(HostQuicInner::Dialing(fut))
+            }
+            fn set_registering(&mut self, fut: RegFut, conn: quinn::Connection) {
+                self.0 = HostQuicInner::Registering { fut, conn };
+            }
             fn is_dialing(&self) -> bool {
-                matches!(self, Self::Dialing(_))
+                matches!(self.0, HostQuicInner::Dialing(_))
             }
             fn is_done(&self) -> bool {
-                matches!(self, Self::Done)
+                matches!(self.0, HostQuicInner::Done)
             }
             fn abort(&mut self) {
-                let prev = std::mem::replace(self, Self::Done);
-                if let Self::Registering { fut, conn } = prev {
+                let prev = std::mem::replace(&mut self.0, HostQuicInner::Done);
+                if let HostQuicInner::Registering { fut, conn } = prev {
                     drop(fut);
                     conn.close(0u32.into(), b"auto_quic_aborted");
                 }
@@ -587,13 +594,24 @@ impl AutoTransport {
             async fn poll_next(
                 &mut self,
             ) -> Result<EitherHostQuic, TransportError> {
-                match self {
-                    Self::Dialing(fut) => fut.await.map(|d| EitherHostQuic::Dialed(Box::new(d))),
-                    Self::Registering { fut, .. } => {
-                        fut.await.map(|q| EitherHostQuic::Registered(Box::new(q)))
+                match &mut self.0 {
+                    HostQuicInner::Dialing(fut) => {
+                        let res = fut.await.map(|d| EitherHostQuic::Dialed(Box::new(d)));
+                        self.0 = HostQuicInner::Done;
+                        res
                     }
-                    Self::Done => std::future::pending().await,
+                    HostQuicInner::Registering { fut, .. } => {
+                        let res = fut.await.map(|q| EitherHostQuic::Registered(Box::new(q)));
+                        self.0 = HostQuicInner::Done;
+                        res
+                    }
+                    HostQuicInner::Done => std::future::pending().await,
                 }
+            }
+        }
+        impl Drop for HostQuicState {
+            fn drop(&mut self) {
+                self.abort();
             }
         }
         enum EitherHostQuic {
@@ -624,7 +642,7 @@ impl AutoTransport {
         let quic_budget_at = started + budget;
 
         let mut quic_state =
-            HostQuicState::Dialing(Box::pin(QuicTransport::dial_control(config)));
+            HostQuicState::dialing(Box::pin(QuicTransport::dial_control_no_0rtt(config)));
         let hedge_sleep = tokio::time::sleep_until(hedge_at);
         tokio::pin!(hedge_sleep);
 
@@ -636,10 +654,10 @@ impl AutoTransport {
                     match res {
                         Ok(EitherHostQuic::Dialed(dialed_q)) => {
                             let conn = dialed_q.connection.clone();
-                            quic_state = HostQuicState::Registering {
-                                fut: Box::pin(QuicTransport::finish_control_registration(*dialed_q)),
+                            quic_state.set_registering(
+                                Box::pin(QuicTransport::finish_control_registration(*dialed_q)),
                                 conn,
-                            };
+                            );
                         }
                         Ok(EitherHostQuic::Registered(q)) => {
                             cache.record_quic_ok(&key);
@@ -704,10 +722,10 @@ impl AutoTransport {
                     match res {
                         Ok(EitherHostQuic::Dialed(dialed_q)) => {
                             let conn = dialed_q.connection.clone();
-                            quic_state = HostQuicState::Registering {
-                                fut: Box::pin(QuicTransport::finish_control_registration(*dialed_q)),
+                            quic_state.set_registering(
+                                Box::pin(QuicTransport::finish_control_registration(*dialed_q)),
                                 conn,
-                            };
+                            );
                         }
                         Ok(EitherHostQuic::Registered(q)) => {
                             if let Some(w) = ready_wss.take() {
@@ -791,9 +809,7 @@ impl AutoTransport {
                     }
                 }
                 _ = &mut budget_sleep => {
-                    if quic_state.is_dialing() {
-                        quic_state.abort();
-                    }
+                    quic_state.abort();
                     if let Some(dialed_w) = ready_wss.take() {
                         return Self::commit_host_wss(
                             dialed_w,

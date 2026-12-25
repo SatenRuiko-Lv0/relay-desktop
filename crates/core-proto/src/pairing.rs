@@ -1,3 +1,5 @@
+use std::fmt;
+
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use hkdf::Hkdf;
@@ -8,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use x25519_dalek::{EphemeralSecret, PublicKey as X25519PublicKey};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::crypto::{derive_device_id, verify_ed25519, IdentityKeypair};
 use crate::error::{AuthRejectCode, ProtoError};
@@ -47,6 +49,9 @@ pub const VPS_AUTO_ENROLL_HKDF_INFO: &[u8] = b"relay-desktop-vps-auto-enroll-v1"
 /// Maximum consecutive failed pairing attempts before lockout.
 pub const MAX_PAIRING_FAILED_ATTEMPTS: u8 = 5;
 
+const MAX_RELAY_URI_ENCODED_LEN: usize = 4096;
+const MAX_PAIRING_URI_ENCODED_LEN: usize = 8192;
+
 const PAIR_REQ_DOMAIN: &[u8] = b"RP_PAIR_REQ_V1";
 const PAIR_REQ_SIG_DOMAIN: &[u8] = b"RP_PAIR_REQ_SIG_V1";
 const PAIR_RESP_DOMAIN: &[u8] = b"RP_PAIR_RESP_V1";
@@ -74,10 +79,20 @@ pub fn derive_vps_enroll_secret(relay_token: &str) -> Result<Zeroizing<[u8; 32]>
 ///
 /// Decoupled from domain/IP/port so users can edit or swap DNS domains freely on clients
 /// without touching the VPS or re-issuing keys.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct RelayAccessKey {
+    #[zeroize(skip)]
     pub server_noise_pub: [u8; 32],
     pub psk: [u8; 32],
+}
+
+impl fmt::Debug for RelayAccessKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RelayAccessKey")
+            .field("server_noise_pub", &self.server_noise_pub)
+            .field("psk", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl RelayAccessKey {
@@ -212,7 +227,7 @@ struct LegacyRelayEndpointConfig {
 
 /// Portable relay server connection config encoded in `rp-udp://v1/...` (Noise-IKpsk2 single-port UDP)
 /// or legacy `rp-cfg://v1/...` (WSS/QUIC).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayEndpointConfig {
     pub wss_url: String,
     pub quic_addr: Option<String>,
@@ -221,6 +236,19 @@ pub struct RelayEndpointConfig {
     pub allow_insecure_local: bool,
     #[serde(default)]
     pub noise_pub: Option<[u8; 32]>,
+}
+
+impl fmt::Debug for RelayEndpointConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RelayEndpointConfig")
+            .field("wss_url", &self.wss_url)
+            .field("quic_addr", &self.quic_addr)
+            .field("relay_token", &"[REDACTED]")
+            .field("tls_sha256", &self.tls_sha256)
+            .field("allow_insecure_local", &self.allow_insecure_local)
+            .field("noise_pub", &self.noise_pub)
+            .finish()
+    }
 }
 
 impl RelayEndpointConfig {
@@ -406,6 +434,12 @@ impl RelayEndpointConfig {
         if encoded.is_empty() {
             return Err(ProtoError::InvalidUri("empty config URI payload".into()));
         }
+        if encoded.len() > MAX_RELAY_URI_ENCODED_LEN {
+            return Err(ProtoError::OversizedPayload {
+                len: encoded.len(),
+                max: MAX_RELAY_URI_ENCODED_LEN,
+            });
+        }
         let raw = URL_SAFE_NO_PAD
             .decode(encoded)
             .map_err(|e| ProtoError::InvalidUri(format!("invalid base64url: {e}")))?;
@@ -469,6 +503,12 @@ impl PairingBundle {
         })?;
         if encoded.is_empty() {
             return Err(ProtoError::InvalidUri("empty pairing URI payload".into()));
+        }
+        if encoded.len() > MAX_PAIRING_URI_ENCODED_LEN {
+            return Err(ProtoError::OversizedPayload {
+                len: encoded.len(),
+                max: MAX_PAIRING_URI_ENCODED_LEN,
+            });
         }
         let raw = URL_SAFE_NO_PAD
             .decode(encoded)
@@ -651,7 +691,7 @@ fn compute_pair_proof_h(
 }
 
 /// Host-side short-lived, single-use, brute-force-limited pairing session.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PairingSession {
     pub room_id: String,
     pub pairing_code: String,
@@ -659,6 +699,19 @@ pub struct PairingSession {
     pub expires_at_ms: u64,
     pub failed_attempts: u8,
     pub consumed: bool,
+}
+
+impl fmt::Debug for PairingSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PairingSession")
+            .field("room_id", &self.room_id)
+            .field("pairing_code", &"[REDACTED]")
+            .field("created_at_ms", &self.created_at_ms)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("failed_attempts", &self.failed_attempts)
+            .field("consumed", &self.consumed)
+            .finish()
+    }
 }
 
 impl PairingSession {
@@ -885,14 +938,6 @@ pub fn handle_vps_key_enroll(
     if verify_ed25519(&req.client_id_pub, &req_sign_msg, &req.sig_c).is_err() {
         return reject("invalid PairRequest Ed25519 signature".into());
     }
-    if let Some(existing) = trust_store.get(&req.client_device_id) {
-        if existing.revoked {
-            return reject("device is blocked by host".into());
-        }
-        if !bool::from(existing.client_id_pub.ct_eq(&req.client_id_pub)) {
-            return reject("device_id already bound to a different client public key".into());
-        }
-    }
     if !verify_pair_proof_c(
         &*vps_secret,
         room_id,
@@ -902,6 +947,14 @@ pub fn handle_vps_key_enroll(
         &req.proof_c,
     ) {
         return reject("invalid VPS key enrollment proof".into());
+    }
+    if let Some(existing) = trust_store.get(&req.client_device_id) {
+        if existing.revoked {
+            return reject("device is blocked by host".into());
+        }
+        if !bool::from(existing.client_id_pub.ct_eq(&req.client_id_pub)) {
+            return reject("device_id already bound to a different client public key".into());
+        }
     }
 
     let e_h_priv = EphemeralSecret::random_from_rng(OsRng);
@@ -1214,5 +1267,77 @@ mod decoupled_key_tests {
         assert!(!decoded.is_noise_udp());
         assert_eq!(decoded.wss_url, legacy.wss_url);
         assert_eq!(decoded.to_uri().unwrap(), legacy_uri);
+    }
+
+    #[test]
+    fn secret_debug_redaction_oracle_order_and_uri_len_cap() {
+        let key = RelayAccessKey {
+            server_noise_pub: [0x11; 32],
+            psk: [0x99; 32],
+        };
+        assert!(!format!("{key:?}").contains("153"));
+        assert!(format!("{key:?}").contains("[REDACTED]"));
+
+        let ep = RelayEndpointConfig {
+            wss_url: "wss://relay.example.com/v1/connect".into(),
+            quic_addr: Some("relay.example.com:9444".into()),
+            relay_token: "super-secret-relay-token".into(),
+            tls_sha256: None,
+            allow_insecure_local: false,
+            noise_pub: None,
+        };
+        assert!(!format!("{ep:?}").contains("super-secret-relay-token"));
+        assert!(format!("{ep:?}").contains("[REDACTED]"));
+
+        let session = PairingSession::new("room-1".into(), "ABCD1234".into(), 0).unwrap();
+        assert!(!format!("{session:?}").contains("ABCD1234"));
+        assert!(format!("{session:?}").contains("[REDACTED]"));
+
+        let dev = TrustedDevice {
+            device_id: "dev-1".into(),
+            client_id_pub: [0x22; 32],
+            trust_secret: [0x88; 32],
+            device_name: "phone".into(),
+            paired_at: 1,
+            revoked: true,
+        };
+        assert!(format!("{dev:?}").contains("[REDACTED]"));
+
+        // Oversized URI rejected before base64 decode.
+        let huge = format!("{RELAY_CONFIG_URI_PREFIX}{}", "A".repeat(MAX_RELAY_URI_ENCODED_LEN + 1));
+        assert!(matches!(
+            RelayEndpointConfig::from_uri(&huge),
+            Err(ProtoError::OversizedPayload { .. })
+        ));
+        let huge_pair = format!("{PAIRING_BUNDLE_URI_PREFIX}{}", "A".repeat(MAX_PAIRING_URI_ENCODED_LEN + 1));
+        assert!(matches!(
+            PairingBundle::from_uri(&huge_pair),
+            Err(ProtoError::OversizedPayload { .. })
+        ));
+
+        // VPS enroll rejects bad proof identically for revoked and unknown devices (no oracle).
+        let host_id = IdentityKeypair::generate();
+        let client_id = IdentityKeypair::generate();
+        let mut store = TrustStore::new();
+        let c_dev_id = derive_device_id(&client_id.public_bytes());
+        store.upsert(TrustedDevice {
+            device_id: c_dev_id.clone(),
+            client_id_pub: client_id.public_bytes(),
+            trust_secret: [0x55; 32],
+            device_name: "revoked-phone".into(),
+            paired_at: 1,
+            revoked: true,
+        });
+        let (_, bad_req) = ClientPairingHandshake::start_vps_enroll(
+            &client_id,
+            "room-1".into(),
+            "revoked-phone".into(),
+            "wrong-token",
+            None,
+        )
+        .unwrap();
+        let resp_revoked = handle_vps_key_enroll("room-1", "real-token", &host_id, &bad_req, 2, &mut store);
+        assert!(!resp_revoked.accepted);
+        assert_eq!(resp_revoked.reject_reason.as_deref(), Some("invalid VPS key enrollment proof"));
     }
 }
