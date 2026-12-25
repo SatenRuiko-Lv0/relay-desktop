@@ -224,7 +224,7 @@ mod win_app {
         stream.flush()?;
 
         let mut raw = Vec::new();
-        stream.read_to_end(&mut raw)?;
+        stream.take(16 * 1024 * 1024).read_to_end(&mut raw)?;
         let (_code, body_slice) = split_http_response(&raw)?;
         let v: Value = serde_json::from_slice(body_slice)?;
         Ok(v)
@@ -287,8 +287,8 @@ mod win_app {
             WM_COMMAND => {
                 let cmd = wparam.0 & 0xFFFF;
                 if let Some(g) = TRAY_GLOBALS.get() {
-                    let maybe_addr = *g.ipc_addr.lock().unwrap();
-                    let maybe_token = g.ipc_token.lock().unwrap().clone();
+                    let maybe_addr = *g.ipc_addr.lock().unwrap_or_else(|e| e.into_inner());
+                    let maybe_token = g.ipc_token.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     match cmd {
                         CMD_SHOW_WINDOW => {
                             let _ = g.proxy.send_event(AppEvent::ShowWindow);
@@ -396,7 +396,7 @@ mod win_app {
                 ) else {
                     return;
                 };
-                *slot_clone.lock().unwrap() = Some(hwnd.0 as isize);
+                *slot_clone.lock().unwrap_or_else(|e| e.into_inner()) = Some(hwnd.0 as isize);
 
                 let mut nid = NOTIFYICONDATAW {
                     cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -416,7 +416,7 @@ mod win_app {
                 let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 
                 let mut msg = MSG::default();
-                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
@@ -454,7 +454,7 @@ mod win_app {
                         tokio::time::sleep(Duration::from_millis(180)).await;
                     } else {
                         warn!(%err, "preferred IPC port busy; falling back to ephemeral port");
-                        cfg.ipc_listen = "127.0.0.1:0".parse().unwrap();
+                        cfg.ipc_listen = SocketAddr::from(([127, 0, 0, 1], 0));
                         return Ok(HostRuntime::start(cfg).await?);
                     }
                 }
@@ -476,7 +476,8 @@ mod win_app {
             return;
         };
         let exe_str = exe_path.to_string_lossy();
-        let show_out = Command::new("netsh")
+        let netsh_exe = host_windows::system_ops::system_exe_path("netsh.exe");
+        let show_out = Command::new(&netsh_exe)
             .args([
                 "advfirewall",
                 "firewall",
@@ -491,13 +492,13 @@ mod win_app {
             if !out.status.success() {
                 return false;
             }
-            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stdout = autostart::decode_command_text(&out.stdout);
             stdout.contains(exe_str.as_ref()) && stdout.to_ascii_lowercase().contains("localsubnet")
         });
         if already_matches {
             return;
         }
-        let _ = Command::new("netsh")
+        let _ = Command::new(&netsh_exe)
             .args([
                 "advfirewall",
                 "firewall",
@@ -507,7 +508,7 @@ mod win_app {
             ])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
-        match Command::new("netsh")
+        match Command::new(&netsh_exe)
             .args([
                 "advfirewall",
                 "firewall",
@@ -556,7 +557,11 @@ mod win_app {
         let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
         let target_ipc: SocketAddr = args
             .ipc_listen
-            .unwrap_or_else(|| DEFAULT_IPC_ADDR.parse().unwrap());
+            .unwrap_or_else(|| {
+                DEFAULT_IPC_ADDR
+                    .parse()
+                    .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 19850)))
+            });
 
         // Single-instance handoff: if this host IPC endpoint is already active, apply any passed
         // `--relay-cfg`, surface the existing window (unless `--minimized`), and exit cleanly.
@@ -662,8 +667,8 @@ mod win_app {
                         let bound = host_rt.ipc_addr();
                         let token = host_rt.ipc_token().to_owned();
                         preferred_ipc = bound;
-                        *bg_ipc.lock().unwrap() = Some(bound);
-                        *bg_token.lock().unwrap() = Some(token.clone());
+                        *bg_ipc.lock().unwrap_or_else(|e| e.into_inner()) = Some(bound);
+                        *bg_token.lock().unwrap_or_else(|e| e.into_inner()) = Some(token.clone());
                         info!(ipc = %bound, room_id = %host_rt.room_id(), "relay-host-app runtime ready");
                         let _ = bg_proxy.send_event(AppEvent::RuntimeReady(bound, token));
 
@@ -685,8 +690,16 @@ mod win_app {
 
                         host_rt.shutdown().await;
                         match action {
-                            0 => break,
+                            0 => {
+                                host_windows::system_ops::flush_uipi_input_queue(
+                                    Duration::from_millis(250),
+                                );
+                                break;
+                            }
                             1 => {
+                                host_windows::system_ops::flush_uipi_input_queue(
+                                    Duration::from_millis(250),
+                                );
                                 let _ = bg_proxy.send_event(AppEvent::Quit);
                                 break;
                             }
@@ -741,7 +754,11 @@ mod win_app {
                 }
                 Event::UserEvent(AppEvent::Quit) => {
                     let _ = quit_tx.send(true);
-                    if let Some(raw_hwnd) = tray_hwnd.lock().unwrap().take() {
+                    if let Some(raw_hwnd) = tray_hwnd
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    {
                         unsafe {
                             let _ = PostMessageW(
                                 Some(HWND(raw_hwnd as *mut core::ffi::c_void)),

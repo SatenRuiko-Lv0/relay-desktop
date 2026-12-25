@@ -125,13 +125,28 @@
   .stat-v { font-size: 15px; font-weight: 700; margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
   .row-between { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
-  input[type="text"], textarea {
+  input[type="text"], input[type="password"], textarea {
     width: 100%; background: var(--input-bg); color: var(--text);
     border: 1px solid var(--card-border); border-radius: 11px;
     padding: 10px 12px; font-size: 13px; font-family: inherit; outline: none;
     transition: border-color 0.15s ease;
   }
-  input[type="text"]:focus, textarea:focus { border-color: var(--accent); }
+  input[type="text"]:focus, input[type="password"]:focus, textarea:focus { border-color: var(--accent); }
+  .modal-backdrop {
+    position: fixed; inset: 0; z-index: 120;
+    background: rgba(15, 23, 42, 0.56); backdrop-filter: blur(4px);
+    display: none; align-items: center; justify-content: center; padding: 16px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal-dialog {
+    width: 100%; max-width: 360px; background: var(--card);
+    border: 1px solid var(--card-border); border-radius: 16px;
+    padding: 18px 20px; box-shadow: 0 20px 50px rgba(0,0,0,0.38);
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  .modal-title { font-size: 15px; font-weight: 700; margin: 0; }
+  .modal-desc { font-size: 12.5px; color: var(--sub); margin: 0; }
+  .modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
   textarea { resize: vertical; min-height: 68px; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
   .btn {
     border: 0; border-radius: 10px; padding: 9px 15px; font-size: 13px; font-weight: 600;
@@ -780,6 +795,17 @@
   </main>
 </div>
 <div class="toast" id="toast"></div>
+<div class="modal-backdrop" id="unlockModal" role="dialog" aria-modal="true" aria-labelledby="unlockModalTitle">
+  <div class="modal-dialog">
+    <h3 class="modal-title" id="unlockModalTitle">解锁远端设备</h3>
+    <p class="modal-desc">输入远端设备解锁密码或 PIN（输入已掩码保护）</p>
+    <input type="password" id="unlockPasswordInput" autocomplete="off" placeholder="密码或 PIN" />
+    <div class="modal-actions">
+      <button type="button" class="btn ghost" id="unlockCancelBtn">取消</button>
+      <button type="button" class="btn primary" id="unlockSubmitBtn">解锁</button>
+    </div>
+  </div>
+</div>
 
 <script>
 let currentState = null;
@@ -914,6 +940,13 @@ function switchTab(name) {
   document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
   document.querySelectorAll('.page').forEach(p => p.classList.toggle('active', p.id === 'page-' + name));
   if (name === 'remote') refreshRemoteHosts();
+  if (name === 'devices') {
+    if (pendingDevicesRender) {
+      applyDevicesAndHistoryRender(pendingDevicesRender.history, pendingDevicesRender.devices, true);
+      pendingDevicesRender = null;
+    }
+    refresh();
+  }
 }
 
 let toastTimer = null;
@@ -1507,7 +1540,146 @@ async function setGeoPolicy(mode) {
   }
 }
 
+let refreshInFlight = false;
+let lastHistorySig = '';
+let lastDevicesSig = '';
+let pendingDevicesRender = null;
+
+function computeHistorySig(history, devicesLen) {
+  const arr = Array.isArray(history) ? history : [];
+  const exp = Array.from(expandedHistoryKeys).sort().join(',');
+  let out = `${historyPeriod}|${devicesLen}|${exp}|${arr.length}`;
+  for (let i = 0; i < arr.length; i++) {
+    const h = arr[i];
+    out += `;${h.id || 0}:${h.device_id || ''}:${h.device_name || ''}:${h.connected_at_sec || 0}:${h.ended_at_sec || 0}:${h.duration_sec || 0}:${h.transport || ''}:${h.end_reason || ''}:${h.live ? 1 : 0}`;
+  }
+  return out;
+}
+
+function computeDevicesSig(devices) {
+  const arr = Array.isArray(devices) ? devices : [];
+  let out = `${arr.length}`;
+  for (let i = 0; i < arr.length; i++) {
+    const d = arr[i];
+    out += `;${d.device_id || ''}:${d.device_name || ''}:${d.revoked ? 1 : 0}:${d.online_now ? 1 : 0}:${d.connect_count || 0}:${d.last_seen_sec || 0}`;
+  }
+  return out;
+}
+
+function applyDevicesAndHistoryRender(history, devices, force) {
+  const hSig = computeHistorySig(history, devices.length);
+  if (force || hSig !== lastHistorySig) {
+    lastHistorySig = hSig;
+    renderAuditHistory(history, devices);
+  }
+  const dSig = computeDevicesSig(devices);
+  if (force || dSig !== lastDevicesSig) {
+    lastDevicesSig = dSig;
+    const listEl = document.getElementById('devList');
+    if (devices.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = '还没有设备连接过这台电脑。在手机 App 中输入同一份 VPS 接入码后即可发现并一键连接。';
+      listEl.replaceChildren(empty);
+    } else {
+      const frag = document.createDocumentFragment();
+      for (const d of devices) {
+        const item = document.createElement('div');
+        item.className = 'dev-item';
+
+        const avatar = document.createElement('div');
+        avatar.className = 'dev-avatar' + (d.revoked ? ' revoked' : (d.online_now ? ' online' : ''));
+        avatar.appendChild(makePhoneSvg());
+
+        const meta = document.createElement('div');
+        meta.className = 'dev-meta';
+
+        const nameRow = document.createElement('div');
+        nameRow.className = 'dev-name';
+        const nameSpan = document.createElement('span');
+        nameSpan.textContent = d.device_name || '未命名设备';
+        nameRow.appendChild(nameSpan);
+
+        const badge = document.createElement('span');
+        if (d.revoked) {
+          badge.className = 'pill danger';
+          badge.textContent = '已拉黑';
+        } else if (d.online_now) {
+          badge.className = 'pill ok';
+          badge.textContent = '● 正在远控';
+        } else {
+          badge.className = 'pill accent';
+          badge.textContent = '已信任';
+        }
+        nameRow.appendChild(badge);
+
+        const subRow = document.createElement('div');
+        subRow.className = 'dev-sub';
+
+        const cntChip = document.createElement('span');
+        cntChip.className = 'meta-chip';
+        cntChip.textContent = `累计 ${d.connect_count || 0} 次`;
+
+        const seenChip = document.createElement('span');
+        seenChip.className = 'meta-chip';
+        seenChip.textContent = `最近活跃 ${fmtRelativeTime(d.last_seen_sec)}`;
+        seenChip.title = fmtTime(d.last_seen_sec);
+
+        const idChip = document.createElement('button');
+        idChip.type = 'button';
+        idChip.className = 'id-chip';
+        idChip.textContent = shortDeviceId(d.device_id);
+        idChip.title = `点击复制完整 ID: ${d.device_id || ''}`;
+        idChip.onclick = () => copyDeviceId(d.device_id);
+
+        subRow.append(cntChip, seenChip, idChip);
+        meta.append(nameRow, subRow);
+
+        const left = document.createElement('div');
+        left.className = 'dev-left';
+        left.append(avatar, meta);
+
+        const actions = document.createElement('div');
+        actions.className = 'row';
+        if (d.revoked) {
+          const unBtn = document.createElement('button');
+          unBtn.type = 'button';
+          unBtn.className = 'btn ok-soft';
+          unBtn.textContent = '解除拉黑';
+          unBtn.onclick = () => deviceAction('/host/devices/unrevoke', d.device_id, '已解除拉黑');
+          actions.appendChild(unBtn);
+        } else {
+          const blkBtn = document.createElement('button');
+          blkBtn.type = 'button';
+          blkBtn.className = 'btn danger-soft';
+          blkBtn.textContent = '拉黑';
+          blkBtn.onclick = () => {
+            if (!window.confirm(`确认拉黑「${d.device_name || '该设备'}」并立即断开其连接吗？`)) return;
+            deviceAction('/host/devices/revoke', d.device_id, '已拉黑并断开该设备');
+          };
+          actions.appendChild(blkBtn);
+        }
+        const rmBtn = document.createElement('button');
+        rmBtn.type = 'button';
+        rmBtn.className = 'btn ghost';
+        rmBtn.textContent = '删除';
+        rmBtn.onclick = () => {
+          if (!window.confirm(`确认删除「${d.device_name || '该设备'}」的授权记录吗？`)) return;
+          deviceAction('/host/devices/remove', d.device_id, '已删除设备记录');
+        };
+        actions.appendChild(rmBtn);
+
+        item.append(left, actions);
+        frag.appendChild(item);
+      }
+      listEl.replaceChildren(frag);
+    }
+  }
+}
+
 async function refresh() {
+  if (refreshInFlight) return;
+  refreshInFlight = true;
   try {
     const [stRes, devRes] = await Promise.all([apiFetch('/host/state?lite=1'), apiFetch('/host/devices')]);
     if (!stRes.ok || !devRes.ok) return;
@@ -1643,107 +1815,19 @@ async function refresh() {
       elLive.style.color = st.active_sessions > 0 ? 'var(--ok)' : 'var(--text)';
     }
     document.getElementById('devCountBadge').textContent = String(devices.length);
-    renderAuditHistory(history, devices);
-
-    const listEl = document.getElementById('devList');
-    if (devices.length === 0) {
-      const empty = document.createElement('div');
-      empty.className = 'empty';
-      empty.textContent = '还没有设备连接过这台电脑。在手机 App 中输入同一份 VPS 接入码后即可发现并一键连接。';
-      listEl.replaceChildren(empty);
+    const devicesPage = document.getElementById('page-devices');
+    const devicesVisible = devicesPage && devicesPage.classList.contains('active');
+    const viewerStreaming = !!(viewerWs && viewerWs.readyState === WebSocket.OPEN);
+    if (viewerStreaming && !devicesVisible) {
+      pendingDevicesRender = { history, devices };
     } else {
-      listEl.replaceChildren();
-      for (const d of devices) {
-        const item = document.createElement('div');
-        item.className = 'dev-item';
-
-        const avatar = document.createElement('div');
-        avatar.className = 'dev-avatar' + (d.revoked ? ' revoked' : (d.online_now ? ' online' : ''));
-        avatar.appendChild(makePhoneSvg());
-
-        const meta = document.createElement('div');
-        meta.className = 'dev-meta';
-
-        const nameRow = document.createElement('div');
-        nameRow.className = 'dev-name';
-        const nameSpan = document.createElement('span');
-        nameSpan.textContent = d.device_name || '未命名设备';
-        nameRow.appendChild(nameSpan);
-
-        const badge = document.createElement('span');
-        if (d.revoked) {
-          badge.className = 'pill danger';
-          badge.textContent = '已拉黑';
-        } else if (d.online_now) {
-          badge.className = 'pill ok';
-          badge.textContent = '● 正在远控';
-        } else {
-          badge.className = 'pill accent';
-          badge.textContent = '已信任';
-        }
-        nameRow.appendChild(badge);
-
-        const subRow = document.createElement('div');
-        subRow.className = 'dev-sub';
-
-        const cntChip = document.createElement('span');
-        cntChip.className = 'meta-chip';
-        cntChip.textContent = `累计 ${d.connect_count || 0} 次`;
-
-        const seenChip = document.createElement('span');
-        seenChip.className = 'meta-chip';
-        seenChip.textContent = `最近活跃 ${fmtRelativeTime(d.last_seen_sec)}`;
-        seenChip.title = fmtTime(d.last_seen_sec);
-
-        const idChip = document.createElement('button');
-        idChip.type = 'button';
-        idChip.className = 'id-chip';
-        idChip.textContent = shortDeviceId(d.device_id);
-        idChip.title = `点击复制完整 ID: ${d.device_id || ''}`;
-        idChip.onclick = () => copyDeviceId(d.device_id);
-
-        subRow.append(cntChip, seenChip, idChip);
-        meta.append(nameRow, subRow);
-
-        const left = document.createElement('div');
-        left.className = 'dev-left';
-        left.append(avatar, meta);
-
-        const actions = document.createElement('div');
-        actions.className = 'row';
-        if (d.revoked) {
-          const unBtn = document.createElement('button');
-          unBtn.type = 'button';
-          unBtn.className = 'btn ok-soft';
-          unBtn.textContent = '解除拉黑';
-          unBtn.onclick = () => deviceAction('/host/devices/unrevoke', d.device_id, '已解除拉黑');
-          actions.appendChild(unBtn);
-        } else {
-          const blkBtn = document.createElement('button');
-          blkBtn.type = 'button';
-          blkBtn.className = 'btn danger-soft';
-          blkBtn.textContent = '拉黑';
-          blkBtn.onclick = () => {
-            if (!window.confirm(`确认拉黑「${d.device_name || '该设备'}」并立即断开其连接吗？`)) return;
-            deviceAction('/host/devices/revoke', d.device_id, '已拉黑并断开该设备');
-          };
-          actions.appendChild(blkBtn);
-        }
-        const rmBtn = document.createElement('button');
-        rmBtn.type = 'button';
-        rmBtn.className = 'btn ghost';
-        rmBtn.textContent = '删除';
-        rmBtn.onclick = () => {
-          if (!window.confirm(`确认删除「${d.device_name || '该设备'}」的授权记录吗？`)) return;
-          deviceAction('/host/devices/remove', d.device_id, '已删除设备记录');
-        };
-        actions.appendChild(rmBtn);
-
-        item.append(left, actions);
-        listEl.appendChild(item);
-      }
+      pendingDevicesRender = null;
+      applyDevicesAndHistoryRender(history, devices, false);
     }
-  } catch (_) {}
+  } catch (_) {
+  } finally {
+    refreshInFlight = false;
+  }
 }
 
 async function saveFecMode(mode) {
@@ -1932,14 +2016,349 @@ async function createLegacyPair() {
   box.replaceChildren(info, pre);
 }
 
-// === Remote Viewer (WebCodecs H.264/HEVC controller for Android & Windows hosts) ===
+// === Remote Viewer (WebCodecs H.264/HEVC/AV1 controller for Android & Windows hosts) ===
 let viewerWs = null;
 let viewerDecoder = null;
 let viewerPlatform = 'windows';
 let viewerScreenOff = false;
 let viewerCanvasW = 1080;
 let viewerCanvasH = 2400;
-let viewerPointerDown = false;
+let viewerVideoConfig = null;
+let viewerWaitKeyFrame = true;
+let viewerPendingKeyFrame = null;
+let viewerSessionGen = 0;
+let viewerDecoderGen = 0;
+let viewerRecovering = false;
+let viewerRecoverTimer = null;
+let viewerLastIdrReqMs = 0;
+let viewerTouchActive = false;
+let viewerActivePointerId = null;
+let viewerLastNormX = 0;
+let viewerLastNormY = 0;
+let viewerHeldButtonsMask = 0;
+const viewerHeldKeys = new Map();
+const VIEWER_IDR_MIN_INTERVAL_MS = 800;
+const VIEWER_MAX_DECODE_QUEUE = 4;
+
+const VIEWER_BUTTON_MAP = [
+  { name: 'left', bit: 1 << 0 },
+  { name: 'middle', bit: 1 << 2 },
+  { name: 'right', bit: 1 << 1 },
+  { name: 'x1', bit: 1 << 3 },
+  { name: 'x2', bit: 1 << 4 },
+];
+
+const CODE_TO_SCAN_VK = {
+  Escape: [0x01, 0x1B],
+  Digit1: [0x02, 0x31], Digit2: [0x03, 0x32], Digit3: [0x04, 0x33], Digit4: [0x05, 0x34], Digit5: [0x06, 0x35],
+  Digit6: [0x07, 0x36], Digit7: [0x08, 0x37], Digit8: [0x09, 0x38], Digit9: [0x0A, 0x39], Digit0: [0x0B, 0x30],
+  Minus: [0x0C, 0xBD], Equal: [0x0D, 0xBB], Backspace: [0x0E, 0x08], Tab: [0x0F, 0x09],
+  KeyQ: [0x10, 0x51], KeyW: [0x11, 0x57], KeyE: [0x12, 0x45], KeyR: [0x13, 0x52], KeyT: [0x14, 0x54],
+  KeyY: [0x15, 0x59], KeyU: [0x16, 0x55], KeyI: [0x17, 0x49], KeyO: [0x18, 0x4F], KeyP: [0x19, 0x50],
+  BracketLeft: [0x1A, 0xDB], BracketRight: [0x1B, 0xDD], Enter: [0x1C, 0x0D], ControlLeft: [0x1D, 0xA2],
+  KeyA: [0x1E, 0x41], KeyS: [0x1F, 0x53], KeyD: [0x20, 0x44], KeyF: [0x21, 0x46], KeyG: [0x22, 0x47],
+  KeyH: [0x23, 0x48], KeyJ: [0x24, 0x4A], KeyK: [0x25, 0x4B], KeyL: [0x26, 0x4C],
+  Semicolon: [0x27, 0xBA], Quote: [0x28, 0xDE], Backquote: [0x29, 0xC0], ShiftLeft: [0x2A, 0xA0], Backslash: [0x2B, 0xDC],
+  KeyZ: [0x2C, 0x5A], KeyX: [0x2D, 0x58], KeyC: [0x2E, 0x43], KeyV: [0x2F, 0x56], KeyB: [0x30, 0x42],
+  KeyN: [0x31, 0x4E], KeyM: [0x32, 0x4D], Comma: [0x33, 0xBC], Period: [0x34, 0xBE], Slash: [0x35, 0xBF],
+  ShiftRight: [0x36, 0xA1], NumpadMultiply: [0x37, 0x6A], AltLeft: [0x38, 0xA4], Space: [0x39, 0x20], CapsLock: [0x3A, 0x14],
+  F1: [0x3B, 0x70], F2: [0x3C, 0x71], F3: [0x3D, 0x72], F4: [0x3E, 0x73], F5: [0x3F, 0x74],
+  F6: [0x40, 0x75], F7: [0x41, 0x76], F8: [0x42, 0x77], F9: [0x43, 0x78], F10: [0x44, 0x79],
+  NumLock: [0x45, 0x90], ScrollLock: [0x46, 0x91],
+  Numpad7: [0x47, 0x67], Numpad8: [0x48, 0x68], Numpad9: [0x49, 0x69], NumpadSubtract: [0x4A, 0x6D],
+  Numpad4: [0x4B, 0x64], Numpad5: [0x4C, 0x65], Numpad6: [0x4D, 0x66], NumpadAdd: [0x4E, 0x6B],
+  Numpad1: [0x4F, 0x61], Numpad2: [0x50, 0x62], Numpad3: [0x51, 0x63], Numpad0: [0x52, 0x60], NumpadDecimal: [0x53, 0x6E],
+  IntlBackslash: [0x56, 0xE2], F11: [0x57, 0x7A], F12: [0x58, 0x7B],
+  NumpadEnter: [0xE01C, 0x0D], ControlRight: [0xE01D, 0xA3], NumpadDivide: [0xE035, 0x6F],
+  PrintScreen: [0xE037, 0x2C], AltRight: [0xE038, 0xA5], Home: [0xE047, 0x24], ArrowUp: [0xE048, 0x26],
+  PageUp: [0xE049, 0x21], ArrowLeft: [0xE04B, 0x25], ArrowRight: [0xE04D, 0x27], End: [0xE04F, 0x23],
+  ArrowDown: [0xE050, 0x28], PageDown: [0xE051, 0x22], Insert: [0xE052, 0x2D], Delete: [0xE053, 0x2E],
+  MetaLeft: [0xE05B, 0x5B], MetaRight: [0xE05C, 0x5C], ContextMenu: [0xE05D, 0x5D], Pause: [0xE11D, 0x13],
+};
+
+function requestViewerIdr() {
+  const now = Date.now();
+  if (now - viewerLastIdrReqMs < VIEWER_IDR_MIN_INTERVAL_MS) return;
+  viewerLastIdrReqMs = now;
+  viewerSend({ type: 'request_idr' });
+}
+
+function closeViewerDecoder() {
+  if (viewerRecoverTimer) {
+    clearTimeout(viewerRecoverTimer);
+    viewerRecoverTimer = null;
+  }
+  viewerRecovering = false;
+  if (viewerDecoder) {
+    try { viewerDecoder.close(); } catch (_) {}
+    viewerDecoder = null;
+  }
+}
+
+function releaseAllViewerInputs(sendEvents = true) {
+  if (sendEvents) {
+    for (const entry of viewerHeldKeys.values()) {
+      viewerSend({ type: 'key', scancode: entry.scancode, vk: entry.vk, pressed: false, modifiers: 0 });
+    }
+    for (const info of VIEWER_BUTTON_MAP) {
+      if ((viewerHeldButtonsMask & info.bit) !== 0) {
+        viewerSend({ type: 'mouse_btn', button: info.name, pressed: false });
+      }
+    }
+    if (viewerTouchActive) {
+      viewerSend({ type: 'touch', points: [{ id: 1, phase: 'cancel', x: viewerLastNormX, y: viewerLastNormY }] });
+    }
+  }
+  viewerHeldKeys.clear();
+  viewerHeldButtonsMask = 0;
+  viewerTouchActive = false;
+  viewerActivePointerId = null;
+}
+
+function findAnnexBNals(data) {
+  const nals = [];
+  let i = 0;
+  while (i + 3 < data.length) {
+    const start4 = i + 4 <= data.length && data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 0 && data[i + 3] === 1;
+    const start3 = !start4 && data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 1;
+    if (start4 || start3) {
+      const off = start4 ? i + 4 : i + 3;
+      if (off < data.length) nals.push(off);
+      i = off + 1;
+      continue;
+    }
+    i++;
+  }
+  return nals;
+}
+
+function hasAnnexBParamSets(data, codecId) {
+  const nals = findAnnexBNals(data);
+  if (codecId === 0) {
+    return nals.some(off => (data[off] & 0x1F) === 7);
+  }
+  if (codecId === 1) {
+    return nals.some(off => {
+      const t = (data[off] >> 1) & 0x3F;
+      return t === 32 || t === 33;
+    });
+  }
+  return true;
+}
+
+function prependBytes(prefix, payload) {
+  const out = new Uint8Array(prefix.length + payload.length);
+  out.set(prefix, 0);
+  out.set(payload, prefix.length);
+  return out;
+}
+
+function stripEmulationPrevention(src, startOff, maxLen) {
+  const out = [];
+  let zeros = 0;
+  for (let i = startOff; i < src.length && out.length < maxLen; i++) {
+    const b = src[i];
+    if (zeros >= 2 && b === 3) {
+      zeros = 0;
+      continue;
+    }
+    if (b === 0) zeros++;
+    else zeros = 0;
+    out.push(b);
+  }
+  return out;
+}
+
+function bitReverse32(v) {
+  let r = 0;
+  let n = v >>> 0;
+  for (let i = 0; i < 32; i++) {
+    r = ((r << 1) | (n & 1)) >>> 0;
+    n >>>= 1;
+  }
+  return r >>> 0;
+}
+
+function buildAvcCodecCandidates(extradata) {
+  const out = [];
+  for (const off of findAnnexBNals(extradata)) {
+    if (off + 3 < extradata.length && (extradata[off] & 0x1F) === 7) {
+      const hex = n => n.toString(16).padStart(2, '0');
+      out.push(`avc1.${hex(extradata[off + 1])}${hex(extradata[off + 2])}${hex(extradata[off + 3])}`);
+      break;
+    }
+  }
+  for (const fb of ['avc1.640028', 'avc1.4d0028', 'avc1.42e028']) {
+    if (!out.includes(fb)) out.push(fb);
+  }
+  return out;
+}
+
+function buildHevcCodecCandidates(extradata) {
+  const out = [];
+  const nals = findAnnexBNals(extradata);
+  for (const off of nals) {
+    if (off + 2 >= extradata.length) continue;
+    const nalType = (extradata[off] >> 1) & 0x3F;
+    if (nalType === 33) {
+      const rbsp = stripEmulationPrevention(extradata, off + 2, 16);
+      if (rbsp.length >= 13) {
+        const b1 = rbsp[1];
+        const spaceBits = (b1 >> 6) & 0x03;
+        const tierFlag = (b1 >> 5) & 0x01;
+        const profileIdc = b1 & 0x1F;
+        const spaceChar = ['', 'A', 'B', 'C'][spaceBits];
+        const compat = (((rbsp[2] << 24) | (rbsp[3] << 16) | (rbsp[4] << 8) | rbsp[5]) >>> 0);
+        const compatRev = bitReverse32(compat).toString(16).toUpperCase();
+        const levelIdc = rbsp[12];
+        const constraints = rbsp.slice(6, 12);
+        while (constraints.length > 0 && constraints[constraints.length - 1] === 0) {
+          constraints.pop();
+        }
+        const suffix = constraints.map(c => c.toString(16).toUpperCase()).join('.');
+        const tail = `${spaceChar}${profileIdc}.${compatRev}.${tierFlag ? 'H' : 'L'}${levelIdc}${suffix ? '.' + suffix : ''}`;
+        out.push(`hev1.${tail}`, `hvc1.${tail}`);
+        break;
+      }
+    }
+  }
+  for (const fb of ['hev1.1.6.L120.90', 'hvc1.1.6.L120.90', 'hev1.1.6.L93.B0', 'hev1.2.4.L120.B0', 'hvc1.2.4.L120.B0']) {
+    if (!out.includes(fb)) out.push(fb);
+  }
+  return out;
+}
+
+function buildAv1CodecCandidates() {
+  return ['av01.0.08M.08', 'av01.0.04M.08', 'av01.0.05M.08', 'av01.0.12M.08'];
+}
+
+async function resolveSupportedVideoCodec(codecId, w, h, extradata) {
+  const candidates = codecId === 2
+    ? buildAv1CodecCandidates()
+    : (codecId === 1 ? buildHevcCodecCandidates(extradata) : buildAvcCodecCandidates(extradata));
+  if (typeof VideoDecoder.isConfigSupported === 'function') {
+    for (const codec of candidates) {
+      try {
+        const res = await VideoDecoder.isConfigSupported({
+          codec,
+          codedWidth: w,
+          codedHeight: h,
+          optimizeForLatency: true,
+        });
+        if (res && res.supported) return codec;
+      } catch (_) {}
+    }
+  }
+  return candidates[0];
+}
+
+function scheduleViewerRecovery(gen) {
+  if (viewerRecovering || gen !== viewerDecoderGen || !viewerVideoConfig) return;
+  if (!viewerWs || viewerWs.readyState !== WebSocket.OPEN) return;
+  viewerRecovering = true;
+  viewerWaitKeyFrame = true;
+  requestViewerIdr();
+  viewerRecoverTimer = setTimeout(() => {
+    viewerRecoverTimer = null;
+    viewerRecovering = false;
+    if (gen !== viewerDecoderGen || !viewerVideoConfig) return;
+    if (!viewerWs || viewerWs.readyState !== WebSocket.OPEN) return;
+    configureViewerDecoder(viewerVideoConfig, gen);
+  }, 50);
+}
+
+function feedVideoChunk(isKey, ts, rawPayload, gen) {
+  if (gen !== viewerDecoderGen || !viewerVideoConfig) return;
+  if (!viewerDecoder || viewerDecoder.state === 'closed') {
+    if (isKey) viewerPendingKeyFrame = { ts, payload: rawPayload };
+    scheduleViewerRecovery(gen);
+    return;
+  }
+  if (viewerDecoder.state !== 'configured') {
+    if (isKey) viewerPendingKeyFrame = { ts, payload: rawPayload };
+    return;
+  }
+  if (!isKey && viewerDecoder.decodeQueueSize > VIEWER_MAX_DECODE_QUEUE) {
+    viewerWaitKeyFrame = true;
+    requestViewerIdr();
+    return;
+  }
+  if (viewerWaitKeyFrame && !isKey) return;
+  let payload = rawPayload;
+  if (isKey) {
+    viewerWaitKeyFrame = false;
+    const cfg = viewerVideoConfig;
+    if (cfg.extradata.length > 0 && (cfg.codecId === 0 || cfg.codecId === 1) && !hasAnnexBParamSets(payload, cfg.codecId)) {
+      payload = prependBytes(cfg.extradata, payload);
+    }
+  }
+  try {
+    viewerDecoder.decode(new EncodedVideoChunk({
+      type: isKey ? 'key' : 'delta',
+      timestamp: ts,
+      data: payload,
+    }));
+  } catch (e) {
+    viewerWaitKeyFrame = true;
+    if (isKey) viewerPendingKeyFrame = { ts, payload: rawPayload };
+    scheduleViewerRecovery(gen);
+  }
+}
+
+function configureViewerDecoder(cfg, gen) {
+  if (gen !== viewerDecoderGen) return;
+  const canvas = document.getElementById('remoteCanvas');
+  const ctx = canvas ? canvas.getContext('2d') : null;
+  if (!canvas || !ctx) return;
+
+  closeViewerDecoder();
+  try {
+    viewerDecoder = new VideoDecoder({
+      output: frame => {
+        if (gen !== viewerDecoderGen) {
+          frame.close();
+          return;
+        }
+        if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+          canvas.width = frame.displayWidth;
+          canvas.height = frame.displayHeight;
+          viewerCanvasW = frame.displayWidth;
+          viewerCanvasH = frame.displayHeight;
+        }
+        ctx.drawImage(frame, 0, 0);
+        frame.close();
+      },
+      error: e => {
+        console.warn('VideoDecoder error', e);
+        if (gen !== viewerDecoderGen) return;
+        viewerWaitKeyFrame = true;
+        scheduleViewerRecovery(gen);
+      },
+    });
+    viewerDecoder.configure({
+      codec: cfg.codecStr,
+      codedWidth: cfg.codedWidth,
+      codedHeight: cfg.codedHeight,
+      optimizeForLatency: true,
+    });
+    viewerWaitKeyFrame = true;
+    const errEl = document.getElementById('viewerErrHint');
+    if (errEl && errEl.textContent && errEl.textContent.startsWith('解码器配置失败')) {
+      errEl.style.display = 'none';
+    }
+    if (viewerPendingKeyFrame) {
+      const pending = viewerPendingKeyFrame;
+      viewerPendingKeyFrame = null;
+      feedVideoChunk(true, pending.ts, pending.payload, gen);
+    }
+  } catch (e) {
+    const err = document.getElementById('viewerErrHint');
+    if (err) {
+      err.textContent = `解码器配置失败 (${cfg.codecStr}): ${e}`;
+      err.style.display = '';
+    }
+  }
+}
 
 async function refreshRemoteHosts() {
   if (!relayIpcToken) return;
@@ -1986,21 +2405,9 @@ async function refreshRemoteHosts() {
   }
 }
 
-function buildAvcCodecString(extradata) {
-  for (let i = 0; i + 7 < extradata.length; i++) {
-    const start4 = extradata[i] === 0 && extradata[i+1] === 0 && extradata[i+2] === 0 && extradata[i+3] === 1;
-    const start3 = extradata[i] === 0 && extradata[i+1] === 0 && extradata[i+2] === 1;
-    const off = start4 ? i + 4 : (start3 ? i + 3 : -1);
-    if (off >= 0 && off + 3 < extradata.length && (extradata[off] & 0x1F) === 7) {
-      const hex = n => n.toString(16).padStart(2, '0');
-      return `avc1.${hex(extradata[off+1])}${hex(extradata[off+2])}${hex(extradata[off+3])}`;
-    }
-  }
-  return 'avc1.42e028';
-}
-
-function connectViewer(host) {
+async function connectViewer(host) {
   disconnectViewer();
+  const sessionGen = viewerSessionGen;
   viewerPlatform = host.platform || 'windows';
   viewerScreenOff = false;
   document.getElementById('remoteDeviceListCard').style.display = 'none';
@@ -2021,38 +2428,44 @@ function connectViewer(host) {
     return;
   }
 
+  let ticket = '';
+  try {
+    const tRes = await apiFetch('/viewer/ws-ticket', { method: 'POST', body: '{}' });
+    const tJson = await tRes.json();
+    if (sessionGen !== viewerSessionGen) return;
+    if (!tRes.ok || !tJson.ok || !tJson.ticket) {
+      const err = document.getElementById('viewerErrHint');
+      err.textContent = (tJson && tJson.error) || '获取远程控制会话票据失败';
+      err.style.display = '';
+      document.getElementById('viewerStats').textContent = '连接失败';
+      return;
+    }
+    ticket = tJson.ticket;
+  } catch (e) {
+    if (sessionGen !== viewerSessionGen) return;
+    const err = document.getElementById('viewerErrHint');
+    err.textContent = `获取会话票据失败: ${e}`;
+    err.style.display = '';
+    document.getElementById('viewerStats').textContent = '连接失败';
+    return;
+  }
+
   const canvas = document.getElementById('remoteCanvas');
-  const ctx = canvas.getContext('2d');
   const qs = new URLSearchParams({
     room_id: host.room_id,
     host_id_pub_hex: host.host_id_pub_hex,
     platform: viewerPlatform,
-    token: relayIpcToken,
+    ticket,
   });
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  viewerWs = new WebSocket(`${proto}//${location.host}/ws/viewer?${qs.toString()}`);
-  viewerWs.binaryType = 'arraybuffer';
+  const ws = new WebSocket(`${proto}//${location.host}/ws/viewer?${qs.toString()}`);
+  ws.binaryType = 'arraybuffer';
+  viewerWs = ws;
+  viewerWaitKeyFrame = true;
+  viewerPendingKeyFrame = null;
 
-  let waitKeyFrame = true;
-  viewerDecoder = new VideoDecoder({
-    output: frame => {
-      if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
-        canvas.width = frame.displayWidth;
-        canvas.height = frame.displayHeight;
-        viewerCanvasW = frame.displayWidth;
-        viewerCanvasH = frame.displayHeight;
-      }
-      ctx.drawImage(frame, 0, 0);
-      frame.close();
-    },
-    error: e => {
-      console.warn('VideoDecoder error', e);
-      waitKeyFrame = true;
-      viewerSend({ type: 'request_idr' });
-    },
-  });
-
-  viewerWs.onmessage = ev => {
+  ws.onmessage = ev => {
+    if (sessionGen !== viewerSessionGen || ws !== viewerWs) return;
     if (typeof ev.data === 'string') {
       try {
         const msg = JSON.parse(ev.data);
@@ -2076,49 +2489,54 @@ function connectViewer(host) {
       const w = (buf[2] << 8) | buf[3];
       const h = (buf[4] << 8) | buf[5];
       const extradata = buf.slice(7);
-      const codecStr = codecId === 1 ? 'hev1.1.6.L120.90' : buildAvcCodecString(extradata);
-      try {
-        viewerDecoder.configure({
-          codec: codecStr,
-          codedWidth: w,
-          codedHeight: h,
-          optimizeForLatency: true,
-        });
-        waitKeyFrame = true;
-      } catch (e) {
-        const err = document.getElementById('viewerErrHint');
-        err.textContent = `解码器配置失败 (${codecStr}): ${e}`;
-        err.style.display = '';
-      }
-    } else if (buf[0] === 0x02 && buf.length > 10 && viewerDecoder && viewerDecoder.state === 'configured') {
+      viewerWaitKeyFrame = true;
+      viewerPendingKeyFrame = null;
+      const activeGen = ++viewerDecoderGen;
+      viewerVideoConfig = { codecId, codedWidth: w, codedHeight: h, extradata, codecStr: '' };
+      ws._viewerGen = activeGen;
+      resolveSupportedVideoCodec(codecId, w, h, extradata).then(codecStr => {
+        if (sessionGen !== viewerSessionGen || activeGen !== viewerDecoderGen || ws !== viewerWs) return;
+        viewerVideoConfig = { codecId, codedWidth: w, codedHeight: h, extradata, codecStr };
+        configureViewerDecoder(viewerVideoConfig, activeGen);
+      });
+    } else if (buf[0] === 0x02 && buf.length > 10) {
       const isKey = (buf[1] & 1) === 1;
-      if (waitKeyFrame && !isKey) return;
-      if (isKey) waitKeyFrame = false;
       const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
       const ts = Number(view.getBigUint64(2, false));
       const payload = buf.slice(10);
-      try {
-        viewerDecoder.decode(new EncodedVideoChunk({
-          type: isKey ? 'key' : 'delta',
-          timestamp: ts,
-          data: payload,
-        }));
-      } catch (e) {
-        waitKeyFrame = true;
-        viewerSend({ type: 'request_idr' });
-      }
+      const activeGen = ws._viewerGen || viewerDecoderGen;
+      feedVideoChunk(isKey, ts, payload, activeGen);
     }
   };
-  viewerWs.onclose = () => {
+  ws.onclose = () => {
+    if (ws !== viewerWs) return;
+    viewerSessionGen++;
+    viewerDecoderGen++;
+    releaseAllViewerInputs(false);
+    closeViewerDecoder();
+    viewerVideoConfig = null;
+    viewerPendingKeyFrame = null;
+    viewerWaitKeyFrame = true;
+    viewerWs = null;
     document.getElementById('viewerStats').textContent = '已断开';
   };
   canvas.focus();
 }
 
 function disconnectViewer() {
-  if (viewerWs) { try { viewerWs.close(); } catch {} viewerWs = null; }
-  if (viewerDecoder) { try { viewerDecoder.close(); } catch {} viewerDecoder = null; }
-  viewerPointerDown = false;
+  viewerSessionGen++;
+  viewerDecoderGen++;
+  releaseAllViewerInputs(true);
+  closeViewerDecoder();
+  viewerVideoConfig = null;
+  viewerPendingKeyFrame = null;
+  viewerWaitKeyFrame = true;
+  if (viewerWs) {
+    const oldWs = viewerWs;
+    viewerWs = null;
+    try { oldWs.close(); } catch {}
+  }
+  closeUnlockModal();
   const list = document.getElementById('remoteDeviceListCard');
   const view = document.getElementById('remoteViewerCard');
   if (list) list.style.display = '';
@@ -2131,9 +2549,9 @@ function viewerSend(obj) {
   }
 }
 
-function viewerSendKey(vk) {
-  viewerSend({ type: 'key', vk, pressed: true });
-  setTimeout(() => viewerSend({ type: 'key', vk, pressed: false }), 25);
+function viewerSendKey(vk, scancode = 0) {
+  viewerSend({ type: 'key', scancode, vk, pressed: true, modifiers: 0 });
+  setTimeout(() => viewerSend({ type: 'key', scancode, vk, pressed: false, modifiers: 0 }), 25);
 }
 
 function viewerToggleScreenOff() {
@@ -2147,10 +2565,52 @@ function viewerSendAction(action) {
   viewerSend({ type: 'system_action', action });
 }
 
-function viewerUnlockPrompt() {
-  const pwd = prompt('输入远端设备解锁密码或 PIN：');
-  if (pwd) viewerSend({ type: 'system_action', action: 'unlock', credential: pwd });
+function closeUnlockModal() {
+  const modal = document.getElementById('unlockModal');
+  const input = document.getElementById('unlockPasswordInput');
+  if (input) input.value = '';
+  if (modal) modal.classList.remove('open');
 }
+
+function submitUnlockModal() {
+  const input = document.getElementById('unlockPasswordInput');
+  const pwd = input ? input.value : '';
+  closeUnlockModal();
+  if (pwd) {
+    viewerSend({ type: 'system_action', action: 'unlock', credential: pwd });
+  }
+}
+
+function viewerUnlockPrompt() {
+  const modal = document.getElementById('unlockModal');
+  const input = document.getElementById('unlockPasswordInput');
+  if (!modal || !input) return;
+  input.value = '';
+  modal.classList.add('open');
+  setTimeout(() => input.focus(), 0);
+}
+
+(function bindUnlockModal() {
+  const modal = document.getElementById('unlockModal');
+  const input = document.getElementById('unlockPasswordInput');
+  const cancelBtn = document.getElementById('unlockCancelBtn');
+  const submitBtn = document.getElementById('unlockSubmitBtn');
+  if (!modal || !input) return;
+  if (cancelBtn) cancelBtn.addEventListener('click', closeUnlockModal);
+  if (submitBtn) submitBtn.addEventListener('click', submitUnlockModal);
+  modal.addEventListener('click', ev => {
+    if (ev.target === modal) closeUnlockModal();
+  });
+  input.addEventListener('keydown', ev => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      submitUnlockModal();
+    } else if (ev.key === 'Escape') {
+      ev.preventDefault();
+      closeUnlockModal();
+    }
+  });
+})();
 
 function viewerSendTextPrompt() {
   const txt = prompt('输入要发送到远端的文字（支持中文）：');
@@ -2169,75 +2629,123 @@ function viewerFullscreen() {
     const r = canvas.getBoundingClientRect();
     const x = Math.max(0, Math.min(65535, Math.round(((ev.clientX - r.left) / Math.max(1, r.width)) * 65535)));
     const y = Math.max(0, Math.min(65535, Math.round(((ev.clientY - r.top) / Math.max(1, r.height)) * 65535)));
+    viewerLastNormX = x;
+    viewerLastNormY = y;
     return { x, y };
   };
+  const getModifiers = ev => (ev.shiftKey ? 1 : 0) | (ev.ctrlKey ? 2 : 0) | (ev.altKey ? 4 : 0) | (ev.metaKey ? 8 : 0);
+  const mapButton = btn => VIEWER_BUTTON_MAP[btn] || VIEWER_BUTTON_MAP[0];
+  const scaleWheelDelta = (delta, mode) => {
+    if (!delta) return 0;
+    const raw = mode === 1 ? delta * 40 : (mode === 2 ? delta * 120 : delta * 1.2);
+    const rounded = Math.round(raw);
+    return Math.max(-1200, Math.min(1200, rounded));
+  };
+
   canvas.addEventListener('contextmenu', ev => {
     ev.preventDefault();
-    if (viewerPlatform === 'android') viewerSendKey(0xA6);
   });
   canvas.addEventListener('pointerdown', ev => {
-    canvas.setPointerCapture(ev.pointerId);
     canvas.focus();
     const { x, y } = toNorm(ev);
-    viewerPointerDown = true;
     if (viewerPlatform === 'android') {
-      if (ev.button === 2) { viewerSendKey(0xA6); return; }
+      if (ev.button === 2) {
+        viewerSendKey(0xA6);
+        return;
+      }
+      if (ev.button !== 0 && ev.pointerType === 'mouse') return;
+      try { canvas.setPointerCapture(ev.pointerId); } catch (_) {}
+      viewerTouchActive = true;
+      viewerActivePointerId = ev.pointerId;
       viewerSend({ type: 'touch', points: [{ id: 1, phase: 'down', x, y }] });
     } else {
+      const info = mapButton(ev.button);
+      try { canvas.setPointerCapture(ev.pointerId); } catch (_) {}
+      viewerHeldButtonsMask |= info.bit;
       viewerSend({ type: 'mouse_abs', x, y });
-      viewerSend({ type: 'mouse_btn', button: ev.button === 2 ? 'right' : (ev.button === 1 ? 'middle' : 'left'), pressed: true });
+      viewerSend({ type: 'mouse_btn', button: info.name, pressed: true });
     }
   });
   canvas.addEventListener('pointermove', ev => {
     const { x, y } = toNorm(ev);
     if (viewerPlatform === 'android') {
-      if (viewerPointerDown) viewerSend({ type: 'touch', points: [{ id: 1, phase: 'move', x, y }] });
+      if (viewerTouchActive && ev.pointerId === viewerActivePointerId) {
+        viewerSend({ type: 'touch', points: [{ id: 1, phase: 'move', x, y }] });
+      }
     } else {
       viewerSend({ type: 'mouse_abs', x, y });
     }
   });
-  const endPtr = ev => {
-    if (!viewerPointerDown) return;
-    viewerPointerDown = false;
+  const endPtr = (ev, isCancel) => {
     const { x, y } = toNorm(ev);
     if (viewerPlatform === 'android') {
-      viewerSend({ type: 'touch', points: [{ id: 1, phase: 'up', x, y }] });
+      if (!viewerTouchActive || ev.pointerId !== viewerActivePointerId) return;
+      viewerTouchActive = false;
+      viewerActivePointerId = null;
+      viewerSend({ type: 'touch', points: [{ id: 1, phase: isCancel ? 'cancel' : 'up', x, y }] });
+      try { canvas.releasePointerCapture(ev.pointerId); } catch (_) {}
     } else {
-      viewerSend({ type: 'mouse_btn', button: ev.button === 2 ? 'right' : (ev.button === 1 ? 'middle' : 'left'), pressed: false });
+      const info = mapButton(ev.button);
+      if ((viewerHeldButtonsMask & info.bit) === 0) return;
+      viewerHeldButtonsMask &= ~info.bit;
+      viewerSend({ type: 'mouse_btn', button: info.name, pressed: false });
+      if (viewerHeldButtonsMask === 0) {
+        try { canvas.releasePointerCapture(ev.pointerId); } catch (_) {}
+      }
     }
   };
-  canvas.addEventListener('pointerup', endPtr);
-  canvas.addEventListener('pointercancel', endPtr);
+  canvas.addEventListener('pointerup', ev => endPtr(ev, false));
+  canvas.addEventListener('pointercancel', ev => endPtr(ev, true));
   canvas.addEventListener('wheel', ev => {
     ev.preventDefault();
-    viewerSend({ type: 'mouse_wheel', dx: Math.round(-ev.deltaX), dy: Math.round(-ev.deltaY) });
+    const dx = scaleWheelDelta(ev.deltaX, ev.deltaMode);
+    const dy = scaleWheelDelta(-ev.deltaY, ev.deltaMode);
+    if (dx !== 0 || dy !== 0) {
+      viewerSend({ type: 'mouse_wheel', dx, dy });
+    }
   }, { passive: false });
-  const domKeyToVk = ev => {
-    if (ev.key === 'Backspace') return 0x08;
-    if (ev.key === 'Tab') return 0x09;
-    if (ev.key === 'Enter') return 0x0D;
-    if (ev.key === 'Escape') return viewerPlatform === 'android' ? 0xA6 : 0x1B;
-    if (ev.key === ' ') return 0x20;
-    if (ev.key === 'ArrowLeft') return 0x25;
-    if (ev.key === 'ArrowUp') return 0x26;
-    if (ev.key === 'ArrowRight') return 0x27;
-    if (ev.key === 'ArrowDown') return 0x28;
-    if (ev.key.length === 1) return ev.key.toUpperCase().charCodeAt(0);
-    return 0;
+
+  const resolveKey = ev => {
+    if (ev.code === 'Escape' && viewerPlatform === 'android') {
+      return { scancode: 0, vk: 0xA6 };
+    }
+    const pair = CODE_TO_SCAN_VK[ev.code];
+    if (pair) return { scancode: pair[0], vk: pair[1] };
+    return null;
   };
   canvas.addEventListener('keydown', ev => {
-    const vk = domKeyToVk(ev);
-    if (vk) {
-      ev.preventDefault();
-      viewerSend({ type: 'key', vk, pressed: true });
-    }
+    const modal = document.getElementById('unlockModal');
+    if (modal && modal.classList.contains('open')) return;
+    const mapped = resolveKey(ev);
+    if (!mapped) return;
+    ev.preventDefault();
+    const keyId = ev.code || `vk_${mapped.vk}`;
+    viewerHeldKeys.set(keyId, mapped);
+    viewerSend({
+      type: 'key',
+      scancode: mapped.scancode,
+      vk: mapped.vk,
+      pressed: true,
+      modifiers: getModifiers(ev),
+    });
   });
   canvas.addEventListener('keyup', ev => {
-    const vk = domKeyToVk(ev);
-    if (vk) {
-      ev.preventDefault();
-      viewerSend({ type: 'key', vk, pressed: false });
-    }
+    const keyId = ev.code || '';
+    const held = viewerHeldKeys.get(keyId);
+    const mapped = held || resolveKey(ev);
+    if (!mapped) return;
+    ev.preventDefault();
+    viewerHeldKeys.delete(keyId);
+    viewerSend({
+      type: 'key',
+      scancode: mapped.scancode,
+      vk: mapped.vk,
+      pressed: false,
+      modifiers: getModifiers(ev),
+    });
+  });
+  window.addEventListener('blur', () => {
+    releaseAllViewerInputs(true);
   });
 })();
 
@@ -2255,6 +2763,7 @@ function stopPolling() {
 }
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
+    releaseAllViewerInputs(true);
     stopPolling();
   } else {
     refresh();

@@ -132,7 +132,10 @@ impl ControlDispatcher {
     }
 
     pub fn set_capture_bounds(&self, bounds: CaptureBounds) {
-        *self.capture_bounds.write().unwrap() = bounds;
+        *self
+            .capture_bounds
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = bounds;
     }
 
     pub fn is_dry_run(&self) -> bool {
@@ -142,16 +145,27 @@ impl ControlDispatcher {
     pub fn blocked_input_count(&self) -> u64 {
         self.mouse_key
             .blocked_input_count()
-            .saturating_add(self.touch.lock().unwrap().error_count())
+            .saturating_add(
+                self.touch
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .error_count(),
+            )
             .saturating_add(self.unicode.blocked_input_count())
     }
 
     pub fn refresh_active_touches(&self) {
-        self.touch.lock().unwrap().refresh_active_contacts();
+        self.touch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .refresh_active_contacts();
     }
 
     fn push_record(&self, rec: InputRecord) {
-        let mut q = self.recorded_inputs.lock().unwrap();
+        let mut q = self
+            .recorded_inputs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if q.len() >= MAX_RECORDED_INPUTS {
             q.pop_front();
         }
@@ -161,14 +175,18 @@ impl ControlDispatcher {
     pub fn received_inputs(&self) -> Vec<InputRecord> {
         self.recorded_inputs
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .cloned()
             .collect()
     }
 
     pub fn clipboard_text(&self) -> String {
-        self.clipboard.lock().unwrap().current_text().to_owned()
+        self.clipboard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current_text()
+            .to_owned()
     }
 
     pub fn dispatch_input(&self, ev: &InputEvent) -> Result<Option<CursorState>, HostError> {
@@ -176,8 +194,14 @@ impl ControlDispatcher {
             InputEvent::MouseMoveRel(m) => {
                 self.mouse_key.handle_mouse_move_rel(*m)?;
                 self.push_record(InputRecord::MouseMoveRel { dx: m.dx, dy: m.dy });
-                let bounds = *self.capture_bounds.read().unwrap();
-                let mut cur = self.virtual_cursor.lock().unwrap();
+                let bounds = *self
+                    .capture_bounds
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                let mut cur = self
+                    .virtual_cursor
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 if !self.dry_run {
                     if let Some((nx, ny, visible)) = query_os_cursor_info_in_bounds(bounds) {
                         cur.x = nx;
@@ -198,8 +222,14 @@ impl ControlDispatcher {
             InputEvent::MouseMoveAbs(m) => {
                 self.mouse_key.handle_mouse_move_abs(*m)?;
                 self.push_record(InputRecord::MouseMoveAbs { x: m.x, y: m.y });
-                let bounds = *self.capture_bounds.read().unwrap();
-                let mut cur = self.virtual_cursor.lock().unwrap();
+                let bounds = *self
+                    .capture_bounds
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                let mut cur = self
+                    .virtual_cursor
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 // Always echo the exact requested absolute coordinate so an immediate
                 // GetCursorInfo() race right after SendInput never sends back a stale pre-move pos.
                 if !self.dry_run {
@@ -230,7 +260,10 @@ impl ControlDispatcher {
                 Ok(None)
             }
             InputEvent::TouchEvent(t) => {
-                self.touch.lock().unwrap().handle_touch_event(t)?;
+                self.touch
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .handle_touch_event(t)?;
                 self.push_record(InputRecord::TouchEvent {
                     count: t.points.len(),
                 });
@@ -259,7 +292,11 @@ impl ControlDispatcher {
     }
 
     pub fn dispatch_remote_clipboard(&self, sync: &ClipboardSync) -> Result<bool, HostError> {
-        let applied = self.clipboard.lock().unwrap().apply_remote(sync)?;
+        let applied = self
+            .clipboard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .apply_remote(sync)?;
         if applied {
             self.push_record(InputRecord::ClipboardSync {
                 seq_hash: sync.seq_hash,
@@ -270,13 +307,23 @@ impl ControlDispatcher {
     }
 
     pub fn poll_local_clipboard(&self) -> Result<Option<ClipboardSync>, HostError> {
-        self.clipboard.lock().unwrap().poll_local_change()
+        self.clipboard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .poll_local_change()
     }
 
     pub fn poll_cursor_shape(&self) -> Option<CapturedCursor> {
-        let res = self.cursor.lock().unwrap().poll_if_changed();
+        let res = self
+            .cursor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .poll_if_changed();
         if let Some(ref c) = res {
-            let mut cur = self.virtual_cursor.lock().unwrap();
+            let mut cur = self
+                .virtual_cursor
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             cur.visible = c.state.visible;
             cur.x = c.state.x;
             cur.y = c.state.y;
@@ -289,9 +336,16 @@ impl ControlDispatcher {
 
     /// Processes a synthetic cursor sample (used by tests to verify hidden/visible state propagation).
     pub fn apply_cursor_sample(&self, sample: CursorSample) -> Option<CapturedCursor> {
-        let res = self.cursor.lock().unwrap().process_sample(sample);
+        let res = self
+            .cursor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .process_sample(sample);
         if let Some(ref c) = res {
-            let mut cur = self.virtual_cursor.lock().unwrap();
+            let mut cur = self
+                .virtual_cursor
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             cur.visible = c.state.visible;
             cur.x = c.state.x;
             cur.y = c.state.y;
@@ -305,16 +359,33 @@ impl ControlDispatcher {
     pub fn reset_session_caches(&self) {
         self.mouse_key.release_all_buttons();
         let _ = self.mouse_key.release_all_keys();
-        self.touch.lock().unwrap().reset_contacts();
-        self.cursor.lock().unwrap().reset_session_cache();
-        let mut cur = self.virtual_cursor.lock().unwrap();
+        self.touch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset_contacts();
+        self.clipboard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset_session_cache();
+        self.cursor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset_session_cache();
+        let mut cur = self
+            .virtual_cursor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         cur.x = 32768;
         cur.y = 32768;
+        cur.cursor_hash = 1;
         cur.visible = true;
     }
 
     pub fn active_touch_count(&self) -> usize {
-        self.touch.lock().unwrap().active_count()
+        self.touch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_count()
     }
 
     pub fn pressed_mouse_buttons_mask(&self) -> u8 {
@@ -469,5 +540,33 @@ mod tests {
         d.reset_session_caches();
         assert_eq!(d.pressed_mouse_buttons_mask(), 0);
         assert_eq!(d.active_touch_count(), 0);
+    }
+
+    #[test]
+    fn reset_session_caches_allows_reconnecting_clipboard_wire_seq() {
+        let d = ControlDispatcher::new(true);
+        assert!(d
+            .dispatch_remote_clipboard(&ClipboardSync {
+                seq_hash: 1,
+                text: "first".into(),
+            })
+            .unwrap());
+        // Same wire seq within same session is deduplicated.
+        assert!(!d
+            .dispatch_remote_clipboard(&ClipboardSync {
+                seq_hash: 1,
+                text: "second".into(),
+            })
+            .unwrap());
+
+        d.reset_session_caches();
+        // After reconnect cache reset, wire seq 1 with new text is accepted.
+        assert!(d
+            .dispatch_remote_clipboard(&ClipboardSync {
+                seq_hash: 1,
+                text: "second".into(),
+            })
+            .unwrap());
+        assert_eq!(d.clipboard_text(), "second");
     }
 }

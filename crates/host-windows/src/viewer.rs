@@ -2,9 +2,9 @@
 //! (WebCodecs H.264/HEVC hardware decoder) over `127.0.0.1` WebSocket to any online
 //! `android` or `windows` host on the user's `Noise-IKpsk2` 0-RTT / legacy relay.
 
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use core_client::{
     discover_online_hosts, enroll_with_vps_key, ClientSession, CredentialStore,
@@ -20,14 +20,21 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::net::TcpStream;
+use tokio::sync::{mpsc, Notify};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 use tracing::{debug, warn};
+use zeroize::Zeroizing;
 
 use crate::ipc::HostIpcState;
+use crate::pipeline::hash_frame_bytes;
 
 pub const WS_BIN_VIDEO_CONFIG: u8 = 0x01;
 pub const WS_BIN_VIDEO_FRAME: u8 = 0x02;
+const MAX_QUEUED_VIDEO_FRAMES: usize = 8;
+const CTRL_TX_CAPACITY: usize = 64;
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const IDR_REQUEST_MIN_INTERVAL: Duration = Duration::from_millis(800);
 
 /// Queries the configured relay directory for online hosts (both `windows` and `android`),
 /// tagging this Windows host itself with `is_self = true`.
@@ -141,7 +148,7 @@ pub fn encode_ws_video_frame(timestamp_us: u64, is_idr: bool, data: &[u8]) -> Ve
     out
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ViewerClientCmd {
     Touch {
@@ -233,11 +240,94 @@ fn parse_touch_phase(raw: &str) -> TouchPhase {
     }
 }
 
+/// Computes a deterministic content hash for clipboard sync so reconnects never collide
+/// with `control/clipboard.rs`'s `last_synced_wire_seq` via a bare monotonic counter starting at `1`.
+pub fn clipboard_seq_hash(text: &str) -> u64 {
+    hash_frame_bytes(text.as_bytes())
+}
+
+fn purge_credential_on_auth_reject(store: &dyn CredentialStore, room_id: &str) {
+    if let Err(err) = store.remove_credential(room_id) {
+        warn!(room_id = %room_id, error = %err, "failed to purge rejected viewer credential");
+    }
+}
+
+struct QueuedVideoFrame {
+    data: Vec<u8>,
+}
+
+/// Bounded GOP-safe video queue separating slow WebSocket writes from control input handling.
+struct VideoTxQueue {
+    latest_config: Option<Vec<u8>>,
+    frames: VecDeque<QueuedVideoFrame>,
+    waiting_for_idr: bool,
+    max_frames: usize,
+    dropped_deltas: u64,
+}
+
+impl VideoTxQueue {
+    fn new(max_frames: usize) -> Self {
+        Self {
+            latest_config: None,
+            frames: VecDeque::with_capacity(max_frames),
+            waiting_for_idr: false,
+            max_frames: max_frames.max(1),
+            dropped_deltas: 0,
+        }
+    }
+
+    fn push_config(&mut self, pkt: Vec<u8>) {
+        self.latest_config = Some(pkt);
+    }
+
+    /// Returns `true` when delta frames were dropped and the caller should request an IDR.
+    fn push_frame(&mut self, is_idr: bool, pkt: Vec<u8>) -> bool {
+        if is_idr {
+            self.frames.clear();
+            self.frames.push_back(QueuedVideoFrame { data: pkt });
+            self.waiting_for_idr = false;
+            return false;
+        }
+        if self.waiting_for_idr {
+            self.dropped_deltas = self.dropped_deltas.saturating_add(1);
+            return true;
+        }
+        if self.frames.len() >= self.max_frames {
+            self.frames.clear();
+            self.waiting_for_idr = true;
+            self.dropped_deltas = self.dropped_deltas.saturating_add(1);
+            return true;
+        }
+        self.frames.push_back(QueuedVideoFrame { data: pkt });
+        false
+    }
+
+    fn pop_next(&mut self) -> Option<Vec<u8>> {
+        if let Some(cfg) = self.latest_config.take() {
+            return Some(cfg);
+        }
+        self.frames.pop_front().map(|f| f.data)
+    }
+}
+
+fn try_send_ctrl_json(ctrl_tx: &mpsc::Sender<Message>, val: serde_json::Value) -> bool {
+    match ctrl_tx.try_send(Message::Text(val.to_string().into())) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            debug!("viewer control WS queue full; dropping low-priority JSON event");
+            true
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
+}
+
 async fn send_ws_json(
     ws_tx: &mut futures_util::stream::SplitSink<WebSocketStream<TcpStream>, Message>,
     val: serde_json::Value,
 ) -> bool {
-    ws_tx.send(Message::Text(val.to_string().into())).await.is_ok()
+    tokio::time::timeout(WS_WRITE_TIMEOUT, ws_tx.send(Message::Text(val.to_string().into())))
+        .await
+        .is_ok_and(|r| r.is_ok())
 }
 
 /// Bridges an authenticated localhost WebSocket viewer session to a remote `android` or `windows` host.
@@ -292,7 +382,7 @@ pub async fn handle_viewer_websocket(
     let cfg = SessionConfig {
         transport_mode,
         enable_lan_probe: state.lan_probe.load(std::sync::atomic::Ordering::Acquire),
-        fec_mode: *state.fec_mode.read().unwrap(),
+        fec_mode: *state.fec_mode.read().unwrap_or_else(|e| e.into_inner()),
         capabilities: ClientCapabilities {
             supported_codecs: vec![VideoCodec::H264, VideoCodec::Hevc],
             screen_width: 1920,
@@ -326,7 +416,7 @@ pub async fn handle_viewer_websocket(
         }
         existing
     } else {
-        let controller_name = state.host_name.read().unwrap().clone();
+        let controller_name = state.host_name.read().unwrap_or_else(|e| e.into_inner()).clone();
         match enroll_with_vps_key(
             &relay_cfg,
             &room_id,
@@ -364,94 +454,64 @@ pub async fn handle_viewer_websocket(
         }
     };
 
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Message>(CTRL_TX_CAPACITY);
+    let video_queue = Arc::new(Mutex::new(VideoTxQueue::new(MAX_QUEUED_VIDEO_FRAMES)));
+    let video_notify = Arc::new(Notify::new());
+    let writer_queue = Arc::clone(&video_queue);
+    let writer_notify = Arc::clone(&video_notify);
+
+    let ws_writer_task = tokio::spawn(async move {
+        loop {
+            while let Ok(msg) = ctrl_rx.try_recv() {
+                if !matches!(
+                    tokio::time::timeout(WS_WRITE_TIMEOUT, ws_tx.send(msg)).await,
+                    Ok(Ok(()))
+                ) {
+                    return;
+                }
+            }
+            let next_video = writer_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_next();
+            if let Some(pkt) = next_video {
+                if !matches!(
+                    tokio::time::timeout(WS_WRITE_TIMEOUT, ws_tx.send(Message::Binary(pkt.into())))
+                        .await,
+                    Ok(Ok(()))
+                ) {
+                    return;
+                }
+                continue;
+            }
+            tokio::select! {
+                biased;
+                ctrl_opt = ctrl_rx.recv() => {
+                    let Some(msg) = ctrl_opt else {
+                        return;
+                    };
+                    if !matches!(
+                        tokio::time::timeout(WS_WRITE_TIMEOUT, ws_tx.send(msg)).await,
+                        Ok(Ok(()))
+                    ) {
+                        return;
+                    }
+                }
+                _ = writer_notify.notified() => {}
+            }
+        }
+    });
+
     let mut stats_tick = tokio::time::interval(Duration::from_secs(1));
     stats_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut seq_hash_counter: u64 = 1;
+    let mut last_idr_req: Option<Instant> = None;
 
     loop {
+        if ctrl_tx.is_closed() {
+            break;
+        }
         tokio::select! {
             biased;
-            ev_opt = event_rx.recv() => {
-                let Some(ev) = ev_opt else {
-                    break;
-                };
-                match ev {
-                    SessionEvent::VideoConfig(vc) => {
-                        let pkt = encode_ws_video_config(
-                            vc.codec, vc.width, vc.height, vc.fps, &vc.extradata,
-                        );
-                        if ws_tx.send(Message::Binary(pkt.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    SessionEvent::VideoFrame { timestamp_us, frame, .. } => {
-                        let is_idr = frame.is_idr;
-                        let pkt = encode_ws_video_frame(timestamp_us, is_idr, &frame.data);
-                        if ws_tx.send(Message::Binary(pkt.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    SessionEvent::StateChanged(st) => {
-                        let label = match &st {
-                            SessionState::Connected { transport } => format!("connected:{transport:?}"),
-                            SessionState::Connecting => "connecting".into(),
-                            SessionState::WaitingForPeer => "waiting".into(),
-                            SessionState::Authenticating => "authenticating".into(),
-                            SessionState::Reconnecting { attempt, .. } => format!("reconnecting:{attempt}"),
-                            SessionState::Disconnected => "disconnected".into(),
-                            SessionState::Replaced => "replaced".into(),
-                            SessionState::AuthRejected { reason, .. } => format!("auth_rejected:{reason}"),
-                            SessionState::Failed { reason } => format!("failed:{reason}"),
-                            SessionState::Pairing => "pairing".into(),
-                        };
-                        if !send_ws_json(&mut ws_tx, json!({ "type": "state", "state": label })).await {
-                            break;
-                        }
-                        if matches!(st, SessionState::Disconnected | SessionState::Replaced | SessionState::AuthRejected { .. }) {
-                            break;
-                        }
-                    }
-                    SessionEvent::HostLockState(ls) => {
-                        if !send_ws_json(&mut ws_tx, json!({
-                            "type": "lock_state",
-                            "locked": ls.locked,
-                            "status_hint": ls.status_hint,
-                        })).await {
-                            break;
-                        }
-                    }
-                    SessionEvent::Clipboard(cb) => {
-                        if !send_ws_json(&mut ws_tx, json!({
-                            "type": "clipboard",
-                            "text": cb.text,
-                        })).await {
-                            break;
-                        }
-                    }
-                    SessionEvent::AuthRejected { reason, .. } => {
-                        let _ = send_ws_json(&mut ws_tx, json!({
-                            "type": "error",
-                            "error": format!("认证被拒绝: {reason}"),
-                        })).await;
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            _ = stats_tick.tick() => {
-                let st = handle.stats();
-                let ok = send_ws_json(&mut ws_tx, json!({
-                    "type": "stats",
-                    "rtt_ms": st.ewma_rtt_ms.round() as u64,
-                    "transport": st.active_transport.map(|t| format!("{t:?}")),
-                    "direct_path": format!("{:?}", st.direct_path),
-                    "rx_bytes": st.rx_bytes,
-                    "rx_video_frames": st.rx_video_frames,
-                })).await;
-                if !ok {
-                    break;
-                }
-            }
             ws_opt = ws_rx.next() => {
                 let Some(Ok(msg)) = ws_opt else {
                     break;
@@ -504,19 +564,25 @@ pub async fn handle_viewer_websocket(
                                 }
                             }
                             ViewerClientCmd::Clipboard { text } => {
-                                let h = seq_hash_counter;
-                                seq_hash_counter = seq_hash_counter.wrapping_add(1);
+                                let h = clipboard_seq_hash(&text);
                                 let _ = handle.send_clipboard(ClipboardSync { seq_hash: h, text }).await;
                             }
                             ViewerClientCmd::SystemAction { action, credential } => {
+                                let mut cred_zero = credential.map(Zeroizing::new);
                                 let sa = match action.as_str() {
                                     "lock" => Some(SystemAction::LockScreen),
-                                    "unlock" => credential.filter(|s| !s.is_empty()).map(|c| SystemAction::UnlockScreen { credential: c }),
+                                    "unlock" => cred_zero
+                                        .take()
+                                        .filter(|s| !s.is_empty())
+                                        .map(|mut c| SystemAction::UnlockScreen {
+                                            credential: std::mem::take(&mut *c),
+                                        }),
                                     "restart" => Some(SystemAction::Restart),
                                     "shutdown" => Some(SystemAction::Shutdown),
                                     "query_lock" => Some(SystemAction::QueryLockState),
                                     _ => None,
                                 };
+                                drop(cred_zero);
                                 if let Some(a) = sa {
                                     let _ = handle.send_system_action(a).await;
                                 }
@@ -552,9 +618,108 @@ pub async fn handle_viewer_websocket(
                     _ => {}
                 }
             }
+            ev_opt = event_rx.recv() => {
+                let Some(ev) = ev_opt else {
+                    break;
+                };
+                match ev {
+                    SessionEvent::VideoConfig(vc) => {
+                        let pkt = encode_ws_video_config(
+                            vc.codec, vc.width, vc.height, vc.fps, &vc.extradata,
+                        );
+                        video_queue
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push_config(pkt);
+                        video_notify.notify_one();
+                    }
+                    SessionEvent::VideoFrame { timestamp_us, frame, .. } => {
+                        let is_idr = frame.is_idr;
+                        let pkt = encode_ws_video_frame(timestamp_us, is_idr, &frame.data);
+                        let needs_idr = video_queue
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push_frame(is_idr, pkt);
+                        if !needs_idr || is_idr {
+                            video_notify.notify_one();
+                        } else {
+                            let now = Instant::now();
+                            if last_idr_req.is_none_or(|t| now.duration_since(t) >= IDR_REQUEST_MIN_INTERVAL) {
+                                last_idr_req = Some(now);
+                                let _ = handle.request_idr(core_proto::IdrReason::Recovery).await;
+                            }
+                        }
+                    }
+                    SessionEvent::StateChanged(st) => {
+                        let label = match &st {
+                            SessionState::Connected { transport } => format!("connected:{transport:?}"),
+                            SessionState::Connecting => "connecting".into(),
+                            SessionState::WaitingForPeer => "waiting".into(),
+                            SessionState::Authenticating => "authenticating".into(),
+                            SessionState::Reconnecting { attempt, .. } => format!("reconnecting:{attempt}"),
+                            SessionState::Disconnected => "disconnected".into(),
+                            SessionState::Replaced => "replaced".into(),
+                            SessionState::AuthRejected { reason, .. } => format!("auth_rejected:{reason}"),
+                            SessionState::Failed { reason } => format!("failed:{reason}"),
+                            SessionState::Pairing => "pairing".into(),
+                        };
+                        if matches!(st, SessionState::AuthRejected { .. }) {
+                            purge_credential_on_auth_reject(store.as_ref(), &room_id);
+                        }
+                        if !try_send_ctrl_json(&ctrl_tx, json!({ "type": "state", "state": label })) {
+                            break;
+                        }
+                        if matches!(st, SessionState::Disconnected | SessionState::Replaced | SessionState::AuthRejected { .. }) {
+                            break;
+                        }
+                    }
+                    SessionEvent::HostLockState(ls) => {
+                        if !try_send_ctrl_json(&ctrl_tx, json!({
+                            "type": "lock_state",
+                            "locked": ls.locked,
+                            "status_hint": ls.status_hint,
+                        })) {
+                            break;
+                        }
+                    }
+                    SessionEvent::Clipboard(cb) => {
+                        if !try_send_ctrl_json(&ctrl_tx, json!({
+                            "type": "clipboard",
+                            "text": cb.text,
+                        })) {
+                            break;
+                        }
+                    }
+                    SessionEvent::AuthRejected { reason, .. } => {
+                        purge_credential_on_auth_reject(store.as_ref(), &room_id);
+                        let _ = try_send_ctrl_json(&ctrl_tx, json!({
+                            "type": "error",
+                            "error": format!("认证被拒绝: {reason}"),
+                        }));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            _ = stats_tick.tick() => {
+                let st = handle.stats();
+                let ok = try_send_ctrl_json(&ctrl_tx, json!({
+                    "type": "stats",
+                    "rtt_ms": st.ewma_rtt_ms.round() as u64,
+                    "transport": st.active_transport.map(|t| format!("{t:?}")),
+                    "direct_path": format!("{:?}", st.direct_path),
+                    "rx_bytes": st.rx_bytes,
+                    "rx_video_frames": st.rx_video_frames,
+                }));
+                if !ok {
+                    break;
+                }
+            }
         }
     }
 
+    drop(ctrl_tx);
+    let _ = tokio::time::timeout(Duration::from_millis(250), ws_writer_task).await;
     warn!(room_id = %room_id, "closing web viewer session");
     let _ = handle.disconnect().await;
     session_task.abort();
@@ -584,5 +749,69 @@ mod tests {
         assert_eq!(vf[1], 1);
         assert_eq!(u64::from_be_bytes(vf[2..10].try_into().unwrap()), 0x0102_0304_0506_0708);
         assert_eq!(&vf[10..], &[0, 0, 0, 1, 0x65]);
+    }
+
+    #[test]
+    fn clipboard_seq_hash_is_deterministic_and_content_addressed() {
+        let h1 = clipboard_seq_hash("alpha");
+        let h2 = clipboard_seq_hash("alpha");
+        let h3 = clipboard_seq_hash("beta");
+        assert_eq!(h1, h2);
+        assert_ne!(h1, h3);
+        assert_ne!(h1, 1);
+    }
+
+    #[test]
+    fn purge_credential_on_auth_reject_removes_only_target_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileCredentialStore::new(dir.path().join("viewer_credentials.postcard"));
+        let relay = core_proto::RelayEndpointConfig {
+            wss_url: "wss://127.0.0.1:8443/v1/connect".into(),
+            quic_addr: Some("127.0.0.1:8444".into()),
+            relay_token: "test-token".into(),
+            tls_sha256: Some([0x11; 32]),
+            allow_insecure_local: false,
+            noise_pub: None,
+        };
+        let c1 = core_client::ClientCredential {
+            room_id: "room-rejected".into(),
+            host_id_pub: [0xaa; 32],
+            trust_secret: [0x01; 32],
+            relay_config: relay.clone(),
+            paired_at_sec: 1,
+        };
+        let c2 = core_client::ClientCredential {
+            room_id: "room-other".into(),
+            host_id_pub: [0xbb; 32],
+            trust_secret: [0x02; 32],
+            relay_config: relay,
+            paired_at_sec: 2,
+        };
+        store.save_credential(&c1).unwrap();
+        store.save_credential(&c2).unwrap();
+        purge_credential_on_auth_reject(&store, "room-rejected");
+        assert!(store.load_credential("room-rejected").unwrap().is_none());
+        assert!(store.load_credential("room-other").unwrap().is_some());
+    }
+
+    #[test]
+    fn video_tx_queue_keeps_config_drops_deltas_and_replaces_stale_idr() {
+        let mut q = VideoTxQueue::new(2);
+        q.push_config(vec![WS_BIN_VIDEO_CONFIG, 0]);
+        assert!(!q.push_frame(true, vec![1]));
+        assert!(!q.push_frame(false, vec![2]));
+        // Overflow drops queued delta GOP and requests IDR.
+        assert!(q.push_frame(false, vec![3]));
+        assert!(q.waiting_for_idr);
+        // Subsequent delta continues waiting for IDR.
+        assert!(q.push_frame(false, vec![4]));
+        // Config is still intact and delivered before frames.
+        assert_eq!(q.pop_next(), Some(vec![WS_BIN_VIDEO_CONFIG, 0]));
+        assert_eq!(q.pop_next(), None);
+        // Fresh IDR clears waiting state and replaces older queued IDR.
+        assert!(!q.push_frame(true, vec![10]));
+        assert!(!q.push_frame(true, vec![20]));
+        assert_eq!(q.pop_next(), Some(vec![20]));
+        assert_eq!(q.pop_next(), None);
     }
 }

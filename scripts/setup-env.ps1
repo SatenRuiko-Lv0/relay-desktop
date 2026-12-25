@@ -5,7 +5,7 @@ $ErrorActionPreference = "Stop"
 
 function Prepend-PathIdempotent {
     param([string]$Dir)
-    if (-not (Test-Path -LiteralPath $Dir)) {
+    if ([string]::IsNullOrWhiteSpace($Dir) -or -not (Test-Path -LiteralPath $Dir)) {
         throw "Required toolchain directory not found: $Dir"
     }
     $parts = ($env:PATH -split ';') | Where-Object { $_ -and ($_.TrimEnd('\') -ine $Dir.TrimEnd('\')) }
@@ -13,35 +13,56 @@ function Prepend-PathIdempotent {
 }
 
 if (-not $env:JAVA_HOME) {
-    $jdkCandidate = @(
-        (Get-ChildItem -Path (Join-Path $env:USERPROFILE ".gradle\jdks") -Directory -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName),
-        "C:\Program Files\Android\Android Studio\jbr",
-        (Join-Path $env:LOCALAPPDATA "Programs\Android Studio\jbr")
-    ) | Where-Object { $_ -and (Test-Path -LiteralPath (Join-Path $_ "bin\java.exe")) } | Select-Object -First 1
+    $jdkCandidates = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        $gradleJdk = Get-ChildItem -Path (Join-Path $env:USERPROFILE ".gradle\jdks") -Directory -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+        if ($gradleJdk) { $jdkCandidates.Add($gradleJdk) | Out-Null }
+    }
+    $jdkCandidates.Add("C:\Program Files\Android\Android Studio\jbr") | Out-Null
+    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        $jdkCandidates.Add((Join-Path $env:LOCALAPPDATA "Programs\Android Studio\jbr")) | Out-Null
+    }
+    $jdkCandidate = $jdkCandidates | Where-Object { $_ -and (Test-Path -LiteralPath (Join-Path $_ "bin\java.exe")) } | Select-Object -First 1
     if ($jdkCandidate) {
         $env:JAVA_HOME = $jdkCandidate
     }
 }
-if (-not $env:ANDROID_HOME) {
+if (-not $env:ANDROID_HOME -and -not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
     $env:ANDROID_HOME = Join-Path $env:LOCALAPPDATA "Android\Sdk"
 }
-if (-not $env:ANDROID_NDK_HOME) {
+if (-not $env:ANDROID_NDK_HOME -and -not [string]::IsNullOrWhiteSpace($env:ANDROID_HOME)) {
     $ndkRoot = Join-Path $env:ANDROID_HOME "ndk"
     $latestNdk = Get-ChildItem -Path $ndkRoot -Directory -ErrorAction SilentlyContinue |
-        Sort-Object Name -Descending |
+        Sort-Object -Property @{
+            Expression = {
+                $ver = [version]::new(0, 0, 0, 0)
+                $name = $_.Name
+                if ([version]::TryParse($name, [ref]$ver)) {
+                    $ver
+                } elseif ($name -match '^(\d+(?:\.\d+){1,3})' -and [version]::TryParse($Matches[1], [ref]$ver)) {
+                    $ver
+                } else {
+                    [version]::new(0, 0, 0, 0)
+                }
+            }
+        }, @{
+            Expression = { if ($_.Name -match '^\d+(?:\.\d+){1,3}$') { 1 } else { 0 } }
+        }, @{
+            Expression = { $_.Name }
+        } -Descending |
         Select-Object -First 1 -ExpandProperty FullName
     if ($latestNdk) {
         $env:ANDROID_NDK_HOME = $latestNdk
     }
 }
 
-if (-not (Test-Path -LiteralPath $env:JAVA_HOME)) {
+if ([string]::IsNullOrWhiteSpace($env:JAVA_HOME) -or -not (Test-Path -LiteralPath $env:JAVA_HOME)) {
     throw "JAVA_HOME not found: $env:JAVA_HOME"
 }
-if (-not (Test-Path -LiteralPath $env:ANDROID_HOME)) {
+if ([string]::IsNullOrWhiteSpace($env:ANDROID_HOME) -or -not (Test-Path -LiteralPath $env:ANDROID_HOME)) {
     throw "ANDROID_HOME not found: $env:ANDROID_HOME"
 }
-if (-not (Test-Path -LiteralPath $env:ANDROID_NDK_HOME)) {
+if ([string]::IsNullOrWhiteSpace($env:ANDROID_NDK_HOME) -or -not (Test-Path -LiteralPath $env:ANDROID_NDK_HOME)) {
     throw "ANDROID_NDK_HOME not found: $env:ANDROID_NDK_HOME"
 }
 

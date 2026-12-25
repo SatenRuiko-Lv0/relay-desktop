@@ -1,8 +1,9 @@
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use core_client::{
     fetch_relay_geo_policy, set_relay_geo_policy, validate_endpoint_config, GeoPolicyMode,
@@ -16,12 +17,12 @@ use serde_json::json;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{watch, Notify};
+use tokio::sync::{watch, Notify, Semaphore};
 use tracing::{debug, warn};
 
 use crate::autostart::{self, AutostartStatus};
 use crate::capture::{enumerate_monitors, monitor_device_name, CaptureBounds};
-use crate::config::{load_relay_endpoint, HostSettings, SharedDeviceAuditStore};
+use crate::config::{generate_ipc_token, HostSettings, SharedDeviceAuditStore};
 use crate::control::{is_process_elevated, ControlDispatcher, InputRecord};
 use crate::display::{DisplayManager, DisplayState};
 use crate::error::HostError;
@@ -29,8 +30,15 @@ use crate::flow::HostFlowBridge;
 use crate::system_ops::{self, ServiceStatus};
 
 const MAX_HTTP_REQ_BYTES: usize = 128 * 1024;
+const MAX_IPC_CONNS: usize = 64;
+const MAX_WS_TICKETS: usize = 64;
+const WS_TICKET_TTL: Duration = Duration::from_secs(30);
+const WS_MAX_MESSAGE_BYTES: usize = 128 * 1024;
+const WS_MAX_FRAME_BYTES: usize = 128 * 1024;
+const WS_MAX_WRITE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const RELAY_GEO_POLICY_TIMEOUT: Duration = Duration::from_secs(6);
+const IPC_CSP_HEADER: &str = "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws://127.0.0.1:* ws://localhost:* ws://[::1]:*; frame-ancestors 'none'; object-src 'none'; base-uri 'none'";
 /// Maximum allowed pairing code TTL via `/host/pairing/create` (`SEC-03`: 24h cap).
 pub const MAX_PAIRING_TTL_MS: u64 = 86_400_000;
 pub const IPC_TOKEN_HEADER: &str = "X-Relay-Token";
@@ -335,7 +343,7 @@ impl HostIpcState {
         (self.clear_media_queues)();
 
         let cur_fps = self.display_mgr.current().fps.max(1);
-        self.flow.lock().unwrap().on_media_reconfigure();
+        self.flow.lock().unwrap_or_else(|e| e.into_inner()).on_media_reconfigure();
         self.media_epoch.fetch_add(1, Ordering::AcqRel);
         self.need_video_config_flag.store(true, Ordering::Release);
         self.force_idr_flag.store(true, Ordering::Release);
@@ -369,7 +377,7 @@ impl HostIpcState {
 
     fn snapshot_with_opts(&self, lite: bool) -> HostStateSnapshot {
         let (forced_idr_count, flow_state, bitrate_kbps, qc) = {
-            let flow = self.flow.lock().unwrap();
+            let flow = self.flow.lock().unwrap_or_else(|e| e.into_inner());
             (
                 flow.forced_idr_count(),
                 flow.state_label().as_str(),
@@ -398,7 +406,7 @@ impl HostIpcState {
         let mon_list = self.current_monitor_list();
         HostStateSnapshot {
             room_id: self.room_id.clone(),
-            host_name: self.host_name.read().unwrap().clone(),
+            host_name: self.host_name.read().unwrap_or_else(|e| e.into_inner()).clone(),
             is_elevated: is_process_elevated(),
             autostart: autostart::cached_status(),
             service: system_ops::cached_service_status(),
@@ -412,7 +420,7 @@ impl HostIpcState {
                 Some(_) => "legacy_quic",
                 None => "none",
             },
-            fec_mode: *self.fec_mode.read().unwrap(),
+            fec_mode: *self.fec_mode.read().unwrap_or_else(|e| e.into_inner()),
             relay_cfg_uri: self.relay_cfg_uri.clone(),
             relay_config_error: self.relay_config_error.clone(),
             allow_vps_key_connect: self.allow_vps_key_connect.load(Ordering::Acquire),
@@ -422,7 +430,7 @@ impl HostIpcState {
             direct_control_active,
             active_client,
             ui_shell_alive: self.ui_shell_alive.load(Ordering::Acquire),
-            ui_shell_pid: *self.tray_pid.lock().unwrap(),
+            ui_shell_pid: *self.tray_pid.lock().unwrap_or_else(|e| e.into_inner()),
             active_sessions: self.active_sessions.load(Ordering::Acquire),
             forced_idr_count,
             encoded_frames: self.encoded_frames.load(Ordering::Acquire),
@@ -524,12 +532,133 @@ fn verify_relay_token(provided: Option<&str>, expected: &str) -> bool {
     !eb.is_empty() && pb.len() == eb.len() && bool::from(pb.ct_eq(eb))
 }
 
+fn parse_relay_endpoint_uri_only(raw: &str) -> Result<RelayEndpointConfig, HostError> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with(core_proto::RELAY_UDP_URI_PREFIX)
+        || trimmed.starts_with(core_proto::RELAY_CONFIG_URI_PREFIX)
+    {
+        RelayEndpointConfig::from_uri(trimmed).map_err(HostError::from)
+    } else if trimmed.starts_with(core_proto::RELAY_KEY_URI_PREFIX) {
+        Err(HostError::Config(
+            "rp-key://v1/... requires relay_addr (use rp-udp://v1/... or rp-cfg://v1/... for standalone URI)".into(),
+        ))
+    } else {
+        Err(HostError::Config(
+            "only rp-udp://v1/, rp-cfg://v1/, or rp-key://v1/ URIs are allowed (local file paths are rejected)".into(),
+        ))
+    }
+}
+
+fn parse_relay_key_and_addr_uri_only(
+    key_str: &str,
+    addr_trimmed: &str,
+) -> Result<RelayEndpointConfig, HostError> {
+    let key_trimmed = key_str.trim();
+    if key_trimmed.starts_with(core_proto::RELAY_UDP_URI_PREFIX)
+        || key_trimmed.starts_with(core_proto::RELAY_CONFIG_URI_PREFIX)
+    {
+        let base = parse_relay_endpoint_uri_only(key_trimmed)?;
+        if addr_trimmed.is_empty() {
+            Ok(base)
+        } else {
+            base.with_addr(addr_trimmed).map_err(Into::into)
+        }
+    } else if key_trimmed.starts_with(core_proto::RELAY_KEY_URI_PREFIX) {
+        RelayEndpointConfig::from_key_and_addr(key_trimmed, addr_trimmed).map_err(Into::into)
+    } else {
+        Err(HostError::Config(
+            "only rp-udp://v1/, rp-cfg://v1/, or rp-key://v1/ URIs are allowed (local file paths are rejected)".into(),
+        ))
+    }
+}
+
+struct WsTicketStore {
+    tickets: HashMap<String, Instant>,
+    ttl: Duration,
+    max_entries: usize,
+}
+
+impl WsTicketStore {
+    fn new(ttl: Duration, max_entries: usize) -> Self {
+        Self {
+            tickets: HashMap::new(),
+            ttl,
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        self.tickets.retain(|_, exp| *exp > now);
+    }
+
+    fn issue(&mut self, now: Instant) -> String {
+        self.prune_expired(now);
+        while self.tickets.len() >= self.max_entries {
+            let Some(oldest_key) = self
+                .tickets
+                .iter()
+                .min_by_key(|(_, exp)| **exp)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.tickets.remove(&oldest_key);
+        }
+        let ticket = generate_ipc_token();
+        self.tickets.insert(ticket.clone(), now + self.ttl);
+        ticket
+    }
+
+    fn consume(&mut self, candidate: Option<&str>, now: Instant) -> bool {
+        self.prune_expired(now);
+        let Some(raw) = candidate.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let mut matched_key: Option<String> = None;
+        let cand_bytes = raw.as_bytes();
+        for key in self.tickets.keys() {
+            let kb = key.as_bytes();
+            if kb.len() == cand_bytes.len() && bool::from(kb.ct_eq(cand_bytes)) {
+                matched_key = Some(key.clone());
+            }
+        }
+        match matched_key {
+            Some(k) => self.tickets.remove(&k).is_some_and(|exp| exp > now),
+            None => false,
+        }
+    }
+}
+
+struct IpcServerContext {
+    config_save_lock: tokio::sync::Mutex<()>,
+    ws_tickets: Mutex<WsTicketStore>,
+}
+
+impl IpcServerContext {
+    fn new() -> Self {
+        Self {
+            config_save_lock: tokio::sync::Mutex::new(()),
+            ws_tickets: Mutex::new(WsTicketStore::new(WS_TICKET_TTL, MAX_WS_TICKETS)),
+        }
+    }
+}
+
+fn build_viewer_ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+    let mut cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+    cfg.max_message_size = Some(WS_MAX_MESSAGE_BYTES);
+    cfg.max_frame_size = Some(WS_MAX_FRAME_BYTES);
+    cfg.max_write_buffer_size = WS_MAX_WRITE_BUFFER_BYTES;
+    cfg
+}
+
 pub async fn run_ipc_server(
     listener: TcpListener,
     state: Arc<HostIpcState>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), HostError> {
     let bound_addr = listener.local_addr()?;
+    let conn_sem = Arc::new(Semaphore::new(MAX_IPC_CONNS));
+    let ctx = Arc::new(IpcServerContext::new());
     loop {
         tokio::select! {
             biased;
@@ -546,9 +675,16 @@ pub async fn run_ipc_server(
                         continue;
                     }
                 };
+                let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                    debug!(peer = %peer, max_conns = MAX_IPC_CONNS, "IPC connection cap reached; dropping socket");
+                    drop(stream);
+                    continue;
+                };
                 let state = Arc::clone(&state);
+                let ctx = Arc::clone(&ctx);
                 tokio::spawn(async move {
-                    if let Err(err) = handle_http_conn(stream, bound_addr, state).await {
+                    let _permit = permit;
+                    if let Err(err) = handle_http_conn(stream, bound_addr, state, ctx).await {
                         debug!(peer = %peer, error = %err, "IPC connection error");
                     }
                 });
@@ -693,6 +829,17 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<ParsedHttpRe
     }))
 }
 
+fn format_http_response_headers(
+    status_code: u16,
+    reason: &str,
+    content_type: &str,
+    body_len: usize,
+) -> String {
+    format!(
+        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {body_len}\r\nCache-Control: no-store\r\nContent-Security-Policy: {IPC_CSP_HEADER}\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n"
+    )
+}
+
 async fn write_response(
     stream: &mut TcpStream,
     status_code: u16,
@@ -700,10 +847,7 @@ async fn write_response(
     content_type: &str,
     body: &[u8],
 ) -> Result<(), HostError> {
-    let head = format!(
-        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
+    let head = format_http_response_headers(status_code, reason, content_type, body.len());
     stream.write_all(head.as_bytes()).await?;
     stream.write_all(body).await?;
     stream.flush().await?;
@@ -738,6 +882,7 @@ async fn handle_http_conn(
     mut stream: TcpStream,
     bound_addr: SocketAddr,
     state: Arc<HostIpcState>,
+    ctx: Arc<IpcServerContext>,
 ) -> Result<(), HostError> {
     let req = match tokio::time::timeout(HTTP_READ_TIMEOUT, read_http_request(&mut stream)).await {
         Ok(Ok(Some(r))) => r,
@@ -811,13 +956,18 @@ async fn handle_http_conn(
     if req.method == "GET" && req.path == "/ws/viewer" {
         let query_str = req.query.as_deref().unwrap_or("");
         let params = crate::viewer::parse_query_params(query_str);
-        let q_tok = params.get("token").map(String::as_str);
-        if !state.allow_empty_token_for_test && !verify_relay_token(q_tok, state.ipc_token()) {
+        let q_ticket = params.get("ticket").map(String::as_str);
+        let ticket_ok = ctx
+            .ws_tickets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .consume(q_ticket, Instant::now());
+        if !state.allow_empty_token_for_test && !ticket_ok {
             return write_json(
                 &mut stream,
                 401,
                 "Unauthorized",
-                &json!({"ok": false, "error": "missing or invalid token"}),
+                &json!({"ok": false, "error": "missing, expired, or invalid viewer ticket"}),
             )
             .await;
         }
@@ -852,14 +1002,17 @@ async fn handle_http_conn(
         let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
             stream,
             tokio_tungstenite::tungstenite::protocol::Role::Server,
-            None,
+            Some(build_viewer_ws_config()),
         )
         .await;
         crate::viewer::handle_viewer_websocket(ws, query_str, state).await;
         return Ok(());
     }
 
-    if (req.path.starts_with("/host/") || req.path == "/host")
+    if (req.path.starts_with("/host/")
+        || req.path == "/host"
+        || req.path.starts_with("/viewer/")
+        || req.path == "/viewer")
         && !verify_relay_token(req.relay_token.as_deref(), state.ipc_token())
     {
         return write_json(
@@ -872,6 +1025,24 @@ async fn handle_http_conn(
     }
 
     match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/viewer/ws-ticket") => {
+            let ticket = ctx
+                .ws_tickets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .issue(Instant::now());
+            write_json(
+                &mut stream,
+                200,
+                "OK",
+                &json!({
+                    "ok": true,
+                    "ticket": ticket,
+                    "expires_in_s": WS_TICKET_TTL.as_secs(),
+                }),
+            )
+            .await
+        }
         ("GET", "/") | ("GET", "/app") => {
             write_response(
                 &mut stream,
@@ -1212,6 +1383,7 @@ async fn handle_http_conn(
                 }
             };
 
+            let _cfg_guard = ctx.config_save_lock.lock().await;
             let mut settings = HostSettings::load(&state.data_dir);
             let mut needs_restart = false;
 
@@ -1229,20 +1401,7 @@ async fn handle_http_conn(
                     }
                 } else {
                     let ep_res = if let Some(key_str) = key_opt {
-                        if key_str.starts_with(core_proto::RELAY_UDP_URI_PREFIX)
-                            || key_str.starts_with(core_proto::RELAY_CONFIG_URI_PREFIX)
-                        {
-                            load_relay_endpoint(key_str).and_then(|base| {
-                                if addr_trimmed.is_empty() {
-                                    Ok(base)
-                                } else {
-                                    base.with_addr(addr_trimmed).map_err(Into::into)
-                                }
-                            })
-                        } else {
-                            core_proto::RelayEndpointConfig::from_key_and_addr(key_str, addr_trimmed)
-                                .map_err(Into::into)
-                        }
+                        parse_relay_key_and_addr_uri_only(key_str, addr_trimmed)
                     } else if let Some(ref existing) = state.relay_config {
                         existing.with_addr(addr_trimmed).map_err(Into::into)
                     } else {
@@ -1298,9 +1457,9 @@ async fn handle_http_conn(
                         needs_restart = true;
                     }
                 } else {
-                    // WIN-04: Validate with full endpoint policy and persist canonical URI
-                    // (never raw local file paths or empty-token/invalid-host URIs).
-                    let ep = match load_relay_endpoint(trimmed) {
+                    // WIN-04: Accept only allowed URI schemes (never local filesystem paths)
+                    // and validate with full endpoint policy before persisting canonical URI.
+                    let ep = match parse_relay_endpoint_uri_only(trimmed) {
                         Ok(ep) => ep,
                         Err(err) => {
                             return write_json(
@@ -1345,7 +1504,7 @@ async fn handle_http_conn(
             if let Some(fm) = parsed.fec_mode {
                 if settings.fec_mode != fm {
                     settings.fec_mode = fm;
-                    *state.fec_mode.write().unwrap() = fm;
+                    *state.fec_mode.write().unwrap_or_else(|e| e.into_inner()) = fm;
                     needs_restart = true;
                 }
             }
@@ -1354,7 +1513,7 @@ async fn handle_http_conn(
                 let clean: String = name_raw.trim().chars().take(64).collect();
                 if !clean.is_empty() {
                     settings.host_name = clean.clone();
-                    *state.host_name.write().unwrap() = clean.clone();
+                    *state.host_name.write().unwrap_or_else(|e| e.into_inner()) = clean.clone();
                     state.announce_status_tx.send_modify(|st| {
                         st.host_name = clean;
                     });
@@ -1374,7 +1533,11 @@ async fn handle_http_conn(
                         virtual_display: cur.virtual_display,
                     };
                     if let Ok(next) = state.display_mgr.apply_config(cfg) {
-                        state.flow.lock().unwrap().set_ceiling_fps(next.fps, true);
+                        state
+                            .flow
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .set_ceiling_fps(next.fps, true);
                         state.media_epoch.fetch_add(1, Ordering::AcqRel);
                         state.need_video_config_flag.store(true, Ordering::Release);
                         let cur_mon = state.active_monitor_index.load(Ordering::Acquire);
@@ -1427,6 +1590,7 @@ async fn handle_http_conn(
                 )
                 .await;
             }
+            drop(_cfg_guard);
 
             write_json(
                 &mut stream,
@@ -1658,7 +1822,7 @@ async fn handle_http_conn(
                 }
             }
             // SEC-03: Never accept arbitrary caller-supplied PIDs for future taskkill execution.
-            *state.tray_pid.lock().unwrap() = None;
+            *state.tray_pid.lock().unwrap_or_else(|e| e.into_inner()) = None;
             state.ui_shell_alive.store(true, Ordering::Release);
             write_json(
                 &mut stream,
@@ -1679,7 +1843,7 @@ async fn handle_http_conn(
                 .await;
             }
             // SEC-03: Only clear logical UI shell state; NEVER execute taskkill on arbitrary PIDs.
-            let _ = state.tray_pid.lock().unwrap().take();
+            let _ = state.tray_pid.lock().unwrap_or_else(|e| e.into_inner()).take();
             state.ui_shell_alive.store(false, Ordering::Release);
             write_json(
                 &mut stream,
@@ -1772,7 +1936,7 @@ async fn handle_http_conn(
                     (prev_target.width, prev_target.height, prev_target.scale_to_target)
                 };
                 {
-                    let mut f = state.flow.lock().unwrap();
+                    let mut f = state.flow.lock().unwrap_or_else(|e| e.into_inner());
                     if next.fps != cur.fps {
                         f.set_ceiling_fps(next.fps, true);
                     }
@@ -1957,5 +2121,90 @@ mod tests {
         let transient = geo_policy_error_json("connection timed out", false);
         assert_eq!(transient["ok"], json!(false));
         assert_eq!(transient["supported"], json!(true));
+    }
+
+    #[test]
+    fn parse_relay_uri_only_rejects_local_file_paths_and_accepts_valid_schemes() {
+        let ep = RelayEndpointConfig {
+            wss_url: "wss://127.0.0.1:8443/v1/connect".into(),
+            quic_addr: Some("127.0.0.1:8444".into()),
+            relay_token: "test-token".into(),
+            tls_sha256: Some([0x22; 32]),
+            allow_insecure_local: false,
+            noise_pub: None,
+        };
+        let cfg_uri = ep.to_uri().unwrap();
+        assert_eq!(parse_relay_endpoint_uri_only(&cfg_uri).unwrap(), ep);
+
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("relay.uri");
+        std::fs::write(&file_path, format!("{cfg_uri}\n")).unwrap();
+        assert!(parse_relay_endpoint_uri_only(file_path.to_str().unwrap()).is_err());
+        assert!(parse_relay_key_and_addr_uri_only(file_path.to_str().unwrap(), "127.0.0.1:9444").is_err());
+        assert!(parse_relay_endpoint_uri_only("/etc/passwd").is_err());
+
+        let udp_ep = RelayEndpointConfig {
+            wss_url: "udp://127.0.0.1:9444".into(),
+            quic_addr: Some("127.0.0.1:9444".into()),
+            relay_token: hex::encode([0x44u8; 32]),
+            tls_sha256: None,
+            allow_insecure_local: false,
+            noise_pub: Some([0x33; 32]),
+        };
+        let udp_key_uri = udp_ep.to_key_uri().unwrap();
+        assert!(parse_relay_endpoint_uri_only(&udp_key_uri).is_err());
+        let udp_uri = udp_ep.to_uri().unwrap();
+        assert!(udp_uri.starts_with(core_proto::RELAY_UDP_URI_PREFIX));
+        assert_eq!(parse_relay_endpoint_uri_only(&udp_uri).unwrap(), udp_ep);
+        assert_eq!(
+            parse_relay_key_and_addr_uri_only(&udp_key_uri, "127.0.0.1:9444").unwrap(),
+            udp_ep
+        );
+    }
+
+    #[test]
+    fn format_http_response_headers_includes_security_headers() {
+        let head = format_http_response_headers(200, "OK", "text/html; charset=utf-8", 42);
+        assert!(head.contains("Content-Security-Policy: "));
+        assert!(head.contains("frame-ancestors 'none'"));
+        assert!(head.contains("object-src 'none'"));
+        assert!(head.contains("base-uri 'none'"));
+        assert!(head.contains("connect-src 'self' ws://127.0.0.1:* ws://localhost:*"));
+        assert!(head.contains("X-Frame-Options: DENY\r\n"));
+        assert!(head.contains("X-Content-Type-Options: nosniff\r\n"));
+        assert!(head.contains("Referrer-Policy: no-referrer\r\n"));
+        assert!(head.contains("Content-Length: 42\r\n"));
+    }
+
+    #[test]
+    fn ws_ticket_store_enforces_single_use_and_expiry() {
+        let mut store = WsTicketStore::new(Duration::from_secs(30), 2);
+        let t0 = Instant::now();
+        let tok1 = store.issue(t0);
+        let tok2 = store.issue(t0 + Duration::from_secs(1));
+        assert_eq!(tok1.len(), 64);
+        assert!(store.consume(Some(&tok1), t0 + Duration::from_secs(5)));
+        // Single-use: second attempt fails.
+        assert!(!store.consume(Some(&tok1), t0 + Duration::from_secs(5)));
+        // Wrong ticket fails.
+        assert!(!store.consume(Some("deadbeef"), t0 + Duration::from_secs(5)));
+        // Expired ticket fails.
+        assert!(!store.consume(Some(&tok2), t0 + Duration::from_secs(32)));
+
+        // Capacity eviction drops oldest entry.
+        let a = store.issue(t0);
+        let b = store.issue(t0 + Duration::from_secs(2));
+        let c = store.issue(t0 + Duration::from_secs(3));
+        assert!(!store.consume(Some(&a), t0 + Duration::from_secs(4)));
+        assert!(store.consume(Some(&b), t0 + Duration::from_secs(4)));
+        assert!(store.consume(Some(&c), t0 + Duration::from_secs(4)));
+    }
+
+    #[test]
+    fn viewer_ws_config_has_bounded_limits() {
+        let cfg = build_viewer_ws_config();
+        assert_eq!(cfg.max_message_size, Some(128 * 1024));
+        assert_eq!(cfg.max_frame_size, Some(128 * 1024));
+        assert_eq!(cfg.max_write_buffer_size, 4 * 1024 * 1024);
     }
 }

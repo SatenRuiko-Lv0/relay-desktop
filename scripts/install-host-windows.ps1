@@ -283,6 +283,7 @@ function New-ShortcutFile {
 }
 
 function Test-LegacyElevatedTask {
+    $proc = $null
     try {
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = "schtasks.exe"
@@ -292,8 +293,19 @@ function Test-LegacyElevatedTask {
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $true
         $proc = [System.Diagnostics.Process]::Start($psi)
-        $stderr = $proc.StandardError.ReadToEnd()
-        $proc.WaitForExit(3000) | Out-Null
+        if ($null -eq $proc) {
+            return $false
+        }
+        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+        $stderrTask = $proc.StandardError.ReadToEndAsync()
+        if (-not $proc.WaitForExit(3000)) {
+            try { $proc.Kill() } catch {}
+            return $false
+        }
+        $stdoutTask.Wait(1000) | Out-Null
+        $stderrTask.Wait(1000) | Out-Null
+        $null = if ($stdoutTask.IsCompleted -and -not $stdoutTask.IsFaulted) { $stdoutTask.Result } else { "" }
+        $stderr = if ($stderrTask.IsCompleted -and -not $stderrTask.IsFaulted) { $stderrTask.Result } else { "" }
         if ($proc.ExitCode -eq 0) {
             return $true
         }
@@ -304,6 +316,10 @@ function Test-LegacyElevatedTask {
         return $false
     } catch {
         return $false
+    } finally {
+        if ($null -ne $proc) {
+            $proc.Dispose()
+        }
     }
 }
 
@@ -600,6 +616,61 @@ if ($Uninstall) {
                 }
             } elseif ($isLegacyLocalSvc) {
                 Write-WarnLine "Upgrade hint: legacy pre-v1.0 RelayDesktopService still points to %LOCALAPPDATA% ($svcImg). Re-enable 系统增强服务 once in Settings (or run `& `"$TargetExe`" --install-service` elevated) to migrate it to %ProgramData%\RelayDesktop\service\."
+            } else {
+                $commonAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)
+                if ([string]::IsNullOrWhiteSpace($commonAppData)) {
+                    $commonAppData = $env:ProgramData
+                }
+                if (-not [string]::IsNullOrWhiteSpace($commonAppData)) {
+                    $svcExe = Join-Path $commonAppData "RelayDesktop\service\$ExeName"
+                    if (Test-Path -LiteralPath $svcExe -PathType Leaf) {
+                        $mismatch = $false
+                        try {
+                            $targetHash = (Get-FileHash -LiteralPath $TargetExe -Algorithm SHA256 -ErrorAction Stop).Hash
+                            $svcHash = (Get-FileHash -LiteralPath $svcExe -Algorithm SHA256 -ErrorAction Stop).Hash
+                            if ($targetHash -ne $svcHash) {
+                                $mismatch = $true
+                            }
+                        } catch {
+                            Write-WarnLine "Could not compare SHA-256 of RelayDesktopService binary ($svcExe): $($_.Exception.Message)"
+                        }
+                        if ($mismatch) {
+                            Write-WarnLine "RelayDesktopService binary ($svcExe) differs from the newly installed $TargetExe (SHA-256 mismatch); the SYSTEM service is running a stale version."
+                            $canPrompt = $false
+                            try {
+                                $canPrompt = [Environment]::UserInteractive -and -not [Console]::IsInputRedirected
+                            } catch {
+                                $canPrompt = $false
+                            }
+                            $shouldUpdateHint = $true
+                            if ($canPrompt) {
+                                try {
+                                    $reply = Read-Host "[relay-host] Elevate now via UAC to update RelayDesktopService? [y/N]"
+                                    if ($reply -match '^(?i)y(es)?$') {
+                                        $shouldUpdateHint = $false
+                                        try {
+                                            $elevProc = Start-Process -FilePath $TargetExe -ArgumentList @("--install-service") -Verb RunAs -Wait -PassThru -ErrorAction Stop
+                                            if ($elevProc.ExitCode -eq 0) {
+                                                Write-Step "RelayDesktopService updated successfully."
+                                            } else {
+                                                Write-WarnLine "Elevated service update exited with code $($elevProc.ExitCode). Run `& `"$TargetExe`" --install-service` in an elevated terminal to update RelayDesktopService."
+                                            }
+                                        } catch {
+                                            Write-WarnLine "Elevation declined or failed ($($_.Exception.Message)). Run `& `"$TargetExe`" --install-service` in an elevated terminal to update RelayDesktopService."
+                                        }
+                                    }
+                                } catch {
+                                    $shouldUpdateHint = $true
+                                }
+                            }
+                            if ($shouldUpdateHint) {
+                                Write-WarnLine "Run `& `"$TargetExe`" --install-service` in an elevated terminal (or re-enable 系统增强服务 in Settings) to update RelayDesktopService."
+                            }
+                        }
+                    } else {
+                        Write-WarnLine "RelayDesktopService is registered, but expected service binary was not found at $svcExe. Run `& `"$TargetExe`" --install-service` in an elevated terminal to repair it."
+                    }
+                }
             }
         }
 

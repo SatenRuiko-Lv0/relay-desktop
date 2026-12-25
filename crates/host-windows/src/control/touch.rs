@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use core_proto::frame::MAX_TOUCH_POINTS;
 use core_proto::{TouchEvent, TouchPhase};
@@ -8,6 +9,72 @@ use core_proto::{TouchEvent, TouchPhase};
 use crate::capture::CaptureBounds;
 use crate::error::HostError;
 use crate::system_ops::{self, ServiceRequest};
+
+const TOUCH_INIT_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
+const TOUCH_INIT_BACKOFF_MAX: Duration = Duration::from_secs(15);
+const ELEVATED_TOUCH_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ElevatedTouchEntry {
+    x: u16,
+    y: u16,
+    updated_at: Instant,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct InitRetryBackoff {
+    next_retry_at: Option<Instant>,
+    consecutive_failures: u32,
+}
+
+impl InitRetryBackoff {
+    pub fn can_attempt(&self, now: Instant) -> bool {
+        self.next_retry_at.is_none_or(|t| now >= t)
+    }
+
+    pub fn record_failure(&mut self, now: Instant) {
+        let shift = self.consecutive_failures.min(4);
+        let delay = (TOUCH_INIT_BACKOFF_INITIAL * (1u32 << shift)).min(TOUCH_INIT_BACKOFF_MAX);
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.next_retry_at = Some(now + delay);
+    }
+
+    pub fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.next_retry_at = None;
+    }
+
+    #[cfg(test)]
+    pub fn consecutive_failures(&self) -> u32 {
+        self.consecutive_failures
+    }
+}
+
+pub(crate) fn prune_stale_elevated_touches(
+    map: &mut HashMap<u32, ElevatedTouchEntry>,
+    now: Instant,
+    ttl: Duration,
+) -> usize {
+    let before = map.len();
+    map.retain(|_, entry| now.saturating_duration_since(entry.updated_at) < ttl);
+    before - map.len()
+}
+
+fn cancel_fallback_batch(batch: &[ResolvedTouchContact]) -> Vec<ResolvedTouchContact> {
+    batch
+        .iter()
+        .map(|c| ResolvedTouchContact {
+            action: ResolvedTouchAction::Cancel,
+            ..*c
+        })
+        .collect()
+}
+
+trait TouchBackendOps: Send {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn name(&self) -> &'static str;
+    fn inject_batch(&mut self, batch: &[ResolvedTouchContact]) -> Result<(), HostError>;
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolvedTouchAction {
@@ -217,17 +284,16 @@ impl ElevatedTouchOps for OsElevatedTouchOps {
 
 pub struct TouchHandler {
     dry_run: bool,
-    injection_unavailable: bool,
+    init_backoff: InitRetryBackoff,
     error_count: u64,
     uipi_blocked_seq: Arc<AtomicU32>,
     capture_bounds: Arc<RwLock<CaptureBounds>>,
     tracker: TouchContactTracker,
-    elevated_touch_ids: HashMap<u32, (u16, u16)>,
+    elevated_touch_ids: HashMap<u32, ElevatedTouchEntry>,
     elevated_ops: Box<dyn ElevatedTouchOps>,
     #[cfg(test)]
     skip_os_backend: bool,
-    #[cfg(windows)]
-    backend: Option<win_impl::WinTouchBackend>,
+    backend: Option<Box<dyn TouchBackendOps>>,
 }
 
 impl TouchHandler {
@@ -249,7 +315,7 @@ impl TouchHandler {
     ) -> Self {
         Self {
             dry_run,
-            injection_unavailable: false,
+            init_backoff: InitRetryBackoff::default(),
             error_count: 0,
             uipi_blocked_seq,
             capture_bounds,
@@ -258,7 +324,6 @@ impl TouchHandler {
             elevated_ops: Box::new(OsElevatedTouchOps),
             #[cfg(test)]
             skip_os_backend: false,
-            #[cfg(windows)]
             backend: None,
         }
     }
@@ -271,7 +336,7 @@ impl TouchHandler {
     ) -> Self {
         Self {
             dry_run: false,
-            injection_unavailable: false,
+            init_backoff: InitRetryBackoff::default(),
             error_count: 0,
             uipi_blocked_seq,
             capture_bounds,
@@ -279,8 +344,28 @@ impl TouchHandler {
             elevated_touch_ids: HashMap::new(),
             elevated_ops,
             skip_os_backend: true,
-            #[cfg(windows)]
             backend: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_test_backend_and_ops(
+        capture_bounds: Arc<RwLock<CaptureBounds>>,
+        uipi_blocked_seq: Arc<AtomicU32>,
+        elevated_ops: Box<dyn ElevatedTouchOps>,
+        backend: Box<dyn TouchBackendOps>,
+    ) -> Self {
+        Self {
+            dry_run: false,
+            init_backoff: InitRetryBackoff::default(),
+            error_count: 0,
+            uipi_blocked_seq,
+            capture_bounds,
+            tracker: TouchContactTracker::default(),
+            elevated_touch_ids: HashMap::new(),
+            elevated_ops,
+            skip_os_backend: true,
+            backend: Some(backend),
         }
     }
 
@@ -300,34 +385,33 @@ impl TouchHandler {
     pub fn reset_contacts(&mut self) {
         self.elevated_touch_ids.clear();
         let cancel_batch = self.tracker.cancel_all();
-        if self.dry_run || self.injection_unavailable || cancel_batch.is_empty() {
+        if self.dry_run || cancel_batch.is_empty() {
             return;
         }
-        #[cfg(windows)]
-        {
-            if let Some(ref mut backend) = self.backend {
-                let _ = backend.inject_batch(&cancel_batch);
-            }
+        if let Some(ref mut backend) = self.backend {
+            let _ = backend.inject_batch(&cancel_batch);
         }
     }
 
     /// Refreshes active stationary touch contacts to prevent Windows' ~1s synthetic touch timeout
     /// (enables native Windows touch press-and-hold right-click and long drags).
     pub fn refresh_active_contacts(&mut self) {
-        if self.dry_run || self.injection_unavailable || self.tracker.active_count() == 0 {
+        prune_stale_elevated_touches(
+            &mut self.elevated_touch_ids,
+            Instant::now(),
+            ELEVATED_TOUCH_TTL,
+        );
+        if self.dry_run || self.tracker.active_count() == 0 {
             return;
         }
         let batch = self.tracker.refresh_batch();
         if batch.is_empty() {
             return;
         }
-        #[cfg(windows)]
-        {
-            if let Some(ref mut backend) = self.backend {
-                if let Err(err) = backend.inject_batch(&batch) {
-                    tracing::debug!(%err, "touch keepalive refresh failed; resetting contacts");
-                    self.tracker.reset();
-                }
+        if let Some(ref mut backend) = self.backend {
+            if let Err(err) = backend.inject_batch(&batch) {
+                tracing::debug!(%err, "touch keepalive refresh failed; resetting contacts");
+                self.tracker.reset();
             }
         }
     }
@@ -340,11 +424,16 @@ impl TouchHandler {
                 ev.points.len()
             )));
         }
-        let bounds = *self.capture_bounds.read().unwrap();
+        let now = Instant::now();
+        prune_stale_elevated_touches(&mut self.elevated_touch_ids, now, ELEVATED_TOUCH_TTL);
+        let bounds = *self
+            .capture_bounds
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         if ev.points.iter().any(|p| p.phase == TouchPhase::Cancel) {
             self.elevated_touch_ids.clear();
         }
-        if self.dry_run || self.injection_unavailable {
+        if self.dry_run {
             let _ = self.tracker.prepare_batch(ev, bounds);
             return Ok(());
         }
@@ -356,29 +445,40 @@ impl TouchHandler {
         for &pt in &ev.points {
             match pt.phase {
                 TouchPhase::Down => {
-                    if let Some(coords) = self.elevated_touch_ids.get_mut(&pt.id) {
-                        *coords = (pt.x, pt.y);
+                    if let Some(entry) = self.elevated_touch_ids.get_mut(&pt.id) {
+                        entry.x = pt.x;
+                        entry.y = pt.y;
+                        entry.updated_at = now;
                         continue;
                     }
                     let (px, py) = bounds.normalized_to_pixel(pt.x, pt.y);
                     if self.elevated_ops.is_pointer_elevated(px, py)
                         && self.elevated_ops.is_pipe_ready()
                     {
-                        self.elevated_touch_ids.insert(pt.id, (pt.x, pt.y));
+                        self.elevated_touch_ids.insert(
+                            pt.id,
+                            ElevatedTouchEntry {
+                                x: pt.x,
+                                y: pt.y,
+                                updated_at: now,
+                            },
+                        );
                         continue;
                     }
                     tracker_points.push(pt);
                 }
                 TouchPhase::Move => {
-                    if let Some(coords) = self.elevated_touch_ids.get_mut(&pt.id) {
-                        *coords = (pt.x, pt.y);
+                    if let Some(entry) = self.elevated_touch_ids.get_mut(&pt.id) {
+                        entry.x = pt.x;
+                        entry.y = pt.y;
+                        entry.updated_at = now;
                         continue;
                     }
                     tracker_points.push(pt);
                 }
                 TouchPhase::Up => {
-                    if let Some((nx, ny)) = self.elevated_touch_ids.remove(&pt.id) {
-                        let (px, py) = bounds.normalized_to_pixel(nx, ny);
+                    if let Some(entry) = self.elevated_touch_ids.remove(&pt.id) {
+                        let (px, py) = bounds.normalized_to_pixel(entry.x, entry.y);
                         let (vdx, vdy) = self.elevated_ops.pixel_to_vdesk_abs(px, py, bounds);
                         if !self.elevated_ops.dispatch_click_abs(vdx, vdy) {
                             self.error_count = self.error_count.saturating_add(1);
@@ -407,67 +507,81 @@ impl TouchHandler {
             return Ok(());
         }
 
-        #[cfg(test)]
-        if self.skip_os_backend {
-            if batch.len() == 1 && batch[0].action == ResolvedTouchAction::Up {
-                let pt = batch[0];
-                if self.elevated_ops.is_pointer_elevated(pt.px, pt.py) {
-                    let (vdx, vdy) = self.elevated_ops.pixel_to_vdesk_abs(pt.px, pt.py, bounds);
-                    if self.elevated_ops.dispatch_click_abs(vdx, vdy) {
-                        return Ok(());
+        // Fallback for single-finger tap on elevated window when RelayDesktopService wasn't
+        // ready at Down (or became ready mid-tap): always cancel any contact already sent to
+        // the backend before returning early so kernel touch state never stays stuck down.
+        if batch.len() == 1 && batch[0].action == ResolvedTouchAction::Up {
+            let pt = batch[0];
+            if self.elevated_ops.is_pointer_elevated(pt.px, pt.py) {
+                let (vdx, vdy) = self.elevated_ops.pixel_to_vdesk_abs(pt.px, pt.py, bounds);
+                if self.elevated_ops.dispatch_click_abs(vdx, vdy) {
+                    if let Some(ref mut backend) = self.backend {
+                        let cancel = cancel_fallback_batch(&batch);
+                        if let Err(err) = backend.inject_batch(&cancel) {
+                            self.error_count = self.error_count.saturating_add(1);
+                            tracing::warn!(
+                                %err,
+                                backend = backend.name(),
+                                "failed to cancel active touch contact on mid-tap elevated fallback"
+                            );
+                            self.tracker.reset();
+                            self.backend = None;
+                        }
                     }
-                    self.error_count = self.error_count.saturating_add(1);
-                    self.uipi_blocked_seq.fetch_add(1, Ordering::AcqRel);
+                    return Ok(());
                 }
+                self.error_count = self.error_count.saturating_add(1);
+                self.uipi_blocked_seq.fetch_add(1, Ordering::AcqRel);
             }
+        }
+
+        #[cfg(test)]
+        if self.skip_os_backend && self.backend.is_none() {
             return Ok(());
         }
 
         #[cfg(windows)]
-        {
-            // Fallback for single-finger tap on elevated window when RelayDesktopService wasn't
-            // ready at Down (or became ready mid-tap): surface UIPI hint if pipe still unavailable.
-            if batch.len() == 1 && batch[0].action == ResolvedTouchAction::Up {
-                let pt = batch[0];
-                if self.elevated_ops.is_pointer_elevated(pt.px, pt.py) {
-                    let (vdx, vdy) = self.elevated_ops.pixel_to_vdesk_abs(pt.px, pt.py, bounds);
-                    if self.elevated_ops.dispatch_click_abs(vdx, vdy) {
-                        return Ok(());
-                    }
-                    self.error_count = self.error_count.saturating_add(1);
-                    self.uipi_blocked_seq.fetch_add(1, Ordering::AcqRel);
-                }
+        if self.backend.is_none() {
+            if !self.init_backoff.can_attempt(now) {
+                self.tracker.reset();
+                return Ok(());
             }
-            if self.backend.is_none() {
-                match win_impl::WinTouchBackend::init() {
-                    Ok(b) => {
-                        tracing::info!(backend = b.name(), "Windows native touch backend initialized");
-                        self.backend = Some(b);
-                    }
-                    Err(err) => {
-                        tracing::warn!(%err, "Windows touch injection unavailable in current session");
-                        self.injection_unavailable = true;
-                        return Ok(());
-                    }
+            match win_impl::WinTouchBackend::init() {
+                Ok(b) => {
+                    tracing::info!(
+                        backend = b.name(),
+                        "Windows native touch backend initialized"
+                    );
+                    self.init_backoff.record_success();
+                    self.backend = Some(Box::new(b));
                 }
-            }
-
-            if let Some(ref mut backend) = self.backend {
-                if let Err(err) = backend.inject_batch(&batch) {
-                    self.error_count = self.error_count.saturating_add(1);
-                    if self.error_count == 1 || self.error_count.is_multiple_of(32) {
-                        tracing::warn!(
-                            %err,
-                            backend = backend.name(),
-                            errors = self.error_count,
-                            contacts = batch.len(),
-                            "Windows touch injection failed; resetting touch state"
-                        );
-                    }
+                Err(err) => {
+                    self.init_backoff.record_failure(now);
                     self.tracker.reset();
-                    // Re-create backend cleanly on next touch (handles UAC/desktop switch).
-                    self.backend = None;
+                    tracing::warn!(
+                        %err,
+                        "Windows touch injection temporarily unavailable; will retry with backoff"
+                    );
+                    return Ok(());
                 }
+            }
+        }
+
+        if let Some(ref mut backend) = self.backend {
+            if let Err(err) = backend.inject_batch(&batch) {
+                self.error_count = self.error_count.saturating_add(1);
+                if self.error_count == 1 || self.error_count.is_multiple_of(32) {
+                    tracing::warn!(
+                        %err,
+                        backend = backend.name(),
+                        errors = self.error_count,
+                        contacts = batch.len(),
+                        "Windows touch injection failed; resetting touch state"
+                    );
+                }
+                self.tracker.reset();
+                // Re-create backend cleanly on next touch (handles UAC/desktop switch).
+                self.backend = None;
             }
         }
 
@@ -653,6 +767,16 @@ mod win_impl {
                         .map_err(|e| HostError::Control(format!("InjectTouchInput failed: {e}")))
                 }
             }
+        }
+    }
+
+    impl TouchBackendOps for WinTouchBackend {
+        fn name(&self) -> &'static str {
+            Self::name(self)
+        }
+
+        fn inject_batch(&mut self, batch: &[ResolvedTouchContact]) -> Result<(), HostError> {
+            Self::inject_batch(self, batch)
         }
     }
 
@@ -1008,5 +1132,175 @@ mod tests {
         handler.reset_contacts();
         assert_eq!(handler.elevated_active_count(), 0);
         assert_eq!(dispatched.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn init_retry_backoff_backs_off_bounded_and_resets_on_success() {
+        let mut backoff = InitRetryBackoff::default();
+        let t0 = Instant::now();
+        assert!(backoff.can_attempt(t0));
+
+        backoff.record_failure(t0);
+        assert_eq!(backoff.consecutive_failures(), 1);
+        assert!(!backoff.can_attempt(t0 + Duration::from_millis(500)));
+        assert!(backoff.can_attempt(t0 + Duration::from_secs(1)));
+
+        // Repeated failures stay capped at TOUCH_INIT_BACKOFF_MAX.
+        let mut now = t0 + Duration::from_secs(1);
+        for _ in 0..8 {
+            backoff.record_failure(now);
+            now += TOUCH_INIT_BACKOFF_MAX;
+        }
+        backoff.record_failure(now);
+        assert!(!backoff.can_attempt(now + TOUCH_INIT_BACKOFF_MAX - Duration::from_millis(1)));
+        assert!(backoff.can_attempt(now + TOUCH_INIT_BACKOFF_MAX));
+
+        backoff.record_success();
+        assert_eq!(backoff.consecutive_failures(), 0);
+        assert!(backoff.can_attempt(now));
+    }
+
+    #[test]
+    fn prune_stale_elevated_touches_removes_only_expired_entries() {
+        let now = Instant::now();
+        let ttl = Duration::from_secs(30);
+        let mut map = HashMap::new();
+        map.insert(
+            1,
+            ElevatedTouchEntry {
+                x: 100,
+                y: 200,
+                updated_at: now - Duration::from_secs(31),
+            },
+        );
+        map.insert(
+            2,
+            ElevatedTouchEntry {
+                x: 300,
+                y: 400,
+                updated_at: now - Duration::from_secs(5),
+            },
+        );
+
+        assert_eq!(prune_stale_elevated_touches(&mut map, now, ttl), 1);
+        assert!(!map.contains_key(&1));
+        assert!(map.contains_key(&2));
+    }
+
+    #[test]
+    fn mid_tap_elevated_fallback_cancels_active_backend_contact_before_returning() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Mutex;
+
+        struct FlipElevatedOps {
+            elevated: AtomicBool,
+            pipe_ready: AtomicBool,
+            clicks: Arc<Mutex<Vec<(i32, i32)>>>,
+        }
+
+        impl ElevatedTouchOps for FlipElevatedOps {
+            fn is_pointer_elevated(&self, _px: i32, _py: i32) -> bool {
+                self.elevated.load(Ordering::Acquire)
+            }
+            fn is_pipe_ready(&self) -> bool {
+                self.pipe_ready.load(Ordering::Acquire)
+            }
+            fn dispatch_click_abs(&self, vdx: i32, vdy: i32) -> bool {
+                self.clicks.lock().unwrap().push((vdx, vdy));
+                true
+            }
+            fn pixel_to_vdesk_abs(&self, px: i32, py: i32, bounds: CaptureBounds) -> (i32, i32) {
+                CaptureBounds::pixel_to_virtual_desktop_abs(
+                    px,
+                    py,
+                    bounds.left,
+                    bounds.top,
+                    bounds.width,
+                    bounds.height,
+                )
+            }
+        }
+
+        struct RecordingBackend {
+            batches: Arc<Mutex<Vec<Vec<ResolvedTouchContact>>>>,
+        }
+
+        impl TouchBackendOps for RecordingBackend {
+            fn name(&self) -> &'static str {
+                "RecordingBackend"
+            }
+            fn inject_batch(&mut self, batch: &[ResolvedTouchContact]) -> Result<(), HostError> {
+                self.batches.lock().unwrap().push(batch.to_vec());
+                Ok(())
+            }
+        }
+
+        let clicks = Arc::new(Mutex::new(Vec::new()));
+        let batches = Arc::new(Mutex::new(Vec::new()));
+        let ops = Arc::new(FlipElevatedOps {
+            elevated: AtomicBool::new(false),
+            pipe_ready: AtomicBool::new(true),
+            clicks: Arc::clone(&clicks),
+        });
+
+        struct SharedOps(Arc<FlipElevatedOps>);
+        impl ElevatedTouchOps for SharedOps {
+            fn is_pointer_elevated(&self, px: i32, py: i32) -> bool {
+                self.0.is_pointer_elevated(px, py)
+            }
+            fn is_pipe_ready(&self) -> bool {
+                self.0.is_pipe_ready()
+            }
+            fn dispatch_click_abs(&self, vdx: i32, vdy: i32) -> bool {
+                self.0.dispatch_click_abs(vdx, vdy)
+            }
+            fn pixel_to_vdesk_abs(&self, px: i32, py: i32, bounds: CaptureBounds) -> (i32, i32) {
+                self.0.pixel_to_vdesk_abs(px, py, bounds)
+            }
+        }
+
+        let mut handler = TouchHandler::with_test_backend_and_ops(
+            Arc::new(RwLock::new(CaptureBounds::from_rect(0, 0, 1920, 1080))),
+            Arc::new(AtomicU32::new(0)),
+            Box::new(SharedOps(Arc::clone(&ops))),
+            Box::new(RecordingBackend {
+                batches: Arc::clone(&batches),
+            }),
+        );
+
+        // Down goes into the OS touch backend normally.
+        handler
+            .handle_touch_event(&TouchEvent {
+                points: vec![TouchPoint {
+                    id: 3,
+                    phase: TouchPhase::Down,
+                    x: 16384,
+                    y: 16384,
+                }],
+            })
+            .unwrap();
+        assert_eq!(batches.lock().unwrap().len(), 1);
+        assert_eq!(batches.lock().unwrap()[0][0].action, ResolvedTouchAction::Down);
+
+        // Window becomes elevated mid-tap; Up triggers ClickAbs AND cancels backend contact!
+        ops.elevated.store(true, Ordering::Release);
+        handler
+            .handle_touch_event(&TouchEvent {
+                points: vec![TouchPoint {
+                    id: 3,
+                    phase: TouchPhase::Up,
+                    x: 16384,
+                    y: 16384,
+                }],
+            })
+            .unwrap();
+
+        assert_eq!(clicks.lock().unwrap().len(), 1);
+        let recorded = batches.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[1].len(), 1);
+        assert_eq!(recorded[1][0].id, 3);
+        assert_eq!(recorded[1][0].action, ResolvedTouchAction::Cancel);
+        assert_eq!(handler.active_count(), 0);
     }
 }

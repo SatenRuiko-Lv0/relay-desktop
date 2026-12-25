@@ -103,7 +103,7 @@ mod win_tray {
         stream.flush()?;
 
         let mut raw = Vec::new();
-        stream.read_to_end(&mut raw)?;
+        stream.take(16 * 1024 * 1024).read_to_end(&mut raw)?;
         let (_code, body_slice) = split_http_response(&raw)?;
         let v: Value = serde_json::from_slice(body_slice)?;
         Ok(v)
@@ -280,7 +280,7 @@ mod win_tray {
             let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 
             let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }

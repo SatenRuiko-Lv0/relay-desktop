@@ -9,6 +9,7 @@ use crate::error::HostError;
 /// and cleans up cleanly on `hide()` / `Drop`.
 pub struct PrivacyScreen {
     headless_only: bool,
+    op_lock: Mutex<()>,
     state: Mutex<PrivacyInner>,
 }
 
@@ -52,6 +53,7 @@ impl PrivacyScreen {
     pub fn new(headless_only: bool) -> Self {
         Self {
             headless_only,
+            op_lock: Mutex::new(()),
             state: Mutex::new(PrivacyInner {
                 active: false,
                 #[cfg(windows)]
@@ -61,7 +63,7 @@ impl PrivacyScreen {
     }
 
     pub fn is_active(&self) -> bool {
-        self.state.lock().unwrap().active
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).active
     }
 
     pub fn set_active(&self, active: bool) -> Result<(), HostError> {
@@ -79,7 +81,7 @@ impl PrivacyScreen {
         {
             use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
             use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
-            let guard = self.state.lock().unwrap();
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if guard.active {
                 if let Some(ref t) = guard.thread {
                     if t.hwnd_raw != 0 {
@@ -117,24 +119,29 @@ impl PrivacyScreen {
     where
         F: FnOnce() -> Result<WinPrivacyThread, HostError>,
     {
-        let mut guard = self.state.lock().unwrap();
-        if guard.active {
-            return Ok(());
-        }
-        if self.headless_only {
-            guard.active = true;
-            return Ok(());
+        let _op = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.active {
+                return Ok(());
+            }
+            if self.headless_only {
+                guard.active = true;
+                return Ok(());
+            }
         }
 
         // WIN-08: Fail closed — never claim privacy_screen is active if Win32 window creation
         // or SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) fails.
         match spawner() {
             Ok(t) => {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 guard.thread = Some(t);
                 guard.active = true;
                 Ok(())
             }
             Err(err) => {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 guard.active = false;
                 guard.thread = None;
                 tracing::warn!(%err, "PrivacyScreen Win32 overlay failed; rolling back active state");
@@ -148,20 +155,25 @@ impl PrivacyScreen {
     where
         F: FnOnce() -> Result<(), HostError>,
     {
-        let mut guard = self.state.lock().unwrap();
-        if guard.active {
-            return Ok(());
-        }
-        if self.headless_only {
-            guard.active = true;
-            return Ok(());
+        let _op = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.active {
+                return Ok(());
+            }
+            if self.headless_only {
+                guard.active = true;
+                return Ok(());
+            }
         }
         match spawner() {
             Ok(()) => {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 guard.active = true;
                 Ok(())
             }
             Err(err) => {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 guard.active = false;
                 Err(err)
             }
@@ -169,11 +181,20 @@ impl PrivacyScreen {
     }
 
     pub fn hide(&self) -> Result<(), HostError> {
-        let mut guard = self.state.lock().unwrap();
-        guard.active = false;
+        let _op = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(windows)]
+        let thread = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.active = false;
+            guard.thread.take()
+        };
+        // Drop WinPrivacyThread (PostMessageW(WM_CLOSE) + join) AFTER releasing `self.state`.
+        #[cfg(windows)]
+        drop(thread);
+        #[cfg(not(windows))]
         {
-            guard.thread.take();
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.active = false;
         }
         Ok(())
     }
@@ -306,7 +327,17 @@ fn spawn_privacy_window() -> Result<WinPrivacyThread, HostError> {
             let _ = tx.send(Ok(hwnd.0 as isize));
 
             let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            loop {
+                let ret = GetMessageW(&mut msg, None, 0, 0).0;
+                if ret <= 0 {
+                    if ret < 0 {
+                        tracing::debug!(
+                            err = %std::io::Error::last_os_error(),
+                            "GetMessageW failed in PrivacyScreen thread"
+                        );
+                    }
+                    break;
+                }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -344,6 +375,41 @@ mod tests {
         p.show().unwrap(); // idempotent
         assert!(p.is_active());
         p.hide().unwrap();
+        assert!(!p.is_active());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn privacy_hide_does_not_deadlock_when_joined_thread_reads_state() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let p = Arc::new(PrivacyScreen::new(false));
+        let p_for_thread = Arc::clone(&p);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        p.show_with_spawner(|| {
+            let join = std::thread::spawn(move || {
+                ready_rx.recv().unwrap();
+                // Would deadlock if `hide()` held `self.state` while joining this thread.
+                let _ = p_for_thread.is_active();
+            });
+            Ok(WinPrivacyThread {
+                hwnd_raw: 0,
+                join: Some(join),
+            })
+        })
+        .unwrap();
+        assert!(p.is_active());
+        ready_tx.send(()).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let p_hide = Arc::clone(&p);
+        std::thread::spawn(move || {
+            p_hide.hide().unwrap();
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("hide() deadlocked while joining privacy thread");
         assert!(!p.is_active());
     }
 }

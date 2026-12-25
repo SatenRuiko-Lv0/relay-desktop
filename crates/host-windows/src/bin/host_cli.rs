@@ -70,9 +70,13 @@ async fn http_call(
         .strip_prefix("http://")
         .or_else(|| trimmed.strip_prefix("https://"))
         .unwrap_or(trimmed);
-    let mut stream = TcpStream::connect(host_port)
-        .await
-        .with_context(|| format!("failed to connect to {host_port}"))?;
+    let mut stream = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        TcpStream::connect(host_port),
+    )
+    .await
+    .with_context(|| format!("timed out connecting to {host_port}"))?
+    .with_context(|| format!("failed to connect to {host_port}"))?;
 
     let body_bytes = match body {
         Some(v) => serde_json::to_vec(v)?,
@@ -93,14 +97,23 @@ async fn http_call(
         )
     };
 
-    stream.write_all(req.as_bytes()).await?;
-    if !body_bytes.is_empty() {
-        stream.write_all(&body_bytes).await?;
-    }
-    stream.flush().await?;
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        stream.write_all(req.as_bytes()).await?;
+        if !body_bytes.is_empty() {
+            stream.write_all(&body_bytes).await?;
+        }
+        stream.flush().await
+    })
+    .await
+    .context("timed out sending IPC request")??;
 
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        stream.take(16 * 1024 * 1024).read_to_end(&mut raw),
+    )
+    .await
+    .context("timed out reading IPC response")??;
     let (code, body_slice) = split_http_response(&raw)?;
     let parsed: Value = serde_json::from_slice(body_slice)
         .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(body_slice)}));

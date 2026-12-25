@@ -39,28 +39,25 @@ pub(crate) fn cached_virtual_screen_rect(bounds: CaptureBounds) -> (i32, i32, i3
     }
     static CACHE: OnceLock<Mutex<Option<VScreenCache>>> = OnceLock::new();
     let cell = CACHE.get_or_init(|| Mutex::new(None));
-    let mut guard = cell.lock().unwrap();
-    let needs_refresh = match guard.as_ref() {
-        Some(c) => c.bounds != bounds || c.refreshed_at.elapsed() >= Duration::from_secs(2),
-        None => true,
-    };
-    if needs_refresh {
-        let rect = unsafe {
-            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
-            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
-            (vx, vy, vw, vh)
-        };
-        *guard = Some(VScreenCache {
-            bounds,
-            rect,
-            refreshed_at: Instant::now(),
-        });
-        rect
-    } else {
-        guard.as_ref().unwrap().rect
+    let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(c) = guard.as_ref() {
+        if c.bounds == bounds && c.refreshed_at.elapsed() < Duration::from_secs(2) {
+            return c.rect;
+        }
     }
+    let rect = unsafe {
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+        (vx, vy, vw, vh)
+    };
+    *guard = Some(VScreenCache {
+        bounds,
+        rect,
+        refreshed_at: Instant::now(),
+    });
+    rect
 }
 
 pub struct MouseKeyHandler {
@@ -123,12 +120,20 @@ impl MouseKeyHandler {
 
     /// Returns a sorted snapshot of normalized `(scancode, vk)` pairs currently held down.
     pub fn pressed_keys(&self) -> Vec<(u16, u16)> {
-        self.pressed_keys.lock().unwrap().iter().copied().collect()
+        self.pressed_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .copied()
+            .collect()
     }
 
     /// Returns the number of keyboard keys currently held down by this remote session.
     pub fn pressed_keys_count(&self) -> usize {
-        self.pressed_keys.lock().unwrap().len()
+        self.pressed_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     /// Releases any mouse buttons currently held down by this remote session so disconnects or
@@ -164,7 +169,7 @@ impl MouseKeyHandler {
     /// new authentications, and live monitor switches never leave Ctrl/Alt/Shift/Win stuck.
     pub fn release_all_keys(&self) -> Vec<KeyEvent> {
         let keys: Vec<(u16, u16)> = {
-            let mut guard = self.pressed_keys.lock().unwrap();
+            let mut guard = self.pressed_keys.lock().unwrap_or_else(|e| e.into_inner());
             if guard.is_empty() {
                 return Vec::new();
             }
@@ -248,7 +253,10 @@ impl MouseKeyHandler {
         }
         #[cfg(windows)]
         {
-            let bounds = *self.capture_bounds.read().unwrap();
+            let bounds = *self
+                .capture_bounds
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
             let (px, py) = bounds.normalized_to_pixel(ev.x, ev.y);
             let mut tried_service = false;
             if should_route_pointer_via_service(
@@ -366,11 +374,27 @@ impl MouseKeyHandler {
 
     pub fn handle_key_event(&self, ev: KeyEvent) -> Result<(), HostError> {
         if let Some(key_id) = normalize_key_id(ev.scancode, ev.vk) {
-            let mut guard = self.pressed_keys.lock().unwrap();
+            let mut guard = self.pressed_keys.lock().unwrap_or_else(|e| e.into_inner());
             if ev.pressed {
                 guard.insert(key_id);
             } else {
                 guard.remove(&key_id);
+                // If key-up arrived as a generic modifier VK with no scancode, clear the
+                // corresponding right-hand modifier scancode as well so neither side sticks.
+                if ev.scancode == 0 {
+                    match ev.vk {
+                        0x10 => {
+                            guard.remove(&(0x0036, 0));
+                        }
+                        0x11 => {
+                            guard.remove(&(0xE01D, 0));
+                        }
+                        0x12 => {
+                            guard.remove(&(0xE038, 0));
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
         if self.dry_run {
@@ -438,9 +462,110 @@ pub fn split_extended_scancode(scancode: u16) -> (u16, bool) {
     (scancode & 0x00FF, is_ext)
 }
 
+/// Maps common Win32 virtual-key codes to their canonical US Set-1 scancode (with `0xE000`
+/// extended prefix where applicable) so mixed scancode/VK down/up events share one key identity.
+pub fn vk_to_canonical_scancode(vk: u16) -> Option<u16> {
+    let sc = match vk {
+        // Letters A-Z
+        0x41 => 0x001E,
+        0x42 => 0x0030,
+        0x43 => 0x002E,
+        0x44 => 0x0020,
+        0x45 => 0x0012,
+        0x46 => 0x0021,
+        0x47 => 0x0022,
+        0x48 => 0x0023,
+        0x49 => 0x0017,
+        0x4A => 0x0024,
+        0x4B => 0x0025,
+        0x4C => 0x0026,
+        0x4D => 0x0032,
+        0x4E => 0x0031,
+        0x4F => 0x0018,
+        0x50 => 0x0019,
+        0x51 => 0x0010,
+        0x52 => 0x0013,
+        0x53 => 0x001F,
+        0x54 => 0x0014,
+        0x55 => 0x0016,
+        0x56 => 0x002F,
+        0x57 => 0x0011,
+        0x58 => 0x002D,
+        0x59 => 0x0015,
+        0x5A => 0x002C,
+        // Top-row digits 0-9
+        0x30 => 0x000B,
+        0x31 => 0x0002,
+        0x32 => 0x0003,
+        0x33 => 0x0004,
+        0x34 => 0x0005,
+        0x35 => 0x0006,
+        0x36 => 0x0007,
+        0x37 => 0x0008,
+        0x38 => 0x0009,
+        0x39 => 0x000A,
+        // Function keys F1-F12
+        0x70 => 0x003B,
+        0x71 => 0x003C,
+        0x72 => 0x003D,
+        0x73 => 0x003E,
+        0x74 => 0x003F,
+        0x75 => 0x0040,
+        0x76 => 0x0041,
+        0x77 => 0x0042,
+        0x78 => 0x0043,
+        0x79 => 0x0044,
+        0x7A => 0x0057,
+        0x7B => 0x0058,
+        // Control & editing
+        0x08 => 0x000E, // Backspace
+        0x09 => 0x000F, // Tab
+        0x0D => 0x001C, // Enter
+        0x14 => 0x003A, // CapsLock
+        0x1B => 0x0001, // Escape
+        0x20 => 0x0039, // Space
+        0x21 => 0xE049, // PageUp
+        0x22 => 0xE051, // PageDown
+        0x23 => 0xE04F, // End
+        0x24 => 0xE047, // Home
+        0x25 => 0xE04B, // Left
+        0x26 => 0xE048, // Up
+        0x27 => 0xE04D, // Right
+        0x28 => 0xE050, // Down
+        0x2D => 0xE052, // Insert
+        0x2E => 0xE053, // Delete
+        0x5B => 0xE05B, // LWin
+        0x5C => 0xE05C, // RWin
+        0x5D => 0xE05D, // Apps
+        0x90 => 0x0045, // NumLock
+        0x91 => 0x0046, // ScrollLock
+        // Modifiers (generic aliases default to left side)
+        0x10 | 0xA0 => 0x002A, // Shift / LShift
+        0xA1 => 0x0036,        // RShift
+        0x11 | 0xA2 => 0x001D, // Control / LCtrl
+        0xA3 => 0xE01D,        // RCtrl
+        0x12 | 0xA4 => 0x0038, // Menu / LAlt
+        0xA5 => 0xE038,        // RAlt
+        // OEM punctuation (US ANSI layout)
+        0xBA => 0x0027, // ;
+        0xBB => 0x000D, // =
+        0xBC => 0x0033, // ,
+        0xBD => 0x000C, // -
+        0xBE => 0x0034, // .
+        0xBF => 0x0035, // /
+        0xC0 => 0x0029, // `
+        0xDB => 0x001A, // [
+        0xDC => 0x002B, // \
+        0xDD => 0x001B, // ]
+        0xDE => 0x0028, // '
+        _ => return None,
+    };
+    Some(sc)
+}
+
 /// Normalizes a wire `(scancode, vk)` pair into the canonical key identity used by `send_key`
-/// so extended prefixes (`0xE0xx`/`0xE1xx`) and mismatched `vk` values on scancode key-ups
-/// always match cleanly when tracking held keys.
+/// so extended prefixes (`0xE0xx`/`0xE1xx`), mismatched `vk` values on scancode key-ups, and
+/// mixed scancode/VK down/up events always match cleanly when tracking held keys.
 pub fn normalize_key_id(scancode: u16, vk: u16) -> Option<(u16, u16)> {
     let (scan, is_ext) = split_extended_scancode(scancode);
     if scan != 0 {
@@ -454,7 +579,11 @@ pub fn normalize_key_id(scancode: u16, vk: u16) -> Option<(u16, u16)> {
         };
         Some((norm_scan, 0))
     } else if vk != 0 {
-        Some((0, vk))
+        if let Some(norm_scan) = vk_to_canonical_scancode(vk) {
+            Some((norm_scan, 0))
+        } else {
+            Some((0, vk))
+        }
     } else {
         None
     }
@@ -682,5 +811,72 @@ mod tests {
         assert!(should_route_pointer_via_service(false, true, false));
         assert!(should_route_pointer_via_service(false, false, true));
         assert!(should_route_pointer_via_service(true, true, true));
+    }
+
+    #[test]
+    fn normalize_key_id_matches_mixed_scancode_and_vk_events() {
+        assert_eq!(normalize_key_id(0, 0), None);
+        assert_eq!(normalize_key_id(0x001E, 0x41), normalize_key_id(0, 0x41));
+        assert_eq!(normalize_key_id(0x001E, 0), normalize_key_id(0, 0x41));
+        assert_eq!(normalize_key_id(0xE048, 0x26), normalize_key_id(0, 0x26));
+        assert_eq!(normalize_key_id(0xE053, 0x2E), normalize_key_id(0, 0x2E));
+        assert_eq!(normalize_key_id(0x0036, 0xA1), normalize_key_id(0, 0xA1));
+        assert_eq!(normalize_key_id(0xE11D, 0), Some((0xE11D, 0)));
+        assert_eq!(normalize_key_id(0, 0x007C), Some((0, 0x007C)));
+
+        let h = MouseKeyHandler::new(true);
+        // Scancode down followed by VK-only up releases cleanly.
+        h.handle_key_event(KeyEvent {
+            scancode: 0x001E,
+            vk: 0x41,
+            pressed: true,
+            modifiers: 0,
+        })
+        .unwrap();
+        assert_eq!(h.pressed_keys_count(), 1);
+        h.handle_key_event(KeyEvent {
+            scancode: 0,
+            vk: 0x41,
+            pressed: false,
+            modifiers: 0,
+        })
+        .unwrap();
+        assert_eq!(h.pressed_keys_count(), 0);
+
+        // VK-only down followed by scancode-only up releases cleanly.
+        h.handle_key_event(KeyEvent {
+            scancode: 0,
+            vk: 0x26,
+            pressed: true,
+            modifiers: 0,
+        })
+        .unwrap();
+        assert_eq!(h.pressed_keys_count(), 1);
+        h.handle_key_event(KeyEvent {
+            scancode: 0xE048,
+            vk: 0,
+            pressed: false,
+            modifiers: 0,
+        })
+        .unwrap();
+        assert_eq!(h.pressed_keys_count(), 0);
+
+        // Right-Shift down released by generic VK_SHIFT clears cleanly.
+        h.handle_key_event(KeyEvent {
+            scancode: 0x0036,
+            vk: 0xA1,
+            pressed: true,
+            modifiers: 0,
+        })
+        .unwrap();
+        assert_eq!(h.pressed_keys_count(), 1);
+        h.handle_key_event(KeyEvent {
+            scancode: 0,
+            vk: 0x10,
+            pressed: false,
+            modifiers: 0,
+        })
+        .unwrap();
+        assert_eq!(h.pressed_keys_count(), 0);
     }
 }

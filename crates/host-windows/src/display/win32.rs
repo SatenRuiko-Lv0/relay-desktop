@@ -23,9 +23,23 @@ pub fn should_change_physical_mode(
     false
 }
 
+pub(crate) fn resolve_target_dimensions(
+    current: (u16, u16),
+    baseline: (u16, u16),
+    live_monitor: Option<(u16, u16)>,
+    requested: (u16, u16),
+) -> (u16, u16) {
+    match requested {
+        (w, h) if w > 0 && h > 0 => (w, h),
+        (0, 0) => live_monitor.unwrap_or(baseline),
+        _ => current,
+    }
+}
+
 pub struct Win32DisplayManager {
     mock_mode: bool,
     baseline: DisplayState,
+    op_lock: Mutex<()>,
     #[cfg(windows)]
     changed_devmodes: Mutex<Vec<(Option<String>, windows::Win32::Graphics::Gdi::DEVMODEW)>>,
     active_device_name: Mutex<Option<String>>,
@@ -65,6 +79,7 @@ impl Win32DisplayManager {
         Self {
             mock_mode,
             baseline,
+            op_lock: Mutex::new(()),
             #[cfg(windows)]
             changed_devmodes: Mutex::new(Vec::new()),
             active_device_name: Mutex::new(None),
@@ -105,13 +120,16 @@ impl Win32DisplayManager {
 
 impl DisplayManager for Win32DisplayManager {
     fn current(&self) -> DisplayState {
-        let mut st = *self.state.lock().unwrap();
+        let mut st = *self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.privacy_screen = self.privacy.is_active();
         st
     }
 
     fn set_active_monitor_device(&self, device_name: Option<String>) {
-        *self.active_device_name.lock().unwrap() = device_name;
+        *self
+            .active_device_name
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = device_name;
     }
 
     fn active_monitor_refresh_hz(&self) -> Option<u8> {
@@ -120,7 +138,11 @@ impl DisplayManager for Win32DisplayManager {
         }
         #[cfg(windows)]
         {
-            let active_dev = self.active_device_name.lock().unwrap().clone();
+            let active_dev = self
+                .active_device_name
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             let dm = query_device_devmode(active_dev.as_deref()).ok()?;
             if (2..=240).contains(&dm.dmDisplayFrequency) {
                 Some(dm.dmDisplayFrequency as u8)
@@ -136,16 +158,40 @@ impl DisplayManager for Win32DisplayManager {
 
     fn apply_config(&self, cfg: DisplayConfig) -> Result<DisplayState, HostError> {
         cfg.validate()?;
+        // Serialize apply_config vs restore so self.state cannot be overwritten out of order
+        // across privacy.set_active() / display mode calls.
+        let _op = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
 
-        let mut next = *self.state.lock().unwrap();
-        if cfg.target_width > 0 && cfg.target_height > 0 {
-            next.target_width = cfg.target_width;
-            next.target_height = cfg.target_height;
-        } else if cfg.target_width == 0 && cfg.target_height == 0 {
-            // `0x0` ("跟随被控端") explicitly clears any prior downscale override back to native.
-            next.target_width = self.baseline.target_width;
-            next.target_height = self.baseline.target_height;
-        }
+        #[cfg(windows)]
+        let (active_dev, cur_dm) = if !self.mock_mode {
+            let dev = self
+                .active_device_name
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let dm = query_device_devmode(dev.as_deref()).ok();
+            (dev, dm)
+        } else {
+            (None, None)
+        };
+        #[cfg(windows)]
+        let live_dims = cur_dm.as_ref().map(|dm| {
+            let phys_w = ((dm.dmPelsWidth.min(u16::MAX as u32) as u16) & !1).max(2);
+            let phys_h = ((dm.dmPelsHeight.min(u16::MAX as u32) as u16) & !1).max(2);
+            (phys_w, phys_h)
+        });
+        #[cfg(not(windows))]
+        let live_dims: Option<(u16, u16)> = None;
+
+        let mut next = *self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (tw, th) = resolve_target_dimensions(
+            (next.target_width, next.target_height),
+            (self.baseline.target_width, self.baseline.target_height),
+            live_dims,
+            (cfg.target_width, cfg.target_height),
+        );
+        next.target_width = tw;
+        next.target_height = th;
         if cfg.fps > 0 {
             next.fps = cfg.fps;
         }
@@ -158,10 +204,7 @@ impl DisplayManager for Win32DisplayManager {
         let mut physical_mode_updated = false;
         #[cfg(windows)]
         if !self.mock_mode {
-            let active_dev = self.active_device_name.lock().unwrap().clone();
-            if let Ok(cur_dm) = query_device_devmode(active_dev.as_deref()) {
-                let phys_w = ((cur_dm.dmPelsWidth.min(u16::MAX as u32) as u16) & !1).max(2);
-                let phys_h = ((cur_dm.dmPelsHeight.min(u16::MAX as u32) as u16) & !1).max(2);
+            if let (Some(cur_dm), Some((phys_w, phys_h))) = (cur_dm, live_dims) {
                 if should_change_physical_mode(
                     cfg.virtual_display,
                     cfg.target_width,
@@ -175,7 +218,10 @@ impl DisplayManager for Win32DisplayManager {
                         cfg.target_height,
                     ) {
                         Ok(()) => {
-                            let mut saved = self.changed_devmodes.lock().unwrap();
+                            let mut saved = self
+                                .changed_devmodes
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
                             if !saved.iter().any(|(d, _)| d == &active_dev) {
                                 saved.push((active_dev, cur_dm));
                             }
@@ -208,18 +254,22 @@ impl DisplayManager for Win32DisplayManager {
             self.privacy.refresh_bounds();
         }
 
-        *self.state.lock().unwrap() = next;
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = next;
         Ok(next)
     }
 
     fn restore(&self) -> Result<(), HostError> {
+        let _op = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.privacy.hide()?;
         if self.mode_changed.swap(false, Ordering::AcqRel) {
             self.restore_calls.fetch_add(1, Ordering::AcqRel);
             #[cfg(windows)]
             if !self.mock_mode {
                 let saved: Vec<_> = {
-                    let mut guard = self.changed_devmodes.lock().unwrap();
+                    let mut guard = self
+                        .changed_devmodes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     guard.drain(..).collect()
                 };
                 for (dev, dm) in saved {
@@ -227,7 +277,7 @@ impl DisplayManager for Win32DisplayManager {
                 }
             }
         }
-        let mut cur = self.state.lock().unwrap();
+        let mut cur = self.state.lock().unwrap_or_else(|e| e.into_inner());
         *cur = self.baseline;
         Ok(())
     }
@@ -523,5 +573,58 @@ mod tests {
         mgr.restore().unwrap();
         assert!(!mgr.mode_changed());
         assert_eq!(mgr.restore_applied_count(), 0);
+    }
+
+    #[test]
+    fn resolve_target_dimensions_prefers_live_monitor_for_zero_zero() {
+        assert_eq!(
+            resolve_target_dimensions((1280, 720), (1920, 1080), Some((2560, 1440)), (0, 0)),
+            (2560, 1440)
+        );
+        assert_eq!(
+            resolve_target_dimensions((1280, 720), (1920, 1080), None, (0, 0)),
+            (1920, 1080)
+        );
+        assert_eq!(
+            resolve_target_dimensions((1280, 720), (1920, 1080), Some((2560, 1440)), (1600, 900)),
+            (1600, 900)
+        );
+    }
+
+    #[test]
+    fn apply_config_and_restore_keep_state_consistent_under_concurrency() {
+        use std::sync::Arc;
+
+        let mgr = Arc::new(Win32DisplayManager::new(1920, 1080, 60, true));
+        let mut handles = Vec::new();
+        for i in 0..4 {
+            let m = Arc::clone(&mgr);
+            handles.push(std::thread::spawn(move || {
+                for j in 0..50 {
+                    if (i + j) % 2 == 0 {
+                        let _ = m.apply_config(DisplayConfig {
+                            target_width: 1280,
+                            target_height: 720,
+                            fps: 30,
+                            privacy_screen: true,
+                            virtual_display: false,
+                        });
+                    } else {
+                        let _ = m.restore();
+                    }
+                    let snap = m.current();
+                    assert!(
+                        (snap.target_width, snap.target_height) == (1920, 1080)
+                            || (snap.target_width, snap.target_height) == (1280, 720)
+                    );
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        mgr.restore().unwrap();
+        assert_eq!(mgr.current(), mgr.baseline());
+        assert!(!mgr.current().privacy_screen);
     }
 }

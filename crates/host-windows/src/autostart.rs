@@ -46,21 +46,20 @@ fn cache_cell() -> &'static Mutex<Option<(Instant, AutostartStatus)>> {
 }
 
 fn store_cache(status: AutostartStatus) -> AutostartStatus {
-    if let Ok(mut guard) = cache_cell().lock() {
-        *guard = Some((Instant::now(), status.clone()));
-    }
+    let mut guard = cache_cell().lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some((Instant::now(), status.clone()));
     status
 }
 
 /// Returns the cached auto-start status without blocking the caller (triggers an async background
 /// refresh when the cache is cold or past `CACHE_TTL`). Safe to call from hot HTTP `/host/state` polls.
 pub fn cached_status() -> AutostartStatus {
-    let (cached, needs_refresh) = match cache_cell().lock() {
-        Ok(guard) => match guard.as_ref() {
+    let (cached, needs_refresh) = {
+        let guard = cache_cell().lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
             Some((ts, st)) => (st.clone(), ts.elapsed() >= CACHE_TTL),
             None => (AutostartStatus::default(), true),
-        },
-        Err(_) => (AutostartStatus::default(), false),
+        }
     };
     if needs_refresh
         && REFRESH_IN_FLIGHT
@@ -452,7 +451,7 @@ mod platform {
     }
 
     pub fn query_elevated_task(exe_path: &Path) -> Option<bool> {
-        let out = Command::new("schtasks")
+        let out = Command::new(crate::system_ops::system_exe_path("schtasks.exe"))
             .args(["/Query", "/TN", TASK_NAME, "/XML"])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
@@ -521,6 +520,43 @@ mod platform {
         }))
     }
 
+    fn create_secure_task_xml_file(xml_bytes: &[u8]) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+        use std::io::Write;
+        use rand::RngCore;
+
+        let base_dir = crate::system_ops::known_program_data_dir().join("RelayDesktop");
+        let tmp_dir = base_dir.join("tmp");
+        crate::system_ops::ensure_not_reparse_point_pub(&base_dir)?;
+        crate::system_ops::ensure_not_reparse_point_pub(&tmp_dir)?;
+        std::fs::create_dir_all(&tmp_dir)
+            .map_err(|e| format!("failed to create restricted task dir: {e}"))?;
+        crate::system_ops::ensure_not_reparse_point_pub(&base_dir)?;
+        crate::system_ops::ensure_not_reparse_point_pub(&tmp_dir)?;
+        crate::system_ops::apply_admin_only_acl(&tmp_dir, true)?;
+
+        let mut nonce = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        let file_name = format!("relay_task_{}.xml", hex::encode(nonce));
+        let tmp_path = tmp_dir.join(file_name);
+
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("failed to create temporary task XML: {e}"))?;
+        if let Err(err) = crate::system_ops::apply_admin_only_acl(&tmp_path, false) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        if let Err(err) = file.write_all(xml_bytes).and_then(|_| file.flush()) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("failed to write temporary task XML: {err}"));
+        }
+        Ok((tmp_dir, tmp_path))
+    }
+
     pub fn enable_elevated_task() -> Result<AutostartStatus, String> {
         if !is_process_elevated() {
             return Err("administrator privileges required to register elevated startup task".to_string());
@@ -530,12 +566,8 @@ mod platform {
         let xml = build_elevated_task_xml(&exe, user_id.as_deref());
         let xml_bytes = encode_utf16le_bom(&xml);
 
-        let tmp_path =
-            std::env::temp_dir().join(format!("relay_desktop_task_{}.xml", std::process::id()));
-        std::fs::write(&tmp_path, &xml_bytes)
-            .map_err(|e| format!("failed to write temporary task XML: {e}"))?;
-
-        let out = Command::new("schtasks")
+        let (tmp_dir, tmp_path) = create_secure_task_xml_file(&xml_bytes)?;
+        let out = Command::new(crate::system_ops::system_exe_path("schtasks.exe"))
             .args([
                 "/Create",
                 "/TN",
@@ -547,6 +579,7 @@ mod platform {
             .creation_flags(CREATE_NO_WINDOW)
             .output();
         let _ = std::fs::remove_file(&tmp_path);
+        let _ = std::fs::remove_dir(&tmp_dir);
 
         let out = out.map_err(|e| format!("failed to invoke schtasks.exe: {e}"))?;
         if !out.status.success() {
@@ -571,7 +604,7 @@ mod platform {
     }
 
     pub fn delete_elevated_task() -> Result<(), String> {
-        let out = Command::new("schtasks")
+        let out = Command::new(crate::system_ops::system_exe_path("schtasks.exe"))
             .args(["/Delete", "/TN", TASK_NAME, "/F"])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
@@ -662,6 +695,14 @@ mod tests {
         let utf16 = encode_utf16le_bom(&xml);
         assert_eq!(&utf16[..2], &[0xFF, 0xFE]);
         assert_eq!(decode_command_text(&utf16), xml);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn decode_with_code_page_handles_cp936_chinese_text() {
+        // "中文" encoded in GBK/CP936: D6 D0 CE C4
+        let gbk = [0xD6u8, 0xD0, 0xCE, 0xC4];
+        assert_eq!(decode_with_code_page(&gbk, 936).as_deref(), Some("中文"));
     }
 
     #[test]

@@ -1,9 +1,114 @@
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use core_proto::frame::MAX_CURSOR_DIM;
 use core_proto::{CursorImage, CursorState};
 
 use crate::capture::CaptureBounds;
+
+#[cfg(any(windows, test))]
+const CURSOR_RECAPTURE_INTERVAL: Duration = Duration::from_millis(120);
+
+/// Normalizes `(px, py)` relative to `bounds` and reports whether the cursor actually lies
+/// within the captured monitor rectangle (preventing edge-clamped ghost cursors on multi-monitor setups).
+pub(crate) fn cursor_pos_in_bounds(
+    bounds: CaptureBounds,
+    px: i32,
+    py: i32,
+) -> (u16, u16, bool) {
+    let right = bounds.left.saturating_add(bounds.width.max(2));
+    let bottom = bounds.top.saturating_add(bounds.height.max(2));
+    let inside = px >= bounds.left && px < right && py >= bounds.top && py < bottom;
+    let (nx, ny) = bounds.pixel_to_normalized(px, py);
+    (nx, ny, inside)
+}
+
+/// Returns `true` when the cached cursor bitmap may be reused without re-reading GDI.
+/// Forces periodic re-capture every `CURSOR_RECAPTURE_INTERVAL` so animated `.ani` cursors
+/// and reused `HCURSOR` handles update smoothly.
+#[cfg(any(windows, test))]
+pub(crate) fn should_reuse_cached_os_cursor(
+    has_cache: bool,
+    last_hcursor: isize,
+    current_hcursor: isize,
+    last_flags: u32,
+    current_flags: u32,
+    last_capture_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    has_cache
+        && last_hcursor == current_hcursor
+        && last_flags == current_flags
+        && last_capture_at
+            .is_some_and(|t| now.saturating_duration_since(t) < CURSOR_RECAPTURE_INTERVAL)
+}
+
+/// Converts a Windows monochrome cursor mask pair (`AND`, `XOR` expanded to 32bpp) into RGBA.
+/// `AND=1, XOR=1` (standard XOR-invert cursors such as `IDC_IBEAM`) renders as high-contrast
+/// white with a 1px dark outline so it stays clearly visible on both dark and light themes.
+#[cfg(any(windows, test))]
+pub(crate) fn decode_monochrome_mask_rgba(
+    and_mask: &[u8],
+    xor_mask: &[u8],
+    w: u16,
+    h: u16,
+) -> Vec<u8> {
+    let w_us = w as usize;
+    let h_us = h as usize;
+    let pixel_count = w_us * h_us;
+    let half = pixel_count * 4;
+    let mut rgba = vec![0u8; half];
+    if and_mask.len() < half || xor_mask.len() < half {
+        return rgba;
+    }
+    let mut invert_mask = vec![false; pixel_count];
+    for (p, invert_slot) in invert_mask.iter_mut().enumerate().take(pixel_count) {
+        let i = p * 4;
+        let and_white = and_mask[i] > 128;
+        let xor_white = xor_mask[i] > 128;
+        if and_white && !xor_white {
+            // Transparent
+            rgba[i..i + 4].copy_from_slice(&[0, 0, 0, 0]);
+        } else if !and_white && xor_white {
+            // White opaque
+            rgba[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+        } else if and_white && xor_white {
+            // XOR-invert (e.g. IDC_IBEAM): render bright white core + dark outline pass below
+            rgba[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+            *invert_slot = true;
+        } else {
+            // Black opaque
+            rgba[i..i + 4].copy_from_slice(&[0, 0, 0, 255]);
+        }
+    }
+    if invert_mask.iter().any(|&v| v) {
+        for y in 0..h_us {
+            let y_min = y.saturating_sub(1);
+            let y_max = (y + 1).min(h_us - 1);
+            for x in 0..w_us {
+                let p = y * w_us + x;
+                if rgba[p * 4 + 3] != 0 {
+                    continue;
+                }
+                let x_min = x.saturating_sub(1);
+                let x_max = (x + 1).min(w_us - 1);
+                let mut near_invert = false;
+                'neighbors: for ny in y_min..=y_max {
+                    for nx in x_min..=x_max {
+                        if invert_mask[ny * w_us + nx] {
+                            near_invert = true;
+                            break 'neighbors;
+                        }
+                    }
+                }
+                if near_invert {
+                    rgba[p * 4..p * 4 + 4].copy_from_slice(&[0, 0, 0, 255]);
+                }
+            }
+        }
+    }
+    rgba
+}
 
 #[derive(Debug, Clone)]
 pub struct CapturedCursor {
@@ -124,25 +229,35 @@ pub fn apply_and_mask_1bpp_to_rgba(
     any_opaque
 }
 
-/// Queries the real OS cursor position and visibility (`CURSOR_SHOWING`) normalized into
-/// `0..=65535` coordinates relative to `bounds` (the actively captured monitor).
+/// Queries the real OS cursor position and visibility (`CURSOR_SHOWING` and inside `bounds`)
+/// normalized into `0..=65535` coordinates relative to `bounds` (the actively captured monitor).
 pub fn query_os_cursor_info_in_bounds(bounds: CaptureBounds) -> Option<(u16, u16, bool)> {
     #[cfg(windows)]
     {
-        use windows::Win32::UI::WindowsAndMessaging::{GetCursorInfo, CURSORINFO, CURSOR_SHOWING};
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetCursorInfo, GetCursorPos, CURSORINFO, CURSOR_SHOWING,
+        };
         unsafe {
             let mut ci = CURSORINFO {
                 cbSize: std::mem::size_of::<CURSORINFO>() as u32,
                 ..Default::default()
             };
             if GetCursorInfo(&mut ci).is_ok() {
-                let (nx, ny) = bounds.pixel_to_normalized(ci.ptScreenPos.x, ci.ptScreenPos.y);
-                let visible = (ci.flags.0 & CURSOR_SHOWING.0) != 0 && !ci.hCursor.is_invalid();
+                let (nx, ny, inside) =
+                    cursor_pos_in_bounds(bounds, ci.ptScreenPos.x, ci.ptScreenPos.y);
+                let visible =
+                    inside && (ci.flags.0 & CURSOR_SHOWING.0) != 0 && !ci.hCursor.is_invalid();
                 return Some((nx, ny, visible));
+            }
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_ok() {
+                return Some(cursor_pos_in_bounds(bounds, pt.x, pt.y));
             }
         }
     }
-    query_os_cursor_normalized_in_bounds(bounds).map(|(x, y)| (x, y, true))
+    let _ = bounds;
+    None
 }
 
 /// Queries the real OS cursor position normalized into `0..=65535` coordinates
@@ -182,6 +297,7 @@ pub struct CursorShapeWatcher {
     last_hcursor: isize,
     last_flags: u32,
     has_os_cursor_cache: bool,
+    last_capture_at: Option<Instant>,
     last_pos: Option<(u16, u16)>,
     capture_bounds: Arc<RwLock<CaptureBounds>>,
 }
@@ -202,6 +318,7 @@ impl CursorShapeWatcher {
             last_hcursor: 0,
             last_flags: 0,
             has_os_cursor_cache: false,
+            last_capture_at: None,
             last_pos: None,
             capture_bounds,
         }
@@ -213,6 +330,7 @@ impl CursorShapeWatcher {
         self.last_hcursor = 0;
         self.last_flags = 0;
         self.has_os_cursor_cache = false;
+        self.last_capture_at = None;
         self.last_pos = None;
     }
 
@@ -264,18 +382,28 @@ impl CursorShapeWatcher {
         }
         #[cfg(windows)]
         {
-            let bounds = *self.capture_bounds.read().unwrap();
+            let bounds = *self
+                .capture_bounds
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
             let (ci, nx, ny, visible) = win_impl::query_cursor_info(bounds)?;
             if !visible {
                 self.has_os_cursor_cache = false;
+                self.last_capture_at = None;
                 return self.process_sample(CursorSample::Hidden { x: nx, y: ny });
             }
             let hcur = ci.hCursor.0 as isize;
             let flags = ci.flags.0;
-            if self.has_os_cursor_cache
-                && self.last_hcursor == hcur
-                && self.last_flags == flags
-            {
+            let now = Instant::now();
+            if should_reuse_cached_os_cursor(
+                self.has_os_cursor_cache,
+                self.last_hcursor,
+                hcur,
+                self.last_flags,
+                flags,
+                self.last_capture_at,
+                now,
+            ) {
                 if let Some(cached_hash) = self.last_hash {
                     let vis_changed = self.last_visible != Some(true);
                     let pos_changed = self.last_pos != Some((nx, ny));
@@ -300,6 +428,7 @@ impl CursorShapeWatcher {
                     self.last_hcursor = hcur;
                     self.last_flags = flags;
                     self.has_os_cursor_cache = true;
+                    self.last_capture_at = Some(now);
                     self.process_sample(sample)
                 }
                 Err(_) => None,
@@ -385,8 +514,10 @@ mod win_impl {
             if GetCursorInfo(&mut ci).is_err() {
                 return None;
             }
-            let (nx, ny) = bounds.pixel_to_normalized(ci.ptScreenPos.x, ci.ptScreenPos.y);
-            let visible = (ci.flags.0 & CURSOR_SHOWING.0) != 0 && !ci.hCursor.is_invalid();
+            let (nx, ny, inside) =
+                cursor_pos_in_bounds(bounds, ci.ptScreenPos.x, ci.ptScreenPos.y);
+            let visible =
+                inside && (ci.flags.0 & CURSOR_SHOWING.0) != 0 && !ci.hCursor.is_invalid();
             Some((ci, nx, ny, visible))
         }
     }
@@ -629,21 +760,7 @@ mod win_impl {
         let half = (w as usize) * (h as usize) * 4;
         let and_mask = &raw[..half];
         let xor_mask = &raw[half..];
-        let mut rgba = vec![0u8; half];
-        for i in (0..half).step_by(4) {
-            let and_white = and_mask[i] > 128;
-            let xor_white = xor_mask[i] > 128;
-            if and_white && !xor_white {
-                // Transparent
-                rgba[i..i + 4].copy_from_slice(&[0, 0, 0, 0]);
-            } else if !and_white && xor_white {
-                // White opaque
-                rgba[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
-            } else {
-                // Black opaque (including inverted fallback)
-                rgba[i..i + 4].copy_from_slice(&[0, 0, 0, 255]);
-            }
-        }
+        let rgba = decode_monochrome_mask_rgba(and_mask, xor_mask, w, h);
         Ok((rgba, w, h))
     }
 }
@@ -675,5 +792,75 @@ mod tests {
         assert_ne!(h1, h2);
         assert_ne!(h1, h3);
         assert_ne!(h1, h4);
+    }
+
+    #[test]
+    fn monochrome_mask_renders_invert_pixels_white_with_dark_outline() {
+        let w = 3u16;
+        let h = 3u16;
+        // Start all transparent: AND=255, XOR=0
+        let mut and_mask = vec![255u8; (w as usize) * (h as usize) * 4];
+        let mut xor_mask = vec![0u8; (w as usize) * (h as usize) * 4];
+        // Center pixel (1,1): AND=1, XOR=1 (IDC_IBEAM invert)
+        let center = (3 + 1) * 4;
+        and_mask[center..center + 4].copy_from_slice(&[255, 255, 255, 255]);
+        xor_mask[center..center + 4].copy_from_slice(&[255, 255, 255, 255]);
+
+        let rgba = decode_monochrome_mask_rgba(&and_mask, &xor_mask, w, h);
+        // Center pixel is crisp white opaque.
+        assert_eq!(&rgba[center..center + 4], &[255, 255, 255, 255]);
+        // Surrounding transparent pixels receive a 1px dark outline.
+        for y in 0..3usize {
+            for x in 0..3usize {
+                if (x, y) == (1, 1) {
+                    continue;
+                }
+                let i = (y * 3 + x) * 4;
+                assert_eq!(&rgba[i..i + 4], &[0, 0, 0, 255]);
+            }
+        }
+    }
+
+    #[test]
+    fn out_of_bounds_cursor_reports_hidden() {
+        let bounds = CaptureBounds::from_rect(0, 0, 1920, 1080);
+        assert!(cursor_pos_in_bounds(bounds, 0, 0).2);
+        assert!(cursor_pos_in_bounds(bounds, 1919, 1079).2);
+        assert!(!cursor_pos_in_bounds(bounds, -1, 500).2);
+        assert!(!cursor_pos_in_bounds(bounds, 1920, 500).2);
+        assert!(!cursor_pos_in_bounds(bounds, 500, -10).2);
+        assert!(!cursor_pos_in_bounds(bounds, 500, 1080).2);
+    }
+
+    #[test]
+    fn os_cursor_cache_expires_for_animated_cursors() {
+        let t0 = Instant::now();
+        assert!(should_reuse_cached_os_cursor(
+            true,
+            0x1234,
+            0x1234,
+            1,
+            1,
+            Some(t0),
+            t0 + Duration::from_millis(50)
+        ));
+        assert!(!should_reuse_cached_os_cursor(
+            true,
+            0x1234,
+            0x1234,
+            1,
+            1,
+            Some(t0),
+            t0 + CURSOR_RECAPTURE_INTERVAL
+        ));
+        assert!(!should_reuse_cached_os_cursor(
+            true,
+            0x1234,
+            0x5678,
+            1,
+            1,
+            Some(t0),
+            t0 + Duration::from_millis(10)
+        ));
     }
 }

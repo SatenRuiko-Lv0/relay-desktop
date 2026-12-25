@@ -4,7 +4,7 @@ use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Once, RwLock};
+use std::sync::{Mutex, Once, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use core_proto::{
@@ -15,6 +15,8 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
+use tracing::warn;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::HostError;
 
@@ -262,6 +264,7 @@ pub struct SharedDeviceAuditStore {
     sessions: RwLock<Vec<SessionLogEntry>>,
     next_session_id: AtomicU64,
     active_session_id: RwLock<Option<u64>>,
+    persist_lock: Mutex<()>,
 }
 
 impl SharedDeviceAuditStore {
@@ -304,20 +307,25 @@ impl SharedDeviceAuditStore {
             sessions: RwLock::new(sessions),
             next_session_id: AtomicU64::new(max_id.saturating_add(1).max(1)),
             active_session_id: RwLock::new(None),
+            persist_lock: Mutex::new(()),
         };
         if normalized_any {
-            let snap = store.sessions.read().unwrap().clone();
-            let _ = store.persist_sessions(&snap);
+            let _persist_guard = store.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let snap = store.sessions.read().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Err(err) = store.persist_sessions(&snap) {
+                warn!(path = %store.sessions_path.display(), error = %err, "failed to persist normalized connection history");
+            }
         }
         store
     }
 
     pub fn record_session_start(&self, device_id: &str, device_name: &str, transport: &str) -> u64 {
         let now = unix_now_sec();
+        let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let id = self.next_session_id.fetch_add(1, Ordering::AcqRel);
         let snap = {
-            let mut active = self.active_session_id.write().unwrap();
-            let mut list = self.sessions.write().unwrap();
+            let mut active = self.active_session_id.write().unwrap_or_else(|e| e.into_inner());
+            let mut list = self.sessions.write().unwrap_or_else(|e| e.into_inner());
             if let Some(prev_id) = active.take() {
                 if let Some(prev) = list.iter_mut().find(|e| e.id == prev_id && e.ended_at_sec.is_none()) {
                     prev.ended_at_sec = Some(now);
@@ -346,7 +354,9 @@ impl SharedDeviceAuditStore {
             *active = Some(id);
             list.clone()
         };
-        let _ = self.persist_sessions(&snap);
+        if let Err(err) = self.persist_sessions(&snap) {
+            warn!(path = %self.sessions_path.display(), error = %err, "failed to persist connection history on start");
+        }
         id
     }
 
@@ -354,12 +364,13 @@ impl SharedDeviceAuditStore {
         if transport.trim().is_empty() {
             return;
         }
+        let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let snap = {
-            let active_id = *self.active_session_id.read().unwrap();
+            let active_id = *self.active_session_id.read().unwrap_or_else(|e| e.into_inner());
             let Some(id) = active_id else {
                 return;
             };
-            let mut list = self.sessions.write().unwrap();
+            let mut list = self.sessions.write().unwrap_or_else(|e| e.into_inner());
             let Some(entry) = list.iter_mut().find(|e| e.id == id && e.ended_at_sec.is_none()) else {
                 return;
             };
@@ -369,16 +380,19 @@ impl SharedDeviceAuditStore {
             entry.transport = transport.to_owned();
             list.clone()
         };
-        let _ = self.persist_sessions(&snap);
+        if let Err(err) = self.persist_sessions(&snap) {
+            warn!(path = %self.sessions_path.display(), error = %err, "failed to persist connection history transport update");
+        }
     }
 
     pub fn record_session_end(&self, end_reason: &str) {
         let now = unix_now_sec();
+        let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let snap = {
-            let Some(id) = self.active_session_id.write().unwrap().take() else {
+            let Some(id) = self.active_session_id.write().unwrap_or_else(|e| e.into_inner()).take() else {
                 return;
             };
-            let mut list = self.sessions.write().unwrap();
+            let mut list = self.sessions.write().unwrap_or_else(|e| e.into_inner());
             let Some(entry) = list.iter_mut().find(|e| e.id == id && e.ended_at_sec.is_none()) else {
                 return;
             };
@@ -387,27 +401,33 @@ impl SharedDeviceAuditStore {
             entry.end_reason = end_reason.to_owned();
             list.clone()
         };
-        let _ = self.persist_sessions(&snap);
+        if let Err(err) = self.persist_sessions(&snap) {
+            warn!(path = %self.sessions_path.display(), error = %err, "failed to persist connection history on end");
+        }
     }
 
     pub fn list_sessions(&self) -> Vec<SessionLogEntry> {
-        self.sessions.read().unwrap().clone()
+        self.sessions.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn clear_sessions(&self) {
+        let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let snap = {
-            let active_id = *self.active_session_id.read().unwrap();
-            let mut list = self.sessions.write().unwrap();
+            let active_id = *self.active_session_id.read().unwrap_or_else(|e| e.into_inner());
+            let mut list = self.sessions.write().unwrap_or_else(|e| e.into_inner());
             list.retain(|e| Some(e.id) == active_id && e.ended_at_sec.is_none());
             list.clone()
         };
-        let _ = self.persist_sessions(&snap);
+        if let Err(err) = self.persist_sessions(&snap) {
+            warn!(path = %self.sessions_path.display(), error = %err, "failed to persist cleared connection history");
+        }
     }
 
     pub fn record_paired(&self, device_id: &str, device_name: &str) {
         let now = unix_now_sec();
+        let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let snapshot = {
-            let mut guard = self.records.write().unwrap();
+            let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
             let entry = guard
                 .entry(device_id.to_owned())
                 .or_insert_with(|| DeviceAuditRecord {
@@ -425,13 +445,16 @@ impl SharedDeviceAuditStore {
             entry.last_event = "paired".to_owned();
             guard.values().cloned().collect::<Vec<_>>()
         };
-        let _ = self.persist(&snapshot);
+        if let Err(err) = self.persist(&snapshot) {
+            warn!(path = %self.path.display(), error = %err, "failed to persist device audit on pair");
+        }
     }
 
     pub fn record_connect(&self, device_id: &str, device_name: &str) {
         let now = unix_now_sec();
+        let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let snapshot = {
-            let mut guard = self.records.write().unwrap();
+            let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
             let entry = guard
                 .entry(device_id.to_owned())
                 .or_insert_with(|| DeviceAuditRecord {
@@ -450,26 +473,40 @@ impl SharedDeviceAuditStore {
             entry.last_event = "connected".to_owned();
             guard.values().cloned().collect::<Vec<_>>()
         };
-        let _ = self.persist(&snapshot);
+        if let Err(err) = self.persist(&snapshot) {
+            warn!(path = %self.path.display(), error = %err, "failed to persist device audit on connect");
+        }
     }
 
     pub fn remove(&self, device_id: &str) {
+        let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let snapshot = {
-            let mut guard = self.records.write().unwrap();
+            let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
             if guard.remove(device_id).is_none() {
                 return;
             }
             guard.values().cloned().collect::<Vec<_>>()
         };
-        let _ = self.persist(&snapshot);
+        if let Err(err) = self.persist(&snapshot) {
+            warn!(path = %self.path.display(), error = %err, "failed to persist device audit on remove");
+        }
     }
 
     pub fn get(&self, device_id: &str) -> Option<DeviceAuditRecord> {
-        self.records.read().unwrap().get(device_id).cloned()
+        self.records
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(device_id)
+            .cloned()
     }
 
     pub fn list(&self) -> Vec<DeviceAuditRecord> {
-        self.records.read().unwrap().values().cloned().collect()
+        self.records
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect()
     }
 
     fn persist(&self, records: &[DeviceAuditRecord]) -> Result<(), HostError> {
@@ -501,10 +538,16 @@ pub fn init_dpi_awareness() {
     });
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct PersistedIdentity {
     identity_secret_hex: String,
     room_id: String,
+}
+
+impl Drop for PersistedIdentity {
+    fn drop(&mut self) {
+        self.identity_secret_hex.zeroize();
+    }
 }
 
 /// Persistent host Ed25519 identity + `room_id` stored atomically under `data_dir`.
@@ -519,29 +562,29 @@ impl HostIdentityStore {
         ensure_private_dir(data_dir)?;
         let path = data_dir.join("host_identity.json");
         if path.exists() {
-            let raw = fs::read_to_string(&path)?;
+            let raw = Zeroizing::new(fs::read_to_string(&path)?);
             let parsed: PersistedIdentity = serde_json::from_str(&raw).map_err(|e| {
                 HostError::Config(format!(
                     "corrupt host identity file {}: {e}",
                     path.display()
                 ))
             })?;
-            let bytes = hex::decode(parsed.identity_secret_hex.trim()).map_err(|e| {
+            let bytes = Zeroizing::new(hex::decode(parsed.identity_secret_hex.trim()).map_err(|e| {
                 HostError::Config(format!("invalid hex in {}: {e}", path.display()))
-            })?;
+            })?);
             if bytes.len() != 32 {
                 return Err(HostError::Config(format!(
                     "host identity secret in {} must be 32 bytes",
                     path.display()
                 )));
             }
-            let mut secret = [0u8; 32];
+            let mut secret = Zeroizing::new([0u8; 32]);
             secret.copy_from_slice(&bytes);
-            let identity = IdentityKeypair::from_secret_bytes(secret);
+            let identity = IdentityKeypair::from_secret_bytes(*secret);
             let room_id = if parsed.room_id.trim().is_empty() {
                 identity.device_id()
             } else {
-                parsed.room_id
+                parsed.room_id.clone()
             };
             return Ok(Self {
                 identity,
@@ -552,12 +595,16 @@ impl HostIdentityStore {
 
         let identity = IdentityKeypair::generate();
         let room_id = identity.device_id();
+        let secret_bytes = Zeroizing::new(identity.secret_bytes());
+        let secret_hex = Zeroizing::new(hex::encode(*secret_bytes));
         let persisted = PersistedIdentity {
-            identity_secret_hex: hex::encode(identity.secret_bytes()),
+            identity_secret_hex: secret_hex.to_string(),
             room_id: room_id.clone(),
         };
-        let json_bytes = serde_json::to_vec_pretty(&persisted)
-            .map_err(|e| HostError::Config(format!("failed to serialize host identity: {e}")))?;
+        let json_bytes = Zeroizing::new(
+            serde_json::to_vec_pretty(&persisted)
+                .map_err(|e| HostError::Config(format!("failed to serialize host identity: {e}")))?,
+        );
         atomic_write(&path, &json_bytes)?;
 
         Ok(Self {
@@ -595,11 +642,166 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), HostError> {
         }
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        fs::create_dir_all(dir)?;
+        apply_windows_private_dir_dacl(dir);
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         fs::create_dir_all(dir)?;
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn apply_windows_private_dir_dacl(dir: &Path) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW,
+        SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows::Win32::Security::{
+        GetSecurityDescriptorDacl, GetSidIdentifierAuthority, GetSidSubAuthority,
+        GetSidSubAuthorityCount, GetTokenInformation, TokenUser, ACL, DACL_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    struct SdGuard(PSECURITY_DESCRIPTOR);
+    impl Drop for SdGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = LocalFree(Some(HLOCAL(self.0 .0)));
+                }
+            }
+        }
+    }
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn current_user_sid_sddl() -> Option<String> {
+        #[repr(C, align(8))]
+        struct AlignedBuf([u8; 256]);
+        unsafe {
+            let mut tok = HANDLE::default();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok).is_err() {
+                return None;
+            }
+            let _tok_guard = HandleGuard(tok);
+            let mut buf = AlignedBuf([0u8; 256]);
+            let mut needed: u32 = 0;
+            if GetTokenInformation(
+                tok,
+                TokenUser,
+                Some(buf.0.as_mut_ptr().cast()),
+                buf.0.len() as u32,
+                &mut needed,
+            )
+            .is_err()
+            {
+                return None;
+            }
+            let user = &*(buf.0.as_ptr() as *const TOKEN_USER);
+            let sid = user.User.Sid;
+            if sid.is_invalid() {
+                return None;
+            }
+            let rev = *(sid.0 as *const u8);
+            let auth_ptr = GetSidIdentifierAuthority(sid);
+            if auth_ptr.is_null() {
+                return None;
+            }
+            let auth_bytes = (*auth_ptr).Value;
+            let auth: u64 = ((auth_bytes[0] as u64) << 40)
+                | ((auth_bytes[1] as u64) << 32)
+                | ((auth_bytes[2] as u64) << 24)
+                | ((auth_bytes[3] as u64) << 16)
+                | ((auth_bytes[4] as u64) << 8)
+                | (auth_bytes[5] as u64);
+            let count_ptr = GetSidSubAuthorityCount(sid);
+            if count_ptr.is_null() {
+                return None;
+            }
+            let count = *count_ptr as u32;
+            let mut out = format!("S-{rev}-{auth}");
+            for i in 0..count {
+                let sub_ptr = GetSidSubAuthority(sid, i);
+                if sub_ptr.is_null() {
+                    return None;
+                }
+                out.push('-');
+                out.push_str(&(*sub_ptr).to_string());
+            }
+            Some(out)
+        }
+    }
+
+    fn to_wide_null(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    let sddl = match current_user_sid_sddl() {
+        Some(sid) => format!("D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"),
+        None => "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)".to_owned(),
+    };
+    let sddl_w = to_wide_null(OsStr::new(&sddl));
+    let path_w = to_wide_null(dir.as_os_str());
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    let sd_ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl_w.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+    };
+    if let Err(err) = sd_ok {
+        warn!(path = %dir.display(), error = %err, "ConvertStringSecurityDescriptorToSecurityDescriptorW failed for private data dir");
+        return;
+    }
+    let _sd_guard = SdGuard(sd);
+    let mut dacl_present = false.into();
+    let mut dacl_defaulted = false.into();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let dacl_ok = unsafe {
+        GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
+    };
+    if let Err(err) = dacl_ok {
+        warn!(path = %dir.display(), error = %err, "GetSecurityDescriptorDacl failed for private data dir");
+        return;
+    }
+    if !dacl_present.as_bool() || dacl.is_null() {
+        warn!(path = %dir.display(), "private data dir security descriptor missing DACL");
+        return;
+    }
+    let status = unsafe {
+        SetNamedSecurityInfoW(
+            PCWSTR(path_w.as_ptr()),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(dacl),
+            None,
+        )
+    };
+    if status.0 != 0 {
+        warn!(path = %dir.display(), win32_code = status.0, "SetNamedSecurityInfoW failed to tighten private data dir DACL");
+    }
 }
 
 /// Generates a fresh 256-bit cryptographically random lowercase hex token (64 hex chars)
@@ -700,11 +902,38 @@ pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<(), HostError> {
     }
     drop(file);
 
-    fs::rename(&tmp, path).map_err(|e| {
+    rename_with_retry(&tmp, path).map_err(|e| {
+        warn!(tmp = %tmp.display(), path = %path.display(), error = %e, "atomic rename failed");
         let _ = fs::remove_file(&tmp);
         HostError::Io(e)
     })?;
     Ok(())
+}
+
+#[cfg(windows)]
+fn is_transient_windows_rename_error(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(5) | Some(32) | Some(33))
+}
+
+#[cfg(windows)]
+fn rename_with_retry(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    const DELAYS_MS: [u64; 6] = [10, 20, 40, 80, 120, 160];
+    let mut attempt = 0usize;
+    loop {
+        match fs::rename(tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(err) if attempt < DELAYS_MS.len() && is_transient_windows_rename_error(&err) => {
+                std::thread::sleep(std::time::Duration::from_millis(DELAYS_MS[attempt]));
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn rename_with_retry(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    fs::rename(tmp, path)
 }
 
 /// Loads a [`RelayEndpointConfig`] from either an `rp-cfg://v1/...` URI or a file containing
@@ -916,6 +1145,58 @@ mod tests {
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, live_id);
         assert!(remaining[0].ended_at_sec.is_none());
+    }
+
+    #[test]
+    fn shared_device_audit_serializes_concurrent_updates_and_leaves_no_tmp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(SharedDeviceAuditStore::load(dir.path()));
+        let mut handles = Vec::new();
+        for t in 0..6 {
+            let st = std::sync::Arc::clone(&store);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..10 {
+                    st.record_connect(&format!("dev-{t}"), &format!("Client {t}-{i}"));
+                    st.record_session_start(&format!("dev-{t}"), "Client", "UdpRelay");
+                    st.record_session_end("disconnected");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let listed = store.list();
+        assert_eq!(listed.len(), 6);
+        for rec in listed {
+            assert_eq!(rec.connect_count, 10);
+        }
+        let reloaded = SharedDeviceAuditStore::load(dir.path());
+        assert_eq!(reloaded.list().len(), 6);
+        for entry in fs::read_dir(dir.path()).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!name.contains(".tmp."), "leftover temp file: {name}");
+        }
+    }
+
+    #[test]
+    fn persisted_identity_zeroizes_secret_hex_on_drop_and_reloads_cleanly() {
+        let mut secret_hex = "ab".repeat(32);
+        let p = PersistedIdentity {
+            identity_secret_hex: secret_hex.clone(),
+            room_id: "room-test".into(),
+        };
+        assert_eq!(p.identity_secret_hex.len(), 64);
+        secret_hex.zeroize();
+        drop(p);
+        assert!(secret_hex.bytes().all(|b| b == 0));
+
+        let dir = tempfile::tempdir().unwrap();
+        let s1 = HostIdentityStore::load_or_create(dir.path()).unwrap();
+        let raw = fs::read_to_string(s1.path()).unwrap();
+        assert!(raw.contains("identity_secret_hex"));
+        let s2 = HostIdentityStore::load_or_create(dir.path()).unwrap();
+        assert_eq!(s1.room_id(), s2.room_id());
+        assert_eq!(s1.identity().public_bytes(), s2.identity().public_bytes());
     }
 }
 

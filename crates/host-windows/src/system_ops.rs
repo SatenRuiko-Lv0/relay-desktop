@@ -21,9 +21,10 @@ pub const SERVICE_DISPLAY_NAME: &str = "Relay Desktop Enhancement Service";
 pub const SERVICE_PIPE_NAME: &str = r"\\.\pipe\RelayDesktopSvc";
 
 pub(crate) const MAX_LINE_BYTES: usize = 2048;
-/// Restricts Named Pipe to LocalSystem (SY), Built-in Admins (BA), and Interactive User (IU),
-/// with Medium mandatory integrity label (No-Write-Up) to block Low/AppContainer callers.
-pub(crate) const PIPE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)S:(ML;;NW;;;ME)";
+/// Restricts Named Pipe to LocalSystem owner (O:SY), LocalSystem (SY), Built-in Admins (BA),
+/// and Interactive User (IU), with Medium mandatory integrity label (No-Write-Up) to block
+/// Low/AppContainer callers.
+pub(crate) const PIPE_SDDL: &str = "O:SYD:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)S:(ML;;NW;;;ME)";
 
 const SERVICE_STATUS_CACHE_TTL: Duration = Duration::from_secs(5);
 const UNLOCK_RATE_LIMIT: Duration = Duration::from_millis(1500);
@@ -446,15 +447,101 @@ pub(crate) const fn ascii_us_scancode_fallback(ch: char) -> Option<(u16, bool)> 
     }
 }
 
-/// Returns the protected service executable path under `%ProgramData%\RelayDesktop\service\`.
+/// Resolves the Windows System32 directory via `GetSystemDirectoryW` (never trusts CWD/PATH).
+pub fn system_directory() -> PathBuf {
+    #[cfg(windows)]
+    {
+        win_impl::get_system_directory()
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(r"C:\Windows\System32")
+    }
+}
+
+/// Resolves an executable strictly inside the OS System32 directory (e.g., `sc.exe`, `netsh.exe`).
+pub fn system_exe_path(name: &str) -> PathBuf {
+    system_directory().join(name)
+}
+
+/// Resolves the OS `%ProgramData%` directory via `SHGetKnownFolderPath(FOLDERID_ProgramData)`
+/// so elevated operations never trust mutable environment variables.
+pub fn known_program_data_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        win_impl::get_program_data_dir()
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("ProgramData")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+    }
+}
+
+/// Returns the protected service executable path under `<ProgramData>\RelayDesktop\service\`.
 pub fn service_binary_path() -> PathBuf {
-    let base = std::env::var_os("ProgramData")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    base.join("RelayDesktop")
+    known_program_data_dir()
+        .join("RelayDesktop")
         .join("service")
         .join("relay-host-app.exe")
+}
+
+/// Rejects reparse points (symlinks/junctions) at `path`.
+#[cfg(windows)]
+pub fn ensure_not_reparse_point_pub(path: &std::path::Path) -> Result<(), String> {
+    win_impl::ensure_not_reparse_point(path)
+}
+
+/// Applies an `O:BA` / `SY+BA` full-control-only DACL (no user write/read) to a file or directory.
+#[cfg(windows)]
+pub fn apply_admin_only_acl(path: &std::path::Path, is_dir: bool) -> Result<(), String> {
+    win_impl::apply_admin_only_acl(path, is_dir)
+}
+
+/// Computes a dynamic worker/pipe timeout so long `UnicodeText` injections on credential dialogs
+/// are not prematurely killed mid-typing while keeping pointer/key timeouts tight.
+pub(crate) fn worker_timeout_for_request(req: &ServiceRequest) -> Duration {
+    match req {
+        ServiceRequest::UnicodeText { text } => {
+            let chars = text.chars().count() as u64;
+            Duration::from_millis(800u64.saturating_add(chars.saturating_mul(85)).min(10_000))
+        }
+        _ => Duration::from_millis(800),
+    }
+}
+
+/// Returns `true` only for requests that are safe to retry on a respawned worker after an
+/// ambiguous write/read error (never retry non-idempotent text/key/click/button commands).
+pub(crate) const fn is_idempotent_input_request(req: &ServiceRequest) -> bool {
+    matches!(req, ServiceRequest::MouseMoveAbs { .. })
+}
+
+/// Validates that a pipe client executable path belongs to a known Relay Desktop binary name
+/// and is not located in a temporary or network directory.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn is_allowed_pipe_caller_path(path: &str, service_dir: Option<&std::path::Path>) -> bool {
+    let trimmed = path.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+    if trimmed.is_empty() {
+        return false;
+    }
+    let normalized = trimmed.replace('/', "\\").to_ascii_lowercase();
+    if normalized.starts_with(r"\\") || normalized.split('\\').any(|seg| seg == "..") {
+        return false;
+    }
+    if let Some(svc_dir) = service_dir {
+        let svc_norm = svc_dir
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        let svc_prefix = format!("{}\\", svc_norm.trim_end_matches('\\'));
+        if svc_prefix.len() > 1 && normalized.starts_with(&svc_prefix) {
+            return true;
+        }
+    }
+    let base = normalized.rsplit('\\').next().unwrap_or("");
+    matches!(base, "relay-host-app.exe" | "host-daemon.exe")
 }
 
 /// Zeroes a sensitive UTF-8 credential string's backing bytes in place before dropping.
@@ -644,27 +731,31 @@ fn svc_cache_cell() -> &'static Mutex<Option<(Instant, ServiceStatus)>> {
 }
 
 fn store_svc_cache(status: ServiceStatus) -> ServiceStatus {
-    if let Ok(mut guard) = svc_cache_cell().lock() {
-        *guard = Some((Instant::now(), status.clone()));
-    }
+    let mut guard = svc_cache_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = Some((Instant::now(), status.clone()));
     status
 }
 
 /// Clears the cached service status so the next status poll re-queries Win32 SCM immediately.
 pub fn invalidate_service_status_cache() {
-    if let Ok(mut guard) = svc_cache_cell().lock() {
-        *guard = None;
-    }
+    let mut guard = svc_cache_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = None;
 }
 
 /// Non-blocking cached service status for hot IPC `/host/state` polls.
 pub fn cached_service_status() -> ServiceStatus {
-    let (cached, needs_refresh) = match svc_cache_cell().lock() {
-        Ok(guard) => match guard.as_ref() {
+    let (cached, needs_refresh) = {
+        let guard = svc_cache_cell()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
             Some((ts, st)) => (st.clone(), ts.elapsed() >= SERVICE_STATUS_CACHE_TTL),
             None => (ServiceStatus::default(), true),
-        },
-        Err(_) => (ServiceStatus::default(), false),
+        }
     };
     if needs_refresh
         && SVC_PROBE_IN_FLIGHT
@@ -888,6 +979,18 @@ pub fn forward_service_input(req: &ServiceRequest) -> Result<(), String> {
     }
 }
 
+/// Best-effort drain of any queued async UIPI input requests before process shutdown.
+pub fn flush_uipi_input_queue(timeout: Duration) {
+    #[cfg(windows)]
+    {
+        win_impl::flush_uipi_input_queue(timeout);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = timeout;
+    }
+}
+
 pub fn query_service_status_uncached() -> ServiceStatus {
     #[cfg(windows)]
     {
@@ -1091,14 +1194,14 @@ pub fn run_winlogon_input_worker() -> Result<(), String> {
 mod win_impl {
     use std::ffi::OsStr;
     use std::fs::File;
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{Read, Write};
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::MetadataExt;
     use std::os::windows::io::FromRawHandle;
     use std::os::windows::process::CommandExt;
     use std::path::Path;
     use std::process::Command;
-    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
     use std::sync::mpsc::{self, SyncSender, TrySendError};
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
@@ -1111,31 +1214,32 @@ mod win_impl {
         WAIT_TIMEOUT,
     };
     use windows::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW,
-        SDDL_REVISION_1, SE_FILE_OBJECT,
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
+        SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT, SE_KERNEL_OBJECT,
     };
     use windows::Win32::Security::{
         DuplicateTokenEx, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
-        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, SecurityImpersonation,
-        SetTokenInformation, TokenIntegrityLevel, TokenPrimary, TokenSessionId, TokenUIAccess,
-        ACL,
-        DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-        PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_ALL_ACCESS, TOKEN_MANDATORY_LABEL,
-        TOKEN_QUERY,
+        GetSidIdentifierAuthority, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
+        SecurityImpersonation, SetTokenInformation, TokenIntegrityLevel, TokenPrimary,
+        TokenSessionId, TokenUIAccess, TokenUser, ACL, DACL_SECURITY_INFORMATION,
+        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        PSID, SECURITY_ATTRIBUTES, TOKEN_ALL_ACCESS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+        TOKEN_USER,
     };
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_ATTRIBUTE_REPARSE_POINT,
+        CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_REPARSE_POINT,
         FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, OPEN_EXISTING,
         PIPE_ACCESS_DUPLEX,
     };
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_MULTITHREADED,
     };
     use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, CreatePipe, DisconnectNamedPipe,
-        GetNamedPipeClientProcessId, WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
-        PIPE_WAIT,
+        GetNamedPipeClientProcessId, GetNamedPipeServerProcessId, PeekNamedPipe, WaitNamedPipeW,
+        PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
     use windows::Win32::System::Power::{
         SetThreadExecutionState, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
@@ -1163,11 +1267,13 @@ mod win_impl {
         DF_ALLOWOTHERACCOUNTHOOK, UOI_NAME,
     };
     use windows::Win32::System::Threading::{
-        CreateEventW, CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, OpenProcess,
-        OpenProcessToken, QueryFullProcessImageNameW, ResetEvent, SetEvent, TerminateProcess,
-        WaitForMultipleObjects, WaitForSingleObject, CREATE_NO_WINDOW, INFINITE,
-        PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-        STARTF_USESTDHANDLES, STARTUPINFOW,
+        CreateEventW, CreateProcessAsUserW, DeleteProcThreadAttributeList, GetCurrentProcess,
+        GetExitCodeProcess, InitializeProcThreadAttributeList, OpenProcess, OpenProcessToken,
+        QueryFullProcessImageNameW, ResetEvent, SetEvent, TerminateProcess,
+        UpdateProcThreadAttribute, WaitForMultipleObjects, WaitForSingleObject, CREATE_NO_WINDOW,
+        EXTENDED_STARTUPINFO_PRESENT, INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
+        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+        STARTF_USESTDHANDLES, STARTUPINFOEXW,
     };
     use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::UI::Accessibility::{
@@ -1185,7 +1291,9 @@ mod win_impl {
         MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY, VK_A,
         VK_BACK, VK_CAPITAL, VK_CONTROL, VK_MENU, VK_RETURN, VK_SHIFT, VK_SPACE,
     };
-    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::Shell::{
+        FOLDERID_ProgramData, SHGetKnownFolderPath, ShellExecuteW, KF_FLAG_DEFAULT,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         GetAncestor, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics,
         GetWindowThreadProcessId, WindowFromPoint, GA_ROOT, GUITHREADINFO, SM_CXSCREEN,
@@ -1205,6 +1313,180 @@ mod win_impl {
     const SERVICE_STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
     const PIPE_READ_DEADLINE: Duration = Duration::from_millis(1500);
     const PIPE_WRITE_DEADLINE: Duration = Duration::from_millis(1000);
+
+    // Declared directly so we do not need an extra Cargo feature for `Win32_System_SystemInformation`.
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+    }
+
+    pub(crate) fn get_system_directory() -> PathBuf {
+        let mut buf = [0u16; 260];
+        let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if len > 0 && len < buf.len() {
+            return PathBuf::from(String::from_utf16_lossy(&buf[..len]));
+        }
+        if len >= buf.len() {
+            let mut large = vec![0u16; len + 1];
+            let written =
+                unsafe { GetSystemDirectoryW(large.as_mut_ptr(), large.len() as u32) } as usize;
+            if written > 0 && written < large.len() {
+                return PathBuf::from(String::from_utf16_lossy(&large[..written]));
+            }
+        }
+        PathBuf::from(r"C:\Windows\System32")
+    }
+
+    pub(crate) fn get_program_data_dir() -> PathBuf {
+        unsafe {
+            if let Ok(pwstr) =
+                SHGetKnownFolderPath(&FOLDERID_ProgramData, KF_FLAG_DEFAULT, None)
+            {
+                let mut len = 0usize;
+                while *pwstr.0.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(pwstr.0, len);
+                let path = PathBuf::from(String::from_utf16_lossy(slice));
+                CoTaskMemFree(Some(pwstr.0.cast()));
+                if !path.as_os_str().is_empty() {
+                    return path;
+                }
+            }
+        }
+        PathBuf::from(r"C:\ProgramData")
+    }
+
+    unsafe fn is_local_system_sid(sid: PSID) -> bool {
+        if sid.is_invalid() {
+            return false;
+        }
+        let count = *GetSidSubAuthorityCount(sid);
+        if count != 1 {
+            return false;
+        }
+        let auth = &*GetSidIdentifierAuthority(sid);
+        auth.Value == [0, 0, 0, 0, 0, 5] && *GetSidSubAuthority(sid, 0) == 18
+    }
+
+    unsafe fn is_builtin_admins_sid(sid: PSID) -> bool {
+        if sid.is_invalid() {
+            return false;
+        }
+        let count = *GetSidSubAuthorityCount(sid);
+        if count != 2 {
+            return false;
+        }
+        let auth = &*GetSidIdentifierAuthority(sid);
+        auth.Value == [0, 0, 0, 0, 0, 5]
+            && *GetSidSubAuthority(sid, 0) == 32
+            && *GetSidSubAuthority(sid, 1) == 544
+    }
+
+    fn query_service_running_pid() -> Option<u32> {
+        let svc_wide = to_wide_null(SERVICE_NAME);
+        unsafe {
+            let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT).ok()?;
+            let _scm_guard = ScHandleGuard(scm);
+            let svc = OpenServiceW(scm, PCWSTR(svc_wide.as_ptr()), SERVICE_QUERY_STATUS).ok()?;
+            let _svc_guard = ScHandleGuard(svc);
+            let mut ssp = SERVICE_STATUS_PROCESS::default();
+            let mut needed = 0u32;
+            let buf = std::slice::from_raw_parts_mut(
+                (&mut ssp as *mut SERVICE_STATUS_PROCESS).cast::<u8>(),
+                std::mem::size_of::<SERVICE_STATUS_PROCESS>(),
+            );
+            if QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, Some(buf), &mut needed).is_ok()
+                && ssp.dwCurrentState == SERVICE_RUNNING
+                && ssp.dwProcessId != 0
+            {
+                Some(ssp.dwProcessId)
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Verifies that the named pipe server is genuinely `LocalSystem` (`S-1-5-18`) (or the live
+    /// running `RelayDesktopService` SCM process when a pre-`O:SY` legacy service owns the pipe
+    /// under `BUILTIN\Administrators`) BEFORE any bytes (including plaintext unlock credentials)
+    /// are written to the pipe.
+    fn verify_pipe_server_is_system(pipe: HANDLE) -> Result<(), String> {
+        unsafe {
+            let mut server_pid: u32 = 0;
+            if GetNamedPipeServerProcessId(pipe, &mut server_pid).is_err() || server_pid == 0 {
+                return Err("failed to verify pipe server process id".into());
+            }
+
+            // 1. Check pipe kernel object owner SID via GetSecurityInfo.
+            let mut owner_sid = PSID::default();
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            let owner_err = GetSecurityInfo(
+                pipe,
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                Some(&mut owner_sid),
+                None,
+                None,
+                None,
+                Some(&mut sd),
+            );
+            let _sd_guard = SecurityDescGuard(sd);
+            if owner_err.0 != 0 || owner_sid.is_invalid() {
+                return Err("failed to read pipe server owner SID".into());
+            }
+            let owner_is_sy = is_local_system_sid(owner_sid);
+            let owner_is_ba = is_builtin_admins_sid(owner_sid);
+            if !owner_is_sy && !owner_is_ba {
+                return Err("refusing pipe server not owned by LocalSystem".into());
+            }
+
+            // 2. If server process token is queryable, strictly require TokenUser == S-1-5-18.
+            if let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, server_pid) {
+                let _proc_guard = HandleGuard(proc_h);
+                let mut tok = HANDLE::default();
+                if OpenProcessToken(proc_h, TOKEN_QUERY, &mut tok).is_ok() {
+                    let _tok_guard = HandleGuard(tok);
+                    let mut buf = [0u8; 128];
+                    let mut needed = 0u32;
+                    if GetTokenInformation(
+                        tok,
+                        TokenUser,
+                        Some(buf.as_mut_ptr().cast()),
+                        buf.len() as u32,
+                        &mut needed,
+                    )
+                    .is_ok()
+                    {
+                        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+                        if !is_local_system_sid(user.User.Sid) {
+                            return Err("refusing pipe server not running as LocalSystem".into());
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+
+            // 3. When token cannot be inspected from a lower-integrity client, require the server
+            //    PID to match the live SCM PID for `RelayDesktopService` (also preserving
+            //    compatibility with pre-`O:SY` legacy `RelayDesktopService` binaries owned by BA).
+            if let Some(svc_pid) = query_service_running_pid() {
+                if server_pid == svc_pid {
+                    return Ok(());
+                }
+                return Err("refusing pipe server PID mismatch with RelayDesktopService".into());
+            }
+            if owner_is_sy {
+                return Err("cannot confirm RelayDesktopService is running for pipe server".into());
+            }
+            Err("refusing unverified pipe server".into())
+        }
+    }
+
+    static SPAWN_PIPE_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
+    fn spawn_pipe_lock() -> &'static Mutex<()> {
+        SPAWN_PIPE_MUTEX.get_or_init(|| Mutex::new(()))
+    }
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         OsStr::new(s)
@@ -1272,6 +1554,18 @@ mod win_impl {
         }
     }
 
+    struct SimpleCapsLockRestoreGuard(bool, HKL);
+    impl Drop for SimpleCapsLockRestoreGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                let mut ok = 0u32;
+                let mut fail = 0u32;
+                let mut err = 0i32;
+                tap_vk_scancode(VK_CAPITAL.0, self.1, &mut ok, &mut fail, &mut err);
+            }
+        }
+    }
+
     struct ComGuard(bool);
     impl ComGuard {
         fn init_mta() -> Self {
@@ -1307,7 +1601,7 @@ mod win_impl {
     }
 
     pub fn run_shutdown_exe(args: &[&str]) -> Result<(), String> {
-        let out = Command::new("shutdown.exe")
+        let out = Command::new(system_exe_path("shutdown.exe"))
             .args(args)
             .creation_flags(CREATE_NO_WINDOW_FLAG)
             .output()
@@ -1771,6 +2065,8 @@ mod win_impl {
         }
     }
 
+    static UIPI_PENDING: AtomicUsize = AtomicUsize::new(0);
+
     pub fn enqueue_uipi_service_input(req: &ServiceRequest) -> Result<(), String> {
         static UIPI_TX: OnceLock<SyncSender<ServiceRequest>> = OnceLock::new();
         let tx = UIPI_TX.get_or_init(|| {
@@ -1780,9 +2076,14 @@ mod win_impl {
                 .spawn(move || {
                     let mut last_err_log: Option<Instant> = None;
                     while let Ok(item) = rx.recv() {
-                        if let Err(err) =
-                            send_pipe_request_with_timeout(&item, UIPI_PIPE_TIMEOUT)
-                        {
+                        let req_timeout = match item {
+                            ServiceRequest::UnicodeText { .. } => {
+                                worker_timeout_for_request(&item)
+                                    .saturating_add(Duration::from_millis(250))
+                            }
+                            _ => UIPI_PIPE_TIMEOUT,
+                        };
+                        if let Err(err) = send_pipe_request_with_timeout(&item, req_timeout) {
                             if last_err_log
                                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
                             {
@@ -1791,14 +2092,29 @@ mod win_impl {
                             }
                             invalidate_service_status_cache();
                         }
+                        UIPI_PENDING.fetch_sub(1, Ordering::AcqRel);
                     }
                 });
             tx
         });
+        UIPI_PENDING.fetch_add(1, Ordering::AcqRel);
         match tx.try_send(req.clone()) {
             Ok(()) => Ok(()),
-            Err(TrySendError::Full(_)) => Err("uipi input queue full".into()),
-            Err(TrySendError::Disconnected(_)) => Err("uipi forwarder stopped".into()),
+            Err(TrySendError::Full(_)) => {
+                UIPI_PENDING.fetch_sub(1, Ordering::AcqRel);
+                Err("uipi input queue full".into())
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                UIPI_PENDING.fetch_sub(1, Ordering::AcqRel);
+                Err("uipi forwarder stopped".into())
+            }
+        }
+    }
+
+    pub fn flush_uipi_input_queue(timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while UIPI_PENDING.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -1878,7 +2194,7 @@ mod win_impl {
         }
     }
 
-    fn ensure_not_reparse_point(path: &Path) -> Result<(), String> {
+    pub(crate) fn ensure_not_reparse_point(path: &Path) -> Result<(), String> {
         if let Ok(meta) = std::fs::symlink_metadata(path) {
             if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
                 return Err(format!(
@@ -1890,12 +2206,25 @@ mod win_impl {
         Ok(())
     }
 
+    pub(crate) fn apply_admin_only_acl(path: &Path, is_dir: bool) -> Result<(), String> {
+        let sddl = if is_dir {
+            "O:BAD:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)"
+        } else {
+            "O:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)"
+        };
+        apply_sddl_acl(path, sddl, is_dir, true)
+    }
+
     fn apply_hardened_acl(path: &Path, is_dir: bool) -> Result<(), String> {
         let sddl = if is_dir {
             "O:BAD:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GRGX;;;AU)(A;OICI;GRGX;;;BU)"
         } else {
             "O:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;AU)(A;;GRGX;;;BU)"
         };
+        apply_sddl_acl(path, sddl, is_dir, false)
+    }
+
+    fn apply_sddl_acl(path: &Path, sddl: &str, is_dir: bool, admin_only: bool) -> Result<(), String> {
         let sddl_w = to_wide_null(sddl);
         let path_w = to_wide_null(&path.to_string_lossy());
         let mut sd = PSECURITY_DESCRIPTOR::default();
@@ -1949,37 +2278,37 @@ mod win_impl {
                 }
             }
         }
-        // Fallback via icacls using locale-independent well-known SIDs.
+        // Fallback via System32\icacls.exe using locale-independent well-known SIDs.
+        let icacls_exe = system_exe_path("icacls.exe");
         let path_str = path.to_string_lossy().to_string();
-        let _ = Command::new("icacls.exe")
+        let _ = Command::new(&icacls_exe)
             .args([&path_str, "/setowner", "*S-1-5-32-544"])
             .creation_flags(CREATE_NO_WINDOW_FLAG)
             .output();
-        let grant_args: [&str; 4] = if is_dir {
-            [
+        let mut args = vec![path_str.as_str(), "/inheritance:r", "/grant:r"];
+        if admin_only {
+            if is_dir {
+                args.extend(["*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"]);
+            } else {
+                args.extend(["*S-1-5-18:F", "*S-1-5-32-544:F"]);
+            }
+        } else if is_dir {
+            args.extend([
                 "*S-1-5-18:(OI)(CI)F",
                 "*S-1-5-32-544:(OI)(CI)F",
                 "*S-1-5-11:(OI)(CI)RX",
                 "*S-1-5-32-545:(OI)(CI)RX",
-            ]
+            ]);
         } else {
-            [
+            args.extend([
                 "*S-1-5-18:F",
                 "*S-1-5-32-544:F",
                 "*S-1-5-11:RX",
                 "*S-1-5-32-545:RX",
-            ]
-        };
-        let out = Command::new("icacls.exe")
-            .args([
-                path_str.as_str(),
-                "/inheritance:r",
-                "/grant:r",
-                grant_args[0],
-                grant_args[1],
-                grant_args[2],
-                grant_args[3],
-            ])
+            ]);
+        }
+        let out = Command::new(&icacls_exe)
+            .args(args)
             .creation_flags(CREATE_NO_WINDOW_FLAG)
             .output()
             .map_err(|e| format!("icacls failed: {e}"))?;
@@ -2041,7 +2370,7 @@ mod win_impl {
             }
         };
         if !native_ok {
-            let _ = Command::new("sc.exe")
+            let _ = Command::new(system_exe_path("sc.exe"))
                 .args([
                     "failure",
                     SERVICE_NAME,
@@ -2072,9 +2401,11 @@ mod win_impl {
             .parent()
             .ok_or_else(|| "invalid service base directory".to_string())?;
 
+        let sc_exe = system_exe_path("sc.exe");
+
         // Stop cleanly and wait for SERVICE_STOPPED before removing/recreating or replacing exe.
         let _ = stop_and_wait_service_stopped(SERVICE_STOP_WAIT_TIMEOUT);
-        let _ = Command::new("sc.exe")
+        let _ = Command::new(&sc_exe)
             .args(["delete", SERVICE_NAME])
             .creation_flags(CREATE_NO_WINDOW_FLAG)
             .output();
@@ -2113,7 +2444,7 @@ mod win_impl {
         apply_hardened_acl(&dst_exe, false)?;
 
         let bin_path = format!("\"{}\" --service", dst_exe.display());
-        let create = Command::new("sc.exe")
+        let create = Command::new(&sc_exe)
             .args([
                 "create",
                 SERVICE_NAME,
@@ -2135,7 +2466,7 @@ mod win_impl {
             ));
         }
 
-        let _ = Command::new("sc.exe")
+        let _ = Command::new(&sc_exe)
             .args([
                 "description",
                 SERVICE_NAME,
@@ -2146,7 +2477,7 @@ mod win_impl {
 
         configure_service_failure_recovery();
 
-        let start = Command::new("sc.exe")
+        let start = Command::new(&sc_exe)
             .args(["start", SERVICE_NAME])
             .creation_flags(CREATE_NO_WINDOW_FLAG)
             .output()
@@ -2166,8 +2497,9 @@ mod win_impl {
     }
 
     pub fn run_uninstall_service_cli() -> Result<(), String> {
+        let sc_exe = system_exe_path("sc.exe");
         let _ = stop_and_wait_service_stopped(SERVICE_STOP_WAIT_TIMEOUT);
-        let del = Command::new("sc.exe")
+        let del = Command::new(&sc_exe)
             .args(["delete", SERVICE_NAME])
             .creation_flags(CREATE_NO_WINDOW_FLAG)
             .output()
@@ -2200,9 +2532,13 @@ mod win_impl {
                 let _ = std::fs::remove_file(&dst_exe);
             }
         }
+        let diag_log = unlock_diag_log_path();
+        let _ = std::fs::remove_file(&diag_log);
         if let Some(svc_dir) = dst_exe.parent() {
+            let _ = std::fs::remove_file(svc_dir.join("relay-host-app.exe.new"));
             let _ = std::fs::remove_dir(svc_dir);
             if let Some(base_dir) = svc_dir.parent() {
+                let _ = std::fs::remove_dir(base_dir.join("tmp"));
                 let _ = std::fs::remove_dir(base_dir);
             }
         }
@@ -2391,6 +2727,10 @@ mod win_impl {
         };
         let _pipe_guard = HandleGuard(pipe_handle);
 
+        // Mutual auth: verify the pipe server is LocalSystem (or the live RelayDesktopService SCM
+        // PID for pre-`O:SY` legacy services) BEFORE writing any bytes or unlock credentials.
+        verify_pipe_server_is_system(pipe_handle)?;
+
         let rem_write = deadline
             .saturating_duration_since(Instant::now())
             .max(Duration::from_millis(1));
@@ -2531,9 +2871,10 @@ mod win_impl {
             *g = stop_ev.map(|h| h.0 as isize);
         }
         report_service_status(SERVICE_START_PENDING.0, 0, 3000);
-        report_service_status(SERVICE_RUNNING.0, 0, 0);
 
-        run_service_pipe_loop(stop_ev);
+        run_service_pipe_loop(stop_ev, || {
+            report_service_status(SERVICE_RUNNING.0, 0, 0);
+        });
 
         if let Ok(mut g) = stop_event_cell().lock() {
             *g = None;
@@ -2566,7 +2907,7 @@ mod win_impl {
         session_id: u32,
         process_handle: HANDLE,
         stdin_write: File,
-        stdout_read: BufReader<File>,
+        stdout_read: File,
     }
 
     impl UipiWorkerBridge {
@@ -2576,77 +2917,94 @@ mod win_impl {
             arg: &str,
         ) -> Result<Self, String> {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let (stdin_read, stdin_write) = create_inheritable_pipe(true)?;
-            let _stdin_read_guard = HandleGuard(stdin_read);
-            let stdin_write_guard = HandleGuard(stdin_write);
-
-            let (stdout_read, stdout_write) = create_inheritable_pipe(false)?;
-            let stdout_read_guard = HandleGuard(stdout_read);
-            let _stdout_write_guard = HandleGuard(stdout_write);
-
-            let proc_handle = spawn_system_in_session(
+            let (proc_handle, stdin_write, stdout_read) = spawn_system_with_stdio(
                 session_id,
                 desktop_name,
                 &exe.to_string_lossy(),
                 arg,
-                stdin_read,
-                Some(stdout_write),
+                true,
             )?;
-            let stdin_file = unsafe { File::from_raw_handle(stdin_write_guard.into_raw().0) };
-            let stdout_file = unsafe { File::from_raw_handle(stdout_read_guard.into_raw().0) };
+            let proc_guard = HandleGuard(proc_handle);
+            let stdin_guard = HandleGuard(stdin_write);
+            let stdout_handle = stdout_read
+                .ok_or_else(|| "missing worker stdout handle".to_string())?;
+            let stdin_file = unsafe { File::from_raw_handle(stdin_guard.into_raw().0) };
+            let stdout_file = unsafe { File::from_raw_handle(stdout_handle.0) };
             Ok(Self {
                 session_id,
-                process_handle: proc_handle,
+                process_handle: proc_guard.into_raw(),
                 stdin_write: stdin_file,
-                stdout_read: BufReader::new(stdout_file),
+                stdout_read: stdout_file,
             })
         }
 
-        fn send(&mut self, req: &ServiceRequest) -> Result<ServiceResponse, String> {
-            let mut line = serde_json::to_string(req).map_err(|e| e.to_string())?;
+        fn send(&mut self, req: &ServiceRequest) -> Result<ServiceResponse, (bool, String)> {
+            let mut line = serde_json::to_string(req).map_err(|e| (false, e.to_string()))?;
             line.push('\n');
-            self.stdin_write
+            if let Err(e) = self
+                .stdin_write
                 .write_all(line.as_bytes())
                 .and_then(|_| self.stdin_write.flush())
-                .map_err(|e| format!("worker stdin write failed: {e}"))?;
-            // Wait up to 800ms for the worker reply using non-blocking pipe polling so a wedged
-            // UIPI/Winlogon helper can never deadlock the single-instance service pipe loop.
+            {
+                // Write failed: safe to respawn/retry only for idempotent commands or if write
+                // failed immediately (BrokenPipe before partial delivery).
+                let safe = is_idempotent_input_request(req)
+                    || e.kind() == std::io::ErrorKind::BrokenPipe;
+                return Err((safe, format!("worker stdin write failed: {e}")));
+            }
+            // Wait up to a request-scaled timeout using non-blocking pipe polling + bounded reads
+            // so a wedged UIPI/Winlogon helper or partial line can never hang the service loop.
             use std::os::windows::io::AsRawHandle;
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
-            let pipe_handle = HANDLE(self.stdout_read.get_ref().as_raw_handle());
+            let timeout = worker_timeout_for_request(req);
+            let deadline = Instant::now() + timeout;
+            let pipe_handle = HANDLE(self.stdout_read.as_raw_handle());
+            let mut resp_buf = [0u8; MAX_LINE_BYTES];
+            let mut total = 0usize;
             loop {
                 let mut avail = 0u32;
                 let peek_ok = unsafe {
-                    windows::Win32::System::Pipes::PeekNamedPipe(
-                        pipe_handle,
-                        None,
-                        0,
-                        None,
-                        Some(&mut avail),
-                        None,
-                    )
-                    .is_ok()
+                    PeekNamedPipe(pipe_handle, None, 0, None, Some(&mut avail), None).is_ok()
                 };
                 if !peek_ok {
-                    return Err("worker exited".into());
+                    return Err((
+                        is_idempotent_input_request(req),
+                        "worker exited".into(),
+                    ));
                 }
                 if avail > 0 {
-                    break;
+                    let rem_space = MAX_LINE_BYTES - total;
+                    if rem_space == 0 {
+                        return Err((false, "worker response exceeded MAX_LINE_BYTES".into()));
+                    }
+                    let want = (avail as usize).min(rem_space);
+                    match self.stdout_read.read(&mut resp_buf[total..total + want]) {
+                        Ok(0) => {
+                            return Err((
+                                is_idempotent_input_request(req),
+                                "worker exited".into(),
+                            ));
+                        }
+                        Ok(n) => {
+                            let prev = total;
+                            total += n;
+                            if let Some(pos) = resp_buf[prev..total].iter().position(|&b| b == b'\n')
+                            {
+                                let line_end = prev + pos;
+                                let text = std::str::from_utf8(&resp_buf[..line_end])
+                                    .map_err(|e| (false, e.to_string()))?;
+                                return serde_json::from_str(text.trim())
+                                    .map_err(|e| (false, e.to_string()));
+                            }
+                        }
+                        Err(e) => return Err((false, format!("worker stdout read failed: {e}"))),
+                    }
+                } else {
+                    if Instant::now() >= deadline {
+                        return Err((false, "worker stdout read timed out".into()));
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
                 }
-                if std::time::Instant::now() >= deadline {
-                    return Err("worker stdout read timed out".into());
-                }
-                std::thread::sleep(std::time::Duration::from_millis(2));
             }
-            let mut resp = String::new();
-            let n = self
-                .stdout_read
-                .read_line(&mut resp)
-                .map_err(|e| format!("worker stdout read failed: {e}"))?;
-            if n == 0 {
-                return Err("worker exited".into());
-            }
-            serde_json::from_str(resp.trim()).map_err(|e| e.to_string())
         }
     }
 
@@ -2697,21 +3055,17 @@ mod win_impl {
                 Ok(p) => p,
                 Err(e) => return ServiceResponse::err(e.to_string()),
             };
-            let (stdin_read, stdin_write) = match create_inheritable_pipe(true) {
-                Ok(pair) => pair,
-                Err(e) => return ServiceResponse::err(e),
-            };
-            let _stdin_read_guard = HandleGuard(stdin_read);
-            let _stdin_write_guard = HandleGuard(stdin_write);
-            match spawn_system_in_session(
+            match spawn_system_with_stdio(
                 active_sid,
                 "winsta0\\Winlogon",
                 &exe.to_string_lossy(),
                 "--winlogon-capture-worker",
-                stdin_read,
-                None,
+                false,
             ) {
-                Ok(proc_handle) => {
+                Ok((proc_handle, stdin_write, _)) => {
+                    unsafe {
+                        let _ = CloseHandle(stdin_write);
+                    }
                     *slot = Some(Self {
                         session_id: active_sid,
                         process_handle: proc_handle,
@@ -2758,7 +3112,7 @@ mod win_impl {
         }
     }
 
-    fn run_service_pipe_loop(stop_event: Option<HANDLE>) {
+    fn run_service_pipe_loop(stop_event: Option<HANDLE>, mut on_pipe_ready: impl FnMut()) {
         let pipe_wide = to_wide_null(SERVICE_PIPE_NAME);
         let mut sd_guard: Option<SecurityDescGuard> = None;
         while !SVC_STOP.load(Ordering::Acquire) {
@@ -2790,6 +3144,7 @@ mod win_impl {
         let mut winlogon_capture: Option<WinlogonCaptureBridge> = None;
         let mut pipe_handle: Option<HANDLE> = None;
         let mut first_instance = true;
+        let mut reported_running = false;
 
         while !SVC_STOP.load(Ordering::Acquire) {
             let pipe = if let Some(h) = pipe_handle {
@@ -2804,7 +3159,10 @@ mod win_impl {
                     CreateNamedPipeW(
                         PCWSTR(pipe_wide.as_ptr()),
                         open_mode,
-                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                        PIPE_TYPE_BYTE
+                            | PIPE_READMODE_BYTE
+                            | PIPE_WAIT
+                            | PIPE_REJECT_REMOTE_CLIENTS,
                         1,
                         4096,
                         4096,
@@ -2819,6 +3177,10 @@ mod win_impl {
                 first_instance = false;
                 SVC_ACTIVE_PIPE.store(created.0 as isize, Ordering::Release);
                 pipe_handle = Some(created);
+                if !reported_running {
+                    reported_running = true;
+                    on_pipe_ready();
+                }
                 created
             };
 
@@ -2851,10 +3213,12 @@ mod win_impl {
                         }
                     }
                     Err(_) => {
-                        // Broken pipe handle: close and recreate.
+                        // Broken pipe handle: close and recreate with FIRST_PIPE_INSTANCE so no
+                        // squatter can capture the pipe name across handle recreation.
                         SVC_ACTIVE_PIPE.store(0, Ordering::Release);
                         let _ = CloseHandle(pipe);
                         pipe_handle = None;
+                        first_instance = true;
                         false
                     }
                 }
@@ -2866,17 +3230,17 @@ mod win_impl {
                 continue;
             }
 
-            // Verify caller belongs to the active console session.
+            // Verify caller belongs to the active console session and an allowed Relay binary.
             let active_sid = unsafe { WTSGetActiveConsoleSessionId() };
             // Immediately tear down Winlogon workers as soon as WTS confirms the session unlocked.
             if active_sid != u32::MAX && query_wts_session_lock_state(active_sid) == Some(false) {
                 winlogon_input_worker = None;
                 winlogon_capture = None;
             }
-            let caller_ok = verify_pipe_caller_session(pipe, active_sid);
+            let caller_ok = verify_pipe_caller_session_and_image(pipe, active_sid);
 
             let resp = if !caller_ok {
-                ServiceResponse::err("unauthorized session")
+                ServiceResponse::err("unauthorized caller")
             } else {
                 let mut req_buf = StackZeroizeBuf([0u8; MAX_LINE_BYTES]);
                 match pipe_read_bounded_line(pipe, &mut req_buf.0, stop_event, PIPE_READ_DEADLINE)
@@ -2914,11 +3278,13 @@ mod win_impl {
 
             let _ = write_json_line_pipe(pipe, &resp);
             unsafe {
-                let _ = FlushFileBuffers(pipe);
+                // Do NOT call blocking FlushFileBuffers() on a 1-instance pipe: a malicious local
+                // client that connects and refuses to read would hang the service forever.
                 if DisconnectNamedPipe(pipe).is_err() {
                     SVC_ACTIVE_PIPE.store(0, Ordering::Release);
                     let _ = CloseHandle(pipe);
                     pipe_handle = None;
+                    first_instance = true;
                 }
             }
         }
@@ -2935,7 +3301,7 @@ mod win_impl {
         }
     }
 
-    fn verify_pipe_caller_session(pipe: HANDLE, active_sid: u32) -> bool {
+    fn verify_pipe_caller_session_and_image(pipe: HANDLE, active_sid: u32) -> bool {
         if active_sid == u32::MAX {
             return false;
         }
@@ -2945,10 +3311,32 @@ mod win_impl {
                 return false;
             }
             let mut client_sid: u32 = u32::MAX;
-            if ProcessIdToSessionId(pid, &mut client_sid).is_err() {
+            if ProcessIdToSessionId(pid, &mut client_sid).is_err() || client_sid != active_sid {
                 return false;
             }
-            client_sid == active_sid
+            // Also verify caller image path is an allowed Relay binary (preserving compatibility
+            // with user-mode `%LOCALAPPDATA%\RelayDesktop\relay-host-app.exe` installs).
+            // NOTE: Full cryptographic/same-user protection against malicious local processes
+            // requires reinstalling the updated service binary and keeping app updates aligned.
+            let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                return false;
+            };
+            let _proc_guard = HandleGuard(proc_h);
+            let mut buf = [0u16; 520];
+            let mut len = buf.len() as u32;
+            if QueryFullProcessImageNameW(
+                proc_h,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+            .is_err()
+            {
+                return false;
+            }
+            let path = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
+            let svc_bin = service_binary_path();
+            is_allowed_pipe_caller_path(&path, svc_bin.parent())
         }
     }
 
@@ -3010,40 +3398,22 @@ mod win_impl {
 
     fn run_unlock_job(active_sid: u32, credential: Zeroizing<String>) -> Result<(), String> {
         let exe = std::env::current_exe().map_err(|e| format!("cannot locate exe: {e}"))?;
-        let (stdin_read, stdin_write) = create_inheritable_pipe(true)?;
-        let (stdout_read, stdout_write) = match create_inheritable_pipe(false) {
-            Ok(pair) => pair,
-            Err(e) => {
-                unsafe {
-                    let _ = CloseHandle(stdin_read);
-                    let _ = CloseHandle(stdin_write);
-                }
-                return Err(e);
-            }
-        };
-        let proc = match spawn_system_in_session(
+        let (proc, stdin_write, stdout_opt) = spawn_system_with_stdio(
             active_sid,
             "winsta0\\Winlogon",
             &exe.to_string_lossy(),
             "--unlock-winlogon-worker",
-            stdin_read,
-            Some(stdout_write),
-        ) {
-            Ok(h) => h,
-            Err(e) => {
-                unsafe {
-                    let _ = CloseHandle(stdin_read);
-                    let _ = CloseHandle(stdin_write);
-                    let _ = CloseHandle(stdout_read);
-                    let _ = CloseHandle(stdout_write);
-                }
-                return Err(format!("启动锁屏解锁进程失败: {e}"));
+            true,
+        )
+        .map_err(|e| format!("启动锁屏解锁进程失败: {e}"))?;
+        let stdout_read = stdout_opt.ok_or_else(|| {
+            unsafe {
+                let _ = CloseHandle(stdin_write);
+                let _ = TerminateProcess(proc, 1);
+                let _ = CloseHandle(proc);
             }
-        };
-        unsafe {
-            let _ = CloseHandle(stdin_read);
-            let _ = CloseHandle(stdout_write);
-        }
+            "missing unlock worker stdout handle".to_string()
+        })?;
         let _proc_guard = HandleGuard(proc);
 
         // Drain bounded stdout (up to 2 KB) concurrently so the worker can never block on pipe write.
@@ -3164,14 +3534,20 @@ mod win_impl {
             *worker_slot = UipiWorkerBridge::spawn_on_desktop(active_sid, desktop, arg).ok();
         }
         if let Some(ref mut w) = worker_slot {
-            if let Ok(r) = w.send(req) {
-                return r;
+            match w.send(req) {
+                Ok(r) => return r,
+                Err((false, msg)) => {
+                    // Never retry non-idempotent input commands (prevents double-typing UnicodeText).
+                    *worker_slot = None;
+                    return ServiceResponse::err(msg);
+                }
+                Err((true, _)) => {}
             }
         }
-        // Retry once after respawning in case the previous worker died on desktop switch.
+        // Retry once after respawning only when the command was safe to retry.
         *worker_slot = UipiWorkerBridge::spawn_on_desktop(active_sid, desktop, arg).ok();
         match worker_slot {
-            Some(ref mut w) => w.send(req).unwrap_or_else(ServiceResponse::err),
+            Some(ref mut w) => w.send(req).unwrap_or_else(|(_, msg)| ServiceResponse::err(msg)),
             None => ServiceResponse::err("failed to start input worker"),
         }
     }
@@ -3197,6 +3573,50 @@ mod win_impl {
         Ok((r, w))
     }
 
+    /// Serializes child pipe creation, `CreateProcessAsUserW` (with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`
+    /// restricting inherited handles strictly to the child's stdio pipes), and parent-end handle
+    /// closure under `SPAWN_PIPE_MUTEX` so concurrent spawns can never leak credential pipes across
+    /// threads or deadlock `reader_thread.join()`.
+    fn spawn_system_with_stdio(
+        session_id: u32,
+        desktop_name: &str,
+        exe_path: &str,
+        arg: &str,
+        with_stdout: bool,
+    ) -> Result<(HANDLE, HANDLE, Option<HANDLE>), String> {
+        let _spawn_guard = spawn_pipe_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (stdin_read, stdin_write) = create_inheritable_pipe(true)?;
+        let stdin_read_guard = HandleGuard(stdin_read);
+        let stdin_write_guard = HandleGuard(stdin_write);
+
+        let (stdout_read_guard, stdout_write_guard) = if with_stdout {
+            let (sr, sw) = create_inheritable_pipe(false)?;
+            (Some(HandleGuard(sr)), Some(HandleGuard(sw)))
+        } else {
+            (None, None)
+        };
+
+        let proc_handle = spawn_system_in_session(
+            session_id,
+            desktop_name,
+            exe_path,
+            arg,
+            stdin_read_guard.0,
+            stdout_write_guard.as_ref().map(|g| g.0),
+        )?;
+        // Child ends (`stdin_read_guard`, `stdout_write_guard`) close here while SPAWN_PIPE_MUTEX
+        // is still held, guaranteeing zero leak window to other spawning threads.
+        drop(stdin_read_guard);
+        drop(stdout_write_guard);
+        Ok((
+            proc_handle,
+            stdin_write_guard.into_raw(),
+            stdout_read_guard.map(HandleGuard::into_raw),
+        ))
+    }
+
     fn spawn_system_in_session(
         session_id: u32,
         desktop_name: &str,
@@ -3209,28 +3629,26 @@ mod win_impl {
             let mut self_tok = HANDLE::default();
             OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut self_tok)
                 .map_err(|e| format!("OpenProcessToken failed: {e}"))?;
+            let _self_tok_guard = HandleGuard(self_tok);
             let mut dup_tok = HANDLE::default();
-            let dup_res = DuplicateTokenEx(
+            DuplicateTokenEx(
                 self_tok,
                 TOKEN_ALL_ACCESS,
                 None,
                 SecurityImpersonation,
                 TokenPrimary,
                 &mut dup_tok,
-            );
-            let _ = CloseHandle(self_tok);
-            dup_res.map_err(|e| format!("DuplicateTokenEx failed: {e}"))?;
+            )
+            .map_err(|e| format!("DuplicateTokenEx failed: {e}"))?;
+            let _dup_tok_guard = HandleGuard(dup_tok);
 
-            let set_res = SetTokenInformation(
+            SetTokenInformation(
                 dup_tok,
                 TokenSessionId,
                 &session_id as *const u32 as *const _,
                 std::mem::size_of::<u32>() as u32,
-            );
-            if let Err(e) = set_res {
-                let _ = CloseHandle(dup_tok);
-                return Err(format!("SetTokenInformation(TokenSessionId) failed: {e}"));
-            }
+            )
+            .map_err(|e| format!("SetTokenInformation(TokenSessionId) failed: {e}"))?;
             let ui_access: u32 = 1;
             let _ = SetTokenInformation(
                 dup_tok,
@@ -3239,33 +3657,68 @@ mod win_impl {
                 std::mem::size_of::<u32>() as u32,
             );
 
+            let mut handle_list: Vec<HANDLE> = Vec::with_capacity(2);
+            handle_list.push(stdin_handle);
+            if let Some(h) = stdout_handle {
+                handle_list.push(h);
+            }
+
+            let mut attr_size: usize = 0;
+            let _ = InitializeProcThreadAttributeList(None, 1, None, &mut attr_size);
+            if attr_size == 0 {
+                return Err("InitializeProcThreadAttributeList size query failed".into());
+            }
+            let mut attr_buf = vec![0u8; attr_size];
+            let attr_list = LPPROC_THREAD_ATTRIBUTE_LIST(attr_buf.as_mut_ptr().cast());
+            InitializeProcThreadAttributeList(Some(attr_list), 1, None, &mut attr_size)
+                .map_err(|e| format!("InitializeProcThreadAttributeList failed: {e}"))?;
+            struct AttrListGuard(LPPROC_THREAD_ATTRIBUTE_LIST);
+            impl Drop for AttrListGuard {
+                fn drop(&mut self) {
+                    unsafe {
+                        DeleteProcThreadAttributeList(self.0);
+                    }
+                }
+            }
+            let _attr_guard = AttrListGuard(attr_list);
+
+            UpdateProcThreadAttribute(
+                attr_list,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                Some(handle_list.as_ptr().cast()),
+                handle_list.len() * std::mem::size_of::<HANDLE>(),
+                None,
+                None,
+            )
+            .map_err(|e| format!("UpdateProcThreadAttribute failed: {e}"))?;
+
             let mut desktop_wide = to_wide_null(desktop_name);
             let mut cmd_wide = to_wide_null(&format!("\"{exe_path}\" {arg}"));
-            let si = STARTUPINFOW {
-                cb: std::mem::size_of::<STARTUPINFOW>() as u32,
-                lpDesktop: PWSTR(desktop_wide.as_mut_ptr()),
-                dwFlags: STARTF_USESTDHANDLES,
-                hStdInput: stdin_handle,
-                hStdOutput: stdout_handle.unwrap_or_default(),
-                hStdError: HANDLE::default(),
-                ..Default::default()
-            };
+            let mut si_ex = STARTUPINFOEXW::default();
+            si_ex.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+            si_ex.StartupInfo.lpDesktop = PWSTR(desktop_wide.as_mut_ptr());
+            si_ex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            si_ex.StartupInfo.hStdInput = stdin_handle;
+            si_ex.StartupInfo.hStdOutput = stdout_handle.unwrap_or_default();
+            si_ex.StartupInfo.hStdError = HANDLE::default();
+            si_ex.lpAttributeList = attr_list;
+
             let mut pi = PROCESS_INFORMATION::default();
-            let created = CreateProcessAsUserW(
+            CreateProcessAsUserW(
                 Some(dup_tok),
                 PCWSTR::null(),
                 Some(PWSTR(cmd_wide.as_mut_ptr())),
                 None,
                 None,
                 true,
-                CREATE_NO_WINDOW,
+                CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
                 None,
                 PCWSTR::null(),
-                &si,
+                &si_ex.StartupInfo,
                 &mut pi,
-            );
-            let _ = CloseHandle(dup_tok);
-            created.map_err(|e| format!("CreateProcessAsUserW failed: {e}"))?;
+            )
+            .map_err(|e| format!("CreateProcessAsUserW failed: {e}"))?;
             let _ = CloseHandle(pi.hThread);
             Ok(pi.hProcess)
         }
@@ -4203,6 +4656,55 @@ mod win_impl {
         Ok(())
     }
 
+    struct FallbackDesktopWorker {
+        desktop: String,
+        req_tx: SyncSender<ServiceRequest>,
+        resp_rx: mpsc::Receiver<ServiceResponse>,
+    }
+
+    impl FallbackDesktopWorker {
+        fn spawn(desktop: String) -> Option<Self> {
+            let (req_tx, req_rx) = mpsc::sync_channel::<ServiceRequest>(8);
+            let (resp_tx, resp_rx) = mpsc::sync_channel::<ServiceResponse>(8);
+            let (ready_tx, ready_rx) = mpsc::sync_channel::<bool>(1);
+            std::thread::Builder::new()
+                .name("relay-locked-input".into())
+                .spawn(move || {
+                    let ok = attach_locked_input_desktop_for_worker().is_ok();
+                    let _ = ready_tx.send(ok);
+                    if !ok {
+                        return;
+                    }
+                    while let Ok(req) = req_rx.recv() {
+                        let resp = if !is_explicitly_wts_locked() {
+                            ServiceResponse::err("session unlocked")
+                        } else {
+                            execute_uipi_input(&req)
+                        };
+                        if resp_tx.send(resp).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .ok()?;
+            if ready_rx.recv_timeout(Duration::from_millis(500)).ok() == Some(true) {
+                Some(Self {
+                    desktop,
+                    req_tx,
+                    resp_rx,
+                })
+            } else {
+                None
+            }
+        }
+
+        fn send(&self, req: &ServiceRequest) -> Option<ServiceResponse> {
+            let timeout = worker_timeout_for_request(req);
+            self.req_tx.send(req.clone()).ok()?;
+            self.resp_rx.recv_timeout(timeout).ok()
+        }
+    }
+
     /// Dedicated lock-screen manual input worker: follows active input desktop between `Default`
     /// (Windows 11 `LockApp.exe` curtain) and `Winlogon` (`LogonUI.exe`) STRICTLY while
     /// `is_explicitly_wts_locked()` is `true`; refuses all input immediately once unlocked.
@@ -4211,6 +4713,7 @@ mod win_impl {
         let mut stdout = std::io::stdout();
         let mut line = String::new();
         let mut current_desktop: Option<String> = None;
+        let mut fallback_worker: Option<FallbackDesktopWorker> = None;
         loop {
             line.clear();
             let n = stdin.read_line(&mut line).map_err(|e| e.to_string())?;
@@ -4218,6 +4721,7 @@ mod win_impl {
                 break;
             }
             let resp = if !is_explicitly_wts_locked() {
+                fallback_worker = None;
                 ServiceResponse::err("session unlocked")
             } else {
                 match serde_json::from_str::<ServiceRequest>(line.trim()) {
@@ -4230,27 +4734,41 @@ mod win_impl {
                             ServiceResponse::err("locked input desktop unavailable")
                         } else if current_desktop.as_deref() == active.as_deref() {
                             execute_uipi_input(&req)
-                        } else {
-                            match attach_locked_input_desktop_for_worker() {
-                                Ok(name) => {
-                                    current_desktop = Some(name);
-                                    execute_uipi_input(&req)
-                                }
-                                Err(_) => {
-                                    // Avoid ERROR_BUSY (170) when switching Default <-> Winlogon
-                                    // by running the input injection on a clean short-lived thread.
-                                    let req_owned = req.clone();
-                                    std::thread::spawn(move || {
-                                        if attach_locked_input_desktop_for_worker().is_ok() {
-                                            execute_uipi_input(&req_owned)
-                                        } else {
-                                            ServiceResponse::err("locked input desktop attach failed")
-                                        }
+                        } else if let Some(active_name) = active {
+                            if fallback_worker
+                                .as_ref()
+                                .is_some_and(|w| w.desktop.eq_ignore_ascii_case(&active_name))
+                            {
+                                fallback_worker
+                                    .as_ref()
+                                    .and_then(|w| w.send(&req))
+                                    .unwrap_or_else(|| {
+                                        fallback_worker = None;
+                                        ServiceResponse::err("locked input worker stopped")
                                     })
-                                    .join()
-                                    .unwrap_or_else(|_| ServiceResponse::err("locked input thread panicked"))
+                            } else {
+                                match attach_locked_input_desktop_for_worker() {
+                                    Ok(name) => {
+                                        fallback_worker = None;
+                                        current_desktop = Some(name);
+                                        execute_uipi_input(&req)
+                                    }
+                                    Err(_) => {
+                                        // Avoid ERROR_BUSY (170) when switching Default <-> Winlogon
+                                        // using a single reusable worker thread bound to `active_name`
+                                        // instead of spawning an OS thread per mouse move.
+                                        fallback_worker = FallbackDesktopWorker::spawn(active_name);
+                                        fallback_worker
+                                            .as_ref()
+                                            .and_then(|w| w.send(&req))
+                                            .unwrap_or_else(|| {
+                                                ServiceResponse::err("locked input desktop attach failed")
+                                            })
+                                    }
                                 }
                             }
+                        } else {
+                            ServiceResponse::err("locked input desktop unavailable")
                         }
                     }
                     Err(e) => ServiceResponse::err(e.to_string()),
@@ -4313,7 +4831,9 @@ mod win_impl {
                 send_input_checked(&[inp])
             }
             ServiceRequest::MouseButton { button, pressed } => {
-                let (flags, data) = button_flags(*button, *pressed);
+                let Some((flags, data)) = button_flags(*button, *pressed) else {
+                    return ServiceResponse::err("invalid mouse button");
+                };
                 let inp = INPUT {
                     r#type: INPUT_MOUSE,
                     Anonymous: INPUT_0 {
@@ -4330,8 +4850,12 @@ mod win_impl {
                 send_input_checked(&[inp])
             }
             ServiceRequest::ClickAbs { vdx, vdy, button } => {
-                let (down_flags, down_data) = button_flags(*button, true);
-                let (up_flags, up_data) = button_flags(*button, false);
+                let Some((down_flags, down_data)) = button_flags(*button, true) else {
+                    return ServiceResponse::err("invalid mouse button");
+                };
+                let Some((up_flags, up_data)) = button_flags(*button, false) else {
+                    return ServiceResponse::err("invalid mouse button");
+                };
                 let inputs = [
                     INPUT {
                         r#type: INPUT_MOUSE,
@@ -4471,23 +4995,17 @@ mod win_impl {
                         );
                         std::thread::sleep(Duration::from_millis(20));
                     }
-                    for ch in text.chars() {
-                        type_credential_char_scancode(
-                            ch,
-                            fg_hkl,
-                            &mut send_ok,
-                            &mut send_fail,
-                            &mut last_err,
-                        );
-                    }
-                    if capslock_was_on {
-                        tap_vk_scancode(
-                            VK_CAPITAL.0,
-                            fg_hkl,
-                            &mut send_ok,
-                            &mut send_fail,
-                            &mut last_err,
-                        );
+                    {
+                        let _caps_restore = SimpleCapsLockRestoreGuard(capslock_was_on, fg_hkl);
+                        for ch in text.chars() {
+                            type_credential_char_scancode(
+                                ch,
+                                fg_hkl,
+                                &mut send_ok,
+                                &mut send_fail,
+                                &mut last_err,
+                            );
+                        }
                     }
                     if send_ok > 0 || send_fail == 0 {
                         ServiceResponse::ok()
@@ -4531,19 +5049,19 @@ mod win_impl {
         }
     }
 
-    fn button_flags(button: u8, pressed: bool) -> (MOUSE_EVENT_FLAGS, u32) {
+    pub(crate) fn button_flags(button: u8, pressed: bool) -> Option<(MOUSE_EVENT_FLAGS, u32)> {
         match (button, pressed) {
-            (0, true) => (MOUSEEVENTF_LEFTDOWN, 0),
-            (0, false) => (MOUSEEVENTF_LEFTUP, 0),
-            (1, true) => (MOUSEEVENTF_RIGHTDOWN, 0),
-            (1, false) => (MOUSEEVENTF_RIGHTUP, 0),
-            (2, true) => (MOUSEEVENTF_MIDDLEDOWN, 0),
-            (2, false) => (MOUSEEVENTF_MIDDLEUP, 0),
-            (3, true) => (MOUSEEVENTF_XDOWN, 0x0001),
-            (3, false) => (MOUSEEVENTF_XUP, 0x0001),
-            (4, true) => (MOUSEEVENTF_XDOWN, 0x0002),
-            (4, false) => (MOUSEEVENTF_XUP, 0x0002),
-            _ => (MOUSEEVENTF_LEFTDOWN, 0),
+            (0, true) => Some((MOUSEEVENTF_LEFTDOWN, 0)),
+            (0, false) => Some((MOUSEEVENTF_LEFTUP, 0)),
+            (1, true) => Some((MOUSEEVENTF_RIGHTDOWN, 0)),
+            (1, false) => Some((MOUSEEVENTF_RIGHTUP, 0)),
+            (2, true) => Some((MOUSEEVENTF_MIDDLEDOWN, 0)),
+            (2, false) => Some((MOUSEEVENTF_MIDDLEUP, 0)),
+            (3, true) => Some((MOUSEEVENTF_XDOWN, 0x0001)),
+            (3, false) => Some((MOUSEEVENTF_XUP, 0x0001)),
+            (4, true) => Some((MOUSEEVENTF_XDOWN, 0x0002)),
+            (4, false) => Some((MOUSEEVENTF_XUP, 0x0002)),
+            _ => None,
         }
     }
 
@@ -4833,10 +5351,10 @@ mod tests {
     }
 
     #[test]
-    fn pipe_sddl_includes_medium_integrity_no_write_up() {
+    fn pipe_sddl_includes_owner_system_and_medium_integrity_no_write_up() {
         assert_eq!(
             PIPE_SDDL,
-            "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)S:(ML;;NW;;;ME)"
+            "O:SYD:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)S:(ML;;NW;;;ME)"
         );
         #[cfg(windows)]
         {
@@ -5194,5 +5712,79 @@ mod tests {
         assert_eq!(ascii_us_scancode_fallback('!'), Some((0x02, true)));
         assert_eq!(ascii_us_scancode_fallback(' '), Some((0x39, false)));
         assert_eq!(ascii_us_scancode_fallback('中'), None);
+    }
+
+    #[test]
+    fn system_paths_worker_timeout_idempotency_and_caller_checks() {
+        let sys_dir = system_directory();
+        assert!(!sys_dir.as_os_str().is_empty());
+        assert_eq!(system_exe_path("sc.exe"), sys_dir.join("sc.exe"));
+        let svc_path = service_binary_path();
+        assert!(svc_path
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with(r"\relaydesktop\service\relay-host-app.exe"));
+
+        assert_eq!(
+            worker_timeout_for_request(&ServiceRequest::MouseMoveRel { dx: 1, dy: 1 }),
+            Duration::from_millis(800)
+        );
+        assert!(
+            worker_timeout_for_request(&ServiceRequest::UnicodeText {
+                text: "a".repeat(20),
+            }) >= Duration::from_millis(2500)
+        );
+        assert!(
+            worker_timeout_for_request(&ServiceRequest::UnicodeText {
+                text: "x".repeat(500),
+            }) <= Duration::from_millis(10_000)
+        );
+
+        assert!(is_idempotent_input_request(&ServiceRequest::MouseMoveAbs {
+            vdx: 0,
+            vdy: 0,
+        }));
+        assert!(!is_idempotent_input_request(&ServiceRequest::UnicodeText {
+            text: "hi".into(),
+        }));
+        assert!(!is_idempotent_input_request(&ServiceRequest::KeyEvent {
+            scancode: 0x1E,
+            vk: 0x41,
+            pressed: true,
+        }));
+
+        let svc_dir = std::path::Path::new(r"C:\ProgramData\RelayDesktop\service");
+        assert!(is_allowed_pipe_caller_path(
+            r"C:\Users\Demo\AppData\Local\RelayDesktop\relay-host-app.exe",
+            Some(svc_dir)
+        ));
+        assert!(is_allowed_pipe_caller_path(
+            r"C:\ProgramData\RelayDesktop\service\relay-host-app.exe",
+            Some(svc_dir)
+        ));
+        assert!(!is_allowed_pipe_caller_path(
+            r"C:\ProgramData\RelayDesktop\service_evil\foo.exe",
+            Some(svc_dir)
+        ));
+        assert!(!is_allowed_pipe_caller_path(
+            r"\\server\share\relay-host-app.exe",
+            Some(svc_dir)
+        ));
+        assert!(!is_allowed_pipe_caller_path(
+            r"C:\Users\Demo\Downloads\..\relay-host-app.exe",
+            Some(svc_dir)
+        ));
+        assert!(!is_allowed_pipe_caller_path(
+            r"C:\Windows\System32\cmd.exe",
+            Some(svc_dir)
+        ));
+
+        #[cfg(windows)]
+        {
+            assert!(win_impl::button_flags(0, true).is_some());
+            assert!(win_impl::button_flags(4, false).is_some());
+            assert!(win_impl::button_flags(5, true).is_none());
+            assert!(win_impl::button_flags(99, false).is_none());
+        }
     }
 }
