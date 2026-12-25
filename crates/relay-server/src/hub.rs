@@ -94,9 +94,16 @@ pub struct NoisePeerLink {
     pub rx_loss: Arc<AtomicU64>,
 }
 
-/// Bounded per-IP auth failure window with throttled pruning and oldest-entry eviction.
+struct AuthFailEntry {
+    gen: u64,
+    hits: VecDeque<Instant>,
+}
+
+/// Bounded per-IP auth failure window with throttled pruning and O(1) amortized FIFO eviction.
 pub struct AuthFailLimiter {
-    map: HashMap<IpAddr, VecDeque<Instant>>,
+    map: HashMap<IpAddr, AuthFailEntry>,
+    fifo: VecDeque<(IpAddr, u64)>,
+    next_gen: u64,
     last_prune: Instant,
     max_failures_per_ip: usize,
     window: Duration,
@@ -107,6 +114,8 @@ impl AuthFailLimiter {
     pub fn new(max_failures_per_ip: usize) -> Self {
         Self {
             map: HashMap::new(),
+            fifo: VecDeque::new(),
+            next_gen: 1,
             last_prune: Instant::now(),
             max_failures_per_ip: max_failures_per_ip.max(1),
             window: AUTH_FAIL_WINDOW,
@@ -115,49 +124,73 @@ impl AuthFailLimiter {
     }
 
     pub fn is_limited(&mut self, ip: IpAddr, now: Instant) -> bool {
-        let Some(entries) = self.map.get_mut(&ip) else {
+        let Some(entry) = self.map.get_mut(&ip) else {
             return false;
         };
-        while entries
+        while entry
+            .hits
             .front()
             .is_some_and(|t| now.saturating_duration_since(*t) > self.window)
         {
-            entries.pop_front();
+            entry.hits.pop_front();
         }
-        let limited = entries.len() >= self.max_failures_per_ip;
-        if entries.is_empty() {
+        let limited = entry.hits.len() >= self.max_failures_per_ip;
+        if entry.hits.is_empty() {
             self.map.remove(&ip);
         }
         limited
+    }
+
+    fn evict_oldest_o1(&mut self) {
+        while let Some((cand, gen)) = self.fifo.pop_front() {
+            if self.map.get(&cand).is_some_and(|e| e.gen == gen) {
+                self.map.remove(&cand);
+                return;
+            }
+        }
     }
 
     pub fn record_failure(&mut self, ip: IpAddr, now: Instant) {
         if self.map.len() >= self.max_tracked_ips && !self.map.contains_key(&ip) {
             if now.saturating_duration_since(self.last_prune) >= AUTH_FAIL_PRUNE_INTERVAL {
                 let win = self.window;
-                self.map
-                    .retain(|_, q| q.back().is_some_and(|t| now.saturating_duration_since(*t) <= win));
+                self.map.retain(|_, e| {
+                    e.hits
+                        .back()
+                        .is_some_and(|t| now.saturating_duration_since(*t) <= win)
+                });
                 self.last_prune = now;
             }
-            if self.map.len() >= self.max_tracked_ips {
-                if let Some(oldest_ip) = self
-                    .map
-                    .iter()
-                    .min_by_key(|(_, q)| q.back().copied().unwrap_or(now))
-                    .map(|(k, _)| *k)
-                {
-                    self.map.remove(&oldest_ip);
+            while self.map.len() >= self.max_tracked_ips {
+                let prev_len = self.map.len();
+                self.evict_oldest_o1();
+                if self.map.len() == prev_len {
+                    break;
                 }
             }
         }
-        let entries = self.map.entry(ip).or_default();
-        while entries
+        if self.fifo.len() > self.max_tracked_ips.saturating_mul(4) {
+            let map = &self.map;
+            self.fifo
+                .retain(|(cand, gen)| map.get(cand).is_some_and(|e| e.gen == *gen));
+        }
+        let entry = self.map.entry(ip).or_insert_with(|| {
+            let gen = self.next_gen;
+            self.next_gen = self.next_gen.wrapping_add(1);
+            self.fifo.push_back((ip, gen));
+            AuthFailEntry {
+                gen,
+                hits: VecDeque::new(),
+            }
+        });
+        while entry
+            .hits
             .front()
             .is_some_and(|t| now.saturating_duration_since(*t) > self.window)
         {
-            entries.pop_front();
+            entry.hits.pop_front();
         }
-        entries.push_back(now);
+        entry.hits.push_back(now);
     }
 }
 

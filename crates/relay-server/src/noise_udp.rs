@@ -479,15 +479,29 @@ fn stream_has_pending_work(s: &ReliableStreamEndpoint) -> bool {
 fn maybe_update_peer_on_nonce(
     raw_pkt: &[u8],
     src_addr: SocketAddr,
-    highest_rx_nonce: &mut u64,
+    highest_rx_nonce: &mut Option<u64>,
     peer: &mut SocketAddr,
 ) {
     if raw_pkt.len() >= 13 {
         let pkt_nonce = u64::from_be_bytes(raw_pkt[5..13].try_into().unwrap());
-        if pkt_nonce > *highest_rx_nonce {
-            *highest_rx_nonce = pkt_nonce;
+        if highest_rx_nonce.is_none_or(|h| pkt_nonce > h) {
+            *highest_rx_nonce = Some(pkt_nonce);
             *peer = src_addr;
         }
+    }
+}
+
+fn update_retransmit_deadline(
+    deadline: &mut Option<tokio::time::Instant>,
+    needs_tick: bool,
+    now: Instant,
+) {
+    if needs_tick {
+        if deadline.is_none() {
+            *deadline = Some(tokio::time::Instant::from_std(now) + NOISE_ACTOR_TICK);
+        }
+    } else {
+        *deadline = None;
     }
 }
 
@@ -836,20 +850,17 @@ async fn handle_accepted_session(
         .as_ref()
         .and_then(|rx| rx.borrow().clone());
     let mut last_rx = Instant::now();
-    let mut highest_rx_nonce = 0u64;
+    let mut highest_rx_nonce: Option<u64> = None;
     let reg_deadline = tokio::time::Instant::from_std(last_rx) + NOISE_PRE_REG_TIMEOUT;
+    let mut retransmit_deadline: Option<tokio::time::Instant> = None;
     let mut pacer = RelayTxPacer::new(last_rx);
     let mut send_close_on_exit = false;
 
     'actor: loop {
         let now_loop = Instant::now();
         let needs_tick = stream_has_pending_work(&stream0) || stream_has_pending_work(&stream1);
+        update_retransmit_deadline(&mut retransmit_deadline, needs_tick, now_loop);
         let idle_deadline = tokio::time::Instant::from_std(last_rx) + NOISE_SESSION_IDLE_TIMEOUT;
-        let next_timer = if needs_tick {
-            (tokio::time::Instant::from_std(now_loop) + NOISE_ACTOR_TICK).min(idle_deadline)
-        } else {
-            idle_deadline
-        };
         let is_registered = ctrl_rx.is_some();
         let pace_deadline = pacer.next_deadline();
 
@@ -861,15 +872,16 @@ async fn handle_accepted_session(
                     break 'actor;
                 }
             }
-            _ = async {
+            ch = async {
                 match peer_link_rx.as_mut() {
-                    Some(rx) => {
-                        let _ = rx.changed().await;
-                    }
-                    None => std::future::pending::<()>().await,
+                    Some(rx) => rx.changed().await,
+                    None => std::future::pending().await,
                 }
             }, if peer_link_rx.is_some() => {
-                if let Some(ref rx) = peer_link_rx {
+                if ch.is_err() {
+                    peer_link_rx = None;
+                    peer_link = None;
+                } else if let Some(ref rx) = peer_link_rx {
                     peer_link = rx.borrow().clone();
                 }
             }
@@ -881,6 +893,10 @@ async fn handle_accepted_session(
                 }
             }, if pace_deadline.is_some() => {
                 pacer.flush(&socket, peer, Instant::now());
+            }
+            _ = tokio::time::sleep_until(idle_deadline) => {
+                send_close_on_exit = true;
+                break 'actor;
             }
             _ = tokio::time::sleep_until(reg_deadline), if !is_registered => {
                 break 'actor;
@@ -937,58 +953,40 @@ async fn handle_accepted_session(
                     Some(RelayOutbound::InitialReply(r)) | Some(RelayOutbound::NoticeReply(r)) => {
                         if let Ok(enc) = r.encode() {
                             if stream1.queue_message(&enc).is_err() {
-                                warn!("dropping saturated Noise-UDP media channel: stream1 queue full");
-                                media_rx = None;
-                                media_target = None;
-                                _media_guard = None;
-                                continue;
+                                warn!("closing Noise-UDP session: stream1 queue full");
+                                send_close_on_exit = true;
+                                break 'actor;
                             }
                             let now = Instant::now();
-                            let mut overflow = false;
                             for raw in stream1.drain_send_packets(now, 48) {
                                 if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_DATA, &raw) {
                                     if !pacer.push_reliable(pkt) {
-                                        overflow = true;
-                                        break;
+                                        warn!("closing Noise-UDP session: reliable TX pacer full");
+                                        send_close_on_exit = true;
+                                        break 'actor;
                                     }
                                 }
                             }
-                            if overflow {
-                                warn!("dropping saturated Noise-UDP media channel: reliable TX pacer full");
-                                media_rx = None;
-                                media_target = None;
-                                _media_guard = None;
-                            } else {
-                                pacer.flush_if_due(&socket, peer, now);
-                            }
+                            pacer.flush_if_due(&socket, peer, now);
                         }
                     }
                     Some(RelayOutbound::Data(bytes)) => {
                         if stream1.queue_message(&bytes).is_err() {
-                            warn!("dropping saturated Noise-UDP media channel: stream1 queue full");
-                            media_rx = None;
-                            media_target = None;
-                            _media_guard = None;
-                            continue;
+                            warn!("closing Noise-UDP session: stream1 queue full");
+                            send_close_on_exit = true;
+                            break 'actor;
                         }
                         let now = Instant::now();
-                        let mut overflow = false;
                         for raw in stream1.drain_send_packets(now, 48) {
                             if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_DATA, &raw) {
                                 if !pacer.push_reliable(pkt) {
-                                    overflow = true;
-                                    break;
+                                    warn!("closing Noise-UDP session: reliable TX pacer full");
+                                    send_close_on_exit = true;
+                                    break 'actor;
                                 }
                             }
                         }
-                        if overflow {
-                            warn!("dropping saturated Noise-UDP media channel: reliable TX pacer full");
-                            media_rx = None;
-                            media_target = None;
-                            _media_guard = None;
-                        } else {
-                            pacer.flush_if_due(&socket, peer, now);
-                        }
+                        pacer.flush_if_due(&socket, peer, now);
                     }
                     Some(RelayOutbound::Close(_)) | None => {
                         media_rx = None;
@@ -1144,7 +1142,6 @@ async fn handle_accepted_session(
                                 }
                             }
                         } else if sid == NOISE_STREAM_RELIABLE_MEDIA {
-                            let mut media_dropped = false;
                             if stream1.on_data(frame).is_ok() {
                                 while let Some(msg) = stream1.pop_message() {
                                     if let Some(target) = media_target.as_ref() {
@@ -1160,12 +1157,9 @@ async fn handle_accepted_session(
                                             match peer_tx.try_send(RelayOutbound::Data(payload)) {
                                                 Ok(()) => hub.record_bytes_relayed(len),
                                                 Err(_) => {
-                                                    warn!("dropping Noise-UDP media channel on saturated peer instead of blocking actor or ACK-and-drop");
-                                                    media_rx = None;
-                                                    media_target = None;
-                                                    _media_guard = None;
-                                                    media_dropped = true;
-                                                    break;
+                                                    warn!("closing Noise-UDP session on saturated peer media channel instead of leaving half-dead session");
+                                                    send_close_on_exit = true;
+                                                    break 'actor;
                                                 }
                                             }
                                         }
@@ -1202,12 +1196,10 @@ async fn handle_accepted_session(
                                     }
                                 }
                             }
-                            if !media_dropped {
-                                let loss_pm = cipher.rx_loss_permille(now);
-                                if let Some(ack) = stream1.take_ack_if_dirty(loss_pm) {
-                                    if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_ACK, &ack.encode()) {
-                                        let _ = socket.try_send_to(&pkt, peer);
-                                    }
+                            let loss_pm = cipher.rx_loss_permille(now);
+                            if let Some(ack) = stream1.take_ack_if_dirty(loss_pm) {
+                                if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_ACK, &ack.encode()) {
+                                    let _ = socket.try_send_to(&pkt, peer);
                                 }
                             }
                         }
@@ -1223,22 +1215,16 @@ async fn handle_accepted_session(
                             } else if ack.stream_id == NOISE_STREAM_RELIABLE_MEDIA {
                                 let fast = stream1.on_ack(ack, now);
                                 if !fast.is_empty() {
-                                    let mut overflow = false;
                                     for raw in fast {
                                         if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_DATA, &raw) {
                                             if !pacer.push_reliable(pkt) {
-                                                overflow = true;
-                                                break;
+                                                warn!("closing Noise-UDP session: reliable TX pacer full on fast retransmit");
+                                                send_close_on_exit = true;
+                                                break 'actor;
                                             }
                                         }
                                     }
-                                    if overflow {
-                                        media_rx = None;
-                                        media_target = None;
-                                        _media_guard = None;
-                                    } else {
-                                        pacer.flush_if_due(&socket, peer, now);
-                                    }
+                                    pacer.flush_if_due(&socket, peer, now);
                                 }
                             }
                         }
@@ -1281,12 +1267,15 @@ async fn handle_accepted_session(
                     _ => {}
                 }
             }
-            _ = tokio::time::sleep_until(next_timer) => {
-                let now = Instant::now();
-                if now.saturating_duration_since(last_rx) >= NOISE_SESSION_IDLE_TIMEOUT {
-                    send_close_on_exit = true;
-                    break 'actor;
+            _ = async {
+                if let Some(dl) = retransmit_deadline {
+                    tokio::time::sleep_until(dl).await;
+                } else {
+                    std::future::pending::<()>().await;
                 }
+            }, if retransmit_deadline.is_some() => {
+                retransmit_deadline = None;
+                let now = Instant::now();
                 let mut c_out = stream0.drain_send_packets(now, 32);
                 c_out.extend(stream0.collect_retransmits(now, 32));
                 for raw in c_out {
@@ -1297,22 +1286,16 @@ async fn handle_accepted_session(
                 let mut m_out = stream1.drain_send_packets(now, 48);
                 m_out.extend(stream1.collect_retransmits(now, 48));
                 if !m_out.is_empty() {
-                    let mut overflow = false;
                     for raw in m_out {
                         if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_DATA, &raw) {
                             if !pacer.push_reliable(pkt) {
-                                overflow = true;
-                                break;
+                                warn!("closing Noise-UDP session: reliable TX pacer full on retransmit");
+                                send_close_on_exit = true;
+                                break 'actor;
                             }
                         }
                     }
-                    if overflow {
-                        media_rx = None;
-                        media_target = None;
-                        _media_guard = None;
-                    } else {
-                        pacer.flush_if_due(&socket, peer, now);
-                    }
+                    pacer.flush_if_due(&socket, peer, now);
                 }
                 let loss_pm = cipher.rx_loss_permille(now);
                 if let Some(ack) = stream0.take_ack_if_dirty(loss_pm) {
@@ -1485,7 +1468,7 @@ async fn run_persistent_dir_loop(
         mode,
         kick_epoch_rx,
         initial_kick_epoch,
-        0,
+        None,
     )
     .await;
 }
@@ -1501,11 +1484,12 @@ async fn run_persistent_dir_loop_with_stream(
     mut mode: PersistentDirMode,
     mut kick_epoch_rx: watch::Receiver<u64>,
     initial_kick_epoch: u64,
-    mut highest_rx_nonce: u64,
+    mut highest_rx_nonce: Option<u64>,
 ) {
     let mut dir_events_rx = hub.subscribe_directory_events();
     let mut watch_state_rx = hub.subscribe_preview_watch_state();
     let mut last_rx = Instant::now();
+    let mut retransmit_deadline: Option<tokio::time::Instant> = None;
     let mut send_close_on_exit = false;
 
     // Send cached previews immediately to new watchers.
@@ -1519,12 +1503,12 @@ async fn run_persistent_dir_loop_with_stream(
 
     'dir: loop {
         let now_loop = Instant::now();
+        update_retransmit_deadline(
+            &mut retransmit_deadline,
+            stream_has_pending_work(stream0),
+            now_loop,
+        );
         let idle_deadline = tokio::time::Instant::from_std(last_rx) + NOISE_SESSION_IDLE_TIMEOUT;
-        let next_timer = if stream_has_pending_work(stream0) {
-            (tokio::time::Instant::from_std(now_loop) + NOISE_ACTOR_TICK).min(idle_deadline)
-        } else {
-            idle_deadline
-        };
 
         tokio::select! {
             biased;
@@ -1533,6 +1517,10 @@ async fn run_persistent_dir_loop_with_stream(
                     send_close_on_exit = true;
                     break 'dir;
                 }
+            }
+            _ = tokio::time::sleep_until(idle_deadline) => {
+                send_close_on_exit = true;
+                break 'dir;
             }
             ev = dir_events_rx.recv(), if matches!(mode, PersistentDirMode::Watch { .. }) => {
                 match ev {
@@ -1714,12 +1702,15 @@ async fn run_persistent_dir_loop_with_stream(
                     _ => {}
                 }
             }
-            _ = tokio::time::sleep_until(next_timer) => {
-                let now = Instant::now();
-                if now.saturating_duration_since(last_rx) >= NOISE_SESSION_IDLE_TIMEOUT {
-                    send_close_on_exit = true;
-                    break 'dir;
+            _ = async {
+                if let Some(dl) = retransmit_deadline {
+                    tokio::time::sleep_until(dl).await;
+                } else {
+                    std::future::pending::<()>().await;
                 }
+            }, if retransmit_deadline.is_some() => {
+                retransmit_deadline = None;
+                let now = Instant::now();
                 let mut out = stream0.drain_send_packets(now, 32);
                 out.extend(stream0.collect_retransmits(now, 32));
                 for raw in out {
@@ -1773,8 +1764,9 @@ mod tests {
 
     #[test]
     fn monotonic_nonce_nat_roaming_ignores_stale_address() {
-        let mut highest = 0u64;
+        let mut highest: Option<u64> = None;
         let mut peer: SocketAddr = "198.51.100.1:1000".parse().unwrap();
+        let addr_zero: SocketAddr = "198.51.100.3:3000".parse().unwrap();
         let addr_new: SocketAddr = "198.51.100.2:2000".parse().unwrap();
         let addr_old: SocketAddr = "198.51.100.1:1000".parse().unwrap();
 
@@ -1785,13 +1777,165 @@ mod tests {
             b
         };
 
+        // First packet with nonce == 0 MUST update peer.
+        maybe_update_peer_on_nonce(&mk_hdr(0), addr_zero, &mut highest, &mut peer);
+        assert_eq!(peer, addr_zero);
+        assert_eq!(highest, Some(0));
+
         maybe_update_peer_on_nonce(&mk_hdr(10), addr_new, &mut highest, &mut peer);
         assert_eq!(peer, addr_new);
-        assert_eq!(highest, 10);
+        assert_eq!(highest, Some(10));
 
         // Out-of-order delayed packet from old address must NOT revert peer.
         maybe_update_peer_on_nonce(&mk_hdr(9), addr_old, &mut highest, &mut peer);
         assert_eq!(peer, addr_new);
-        assert_eq!(highest, 10);
+        assert_eq!(highest, Some(10));
+    }
+
+    #[test]
+    fn retransmit_deadline_is_not_starved_by_continuous_loop_wakeups() {
+        let mut dl: Option<tokio::time::Instant> = None;
+        let t0 = Instant::now();
+        update_retransmit_deadline(&mut dl, true, t0);
+        let initial = dl.expect("deadline armed");
+
+        // Simulate 2ms datagram wakeups arriving while pending reliable data exists.
+        update_retransmit_deadline(&mut dl, true, t0 + Duration::from_millis(2));
+        update_retransmit_deadline(&mut dl, true, t0 + Duration::from_millis(10));
+        assert_eq!(dl, Some(initial), "armed deadline must never be pushed forward");
+
+        // Clearing pending work disarms deadline.
+        update_retransmit_deadline(&mut dl, false, t0 + Duration::from_millis(12));
+        assert_eq!(dl, None);
+    }
+
+    #[tokio::test]
+    async fn stream1_retransmit_fires_during_active_2ms_datagram_traffic() {
+        use core_proto::{
+            derive_psk_bytes, initiate_0rtt, random_session_id, RelayRegisterPayload,
+        };
+
+        let server_priv_pub = core_proto::generate_noise_static_keypair();
+        let (server_priv, server_pub) = server_priv_pub;
+        let hub = RelayHub::new("retrans-test-tok".to_string());
+        let psk = derive_psk_bytes("retrans-test-tok");
+        let srv_sock = bind_noise_udp_socket("127.0.0.1:0".parse().unwrap()).unwrap();
+        let srv_addr = srv_sock.local_addr().unwrap();
+        let (stx, srx) = watch::channel(false);
+        let srv_task = tokio::spawn(run_noise_udp_listener(
+            srv_sock,
+            server_priv,
+            server_pub,
+            Arc::clone(&hub),
+            srx,
+        ));
+
+        let now_ms = unix_now_ms();
+        // Host registers Control + Media (receives reliable stream1 reply; never ACKs it while sending 2ms dgrams).
+        let h_ctrl = RelayRegisterPacket {
+            role: core_proto::Role::Host,
+            channel: core_proto::Channel::Control,
+            payload: RelayRegisterPayload {
+                room_id: "room-rt".into(),
+                relay_token: String::new(),
+                conn_id: 0,
+            },
+        }
+        .encode()
+        .unwrap();
+        let h_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (h_pend, h_init) =
+            initiate_0rtt(&server_pub, &psk, random_session_id(), now_ms, &h_ctrl).unwrap();
+        h_sock.send_to(&h_init, srv_addr).await.unwrap();
+        let mut buf = [0u8; 2048];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), h_sock.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let (h_keys, _, _) = h_pend.complete_handshake(&buf[..n]).unwrap();
+        let mut h_cipher = NoiseDataCipher::new(h_keys);
+
+        // Client registers Control so Host can register Media.
+        let c_ctrl = RelayRegisterPacket {
+            role: core_proto::Role::Client,
+            channel: core_proto::Channel::Control,
+            payload: RelayRegisterPayload {
+                room_id: "room-rt".into(),
+                relay_token: String::new(),
+                conn_id: 55,
+            },
+        }
+        .encode()
+        .unwrap();
+        let c_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (c_pend, c_init) =
+            initiate_0rtt(&server_pub, &psk, random_session_id(), now_ms, &c_ctrl).unwrap();
+        c_sock.send_to(&c_init, srv_addr).await.unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), c_sock.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let (c_keys, _, _) = c_pend.complete_handshake(&buf[..n]).unwrap();
+        let mut c_cipher = NoiseDataCipher::new(c_keys);
+
+        // Host queues Media registration on stream1 so relay queues RegisteredWaiting reply on stream1.
+        let mut h_m = ReliableStreamEndpoint::new(NOISE_STREAM_RELIABLE_MEDIA);
+        h_m.queue_message(
+            &RelayRegisterPacket {
+                role: core_proto::Role::Host,
+                channel: core_proto::Channel::Media,
+                payload: RelayRegisterPayload {
+                    room_id: "room-rt".into(),
+                    relay_token: String::new(),
+                    conn_id: 0,
+                },
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+        for raw in h_m.drain_send_packets(Instant::now(), 8) {
+            let p = h_cipher.encrypt_packet(NOISE_INNER_REL_DATA, &raw).unwrap();
+            h_sock.send_to(&p, srv_addr).await.unwrap();
+        }
+
+        // Flood 2ms inbound packets/datagrams (without sending REL_ACK for stream1) and verify
+        // relay retransmits the unacked stream1 RegisteredWaiting frame within 1.5s.
+        let mut stream1_data_rx = 0usize;
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(1500);
+        let mut tick = tokio::time::interval(Duration::from_millis(2));
+        while stream1_data_rx < 2 && Instant::now() < deadline {
+            tokio::select! {
+                _ = tick.tick() => {
+                    if let Ok(p) = h_cipher.encrypt_packet(NOISE_INNER_MEDIA_DGRAM, b"x") {
+                        let _ = h_sock.try_send_to(&p, srv_addr);
+                    }
+                    if let Ok(p) = c_cipher.encrypt_packet(NOISE_INNER_MEDIA_DGRAM, b"y") {
+                        let _ = c_sock.try_send_to(&p, srv_addr);
+                    }
+                }
+                res = h_sock.recv_from(&mut buf) => {
+                    if let Ok((len, _)) = res {
+                        if let Ok((NOISE_INNER_REL_DATA, body)) =
+                            h_cipher.decrypt_packet(&buf[..len], Instant::now())
+                        {
+                            if let Some(frame) = RelDataFrame::decode(&body) {
+                                if frame.stream_id == NOISE_STREAM_RELIABLE_MEDIA {
+                                    stream1_data_rx += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            stream1_data_rx >= 2,
+            "expected stream1 retransmit during 2ms datagram traffic, got {stream1_data_rx} frames"
+        );
+
+        let _ = stx.send(true);
+        let _ = srv_task.await;
     }
 }

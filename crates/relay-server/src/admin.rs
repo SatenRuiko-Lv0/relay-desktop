@@ -366,9 +366,10 @@ async fn handle_admin_conn(
                 None => generate_hex_token_256(),
             };
 
-            // Persist relay.toml on a blocking thread BEFORE mutating live hub state so disk
-            // write failures never desync memory and disk.
+            // Persist relay.toml and commit live hub token under cfg_arc lock so concurrent
+            // rotate-token requests can never invert disk vs memory token state.
             let cfg_arc = Arc::clone(&state.config);
+            let hub_for_persist = Arc::clone(&state.hub);
             let cfg_path = state.config_path.clone();
             let token_for_persist = next_token.clone();
             let persist_res = tokio::task::spawn_blocking(move || -> Result<(String, Option<String>)> {
@@ -387,7 +388,8 @@ async fn handle_admin_conn(
                 if let Some(ref path) = cfg_path {
                     next_cfg.write_atomic(path)?;
                 }
-                cfg.relay_token = token_for_persist;
+                cfg.relay_token = token_for_persist.clone();
+                hub_for_persist.set_token(token_for_persist);
                 Ok((cfg_uri, key_uri))
             })
             .await;
@@ -416,7 +418,6 @@ async fn handle_admin_conn(
                 }
             };
 
-            state.hub.set_token(next_token.clone());
             let kicked_sessions = if payload.kick_existing {
                 state.hub.kick_all()
             } else {

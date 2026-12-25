@@ -525,6 +525,7 @@ backup_file_atomic() {
 
 rollback_and_exit() {
   local reason="$1"
+  local need_restart=0
   echo "Error: ${reason}" >&2
   journalctl -u relay-server.service -n 30 --no-pager >&2 || true
   if [[ "$HAVE_BIN_BACKUP" -eq 1 && -f "$BIN_BACKUP" ]]; then
@@ -532,22 +533,40 @@ rollback_and_exit() {
     STAGE_BIN="${INSTALL_BIN}.rb.$$"
     if install -m 0755 "$BIN_BACKUP" "$STAGE_BIN" && mv -f "$STAGE_BIN" "$INSTALL_BIN"; then
       STAGE_BIN=""
-      if [[ "$HAVE_CFG_BACKUP" -eq 1 && -f "$CFG_BACKUP" ]]; then
-        echo "[rollback] Restoring previous config from ${CFG_BACKUP}..." >&2
-        STAGE_CFG="${CONFIG_FILE}.rb.$$"
-        if (umask 077 && cp -p "$CFG_BACKUP" "$STAGE_CFG") && chmod 0600 "$STAGE_CFG"; then
-          if [[ "$RUN_HOST_HOOKS" -eq 1 ]]; then
-            chown "${RELAY_USER}:${RELAY_USER}" "$STAGE_CFG" || true
-          fi
-          if mv -f "$STAGE_CFG" "$CONFIG_FILE"; then
-            STAGE_CFG=""
-          fi
-        fi
-      fi
-      systemctl restart relay-server.service || true
+      need_restart=1
     fi
   fi
+  if [[ "$HAVE_CFG_BACKUP" -eq 1 && -f "$CFG_BACKUP" ]]; then
+    echo "[rollback] Restoring previous config from ${CFG_BACKUP}..." >&2
+    STAGE_CFG="${CONFIG_FILE}.rb.$$"
+    if (umask 077 && cp -p "$CFG_BACKUP" "$STAGE_CFG") && chmod 0600 "$STAGE_CFG"; then
+      if [[ "$RUN_HOST_HOOKS" -eq 1 ]]; then
+        chown "${RELAY_USER}:${RELAY_USER}" "$STAGE_CFG" || true
+      fi
+      if mv -f "$STAGE_CFG" "$CONFIG_FILE"; then
+        STAGE_CFG=""
+        need_restart=1
+      fi
+    fi
+  fi
+  if [[ "$need_restart" -eq 1 ]]; then
+    systemctl restart relay-server.service || true
+  fi
   exit 1
+}
+
+run_show_key_migrate() {
+  if [[ "$RUN_HOST_HOOKS" -eq 1 ]]; then
+    chown "${RELAY_USER}:${RELAY_USER}" "$EFFECTIVE_CONFIG_DIR" "$CONFIG_FILE"
+    chmod 0600 "$CONFIG_FILE"
+    if command -v runuser >/dev/null 2>&1; then
+      runuser -u "$RELAY_USER" -- "$INSTALL_BIN" show-key --config "$CONFIG_FILE" --migrate-udp-only
+    else
+      su -s /bin/sh "$RELAY_USER" -c "\"$INSTALL_BIN\" show-key --config \"$CONFIG_FILE\" --migrate-udp-only"
+    fi
+  else
+    "$INSTALL_BIN" show-key --config "$CONFIG_FILE" --migrate-udp-only
+  fi
 }
 
 if [[ -n "$LOCAL_BIN" ]]; then
@@ -712,7 +731,7 @@ if [[ "$NEEDS_INIT" -eq 1 ]]; then
   echo "[install] Configured geo_policy = \"${GEO_POLICY}\" in ${CONFIG_FILE}."
 else
   echo "[install] Migrating/preserving existing config at ${CONFIG_FILE} (single-port Noise-UDP 0-RTT)..."
-  if "$INSTALL_BIN" show-key --config "$CONFIG_FILE" --migrate-udp-only; then
+  if run_show_key_migrate; then
     echo "[install] Ready: paste your domain + key_uri above into PC & Android clients."
   else
     echo "Warning: show-key migration returned non-zero; continuing." >&2
@@ -781,13 +800,13 @@ if [[ "$RUN_HOST_HOOKS" -eq 1 ]]; then
   if [[ -d /etc/sysctl.d ]]; then
     cat >/etc/sysctl.d/99-relay-desktop.conf <<'SYSCTL'
 # relay-desktop low-latency UDP transport tuning
-net.core.default_qdisc = fq
-net.ipv4.tcp_congestion_control = bbr
 net.core.rmem_max = 16777216
 net.core.wmem_max = 16777216
 net.core.rmem_default = 262144
 net.core.wmem_default = 262144
 net.core.netdev_max_backlog = 16384
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
 SYSCTL
     if ! sysctl -p /etc/sysctl.d/99-relay-desktop.conf >/dev/null; then
       echo "Warning: some sysctl parameters in /etc/sysctl.d/99-relay-desktop.conf could not be applied (continuing)." >&2

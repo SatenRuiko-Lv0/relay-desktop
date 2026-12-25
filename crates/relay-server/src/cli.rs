@@ -739,7 +739,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 ),
                 (None, Some(qv6)) => println!(
                     "relay-server ready wss={} quic={} quic_v6={} admin={}",
-                    running.wss_addr, qv6, running.quic_addr, running.admin_addr
+                    running.wss_addr, running.quic_addr, qv6, running.admin_addr
                 ),
                 (None, None) => println!(
                     "relay-server ready wss={} quic={} admin={}",
