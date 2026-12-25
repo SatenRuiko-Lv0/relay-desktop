@@ -168,15 +168,19 @@ data class ViewportTransform(
         val base = computeAspectFitRect(safeViewW, safeViewH, safeVidW, safeVidH, safeInsetL, safeInsetR)
         val maxPanY = max(0f, (base.height * safeScale - safeViewH) * 0.5f)
 
-        val safePanX = if (safeScale <= MIN_SCALE + 1e-4f || !panX.isFinite() || base.width * safeScale <= safeViewW) {
+        val safePanX = if (safeScale <= MIN_SCALE + 1e-4f || !panX.isFinite()) {
             0f
         } else {
             val cx = safeViewW * 0.5f
             val zoomedLeft0 = cx + (base.left - cx) * safeScale
             val zoomedRight0 = cx + (base.left + base.width - cx) * safeScale
-            val minPanX = (safeViewW - zoomedRight0).coerceAtMost(0f)
-            val maxPanX = (-zoomedLeft0).coerceAtLeast(0f)
-            panX.coerceIn(minPanX, maxPanX)
+            if (zoomedLeft0 >= 0f && zoomedRight0 <= safeViewW) {
+                0f
+            } else {
+                val minPanX = (safeViewW - zoomedRight0).coerceAtMost(0f)
+                val maxPanX = (-zoomedLeft0).coerceAtLeast(0f)
+                panX.coerceIn(minPanX, maxPanX)
+            }
         }
         val safePanY = if (safeScale <= MIN_SCALE + 1e-4f || !panY.isFinite()) {
             0f

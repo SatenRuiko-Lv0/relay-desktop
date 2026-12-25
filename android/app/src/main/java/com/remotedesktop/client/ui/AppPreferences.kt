@@ -52,6 +52,7 @@ data class AppUiSettings(
     val previewQuality: String = "hd", // "standard" | "hd" | "ultra"
     val enableHomeLiveVideoStream: Boolean = true,
     val enableRemoteAudio: Boolean = true,
+    val autoClipboardSync: Boolean = true,
 ) {
     fun toTouchSettings(): TouchSettings = TouchSettings(
         pointerSensitivity = cursorSensitivity,
@@ -154,6 +155,7 @@ class AppPreferences(context: Context) {
             .putString("preview_quality", next.previewQuality)
             .putBoolean("enable_home_live_video_stream", next.enableHomeLiveVideoStream)
             .putBoolean("enable_remote_audio", next.enableRemoteAudio)
+            .putBoolean("auto_clipboard_sync", next.autoClipboardSync)
             .apply()
     }
 
@@ -265,6 +267,7 @@ class AppPreferences(context: Context) {
             },
             enableHomeLiveVideoStream = prefs.getBoolean("enable_home_live_video_stream", true),
             enableRemoteAudio = prefs.getBoolean("enable_remote_audio", true),
+            autoClipboardSync = prefs.getBoolean("auto_clipboard_sync", true),
         )
     }
 

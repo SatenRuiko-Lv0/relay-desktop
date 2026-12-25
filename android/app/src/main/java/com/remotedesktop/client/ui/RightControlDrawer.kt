@@ -36,7 +36,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -45,7 +47,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import kotlinx.coroutines.flow.StateFlow
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
@@ -117,6 +121,7 @@ internal fun UuRightControlDrawer(
     pressTracker: ShortcutPressTracker,
     onToggleInputMode: (InputMode) -> Unit,
     onUpdateTouchSettings: (TouchSettings) -> Unit,
+    onPreviewTouchSettings: ((TouchSettings) -> Unit)? = null,
     onToggleOrientation: () -> Unit,
     maxDisplayRefreshHz: Int = 60,
     activeVideoFps: Int = 0,
@@ -134,16 +139,30 @@ internal fun UuRightControlDrawer(
     videoHeight: Int = 0,
     isHostLocked: Boolean = false,
     hevcSupported: Boolean = false,
+    liveStatsFlow: StateFlow<FfiSessionStats>? = null,
+    liveRenderedFpsFlow: StateFlow<Double?>? = null,
 ) {
     val haptic = LocalHapticFeedback.current
     var currentPage by remember { mutableStateOf(DrawerPage.HOME) }
-    val activeTransport = resolveActiveTransport(sessionState, stats)
-    val directActive = isDirectPathActive(stats, activeTransport)
-    val transportColor = resolveTransportAccentColor(stats, activeTransport)
-    val transportLabel = formatTransportLabel(activeTransport, stats.directPath)
-    val totalTrafficMb = formatBytesMb(stats.rxBytes + stats.txBytes)
-    val displayRttMs = resolveDisplayRttMs(stats)
-    val displayFps = renderedFps?.takeIf { it > 0.0 } ?: stats.rxFps
+    val effStats = liveStatsFlow?.collectAsState()?.value ?: stats
+    val effRenderedFps = if (liveRenderedFpsFlow != null) {
+        liveRenderedFpsFlow.collectAsState().value
+    } else {
+        renderedFps
+    }
+    val activeTransport = resolveActiveTransport(sessionState, effStats)
+    val directActive = isDirectPathActive(effStats, activeTransport)
+    val transportColor = resolveTransportAccentColor(effStats, activeTransport)
+    val transportLabel = formatTransportLabel(activeTransport, effStats.directPath)
+    val totalTrafficMb = formatBytesMb(effStats.rxBytes + effStats.txBytes)
+    val displayRttMs = resolveDisplayRttMs(effStats)
+    val displayFps = effRenderedFps?.takeIf { it > 0.0 } ?: effStats.rxFps
+    var draftPointerSensitivity by remember(touchSettings.pointerSensitivity) {
+        mutableFloatStateOf(touchSettings.pointerSensitivity)
+    }
+    var draftScrollSpeed by remember(touchSettings.scrollSpeed) {
+        mutableFloatStateOf(touchSettings.scrollSpeed)
+    }
     val baseDensity = LocalDensity.current
     val drawerDensity = remember(baseDensity.density, baseDensity.fontScale) {
         Density(baseDensity.density, baseDensity.fontScale.coerceIn(0.90f, 1.05f))
@@ -170,7 +189,18 @@ internal fun UuRightControlDrawer(
                 end = drawerEndInset,
             )
             .testTag("RightControlDrawer")
-            .pointerInput(Unit) {},
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Main)
+                        event.changes.forEach { ch ->
+                            if (!ch.isConsumed) {
+                                ch.consume()
+                            }
+                        }
+                    }
+                }
+            },
     ) {
         RemoteLiquidGlassSurface(
             shape = OverlayGlassCardShape26,
@@ -854,15 +884,22 @@ internal fun UuRightControlDrawer(
                                 ) {
                                     Text("指针灵敏度", color = Color(0xFFE5E7EB), fontSize = 12.sp)
                                     Text(
-                                        "${"%.1f".format(touchSettings.pointerSensitivity)}x",
+                                        "${"%.1f".format(draftPointerSensitivity)}x",
                                         color = Color.White,
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.SemiBold,
                                     )
                                 }
                                 LiquidSlider(
-                                    value = touchSettings.pointerSensitivity,
-                                    onValueChange = { onUpdateTouchSettings(touchSettings.copy(pointerSensitivity = it)) },
+                                    value = draftPointerSensitivity,
+                                    onValueChange = { next ->
+                                        draftPointerSensitivity = next
+                                        onPreviewTouchSettings?.invoke(touchSettings.copy(pointerSensitivity = next))
+                                    },
+                                    onValueChangeFinished = { final ->
+                                        draftPointerSensitivity = final
+                                        onUpdateTouchSettings(touchSettings.copy(pointerSensitivity = final))
+                                    },
                                     valueRange = 0.5f..2.5f,
                                     backdrop = drawerControlBackdrop,
                                     darkSurface = true,
@@ -876,15 +913,22 @@ internal fun UuRightControlDrawer(
                                 ) {
                                     Text("滚轮速度", color = Color(0xFFE5E7EB), fontSize = 12.sp)
                                     Text(
-                                        "${"%.1f".format(touchSettings.scrollSpeed)}x",
+                                        "${"%.1f".format(draftScrollSpeed)}x",
                                         color = Color.White,
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.SemiBold,
                                     )
                                 }
                                 LiquidSlider(
-                                    value = touchSettings.scrollSpeed,
-                                    onValueChange = { onUpdateTouchSettings(touchSettings.copy(scrollSpeed = it)) },
+                                    value = draftScrollSpeed,
+                                    onValueChange = { next ->
+                                        draftScrollSpeed = next
+                                        onPreviewTouchSettings?.invoke(touchSettings.copy(scrollSpeed = next))
+                                    },
+                                    onValueChangeFinished = { final ->
+                                        draftScrollSpeed = final
+                                        onUpdateTouchSettings(touchSettings.copy(scrollSpeed = final))
+                                    },
                                     valueRange = 0.5f..3.0f,
                                     backdrop = drawerControlBackdrop,
                                     darkSurface = true,
@@ -974,7 +1018,7 @@ internal fun UuRightControlDrawer(
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                     }
-                                    if (stats.directControlActive) {
+                                    if (effStats.directControlActive) {
                                         Box(
                                             modifier = Modifier
                                                 .clip(ContinuousCapsule)

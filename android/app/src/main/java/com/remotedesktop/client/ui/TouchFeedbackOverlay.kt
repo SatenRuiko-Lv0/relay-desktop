@@ -1,5 +1,6 @@
 package com.remotedesktop.client.ui
 
+import android.os.SystemClock
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
@@ -49,7 +50,7 @@ fun TouchFeedbackOverlay(
     onPruneExpired: (nowMs: Long) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var frameNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var frameNowMs by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     val hasEvents = feedbackEvents.isNotEmpty()
     val latestEvents by rememberUpdatedState(feedbackEvents)
     val latestOnPrune by rememberUpdatedState(onPruneExpired)
@@ -57,7 +58,7 @@ fun TouchFeedbackOverlay(
     LaunchedEffect(hasEvents) {
         while (hasEvents && latestEvents.isNotEmpty()) {
             withFrameNanos {
-                val now = System.currentTimeMillis()
+                val now = SystemClock.elapsedRealtime()
                 frameNowMs = now
                 if (latestEvents.any { (now - it.timestampMs) >= 460L }) {
                     latestOnPrune(now)

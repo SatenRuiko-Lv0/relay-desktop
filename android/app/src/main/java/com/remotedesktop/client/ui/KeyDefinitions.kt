@@ -391,6 +391,20 @@ object AndroidKeyMapper {
         KeyEvent.KEYCODE_PAGE_UP -> 0xE049u.toUShort() to 0x21u.toUShort()
         KeyEvent.KEYCODE_PAGE_DOWN -> 0xE051u.toUShort() to 0x22u.toUShort()
         KeyEvent.KEYCODE_SPACE -> 0x0039u.toUShort() to 0x20u.toUShort()
+        KeyEvent.KEYCODE_CTRL_LEFT -> 0x001Du.toUShort() to 0xA2u.toUShort()
+        KeyEvent.KEYCODE_CTRL_RIGHT -> 0xE01Du.toUShort() to 0xA3u.toUShort()
+        KeyEvent.KEYCODE_SHIFT_LEFT -> 0x002Au.toUShort() to 0xA0u.toUShort()
+        KeyEvent.KEYCODE_SHIFT_RIGHT -> 0x0036u.toUShort() to 0xA1u.toUShort()
+        KeyEvent.KEYCODE_ALT_LEFT -> 0x0038u.toUShort() to 0xA4u.toUShort()
+        KeyEvent.KEYCODE_ALT_RIGHT -> 0xE038u.toUShort() to 0xA5u.toUShort()
+        KeyEvent.KEYCODE_META_LEFT -> 0xE05Bu.toUShort() to 0x5Bu.toUShort()
+        KeyEvent.KEYCODE_META_RIGHT -> 0xE05Cu.toUShort() to 0x5Cu.toUShort()
+        in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z ->
+            ShortcutCatalog.asciiToScancodeVk(('A'.code + (keyCode - KeyEvent.KEYCODE_A)).toChar())
+        in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 ->
+            ShortcutCatalog.asciiToScancodeVk(('0'.code + (keyCode - KeyEvent.KEYCODE_0)).toChar())
+        in KeyEvent.KEYCODE_F1..KeyEvent.KEYCODE_F12 ->
+            ShortcutCatalog.functionKeys.getOrNull(keyCode - KeyEvent.KEYCODE_F1)?.let { it.scancode to it.vk }
         else -> null
     }
 }

@@ -31,6 +31,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import com.kyant.capsule.ContinuousCapsule
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -78,6 +81,7 @@ import com.remotedesktop.client.input.TouchFeedbackType
 import com.remotedesktop.client.input.TouchSettings
 import com.remotedesktop.client.input.ViewportTransform
 import com.remotedesktop.client.media.MediaPipeline
+import com.remotedesktop.client.ui.icons.GlassIcons
 import com.remotedesktop.client.ui.liquid.LiquidGlassActionButton
 import com.remotedesktop.client.ui.liquid.LiquidGlassDialog
 import com.remotedesktop.client.ui.theme.AppTheme
@@ -131,62 +135,13 @@ fun RemoteDesktopApp(
     onDismissPendingDeepLink: () -> Unit = {},
 ) {
     val sessionState by rustBridge.sessionState.collectAsState()
-    val deviceId by rustBridge.deviceId.collectAsState()
-    val pairedHosts by rustBridge.pairedHosts.collectAsState()
-    val onlineHosts by rustBridge.onlineHosts.collectAsState()
-    val hostPreviews by rustBridge.hostPreviews.collectAsState()
-    val isDiscoveringHosts by rustBridge.isDiscoveringHosts.collectAsState()
-    val savedRelayUri by rustBridge.savedRelayUri.collectAsState()
-    val savedRelayAddr by rustBridge.savedRelayAddr.collectAsState()
-    val savedRelayKeyUri by rustBridge.savedRelayKeyUri.collectAsState()
-    val fecMode by rustBridge.fecMode.collectAsState()
-    val transportMode by rustBridge.transportMode.collectAsState()
-    val importedRelayConfig by rustBridge.importedRelayConfig.collectAsState()
-    val statusMessage by rustBridge.statusMessage.collectAsState()
-    val lastError by rustBridge.lastError.collectAsState()
-    val videoConfig by rustBridge.videoConfig.collectAsState()
-    val activeHostName by rustBridge.activeHostName.collectAsState()
-    val activeRoomId by rustBridge.activeRoomId.collectAsState()
-    val reportedMonitors by rustBridge.monitors.collectAsState()
-    val knownHostMonitors by rustBridge.knownHostMonitors.collectAsState()
-    val activeMonitorIndex by rustBridge.activeMonitorIndex.collectAsState()
-    val decodedVideoSize by decodedVideoSizeFlow.collectAsState()
-    val p2pEnabled by rustBridge.p2pEnabled.collectAsState()
-    val relayGeoPolicy by rustBridge.relayGeoPolicy.collectAsState()
     val uiSettings by appPreferences.settings.collectAsState()
-    val connectionHistory by appPreferences.history.collectAsState()
-    val hostPrefs by appPreferences.hostPrefs.collectAsState()
+    val activeRoomId by rustBridge.activeRoomId.collectAsState()
     val silentActionInProgress by rustBridge.silentActionInProgress.collectAsState()
-    val hostLockState by rustBridge.hostLockState.collectAsState()
     val isPreviewSession by rustBridge.isPreviewSession.collectAsState()
-    val previewRoomId by rustBridge.previewRoomId.collectAsState()
-    val videoDualAtlas by rustBridge.videoDualAtlas.collectAsState()
-    val firstFrameRendered by mediaPipeline.firstFrameRenderedFlow.collectAsState()
-    val livePreviewIsDirect by remember(rustBridge, isPreviewSession, sessionState) {
-        rustBridge.stats
-            .map { st ->
-                if (!isPreviewSession || sessionState !is FfiSessionState.Connected) {
-                    null
-                } else {
-                    when {
-                        st.directPath != FfiDirectPathKind.NONE || isLanDirectTransport(st.activeTransport) -> true
-                        st.activeTransport != null -> false
-                        else -> null
-                    }
-                }
-            }
-            .distinctUntilChanged()
-    }.collectAsState(initial = null)
     val context = LocalContext.current
     val unlockStore = remember(context) { SecureUnlockCredentialStore(context) }
     var unlockStoreVersion by remember { mutableIntStateOf(0) }
-    val savedUnlockHostCount = remember(unlockStoreVersion) { unlockStore.savedHostCount() }
-    val savedUnlockHostKeys = remember(unlockStoreVersion, onlineHosts, pairedHosts) {
-        buildSet {
-            onlineHosts.forEach { if (unlockStore.hasCredential(it.roomId)) add(it.roomId) }
-            pairedHosts.forEach { if (unlockStore.hasCredential(it.roomId)) add(it.roomId) }
-        }
-    }
 
     val showStreamView = !silentActionInProgress && !isPreviewSession && when (sessionState) {
         is FfiSessionState.Connecting,
@@ -197,11 +152,15 @@ fun RemoteDesktopApp(
         is FfiSessionState.Reconnecting -> true
         else -> false
     }
-    val activeHostIsAndroid = remember(activeRoomId, onlineHosts) {
-        val matched = onlineHosts.firstOrNull { it.roomId == activeRoomId }
-        matched?.platform?.equals("android", ignoreCase = true) == true ||
-            activeRoomId?.startsWith("mob-") == true
-    }
+    val activeHostIsAndroid by remember(rustBridge, activeRoomId) {
+        rustBridge.onlineHosts
+            .map { list ->
+                val matched = list.firstOrNull { it.roomId == activeRoomId }
+                matched?.platform?.equals("android", ignoreCase = true) == true ||
+                    activeRoomId?.startsWith("mob-") == true
+            }
+            .distinctUntilChanged()
+    }.collectAsState(initial = activeRoomId?.startsWith("mob-") == true)
 
     LaunchedEffect(showStreamView, uiSettings.autoLandscape, activeHostIsAndroid) {
         onSessionActiveChanged(showStreamView, uiSettings.autoLandscape && !activeHostIsAndroid)
@@ -217,6 +176,7 @@ fun RemoteDesktopApp(
         uiSettings.scrollSpeed,
         uiSettings.naturalScroll,
         uiSettings.zoomFollowsCursor,
+        showStreamView,
     ) {
         if (!showStreamView) {
             touchEngine.setInputMode(uiSettings.defaultInputMode)
@@ -233,183 +193,41 @@ fun RemoteDesktopApp(
         immersiveDarkStatus = showStreamView,
     ) {
         if (showStreamView) {
-            RemoteSessionScreen(
+            RemoteSessionHost(
                 rustBridge = rustBridge,
                 mediaPipeline = mediaPipeline,
                 cursorModel = cursorModel,
                 touchEngine = touchEngine,
+                appPreferences = appPreferences,
                 touchFeedbackEvents = touchFeedbackEvents,
+                decodedVideoSizeFlow = decodedVideoSizeFlow,
                 sessionState = sessionState,
-                transportMode = transportMode,
+                uiSettings = uiSettings,
+                activeRoomId = activeRoomId,
+                activeHostIsAndroid = activeHostIsAndroid,
                 isLandscape = isLandscape,
                 isInMultiWindowMode = isInMultiWindowMode,
                 maxDisplayRefreshHz = maxDisplayRefreshHz,
                 onTargetFpsChanged = onTargetFpsChanged,
                 onToggleOrientation = onToggleOrientation,
-                videoConfig = videoConfig,
-                videoWidth = (decodedVideoSize?.first ?: videoConfig?.width?.toInt() ?: 1920).coerceAtLeast(1),
-                videoHeight = (decodedVideoSize?.second ?: videoConfig?.height?.toInt() ?: 1080).coerceAtLeast(1),
-                currentHostName = activeRoomId?.let { hostPrefs[it]?.alias?.takeIf(String::isNotBlank) }
-                    ?: activeHostName
-                    ?: activeRoomId
-                    ?: "当前主机",
-                activeRoomId = activeRoomId,
-                activeHostPref = activeRoomId?.let { hostPrefs[it] },
-                defaultResolutionMode = uiSettings.defaultResolutionMode,
-                defaultBitrateKbps = uiSettings.defaultBitrateKbps,
-                reportedMonitors = reportedMonitors,
-                activeMonitorIndex = activeMonitorIndex,
-                onlineHosts = onlineHosts,
-                showConnectionHud = uiSettings.showConnectionHud,
-                onToggleShowConnectionHud = { enabled ->
-                    appPreferences.updateSettings { it.copy(showConnectionHud = enabled) }
-                },
-                remoteAudioEnabled = uiSettings.enableRemoteAudio,
-                onToggleRemoteAudio = { enabled ->
-                    appPreferences.updateSettings { it.copy(enableRemoteAudio = enabled) }
-                },
-                showVirtualMouseWheel = uiSettings.showVirtualMouseWheel,
-                onToggleVirtualMouseWheel = { enabled ->
-                    appPreferences.updateSettings { it.copy(showVirtualMouseWheel = enabled) }
-                },
-                showLeftMouseButtons = uiSettings.showLeftMouseButtons,
-                onToggleLeftMouseButtons = { enabled ->
-                    appPreferences.updateSettings { it.copy(showLeftMouseButtons = enabled) }
-                },
-                keyboardDockedTop = uiSettings.keyboardDockedTop,
-                onToggleKeyboardDock = {
-                    appPreferences.updateSettings { it.copy(keyboardDockedTop = !it.keyboardDockedTop) }
-                },
-                sidebarVerticalBias = uiSettings.sidebarVerticalBias,
-                onAdjustVerticalBias = { bias ->
-                    appPreferences.updateSettings {
-                        it.copy(
-                            sidebarVerticalBias = bias.coerceIn(0f, 1f),
-                            radialMouseNormY = bias.coerceIn(0f, 1f),
-                        )
-                    }
-                },
-                radialMouseNormX = uiSettings.radialMouseNormX,
-                radialMouseNormY = uiSettings.radialMouseNormY,
-                onUpdateRadialMouseNormPos = { nx, ny ->
-                    appPreferences.updateSettings {
-                        it.copy(radialMouseNormX = nx, radialMouseNormY = ny)
-                    }
-                },
-                quickShortcutsJson = uiSettings.quickShortcutsJson,
-                onUpdateQuickShortcutsJson = { json ->
-                    appPreferences.updateSettings { it.copy(quickShortcutsJson = json) }
-                },
-                unlockStore = unlockStore,
-                onUnlockStoreChanged = { unlockStoreVersion++ },
                 onPushClipboard = onPushClipboard,
                 stickyModifierTracker = stickyModifierTracker,
-                onPersistTouchSettings = { mode, ts ->
-                    appPreferences.updateSettings {
-                        it.copy(
-                            defaultInputMode = mode,
-                            cursorSensitivity = ts.pointerSensitivity,
-                            scrollSpeed = ts.scrollSpeed,
-                            naturalScroll = ts.naturalScroll,
-                            zoomFollowsCursor = ts.cursorFollowOnZoom,
-                        )
-                    }
-                },
-                p2pEnabled = p2pEnabled,
-                isAndroidHost = activeHostIsAndroid,
+                unlockStore = unlockStore,
+                onUnlockStoreChanged = { unlockStoreVersion++ },
             )
         } else {
-            MainShell(
-                deviceId = deviceId,
-                sessionState = sessionState,
-                transportMode = transportMode,
-                savedRelayUri = savedRelayUri,
-                importedRelayConfig = importedRelayConfig,
-                onlineHosts = onlineHosts,
-                hostPreviews = hostPreviews,
-                hostPrefs = hostPrefs,
-                savedUnlockHostKeys = savedUnlockHostKeys,
-                silentActionInProgress = silentActionInProgress,
-                onUpdateHostPrefs = { roomId, block -> appPreferences.updateHostPrefs(roomId, block) },
-                onSaveHostUnlockPassword = { roomId, pwd ->
-                    val ok = unlockStore.saveCredential(roomId, pwd)
-                    if (ok) unlockStoreVersion++
-                    ok
-                },
-                onClearHostUnlockPassword = { roomId ->
-                    unlockStore.clearCredential(roomId)
-                    unlockStoreVersion++
-                },
-                onLoadHostUnlockPassword = { roomId ->
-                    unlockStore.loadCredential(roomId)
-                },
-                onExecuteHostPowerAction = { host, action, cb ->
-                    rustBridge.executeOutOfSessionSystemAction(host, action, cb)
-                },
-                isDiscoveringHosts = isDiscoveringHosts,
-                pairedHosts = pairedHosts,
-                connectionHistory = connectionHistory,
-                statusMessage = statusMessage,
-                lastError = lastError,
-                uiSettings = uiSettings,
-                onUpdateUiSettings = { block -> appPreferences.updateSettings(block) },
-                onSaveRelayUri = { uri -> rustBridge.saveRelayConfigUri(uri) },
-                onClearRelayUri = { rustBridge.clearSavedRelayConfig() },
-                savedRelayAddr = savedRelayAddr,
-                savedRelayKeyUri = savedRelayKeyUri,
-                onSaveRelayAddrAndKey = { addr, key -> rustBridge.saveRelayAddrAndKey(addr, key) },
-                fecMode = fecMode,
-                onSelectFecMode = { mode -> rustBridge.setFecMode(mode) },
-                onRefreshOnlineHosts = { rustBridge.refreshOnlineHosts() },
-                onStartDirectoryWatch = { rustBridge.startDirectoryWatch() },
-                onStopDirectoryWatch = { rustBridge.stopDirectoryWatch() },
-                onConnectOnlineHost = { host -> rustBridge.connectOnlineHost(host) },
-                onConnectOnlineHostMonitor = { host, monitorIndex ->
-                    rustBridge.connectOnlineHost(host, targetMonitorIndex = monitorIndex)
-                },
-                onConnectPairedHost = { roomId -> rustBridge.connect(roomId) },
-                onRemovePairedHost = { roomId ->
-                    rustBridge.removePairedHost(roomId)
-                    appPreferences.removeHostPrefs(roomId)
-                    unlockStore.clearCredential(roomId)
-                    unlockStoreVersion++
-                },
-                onImportLegacyUri = { uri -> rustBridge.importUri(uri) },
-                onPairWithCode = { cfg, roomId, code, name ->
-                    rustBridge.pairWithCodeAndConnect(cfg, roomId, code, name)
-                },
-                onSetTransportMode = { mode -> rustBridge.setTransportMode(mode) },
-                onClearHistory = { appPreferences.clearHistory() },
-                onDeleteHistoryEntry = { entry -> appPreferences.removeHistoryEntry(entry.id, entry.connectedAtMs) },
-                onDismissError = { rustBridge.clearError() },
-                savedUnlockHostCount = savedUnlockHostCount,
-                onClearAllUnlockCredentials = {
-                    unlockStore.clearAll()
-                    unlockStoreVersion++
-                },
-                p2pEnabled = p2pEnabled,
-                onSelectNetworkMode = { p2pDirect -> rustBridge.selectSimplifiedNetworkMode(p2pDirect) },
-                relayGeoPolicy = relayGeoPolicy,
-                onRefreshRelayGeoPolicy = { rustBridge.refreshRelayGeoPolicy() },
-                onUpdateRelayGeoPolicy = { mode -> rustBridge.updateRelayGeoPolicy(mode) },
+            MainShellHost(
+                rustBridge = rustBridge,
                 mediaPipeline = mediaPipeline,
-                livePreviewRoomId = if (isPreviewSession) previewRoomId else null,
-                livePreviewDualAtlas = isPreviewSession && videoDualAtlas,
-                livePreviewFirstFrame = isPreviewSession && firstFrameRendered,
-                livePreviewVideoSize = decodedVideoSize ?: videoConfig?.let { it.width.toInt() to it.height.toInt() },
-                knownHostMonitors = knownHostMonitors,
-                livePreviewHostLocked = if (isPreviewSession && sessionState is FfiSessionState.Connected) hostLockState.locked else null,
-                livePreviewIsDirect = if (isPreviewSession && sessionState is FfiSessionState.Connected) livePreviewIsDirect else null,
-                onStartLivePreviewStream = { host, quality, preferDual ->
-                    rustBridge.startLivePreviewStream(host, quality, preferDual)
-                },
-                onStopLivePreviewStream = {
-                    rustBridge.stopLivePreviewStream()
-                },
-                onPreparePreviewHandoff = { snapshot ->
-                    rustBridge.setTransitionSnapshot(snapshot)
-                    mediaPipeline.beginSurfaceHandoff(1_500L)
-                },
+                appPreferences = appPreferences,
+                decodedVideoSizeFlow = decodedVideoSizeFlow,
+                sessionState = sessionState,
+                uiSettings = uiSettings,
+                isPreviewSession = isPreviewSession,
+                silentActionInProgress = silentActionInProgress,
+                unlockStore = unlockStore,
+                unlockStoreVersion = unlockStoreVersion,
+                onUnlockStoreChanged = { unlockStoreVersion++ },
             )
         }
 
@@ -431,6 +249,281 @@ fun RemoteDesktopApp(
             )
         }
     }
+}
+
+@Composable
+private fun RemoteSessionHost(
+    rustBridge: RustBridge,
+    mediaPipeline: MediaPipeline,
+    cursorModel: CursorStateModel,
+    touchEngine: TouchEngine,
+    appPreferences: AppPreferences,
+    touchFeedbackEvents: SharedFlow<TouchFeedbackEvent>,
+    decodedVideoSizeFlow: StateFlow<Pair<Int, Int>?>,
+    sessionState: FfiSessionState,
+    uiSettings: AppUiSettings,
+    activeRoomId: String?,
+    activeHostIsAndroid: Boolean,
+    isLandscape: Boolean,
+    isInMultiWindowMode: Boolean,
+    maxDisplayRefreshHz: Int,
+    onTargetFpsChanged: (Int) -> Unit,
+    onToggleOrientation: () -> Unit,
+    onPushClipboard: () -> Boolean,
+    stickyModifierTracker: StickyModifierTracker?,
+    unlockStore: SecureUnlockCredentialStore,
+    onUnlockStoreChanged: () -> Unit,
+) {
+    val onlineHosts by rustBridge.onlineHosts.collectAsState()
+    val transportMode by rustBridge.transportMode.collectAsState()
+    val videoConfig by rustBridge.videoConfig.collectAsState()
+    val activeHostName by rustBridge.activeHostName.collectAsState()
+    val reportedMonitors by rustBridge.monitors.collectAsState()
+    val activeMonitorIndex by rustBridge.activeMonitorIndex.collectAsState()
+    val decodedVideoSize by decodedVideoSizeFlow.collectAsState()
+    val p2pEnabled by rustBridge.p2pEnabled.collectAsState()
+    val hostPrefs by appPreferences.hostPrefs.collectAsState()
+
+    RemoteSessionScreen(
+        rustBridge = rustBridge,
+        mediaPipeline = mediaPipeline,
+        cursorModel = cursorModel,
+        touchEngine = touchEngine,
+        touchFeedbackEvents = touchFeedbackEvents,
+        sessionState = sessionState,
+        transportMode = transportMode,
+        isLandscape = isLandscape,
+        isInMultiWindowMode = isInMultiWindowMode,
+        maxDisplayRefreshHz = maxDisplayRefreshHz,
+        onTargetFpsChanged = onTargetFpsChanged,
+        onToggleOrientation = onToggleOrientation,
+        videoConfig = videoConfig,
+        videoWidth = (decodedVideoSize?.first ?: videoConfig?.width?.toInt() ?: 1920).coerceAtLeast(1),
+        videoHeight = (decodedVideoSize?.second ?: videoConfig?.height?.toInt() ?: 1080).coerceAtLeast(1),
+        currentHostName = activeRoomId?.let { hostPrefs[it]?.alias?.takeIf(String::isNotBlank) }
+            ?: activeHostName
+            ?: activeRoomId
+            ?: "当前主机",
+        activeRoomId = activeRoomId,
+        activeHostPref = activeRoomId?.let { hostPrefs[it] },
+        defaultResolutionMode = uiSettings.defaultResolutionMode,
+        defaultBitrateKbps = uiSettings.defaultBitrateKbps,
+        reportedMonitors = reportedMonitors,
+        activeMonitorIndex = activeMonitorIndex,
+        onlineHosts = onlineHosts,
+        showConnectionHud = uiSettings.showConnectionHud,
+        onToggleShowConnectionHud = { enabled ->
+            appPreferences.updateSettings { it.copy(showConnectionHud = enabled) }
+        },
+        remoteAudioEnabled = uiSettings.enableRemoteAudio,
+        onToggleRemoteAudio = { enabled ->
+            appPreferences.updateSettings { it.copy(enableRemoteAudio = enabled) }
+        },
+        showVirtualMouseWheel = uiSettings.showVirtualMouseWheel,
+        onToggleVirtualMouseWheel = { enabled ->
+            appPreferences.updateSettings { it.copy(showVirtualMouseWheel = enabled) }
+        },
+        showLeftMouseButtons = uiSettings.showLeftMouseButtons,
+        onToggleLeftMouseButtons = { enabled ->
+            appPreferences.updateSettings { it.copy(showLeftMouseButtons = enabled) }
+        },
+        keyboardDockedTop = uiSettings.keyboardDockedTop,
+        onToggleKeyboardDock = {
+            appPreferences.updateSettings { it.copy(keyboardDockedTop = !it.keyboardDockedTop) }
+        },
+        sidebarVerticalBias = uiSettings.sidebarVerticalBias,
+        onAdjustVerticalBias = { bias ->
+            appPreferences.updateSettings {
+                it.copy(
+                    sidebarVerticalBias = bias.coerceIn(0f, 1f),
+                    radialMouseNormY = bias.coerceIn(0f, 1f),
+                )
+            }
+        },
+        radialMouseNormX = uiSettings.radialMouseNormX,
+        radialMouseNormY = uiSettings.radialMouseNormY,
+        onUpdateRadialMouseNormPos = { nx, ny ->
+            appPreferences.updateSettings {
+                it.copy(radialMouseNormX = nx, radialMouseNormY = ny)
+            }
+        },
+        quickShortcutsJson = uiSettings.quickShortcutsJson,
+        onUpdateQuickShortcutsJson = { json ->
+            appPreferences.updateSettings { it.copy(quickShortcutsJson = json) }
+        },
+        unlockStore = unlockStore,
+        onUnlockStoreChanged = onUnlockStoreChanged,
+        onPushClipboard = onPushClipboard,
+        stickyModifierTracker = stickyModifierTracker,
+        onPersistTouchSettings = { mode, ts ->
+            appPreferences.updateSettings {
+                it.copy(
+                    defaultInputMode = mode,
+                    cursorSensitivity = ts.pointerSensitivity,
+                    scrollSpeed = ts.scrollSpeed,
+                    naturalScroll = ts.naturalScroll,
+                    zoomFollowsCursor = ts.cursorFollowOnZoom,
+                )
+            }
+        },
+        p2pEnabled = p2pEnabled,
+        isAndroidHost = activeHostIsAndroid,
+    )
+}
+
+@Composable
+private fun MainShellHost(
+    rustBridge: RustBridge,
+    mediaPipeline: MediaPipeline,
+    appPreferences: AppPreferences,
+    decodedVideoSizeFlow: StateFlow<Pair<Int, Int>?>,
+    sessionState: FfiSessionState,
+    uiSettings: AppUiSettings,
+    isPreviewSession: Boolean,
+    silentActionInProgress: Boolean,
+    unlockStore: SecureUnlockCredentialStore,
+    unlockStoreVersion: Int,
+    onUnlockStoreChanged: () -> Unit,
+) {
+    val deviceId by rustBridge.deviceId.collectAsState()
+    val pairedHosts by rustBridge.pairedHosts.collectAsState()
+    val onlineHosts by rustBridge.onlineHosts.collectAsState()
+    val hostPreviews by rustBridge.hostPreviews.collectAsState()
+    val isDiscoveringHosts by rustBridge.isDiscoveringHosts.collectAsState()
+    val savedRelayUri by rustBridge.savedRelayUri.collectAsState()
+    val savedRelayAddr by rustBridge.savedRelayAddr.collectAsState()
+    val savedRelayKeyUri by rustBridge.savedRelayKeyUri.collectAsState()
+    val fecMode by rustBridge.fecMode.collectAsState()
+    val transportMode by rustBridge.transportMode.collectAsState()
+    val importedRelayConfig by rustBridge.importedRelayConfig.collectAsState()
+    val statusMessage by rustBridge.statusMessage.collectAsState()
+    val lastError by rustBridge.lastError.collectAsState()
+    val videoConfig by rustBridge.videoConfig.collectAsState()
+    val knownHostMonitors by rustBridge.knownHostMonitors.collectAsState()
+    val decodedVideoSize by decodedVideoSizeFlow.collectAsState()
+    val p2pEnabled by rustBridge.p2pEnabled.collectAsState()
+    val relayGeoPolicy by rustBridge.relayGeoPolicy.collectAsState()
+    val connectionHistory by appPreferences.history.collectAsState()
+    val hostPrefs by appPreferences.hostPrefs.collectAsState()
+    val hostLockState by rustBridge.hostLockState.collectAsState()
+    val previewRoomId by rustBridge.previewRoomId.collectAsState()
+    val videoDualAtlas by rustBridge.videoDualAtlas.collectAsState()
+    val firstFrameRendered by mediaPipeline.firstFrameRenderedFlow.collectAsState()
+    val livePreviewIsDirect by remember(rustBridge, isPreviewSession, sessionState) {
+        rustBridge.stats
+            .map { st ->
+                if (!isPreviewSession || sessionState !is FfiSessionState.Connected) {
+                    null
+                } else {
+                    when {
+                        st.directPath != FfiDirectPathKind.NONE || isLanDirectTransport(st.activeTransport) -> true
+                        st.activeTransport != null -> false
+                        else -> null
+                    }
+                }
+            }
+            .distinctUntilChanged()
+    }.collectAsState(initial = null)
+    val savedUnlockHostCount = remember(unlockStoreVersion) { unlockStore.savedHostCount() }
+    val savedUnlockHostKeys = remember(unlockStoreVersion, onlineHosts, pairedHosts) {
+        buildSet {
+            onlineHosts.forEach { if (unlockStore.hasCredential(it.roomId)) add(it.roomId) }
+            pairedHosts.forEach { if (unlockStore.hasCredential(it.roomId)) add(it.roomId) }
+        }
+    }
+
+    MainShell(
+        deviceId = deviceId,
+        sessionState = sessionState,
+        transportMode = transportMode,
+        savedRelayUri = savedRelayUri,
+        importedRelayConfig = importedRelayConfig,
+        onlineHosts = onlineHosts,
+        hostPreviews = hostPreviews,
+        hostPrefs = hostPrefs,
+        savedUnlockHostKeys = savedUnlockHostKeys,
+        silentActionInProgress = silentActionInProgress,
+        onUpdateHostPrefs = { roomId, block -> appPreferences.updateHostPrefs(roomId, block) },
+        onSaveHostUnlockPassword = { roomId, pwd ->
+            val ok = unlockStore.saveCredential(roomId, pwd)
+            if (ok) onUnlockStoreChanged()
+            ok
+        },
+        onClearHostUnlockPassword = { roomId ->
+            unlockStore.clearCredential(roomId)
+            onUnlockStoreChanged()
+        },
+        onLoadHostUnlockPassword = { roomId ->
+            unlockStore.loadCredential(roomId)
+        },
+        onExecuteHostPowerAction = { host, action, cb ->
+            rustBridge.executeOutOfSessionSystemAction(host, action, cb)
+        },
+        isDiscoveringHosts = isDiscoveringHosts,
+        pairedHosts = pairedHosts,
+        connectionHistory = connectionHistory,
+        statusMessage = statusMessage,
+        lastError = lastError,
+        uiSettings = uiSettings,
+        onUpdateUiSettings = { block -> appPreferences.updateSettings(block) },
+        onSaveRelayUri = { uri -> rustBridge.saveRelayConfigUri(uri) },
+        onClearRelayUri = { rustBridge.clearSavedRelayConfig() },
+        savedRelayAddr = savedRelayAddr,
+        savedRelayKeyUri = savedRelayKeyUri,
+        onSaveRelayAddrAndKey = { addr, key -> rustBridge.saveRelayAddrAndKey(addr, key) },
+        fecMode = fecMode,
+        onSelectFecMode = { mode -> rustBridge.setFecMode(mode) },
+        onRefreshOnlineHosts = { rustBridge.refreshOnlineHosts() },
+        onStartDirectoryWatch = { rustBridge.startDirectoryWatch() },
+        onStopDirectoryWatch = { rustBridge.stopDirectoryWatch() },
+        onConnectOnlineHost = { host -> rustBridge.connectOnlineHost(host) },
+        onConnectOnlineHostMonitor = { host, monitorIndex ->
+            rustBridge.connectOnlineHost(host, targetMonitorIndex = monitorIndex)
+        },
+        onConnectPairedHost = { roomId -> rustBridge.connect(roomId) },
+        onRemovePairedHost = { roomId ->
+            rustBridge.removePairedHost(roomId)
+            appPreferences.removeHostPrefs(roomId)
+            unlockStore.clearCredential(roomId)
+            onUnlockStoreChanged()
+        },
+        onImportLegacyUri = { uri -> rustBridge.importUri(uri) },
+        onPairWithCode = { cfg, roomId, code, name ->
+            rustBridge.pairWithCodeAndConnect(cfg, roomId, code, name)
+        },
+        onSetTransportMode = { mode -> rustBridge.setTransportMode(mode) },
+        onClearHistory = { appPreferences.clearHistory() },
+        onDeleteHistoryEntry = { entry -> appPreferences.removeHistoryEntry(entry.id, entry.connectedAtMs) },
+        onDismissError = { rustBridge.clearError() },
+        savedUnlockHostCount = savedUnlockHostCount,
+        onClearAllUnlockCredentials = {
+            unlockStore.clearAll()
+            onUnlockStoreChanged()
+        },
+        p2pEnabled = p2pEnabled,
+        onSelectNetworkMode = { p2pDirect -> rustBridge.selectSimplifiedNetworkMode(p2pDirect) },
+        relayGeoPolicy = relayGeoPolicy,
+        onRefreshRelayGeoPolicy = { rustBridge.refreshRelayGeoPolicy() },
+        onUpdateRelayGeoPolicy = { mode -> rustBridge.updateRelayGeoPolicy(mode) },
+        mediaPipeline = mediaPipeline,
+        livePreviewRoomId = if (isPreviewSession) previewRoomId else null,
+        livePreviewDualAtlas = isPreviewSession && videoDualAtlas,
+        livePreviewFirstFrame = isPreviewSession && firstFrameRendered,
+        livePreviewVideoSize = decodedVideoSize ?: videoConfig?.let { it.width.toInt() to it.height.toInt() },
+        knownHostMonitors = knownHostMonitors,
+        livePreviewHostLocked = if (isPreviewSession && sessionState is FfiSessionState.Connected) hostLockState.locked else null,
+        livePreviewIsDirect = if (isPreviewSession && sessionState is FfiSessionState.Connected) livePreviewIsDirect else null,
+        onStartLivePreviewStream = { host, quality, preferDual ->
+            rustBridge.startLivePreviewStream(host, quality, preferDual)
+        },
+        onStopLivePreviewStream = {
+            rustBridge.stopLivePreviewStream()
+        },
+        onPreparePreviewHandoff = { snapshot ->
+            rustBridge.setTransitionSnapshot(snapshot)
+            mediaPipeline.beginSurfaceHandoff(1_500L)
+        },
+    )
 }
 
 @Composable
@@ -600,11 +693,17 @@ private fun RemoteSessionScreen(
     var surfaceViewRef by remember { mutableStateOf<SurfaceView?>(null) }
     var sessionTextureViewRef by remember { mutableStateOf<TextureView?>(null) }
     val prevMultiWindowMode = remember { booleanArrayOf(isInMultiWindowMode) }
-    if (prevMultiWindowMode[0] != isInMultiWindowMode) {
-        prevMultiWindowMode[0] = isInMultiWindowMode
-        mediaPipeline.beginSurfaceHandoff(1_500L)
+    LaunchedEffect(isInMultiWindowMode) {
+        if (prevMultiWindowMode[0] != isInMultiWindowMode) {
+            prevMultiWindowMode[0] = isInMultiWindowMode
+            mediaPipeline.beginSurfaceHandoff(1_500L)
+        }
     }
     var cursorViewRef by remember { mutableStateOf<LocalCursorOverlayView?>(null) }
+    val textureTransformMatrix = remember { Matrix() }
+    val surfaceLayoutListenerRef = remember { arrayOfNulls<View.OnLayoutChangeListener>(1) }
+    val textureLayoutListenerRef = remember { arrayOfNulls<View.OnLayoutChangeListener>(1) }
+    var wasReconnecting by remember { mutableStateOf(false) }
     var bannerText by remember { mutableStateOf<String?>(null) }
     var isUnlocking by remember { mutableStateOf(false) }
     var showUnlockPasswordDialog by remember { mutableStateOf(false) }
@@ -634,11 +733,9 @@ private fun RemoteSessionScreen(
     fun applySessionTextureViewTransform(tv: TextureView, vp: ViewportTransform) {
         if (tv.width <= 0 || tv.height <= 0) return
         val tvt = vp.textureViewTransform()
-        val matrix = Matrix().apply {
-            setScale(tvt.scaleX, tvt.scaleY)
-            postTranslate(tvt.translateX, tvt.translateY)
-        }
-        tv.setTransform(matrix)
+        textureTransformMatrix.setScale(tvt.scaleX, tvt.scaleY)
+        textureTransformMatrix.postTranslate(tvt.translateX, tvt.translateY)
+        tv.setTransform(textureTransformMatrix)
     }
 
     // Synchronous zero-lag transform propagation directly into SurfaceView/TextureView & CursorView:
@@ -703,50 +800,8 @@ private fun RemoteSessionScreen(
     }
 
     val imeDensity = LocalDensity.current
-    val imeBottomPx = WindowInsets.ime.getBottom(imeDensity).toFloat()
     val imeClearancePx = with(imeDensity) { 40.dp.toPx() }
-    var prevImeBottomPx by remember { mutableFloatStateOf(0f) }
-    var imeLockedFocusY by remember { mutableFloatStateOf(-1f) }
     val sessionConnected = sessionState is FfiSessionState.Connected
-
-    LaunchedEffect(imeBottomPx, viewSizeH, sessionConnected, showUnlockPasswordDialog, virtualMouseExpanded) {
-        if (!sessionConnected || showUnlockPasswordDialog || virtualMouseExpanded) {
-            imeLockedFocusY = -1f
-            if (imeLiftYState != 0f) {
-                imeLiftYState = 0f
-                applyCombinedCanvasShift()
-            }
-            prevImeBottomPx = imeBottomPx
-            return@LaunchedEffect
-        }
-        if (imeBottomPx > 0f && prevImeBottomPx <= 0f) {
-            // Capture focus Y once when IME opens so typing never jitters the viewport
-            imeLockedFocusY = touchEngine
-                .lastInteractionUnliftedScreenPos(preferDirectTouch = !virtualMouseExpanded)
-                .second
-            if (virtualMouseExpanded) {
-                virtualMouseExpanded = false
-            }
-        } else if (imeBottomPx <= 0f && prevImeBottomPx > 0f) {
-            imeLockedFocusY = -1f
-            if (keyboardBarVisible) {
-                keyboardBarVisible = false
-            }
-        }
-        prevImeBottomPx = imeBottomPx
-
-        val focusY = if (imeLockedFocusY >= 0f) imeLockedFocusY else viewSizeH * 0.85f
-        val nextLiftY = RadialMouseLayoutHelper.computeImeCanvasLiftY(
-            focusUnliftedY = focusY,
-            viewHeightPx = viewSizeH,
-            imeBottomPx = imeBottomPx,
-            clearancePx = imeClearancePx,
-        )
-        if (imeLiftYState != nextLiftY) {
-            imeLiftYState = nextLiftY
-            applyCombinedCanvasShift()
-        }
-    }
 
     val keySender = remember(rustBridge) {
         object : KeyEventSender {
@@ -866,25 +921,62 @@ private fun RemoteSessionScreen(
         }
     }
 
-    LaunchedEffect(sessionState is FfiSessionState.Connected) {
-        if (sessionState !is FfiSessionState.Connected) {
-            panelUiState = ControlPanelUiState(
+    LaunchedEffect(sessionState) {
+        when (sessionState) {
+            is FfiSessionState.Connected -> {
+                if (wasReconnecting) {
+                    wasReconnecting = false
+                    onTargetFpsChanged(panelUiState.selectedFps)
+                    rustBridge.sendDisplayConfig(buildDisplayConfig(panelUiState))
+                    rustBridge.sendQualityConfig(
+                        FfiQualityConfig(
+                            maxBitrateKbps = panelUiState.selectedMaxBitrate,
+                            minBitrateKbps = computePresetMinBitrateKbps(panelUiState.selectedMaxBitrate),
+                            preferCodec = panelUiState.selectedCodec,
+                        )
+                    )
+                }
+            }
+            is FfiSessionState.Reconnecting -> {
+                wasReconnecting = true
+                effectiveStickyTracker.releaseAll()
+                drawerExpanded = false
+                leftQuickRailExpanded = false
+                keyboardBarVisible = false
+                virtualMouseExpanded = false
+                virtualMouseBtnPressed = false
+                virtualMouseInteracting = false
+                leftMouseTriggersVisible = false
+                isUnlocking = false
+                cursorModel.setLocalPositionLocked(false)
+                resetVirtualMouseShift()
+                syncTransformAndCursorImmediately()
+            }
+            is FfiSessionState.Disconnected,
+            is FfiSessionState.Failed,
+            is FfiSessionState.Replaced,
+            is FfiSessionState.AuthRejected -> {
+                wasReconnecting = false
+                appliedHostPrefForRoom = null
+                panelUiState = ControlPanelUiState(
                     selectedCodec = if (hevcSupported) FfiVideoCodec.HEVC else FfiVideoCodec.H264,
                     directCommitEnabled = panelUiState.directCommitEnabled,
                 )
-            userPickedFps = false
-            effectiveStickyTracker.releaseAll()
-            drawerExpanded = false
-            leftQuickRailExpanded = false
-            keyboardBarVisible = false
-            virtualMouseExpanded = false
-            virtualMouseBtnPressed = false
-            virtualMouseInteracting = false
-            leftMouseTriggersVisible = false
-            isUnlocking = false
-            cursorModel.setLocalPositionLocked(false)
-            resetVirtualMouseShift()
-            syncTransformAndCursorImmediately()
+                userPickedFps = false
+                effectiveStickyTracker.releaseAll()
+                drawerExpanded = false
+                leftQuickRailExpanded = false
+                keyboardBarVisible = false
+                virtualMouseExpanded = false
+                virtualMouseBtnPressed = false
+                virtualMouseInteracting = false
+                leftMouseTriggersVisible = false
+                isUnlocking = false
+                cursorModel.setLocalPositionLocked(false)
+                resetVirtualMouseShift()
+                syncTransformAndCursorImmediately()
+            }
+            else -> Unit
         }
     }
 
@@ -1164,11 +1256,13 @@ private fun RemoteSessionScreen(
                     TextureView(ctx).apply {
                         contentDescription = "RemoteSurfaceView"
                         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
-                        isOpaque = false
+                        isOpaque = true
                         surfaceTextureListener = mediaPipeline
-                        addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                        val listener = View.OnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
                             applySessionTextureViewTransform(v as TextureView, touchEngine.viewportTransform)
                         }
+                        textureLayoutListenerRef[0] = listener
+                        addOnLayoutChangeListener(listener)
                         sessionTextureViewRef = this
                         surfaceViewRef = null
                     }
@@ -1180,6 +1274,16 @@ private fun RemoteSessionScreen(
                         tv.surfaceTextureListener = mediaPipeline
                     }
                     applySessionTextureViewTransform(tv, touchEngine.viewportTransform)
+                },
+                onRelease = { tv ->
+                    textureLayoutListenerRef[0]?.let { tv.removeOnLayoutChangeListener(it) }
+                    textureLayoutListenerRef[0] = null
+                    if (tv.surfaceTextureListener === mediaPipeline) {
+                        tv.surfaceTextureListener = null
+                    }
+                    if (sessionTextureViewRef === tv) {
+                        sessionTextureViewRef = null
+                    }
                 },
                 modifier = Modifier
                     .fillMaxSize()
@@ -1193,9 +1297,11 @@ private fun RemoteSessionScreen(
                         contentDescription = "RemoteSurfaceView"
                         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
                         holder.addCallback(mediaPipeline)
-                        addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                        val listener = View.OnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
                             applySurfaceViewTransform(v as SurfaceView, touchEngine.viewportTransform)
                         }
+                        surfaceLayoutListenerRef[0] = listener
+                        addOnLayoutChangeListener(listener)
                         surfaceViewRef = this
                         sessionTextureViewRef = null
                     }
@@ -1204,6 +1310,14 @@ private fun RemoteSessionScreen(
                     surfaceViewRef = sv
                     sessionTextureViewRef = null
                     applySurfaceViewTransform(sv, touchEngine.viewportTransform)
+                },
+                onRelease = { sv ->
+                    surfaceLayoutListenerRef[0]?.let { sv.removeOnLayoutChangeListener(it) }
+                    surfaceLayoutListenerRef[0] = null
+                    sv.holder.removeCallback(mediaPipeline)
+                    if (surfaceViewRef === sv) {
+                        surfaceViewRef = null
+                    }
                 },
                 modifier = Modifier
                     .offset { IntOffset(fitRect.left.roundToInt(), fitRect.top.roundToInt()) }
@@ -1235,6 +1349,11 @@ private fun RemoteSessionScreen(
                 update = { view ->
                     cursorViewRef = view
                     view.setButtonPressedHighlight(virtualMouseBtnPressed)
+                },
+                onRelease = { view ->
+                    if (cursorViewRef === view) {
+                        cursorViewRef = null
+                    }
                 },
                 modifier = Modifier
                     .fillMaxSize()
@@ -1288,6 +1407,24 @@ private fun RemoteSessionScreen(
                     }
                     handled
                 },
+        )
+
+        SessionImeLiftObserver(
+            viewSizeH = viewSizeH,
+            imeClearancePx = imeClearancePx,
+            sessionConnected = sessionConnected,
+            showUnlockPasswordDialog = showUnlockPasswordDialog,
+            virtualMouseExpanded = virtualMouseExpanded,
+            keyboardBarVisible = keyboardBarVisible,
+            touchEngine = touchEngine,
+            onCollapseVirtualMouse = { virtualMouseExpanded = false },
+            onDismissKeyboard = { keyboardBarVisible = false },
+            onImeLiftChanged = { nextLift ->
+                if (imeLiftYState != nextLift) {
+                    imeLiftYState = nextLift
+                    applyCombinedCanvasShift()
+                }
+            },
         )
 
         // Isolated status chips & telemetry HUD (1Hz stats & media flows recompose only these leaves)
@@ -1462,6 +1599,10 @@ private fun RemoteSessionScreen(
                 touchSettings = touchEngine.settings
                 onPersistTouchSettings(inputMode, touchSettings)
             },
+            onPreviewTouchSettings = { updated ->
+                touchEngine.updateSettings(updated)
+                touchSettings = touchEngine.settings
+            },
             onToggleKeyboardBar = {
                 val next = !keyboardBarVisible
                 if (next) {
@@ -1587,7 +1728,30 @@ private fun RemoteSessionScreen(
         )
         }
 
-        if (isConnected && !isCompactFloating) {
+        if (isCompactFloating) {
+            CompactFloatingSessionControls(
+                isConnected = isConnected,
+                keyboardBarVisible = keyboardBarVisible,
+                bannerText = bannerText,
+                safeInsets = safeInsets,
+                onToggleKeyboard = { keyboardBarVisible = !keyboardBarVisible },
+                onPushClipboard = {
+                    val sent = onPushClipboard()
+                    showBanner(if (sent) "已同步本机剪贴板到电脑" else "剪贴板为空、敏感或无变化")
+                },
+                onRequestIdr = {
+                    mediaPipeline.requestManualRefreshIdr()
+                    showBanner("已请求刷新关键帧")
+                },
+                onToggleOrientation = onToggleOrientation,
+                onDisconnect = ::performDisconnect,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(8f),
+            )
+        }
+
+        if (isConnected) {
             DirectRemoteImeBridge(
                 visible = keyboardBarVisible && !drawerExpanded && !leftQuickRailExpanded,
                 keySender = keySender,
@@ -1730,6 +1894,20 @@ private fun SessionStatusAndTelemetryLayer(
     val renderStalled by mediaPipeline.renderStalledFlow.collectAsState()
     val hostLockState by rustBridge.hostLockState.collectAsState()
     val density = LocalDensity.current
+    var connectedAtElapsedMs by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(sessionState) {
+        when (sessionState) {
+            is FfiSessionState.Connected -> {
+                if (connectedAtElapsedMs == 0L) {
+                    connectedAtElapsedMs = SystemClock.elapsedRealtime()
+                }
+            }
+            is FfiSessionState.Reconnecting -> Unit
+            else -> {
+                connectedAtElapsedMs = 0L
+            }
+        }
+    }
 
     Box(modifier = Modifier.fillMaxSize().zIndex(3f)) {
         if (!isConnected || !firstFrameRendered) {
@@ -1789,6 +1967,7 @@ private fun SessionStatusAndTelemetryLayer(
                             renderedFps = renderedFps,
                             excessRttMs = excessRttMs,
                             renderStalled = renderStalled,
+                            sessionConnectedAtElapsedMs = connectedAtElapsedMs,
                             modifier = Modifier.widthIn(min = 50.dp, max = maxHudWidthDp),
                         )
                     }
@@ -1854,6 +2033,7 @@ private fun SessionRightControlsLayer(
     keySender: KeyEventSender,
     onToggleInputMode: (InputMode) -> Unit,
     onUpdateTouchSettings: (TouchSettings) -> Unit,
+    onPreviewTouchSettings: ((TouchSettings) -> Unit)? = null,
     onToggleKeyboardBar: () -> Unit,
     onToggleOrientation: () -> Unit,
     onResetZoom: () -> Unit,
@@ -1892,15 +2072,12 @@ private fun SessionRightControlsLayer(
     hasSavedUnlockPassword: Boolean,
     onOpenUnlockPasswordDialog: (FfiHostLockState) -> Unit,
 ) {
-    val stats by rustBridge.stats.collectAsState()
-    val renderedFps by mediaPipeline.renderedFpsFlow.collectAsState()
-    val excessRttMs by rustBridge.excessRttMs.collectAsState()
-    val renderStalled by mediaPipeline.renderStalledFlow.collectAsState()
     val hostLockState by rustBridge.hostLockState.collectAsState()
+    val staticStats = remember(rustBridge) { rustBridge.stats.value }
 
     FloatingOrbAndControls(
         sessionState = sessionState,
-        stats = stats,
+        stats = staticStats,
         safeInsets = safeInsets,
         displays = displays,
         activeMonitorIndex = activeMonitorIndex,
@@ -1909,7 +2086,7 @@ private fun SessionRightControlsLayer(
         onlineHosts = onlineHosts,
         activeRoomId = activeRoomId,
         onSwitchHost = onSwitchHost,
-        renderedFps = renderedFps,
+        renderedFps = null,
         drawerExpandedOverride = drawerExpandedOverride,
         inputMode = inputMode,
         touchSettings = touchSettings,
@@ -1936,6 +2113,7 @@ private fun SessionRightControlsLayer(
         keySender = keySender,
         onToggleInputMode = onToggleInputMode,
         onUpdateTouchSettings = onUpdateTouchSettings,
+        onPreviewTouchSettings = onPreviewTouchSettings,
         onToggleKeyboardBar = onToggleKeyboardBar,
         onToggleOrientation = onToggleOrientation,
         onResetZoom = onResetZoom,
@@ -1953,8 +2131,8 @@ private fun SessionRightControlsLayer(
         onSendMouseWheel = onSendMouseWheel,
         onPrepareScrollTarget = onPrepareScrollTarget,
         onRightDrawerExpandedChange = onRightDrawerExpandedChange,
-        excessRttMs = excessRttMs,
-        renderStalled = renderStalled,
+        excessRttMs = 0L,
+        renderStalled = false,
         videoWidth = videoWidth,
         videoHeight = videoHeight,
         stickyModifierTracker = stickyModifierTracker,
@@ -1967,6 +2145,10 @@ private fun SessionRightControlsLayer(
         onSelectNetworkMode = onSelectNetworkMode,
         rightBlackBarDp = rightBlackBarDp,
         hevcSupported = hevcSupported,
+        liveStatsFlow = rustBridge.stats,
+        liveRenderedFpsFlow = mediaPipeline.renderedFpsFlow,
+        liveExcessRttMsFlow = rustBridge.excessRttMs,
+        liveRenderStalledFlow = mediaPipeline.renderStalledFlow,
         modifier = Modifier
             .fillMaxSize()
             .zIndex(if (drawerExpandedOverride) 8f else 7f),
@@ -2012,7 +2194,7 @@ private fun TrackpadRippleLayer(
     var activeRipples by remember { mutableStateOf<List<TouchFeedbackEvent>>(emptyList()) }
     LaunchedEffect(touchFeedbackEvents) {
         touchFeedbackEvents.collect { ev ->
-            val uiEvent = ev.copy(timestampMs = System.currentTimeMillis())
+            val uiEvent = ev.copy(timestampMs = SystemClock.elapsedRealtime())
             activeRipples = (activeRipples + uiEvent).takeLast(8)
         }
     }
@@ -2208,5 +2390,167 @@ private fun AndroidHostQuickNavBar(
                 .clickable { expanded = !expanded }
                 .padding(horizontal = 6.dp, vertical = 5.dp),
         )
+    }
+}
+
+@Composable
+private fun SessionImeLiftObserver(
+    viewSizeH: Float,
+    imeClearancePx: Float,
+    sessionConnected: Boolean,
+    showUnlockPasswordDialog: Boolean,
+    virtualMouseExpanded: Boolean,
+    keyboardBarVisible: Boolean,
+    touchEngine: TouchEngine,
+    onCollapseVirtualMouse: () -> Unit,
+    onDismissKeyboard: () -> Unit,
+    onImeLiftChanged: (Float) -> Unit,
+) {
+    val density = LocalDensity.current
+    val imeBottomPx = WindowInsets.ime.getBottom(density).toFloat()
+    var prevImeBottomPx by remember { mutableFloatStateOf(0f) }
+    var imeLockedFocusY by remember { mutableFloatStateOf(-1f) }
+
+    LaunchedEffect(imeBottomPx, viewSizeH, sessionConnected, showUnlockPasswordDialog) {
+        if (!sessionConnected || showUnlockPasswordDialog) {
+            imeLockedFocusY = -1f
+            onImeLiftChanged(0f)
+            prevImeBottomPx = imeBottomPx
+            return@LaunchedEffect
+        }
+        if (imeBottomPx > 0f && prevImeBottomPx <= 0f) {
+            // Collapse expanded virtual mouse before capturing focus Y so the canvas lifts cleanly above IME
+            val wasWheelOpen = virtualMouseExpanded
+            if (wasWheelOpen) {
+                onCollapseVirtualMouse()
+            }
+            imeLockedFocusY = touchEngine
+                .lastInteractionUnliftedScreenPos(preferDirectTouch = !wasWheelOpen)
+                .second
+        } else if (imeBottomPx <= 0f && prevImeBottomPx > 0f) {
+            imeLockedFocusY = -1f
+            if (keyboardBarVisible) {
+                onDismissKeyboard()
+            }
+        }
+        prevImeBottomPx = imeBottomPx
+
+        val focusY = if (imeLockedFocusY >= 0f) imeLockedFocusY else viewSizeH * 0.85f
+        val nextLiftY = RadialMouseLayoutHelper.computeImeCanvasLiftY(
+            focusUnliftedY = focusY,
+            viewHeightPx = viewSizeH,
+            imeBottomPx = imeBottomPx,
+            clearancePx = imeClearancePx,
+        )
+        onImeLiftChanged(nextLiftY)
+    }
+}
+
+@Composable
+internal fun CompactFloatingSessionControls(
+    isConnected: Boolean,
+    keyboardBarVisible: Boolean,
+    bannerText: String?,
+    safeInsets: SafeEdgeInsets,
+    onToggleKeyboard: () -> Unit,
+    onPushClipboard: () -> Unit,
+    onRequestIdr: () -> Unit,
+    onToggleOrientation: () -> Unit,
+    onDisconnect: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var menuExpanded by remember { mutableStateOf(false) }
+    Box(modifier = modifier) {
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(top = safeInsets.top + 8.dp, end = safeInsets.end + 8.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier
+                    .background(Color(0xCC111827), ContinuousCapsule)
+                    .border(0.75.dp, Color.White.copy(alpha = 0.28f), ContinuousCapsule)
+                    .clickable { menuExpanded = true }
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+            ) {
+                Icon(
+                    imageVector = GlassIcons.MoreHoriz,
+                    contentDescription = "小窗菜单",
+                    tint = Color.White,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    text = "菜单",
+                    color = Color.White,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            DropdownMenu(
+                expanded = menuExpanded,
+                onDismissRequest = { menuExpanded = false },
+            ) {
+                if (isConnected) {
+                    DropdownMenuItem(
+                        text = { Text(if (keyboardBarVisible) "隐藏键盘" else "打开键盘") },
+                        onClick = {
+                            menuExpanded = false
+                            onToggleKeyboard()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("同步剪贴板") },
+                        onClick = {
+                            menuExpanded = false
+                            onPushClipboard()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("刷新画面") },
+                        onClick = {
+                            menuExpanded = false
+                            onRequestIdr()
+                        },
+                    )
+                }
+                DropdownMenuItem(
+                    text = { Text("旋转屏幕") },
+                    onClick = {
+                        menuExpanded = false
+                        onToggleOrientation()
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text("断开连接", color = Color(0xFFEF4444)) },
+                    onClick = {
+                        menuExpanded = false
+                        onDisconnect()
+                    },
+                )
+            }
+        }
+        AnimatedVisibility(
+            visible = !bannerText.isNullOrEmpty(),
+            enter = fadeIn(tween(120)),
+            exit = fadeOut(tween(140)),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = safeInsets.bottom + 10.dp),
+        ) {
+            Surface(
+                shape = ContinuousCapsule,
+                color = Color(0xCC0C1018),
+            ) {
+                Text(
+                    text = bannerText.orEmpty(),
+                    color = Color.White,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                )
+            }
+        }
     }
 }

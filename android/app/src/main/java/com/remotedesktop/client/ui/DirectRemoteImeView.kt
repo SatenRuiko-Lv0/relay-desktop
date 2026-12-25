@@ -37,7 +37,7 @@ import androidx.compose.ui.viewinterop.AndroidView
  *    Pinyin letters locally without sending premature host Backspaces!).
  */
 internal class RemoteDirectInputConnection(
-    targetView: View,
+    private val targetView: View,
     private val keySender: KeyEventSender,
     private val stickyModifierTracker: StickyModifierTracker?,
     private val onDismissRequested: () -> Unit,
@@ -66,6 +66,10 @@ internal class RemoteDirectInputConnection(
             text.replace(0, text.length, SENTINEL)
         }
         Selection.setSelection(text, 1)
+        runCatching {
+            val imm = targetView.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.updateSelection(targetView, 1, 1, -1, -1)
+        }
     }
 
     private fun hasActiveComposition(): Boolean {
@@ -112,7 +116,9 @@ internal class RemoteDirectInputConnection(
         segments.forEachIndexed { idx, part ->
             val line = part.replace("\r", "")
             if (line.isNotEmpty()) {
-                keySender.sendUnicodeText(line)
+                for (chunk in ImeCommitHelper.chunkUtf8(line)) {
+                    keySender.sendUnicodeText(chunk)
+                }
             }
             if (idx < segments.lastIndex) {
                 sendHostEnter()
@@ -336,6 +342,12 @@ fun DirectRemoteImeBridge(
                 tracker = latestTracker,
                 onDismiss = { latestDismiss() },
             )
+        },
+        onRelease = { view ->
+            view.hideSoftKeyboard()
+            if (imeViewRef === view) {
+                imeViewRef = null
+            }
         },
         modifier = modifier
             .size(1.dp)

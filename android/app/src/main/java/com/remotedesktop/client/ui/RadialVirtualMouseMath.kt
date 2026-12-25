@@ -136,11 +136,12 @@ internal object RadialMouseHitTest {
         dyPx: Float,
         stepPx: Float,
         scrollSpeed: Float = 1.0f,
+        naturalScroll: Boolean = false,
     ): Pair<Short, Float> = WheelScrollIntegrator.accumulate(
         prevAccumPx = prevAccumPx,
         dyPx = dyPx,
         stepPx = stepPx,
-        naturalScroll = false,
+        naturalScroll = naturalScroll,
         scrollSpeed = scrollSpeed,
     )
 }
@@ -506,20 +507,23 @@ internal object RadialMouseLayoutHelper {
         rightSidebarWidthPx: Float,
         marginPx: Float,
         leftBarWidthPx: Float = 0f,
+        safeTopPx: Float = 0f,
+        safeBottomPx: Float = 0f,
     ): Offset {
         val safeMargin = if (marginPx.isFinite()) marginPx.coerceAtLeast(0f) else 0f
         val safeLeft = if (leftBarWidthPx.isFinite()) leftBarWidthPx.coerceAtLeast(0f) else 0f
+        val topInset = if (safeTopPx.isFinite()) safeTopPx.coerceAtLeast(0f) else 0f
+        val bottomInset = if (safeBottomPx.isFinite()) safeBottomPx.coerceAtLeast(0f) else 0f
         val safeRight = (containerWidthPx - rightSidebarWidthPx.coerceAtLeast(0f))
             .coerceAtLeast(collapsedSizePx + safeMargin)
-        val safeBottom = containerHeightPx.coerceAtLeast(collapsedSizePx + safeMargin)
+        val safeBottom = (containerHeightPx - bottomInset).coerceAtLeast(collapsedSizePx + safeMargin + topInset)
         val maxX = (safeRight - collapsedSizePx - safeMargin).coerceAtLeast(safeMargin)
         val minX = (safeLeft + safeMargin).coerceAtMost(maxX)
+        val minY = topInset + safeMargin
+        val maxY = (safeBottom - collapsedSizePx - safeMargin).coerceAtLeast(minY)
         return Offset(
             x = (if (pos.x.isFinite()) pos.x else minX).coerceIn(minX, maxX),
-            y = (if (pos.y.isFinite()) pos.y else safeMargin).coerceIn(
-                safeMargin,
-                (safeBottom - collapsedSizePx - safeMargin).coerceAtLeast(safeMargin),
-            ),
+            y = (if (pos.y.isFinite()) pos.y else minY).coerceIn(minY, maxY),
         )
     }
 
@@ -531,15 +535,19 @@ internal object RadialMouseLayoutHelper {
         marginPx: Float,
         leftBarWidthPx: Float = 0f,
         verticalBias: Float = 0.5f,
+        safeTopPx: Float = 0f,
+        safeBottomPx: Float = 0f,
     ): Offset {
         val safeMargin = if (marginPx.isFinite()) marginPx.coerceAtLeast(0f) else 0f
         val safeLeft = if (leftBarWidthPx.isFinite()) leftBarWidthPx.coerceAtLeast(0f) else 0f
+        val topInset = if (safeTopPx.isFinite()) safeTopPx.coerceAtLeast(0f) else 0f
+        val bottomInset = if (safeBottomPx.isFinite()) safeBottomPx.coerceAtLeast(0f) else 0f
         val safeRight = (containerWidthPx - rightSidebarWidthPx.coerceAtLeast(0f))
             .coerceAtLeast(collapsedSizePx + safeMargin)
-        val safeBottom = containerHeightPx.coerceAtLeast(collapsedSizePx + safeMargin)
+        val safeBottom = (containerHeightPx - bottomInset).coerceAtLeast(collapsedSizePx + safeMargin + topInset)
         val maxX = (safeRight - collapsedSizePx - safeMargin).coerceAtLeast(safeMargin)
         val minX = (safeLeft + safeMargin).coerceAtMost(maxX)
-        val minY = safeMargin
+        val minY = topInset + safeMargin
         val maxY = (safeBottom - collapsedSizePx - safeMargin).coerceAtLeast(minY)
         val safeBias = if (verticalBias.isFinite()) verticalBias.coerceIn(0f, 1f) else 0.5f
         return Offset(
@@ -556,15 +564,19 @@ internal object RadialMouseLayoutHelper {
         rightSidebarWidthPx: Float,
         marginPx: Float,
         leftBarWidthPx: Float = 0f,
+        safeTopPx: Float = 0f,
+        safeBottomPx: Float = 0f,
     ): Pair<Float, Float> {
         val safeMargin = if (marginPx.isFinite()) marginPx.coerceAtLeast(0f) else 0f
         val safeLeft = if (leftBarWidthPx.isFinite()) leftBarWidthPx.coerceAtLeast(0f) else 0f
+        val topInset = if (safeTopPx.isFinite()) safeTopPx.coerceAtLeast(0f) else 0f
+        val bottomInset = if (safeBottomPx.isFinite()) safeBottomPx.coerceAtLeast(0f) else 0f
         val safeRight = (containerWidthPx - rightSidebarWidthPx.coerceAtLeast(0f))
             .coerceAtLeast(collapsedSizePx + safeMargin)
-        val safeBottom = containerHeightPx.coerceAtLeast(collapsedSizePx + safeMargin)
+        val safeBottom = (containerHeightPx - bottomInset).coerceAtLeast(collapsedSizePx + safeMargin + topInset)
         val maxX = (safeRight - collapsedSizePx - safeMargin).coerceAtLeast(safeMargin)
         val minX = (safeLeft + safeMargin).coerceAtMost(maxX)
-        val minY = safeMargin
+        val minY = topInset + safeMargin
         val maxY = (safeBottom - collapsedSizePx - safeMargin).coerceAtLeast(minY)
         val nx = if (maxX > minX) ((pos.x - minX) / (maxX - minX)).coerceIn(0f, 1f) else 1f
         val ny = if (maxY > minY) ((pos.y - minY) / (maxY - minY)).coerceIn(0f, 1f) else 0.5f
@@ -580,15 +592,19 @@ internal object RadialMouseLayoutHelper {
         rightSidebarWidthPx: Float,
         marginPx: Float,
         leftBarWidthPx: Float = 0f,
+        safeTopPx: Float = 0f,
+        safeBottomPx: Float = 0f,
     ): Offset {
         val safeMargin = if (marginPx.isFinite()) marginPx.coerceAtLeast(0f) else 0f
         val safeLeft = if (leftBarWidthPx.isFinite()) leftBarWidthPx.coerceAtLeast(0f) else 0f
+        val topInset = if (safeTopPx.isFinite()) safeTopPx.coerceAtLeast(0f) else 0f
+        val bottomInset = if (safeBottomPx.isFinite()) safeBottomPx.coerceAtLeast(0f) else 0f
         val safeRight = (containerWidthPx - rightSidebarWidthPx.coerceAtLeast(0f))
             .coerceAtLeast(collapsedSizePx + safeMargin)
-        val safeBottom = containerHeightPx.coerceAtLeast(collapsedSizePx + safeMargin)
+        val safeBottom = (containerHeightPx - bottomInset).coerceAtLeast(collapsedSizePx + safeMargin + topInset)
         val maxX = (safeRight - collapsedSizePx - safeMargin).coerceAtLeast(safeMargin)
         val minX = (safeLeft + safeMargin).coerceAtMost(maxX)
-        val minY = safeMargin
+        val minY = topInset + safeMargin
         val maxY = (safeBottom - collapsedSizePx - safeMargin).coerceAtLeast(minY)
         val nx = if (normX.isFinite()) normX.coerceIn(0f, 1f) else 1f
         val ny = if (normY.isFinite()) normY.coerceIn(0f, 1f) else 0.5f

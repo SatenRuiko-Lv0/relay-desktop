@@ -46,6 +46,7 @@ import com.remotedesktop.client.input.InputMode
 import com.remotedesktop.client.input.TouchSettings
 import com.remotedesktop.client.ui.liquid.RemoteLiquidGlassSurface
 import kotlin.math.roundToInt
+import kotlinx.coroutines.flow.StateFlow
 import uniffi.core_client_ffi.FfiDisplayConfig
 import uniffi.core_client_ffi.FfiOnlineHost
 import uniffi.core_client_ffi.FfiQualityConfig
@@ -90,6 +91,7 @@ fun FloatingOrbAndControls(
     keySender: KeyEventSender,
     onToggleInputMode: (InputMode) -> Unit,
     onUpdateTouchSettings: (TouchSettings) -> Unit,
+    onPreviewTouchSettings: ((TouchSettings) -> Unit)? = null,
     onToggleKeyboardBar: () -> Unit,
     onToggleOrientation: () -> Unit,
     onResetZoom: () -> Unit,
@@ -131,6 +133,10 @@ fun FloatingOrbAndControls(
     onSelectNetworkMode: (Boolean) -> Unit = {},
     rightBlackBarDp: Dp = 0.dp,
     hevcSupported: Boolean = false,
+    liveStatsFlow: StateFlow<FfiSessionStats>? = null,
+    liveRenderedFpsFlow: StateFlow<Double?>? = null,
+    liveExcessRttMsFlow: StateFlow<Long>? = null,
+    liveRenderStalledFlow: StateFlow<Boolean>? = null,
     modifier: Modifier = Modifier,
 ) {
     val haptic = LocalHapticFeedback.current
@@ -289,6 +295,7 @@ fun FloatingOrbAndControls(
                 pressTracker = pressTracker,
                 onToggleInputMode = onToggleInputMode,
                 onUpdateTouchSettings = onUpdateTouchSettings,
+                onPreviewTouchSettings = onPreviewTouchSettings,
                 onToggleOrientation = {
                     setDrawerExpanded(false)
                     onToggleOrientation()
@@ -316,6 +323,8 @@ fun FloatingOrbAndControls(
                 videoHeight = videoHeight,
                 isHostLocked = isHostLocked,
                 hevcSupported = hevcSupported,
+                liveStatsFlow = liveStatsFlow,
+                liveRenderedFpsFlow = liveRenderedFpsFlow,
             )
         }
 
@@ -333,7 +342,9 @@ fun FloatingOrbAndControls(
             onSendMouseWheel = onSendMouseWheel,
             onPrepareScrollTarget = onPrepareScrollTarget,
             onScrollStripStateChanged = { scrolling, fingerY, trackH ->
-                rightBarScrolling = scrolling
+                if (rightBarScrolling != scrolling) {
+                    rightBarScrolling = scrolling
+                }
                 if (scrolling) {
                     scrollThumbFingerYPx = fingerY
                     scrollTrackHeightPx = trackH
@@ -361,6 +372,9 @@ fun FloatingOrbAndControls(
             onShowAllWindows = { fireOneShotShortcut(winTabShortcut) },
             onToggleTelemetry = { onToggleShowConnectionHud(!showConnectionHud) },
             rightBlackBarDp = rightBlackBarDp,
+            liveStatsFlow = liveStatsFlow,
+            liveExcessRttMsFlow = liveExcessRttMsFlow,
+            liveRenderStalledFlow = liveRenderStalledFlow,
             modifier = Modifier.align(Alignment.CenterEnd),
         )
 
@@ -375,17 +389,19 @@ fun FloatingOrbAndControls(
                 val thumbHeightDp = 64.dp
                 val thumbHeightPx = with(density) { thumbHeightDp.toPx() }
                 val thumbPadPx = with(density) { 18.dp.toPx() }
-                val thumbTopPx = RightBarScrollHelper.computeThumbTopPx(
-                    fingerYPx = scrollThumbFingerYPx,
-                    trackHeightPx = scrollTrackHeightPx,
-                    thumbHeightPx = thumbHeightPx,
-                    verticalPaddingPx = thumbPadPx,
-                )
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(end = rightReservedEndDp - 2.dp)
-                        .offset { IntOffset(0, thumbTopPx.roundToInt()) }
+                        .offset {
+                            val topPx = RightBarScrollHelper.computeThumbTopPx(
+                                fingerYPx = scrollThumbFingerYPx,
+                                trackHeightPx = scrollTrackHeightPx,
+                                thumbHeightPx = thumbHeightPx,
+                                verticalPaddingPx = thumbPadPx,
+                            )
+                            IntOffset(0, topPx.roundToInt())
+                        }
                         .size(width = 6.dp, height = thumbHeightDp)
                         .clip(ContinuousCapsule)
                         .background(Color.White.copy(alpha = 0.94f))

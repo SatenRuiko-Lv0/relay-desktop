@@ -87,6 +87,11 @@ private val NetworkModeCardShape = ContinuousRoundedRectangle(15.dp)
 private val GeoOptionShape = ContinuousRoundedRectangle(12.dp)
 private val CategoryIconShape = ContinuousRoundedRectangle(10.dp)
 
+internal fun <T> resolveSegmentedIndex(options: List<T>, value: T, fallback: Int = 1): Int {
+    val idx = options.indexOf(value)
+    return if (idx >= 0) idx else fallback.coerceIn(0, (options.size - 1).coerceAtLeast(0))
+}
+
 internal enum class SettingsSubPage(val title: String) {
     HUB("设置"),
     DISPLAY_QUALITY("画面与画质"),
@@ -116,6 +121,7 @@ internal fun SettingsTabScreen(
     onClearAllUnlockCredentials: () -> Unit = {},
     fecMode: FfiFecMode = FfiFecMode.AUTO,
     onSelectFecMode: (FfiFecMode) -> Unit = {},
+    isActiveTab: Boolean = true,
 ) {
     val context = LocalContext.current
     val accent = appleAccentColor()
@@ -127,7 +133,7 @@ internal fun SettingsTabScreen(
     var pendingGeoConfirmMode by remember { mutableStateOf<FfiGeoPolicyMode?>(null) }
     var pendingUserGeoUpdate by remember { mutableStateOf(false) }
 
-    BackHandler(enabled = activeSubPage != SettingsSubPage.HUB) {
+    BackHandler(enabled = isActiveTab && activeSubPage != SettingsSubPage.HUB) {
         activeSubPage = SettingsSubPage.HUB
     }
 
@@ -403,6 +409,8 @@ private fun SettingsHubContent(
     onOpenVpsConfig: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
+    var showConfirmClearRelay by remember { mutableStateOf(false) }
+    var showConfirmWipeCredentials by remember { mutableStateOf(false) }
     LazyColumn(
         contentPadding = PaddingValues(
             start = startInset + 16.dp,
@@ -676,7 +684,7 @@ private fun SettingsDisplayQualitySubPage(
 ) {
     val colors = MaterialTheme.colorScheme
     val previewModes = remember { listOf("standard", "hd", "ultra") }
-    val previewIdx = previewModes.indexOf(uiSettings.previewQuality).coerceAtLeast(1)
+    val previewIdx = resolveSegmentedIndex(previewModes, uiSettings.previewQuality, fallback = 1)
     val resModes = remember { listOf("native", "1080p", "720p") }
     val resIdx = resModes.indexOf(uiSettings.defaultResolutionMode).coerceAtLeast(0)
     val bitrateOptions = remember {
@@ -979,6 +987,15 @@ private fun SettingsControlMouseSubPage(
                         icon = GlassIcons.Zoom,
                         onCheckedChange = { on -> onUpdateUiSettings { it.copy(zoomFollowsCursor = on) } },
                     )
+                    HorizontalDivider(color = colors.outlineVariant, modifier = Modifier.padding(horizontal = 16.dp))
+                    SettingSwitchRow(
+                        title = "自动同步本机剪贴板",
+                        summary = "连接与切回前台时自动推送普通文本至电脑（自动跳过敏感/密码及文件 URI）",
+                        checked = uiSettings.autoClipboardSync,
+                        accent = accent,
+                        icon = GlassIcons.Link,
+                        onCheckedChange = { on -> onUpdateUiSettings { it.copy(autoClipboardSync = on) } },
+                    )
                 }
             }
         }
@@ -1008,6 +1025,8 @@ private fun SettingsNetworkNodeSubPage(
     onSelectFecMode: (FfiFecMode) -> Unit = {},
 ) {
     val colors = MaterialTheme.colorScheme
+    var showConfirmClearRelay by remember { mutableStateOf(false) }
+    var showConfirmWipeCredentials by remember { mutableStateOf(false) }
     LazyColumn(
         contentPadding = PaddingValues(
             start = startInset + 16.dp,
@@ -1146,7 +1165,7 @@ private fun SettingsNetworkNodeSubPage(
                                 SmallActionPill(
                                     label = "断开",
                                     color = colors.error,
-                                    onClick = onClearRelayUri,
+                                    onClick = { showConfirmClearRelay = true },
                                 )
                             }
                         }
@@ -1180,7 +1199,7 @@ private fun SettingsNetworkNodeSubPage(
                             SmallActionPill(
                                 label = "清除",
                                 color = colors.error,
-                                onClick = onClearAllUnlockCredentials,
+                                onClick = { showConfirmWipeCredentials = true },
                             )
                         }
                     }
@@ -1201,6 +1220,72 @@ private fun SettingsNetworkNodeSubPage(
             )
         }
     }
+
+    if (showConfirmClearRelay) {
+        LiquidGlassDialog(
+            onDismissRequest = { showConfirmClearRelay = false },
+            title = "确认清除私有 VPS 节点？",
+            darkSurface = isDark,
+            confirmButton = {
+                LiquidGlassActionButton(
+                    label = "确认清除",
+                    destructive = true,
+                    darkSurface = isDark,
+                    onClick = {
+                        showConfirmClearRelay = false
+                        onClearRelayUri()
+                    },
+                )
+            },
+            dismissButton = {
+                LiquidGlassActionButton(
+                    label = "取消",
+                    darkSurface = isDark,
+                    onClick = { showConfirmClearRelay = false },
+                )
+            },
+        ) {
+            Text(
+                text = "清除后将断开当前中继配置，需重新填写域名或导入接入码才能发现主机与保持被控端在线。",
+                fontSize = 13.sp,
+                lineHeight = 18.sp,
+                color = colors.onSurfaceVariant,
+            )
+        }
+    }
+
+    if (showConfirmWipeCredentials) {
+        LiquidGlassDialog(
+            onDismissRequest = { showConfirmWipeCredentials = false },
+            title = "确认清除全部解锁密码？",
+            darkSurface = isDark,
+            confirmButton = {
+                LiquidGlassActionButton(
+                    label = "全部清除",
+                    destructive = true,
+                    darkSurface = isDark,
+                    onClick = {
+                        showConfirmWipeCredentials = false
+                        onClearAllUnlockCredentials()
+                    },
+                )
+            },
+            dismissButton = {
+                LiquidGlassActionButton(
+                    label = "取消",
+                    darkSurface = isDark,
+                    onClick = { showConfirmWipeCredentials = false },
+                )
+            },
+        ) {
+            Text(
+                text = "将从本机硬件 Keystore 永久删除全部 $savedUnlockHostCount 台电脑的一键解锁密码，此操作不可撤销。",
+                fontSize = 13.sp,
+                lineHeight = 18.sp,
+                color = colors.onSurfaceVariant,
+            )
+        }
+    }
 }
 
 @Composable
@@ -1215,6 +1300,8 @@ private fun SettingsAppearanceSubPage(
     onUpdateUiSettings: ((AppUiSettings) -> AppUiSettings) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
+    var showConfirmClearRelay by remember { mutableStateOf(false) }
+    var showConfirmWipeCredentials by remember { mutableStateOf(false) }
     LazyColumn(
         contentPadding = PaddingValues(
             start = startInset + 16.dp,
@@ -1328,9 +1415,9 @@ private fun SettingsAndroidHostSubPage(
     }
 
     val edgeModes = remember { listOf(720, 1080, 1440) }
-    val edgeIdx = edgeModes.indexOf(hostState.maxLongEdge).coerceAtLeast(1)
+    val edgeIdx = resolveSegmentedIndex(edgeModes, hostState.maxLongEdge, fallback = 1)
     val fpsModes = remember { listOf(30, 60) }
-    val fpsIdx = fpsModes.indexOf(hostState.targetFps).coerceAtLeast(1)
+    val fpsIdx = resolveSegmentedIndex(fpsModes, hostState.targetFps, fallback = 1)
     val bitrateOptions = remember { listOf(3000 to "3M", 6000 to "6M", 10000 to "10M", 15000 to "15M") }
 
     LazyColumn(
@@ -1425,10 +1512,13 @@ private fun SettingsAndroidHostSubPage(
                             fontWeight = FontWeight.Medium,
                         )
                         hostState.roomId?.let { rid ->
-                            Text(
-                                text = rid,
-                                color = colors.onSurfaceVariant,
+                            BlurredSecretChip(
+                                secretText = rid,
+                                revealDurationSec = 5,
+                                accent = accent,
+                                textColor = colors.onSurfaceVariant,
                                 fontSize = 11.5.sp,
+                                copyValueOnTapWhenRevealed = rid,
                             )
                         }
                     }

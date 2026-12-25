@@ -161,27 +161,44 @@ internal class SessionOrientationController {
         if (!active) {
             sessionActive = false
             userOverriddenOrientation = null
-            return ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            return if (isMultiWindow) {
+                ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            } else {
+                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            }
         }
         val wasActive = sessionActive
         sessionActive = true
         if (!wasActive) {
             userOverriddenOrientation = null
-            return if (autoLandscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else null
         }
-        if (userOverriddenOrientation != null) {
+        if (isMultiWindow) {
+            return ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+        if (wasActive && userOverriddenOrientation != null) {
             return null
         }
-        return if (autoLandscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else null
+        return if (autoLandscape) {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
     }
 
     fun onMultiWindowModeChanged(inMultiWindow: Boolean, autoLandscape: Boolean): Int? {
         this.isMultiWindow = inMultiWindow
+        if (inMultiWindow) {
+            return ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
         if (!sessionActive) {
             return ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         }
         return userOverriddenOrientation
-            ?: if (autoLandscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else null
+            ?: if (autoLandscape) {
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            } else {
+                ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
     }
 
     fun onUserToggleOrientation(isCurrentlyLandscape: Boolean): Int {
@@ -348,7 +365,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private val pendingClipboardPushRunnable = Runnable {
-        if (!isDestroyed && hasWindowFocus() && isInteractiveSessionConnected()) {
+        if (!isDestroyed && hasWindowFocus() && isInteractiveSessionConnected() &&
+            appPreferences.settings.value.autoClipboardSync
+        ) {
             clipboardBridge.pushLocalClipboardIfChanged()
         }
     }
@@ -468,7 +487,10 @@ class MainActivity : ComponentActivity() {
 
         clipboardBridge = AndroidClipboardBridge(
             context = this,
-            canSend = { !isDestroyed && hasWindowFocus() && isInteractiveSessionConnected() },
+            canSend = {
+                !isDestroyed && hasWindowFocus() && isInteractiveSessionConnected() &&
+                    appPreferences.settings.value.autoClipboardSync
+            },
             sendClipboardChecked = { seqHash, text -> rustBridge.sendClipboard(seqHash, text) },
         )
 
@@ -568,7 +590,7 @@ class MainActivity : ComponentActivity() {
                             transportLabel = txLabel,
                         )
                     }
-                    if (hasWindowFocus()) {
+                    if (hasWindowFocus() && appPreferences.settings.value.autoClipboardSync) {
                         clipboardBridge.pushLocalClipboardIfChanged()
                     }
                 } else if (state is FfiSessionState.Reconnecting ||
@@ -855,7 +877,7 @@ class MainActivity : ComponentActivity() {
             if (orientationController.shouldReapplyImmersiveSystemBarsOnFocus()) {
                 applySystemBarsImmersive(enabled = true)
             }
-            if (isInteractiveSessionConnected()) {
+            if (isInteractiveSessionConnected() && appPreferences.settings.value.autoClipboardSync) {
                 // On Android 10+, clipboard access becomes valid right after gaining window focus.
                 cancelPendingClipboardPush()
                 window.decorView.postDelayed(pendingClipboardPushRunnable, 150L)

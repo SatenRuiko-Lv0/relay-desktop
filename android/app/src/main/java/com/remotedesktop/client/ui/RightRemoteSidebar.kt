@@ -22,6 +22,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -30,6 +31,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
+import kotlinx.coroutines.flow.StateFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -88,9 +90,13 @@ internal fun RightRemoteSidebar(
     onToggleTelemetry: () -> Unit,
     modifier: Modifier = Modifier,
     rightBlackBarDp: Dp = 0.dp,
+    liveStatsFlow: StateFlow<FfiSessionStats>? = null,
+    liveExcessRttMsFlow: StateFlow<Long>? = null,
+    liveRenderStalledFlow: StateFlow<Boolean>? = null,
 ) {
     val density = LocalDensity.current
     val coroutineScope = rememberCoroutineScope()
+    val sidebarScrollState = rememberScrollState()
     val scrollSlopPx = with(density) { RightBarScrollHelper.SCROLL_SLOP_DP.dp.toPx() }
     val scrollStepPx = WheelScrollIntegrator.stepPxForDensity(density.density)
     val densityScale = density.density
@@ -108,29 +114,6 @@ internal fun RightRemoteSidebar(
             inertiaJob?.cancel()
             latestOnScrollState(false, 0f, trackHeightPx)
         }
-    }
-
-    val activeTransport = resolveActiveTransport(sessionState, stats)
-    val directActive = isDirectPathActive(stats, activeTransport)
-    val rttMs = resolveDisplayRttMs(stats)
-    val signalColor = when {
-        sessionState !is FfiSessionState.Connected -> Color(0xFFFBBF24)
-        renderStalled || excessRttMs >= 150L || rttMs >= 500L -> Color(0xFFEF4444)
-        directActive || rttMs in 1L..80L || (rttMs > 0L && excessRttMs < 60L) -> Color(0xFF34D399)
-        else -> Color(0xFFFBBF24)
-    }
-    val signalBars = when {
-        sessionState !is FfiSessionState.Connected -> 1
-        renderStalled || excessRttMs >= 150L || rttMs >= 500L -> 1
-        directActive || rttMs in 1L..80L || (rttMs > 0L && excessRttMs < 40L) -> 4
-        excessRttMs < 80L -> 3
-        else -> 2
-    }
-    val signalBottomText = when (stats.directPath) {
-        FfiDirectPathKind.LAN_DIRECT -> "LAN"
-        FfiDirectPathKind.P2P_IPV6 -> "P2P"
-        FfiDirectPathKind.P2P_IPV4 -> "P2P"
-        FfiDirectPathKind.NONE -> if (isLanDirectTransport(activeTransport)) "LAN" else "${rttMs}ms"
     }
 
     val dockWidthDp = computeRightSidebarDockWidthDp(rightBlackBarDp, safeInsets.end)
@@ -179,6 +162,7 @@ internal fun RightRemoteSidebar(
                                     val dyFromDown = curY - downY
                                     if (!scrolling &&
                                         !latestDrawerExpanded &&
+                                        sidebarScrollState.maxValue == 0 &&
                                         RightBarScrollHelper.shouldEnterScrollMode(dyFromDown, scrollSlopPx)
                                     ) {
                                         scrolling = true
@@ -270,7 +254,7 @@ internal fun RightRemoteSidebar(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(sidebarScrollState)
                     .padding(
                         top = safeInsets.top + 10.dp,
                         bottom = safeInsets.bottom + 10.dp,
@@ -306,54 +290,103 @@ internal fun RightRemoteSidebar(
                     onClick = onShowAllWindows,
                 )
 
-                // Bottom Liquid Glass signal bars indicator (tapping toggles left telemetry HUD!)
-                val signalInteraction = remember { MutableInteractionSource() }
-                val signalPressed by signalInteraction.collectIsPressedAsState()
-                val signalScale by animateFloatAsState(
-                    targetValue = if (signalPressed) 0.92f else 1f,
-                    animationSpec = spring(dampingRatio = 0.42f, stiffness = 420f),
-                    label = "sidebarSignalBounce",
+                SidebarSignalIndicator(
+                    sessionState = sessionState,
+                    fallbackStats = stats,
+                    fallbackExcessRttMs = excessRttMs,
+                    fallbackRenderStalled = renderStalled,
+                    liveStatsFlow = liveStatsFlow,
+                    liveExcessRttMsFlow = liveExcessRttMsFlow,
+                    liveRenderStalledFlow = liveRenderStalledFlow,
+                    showConnectionHud = showConnectionHud,
+                    onToggleTelemetry = onToggleTelemetry,
                 )
-                RemoteGlassTileSurface(
-                    active = showConnectionHud,
-                    accentColor = Color.White,
-                    shape = OverlayGlassCardShape14,
-                    modifier = Modifier
-                        .width(52.dp)
-                        .graphicsLayer {
-                            scaleX = signalScale
-                            scaleY = signalScale
-                        }
-                        .clickable(
-                            interactionSource = signalInteraction,
-                            indication = null,
-                            onClick = onToggleTelemetry,
-                        )
-                        .padding(horizontal = 2.dp, vertical = 6.dp),
-                ) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(3.dp),
-                    ) {
-                        SignalStrengthBars(
-                            activeBars = signalBars,
-                            activeColor = signalColor,
-                            modifier = Modifier.size(width = 21.dp, height = 14.dp),
-                        )
-                        Text(
-                            text = signalBottomText,
-                            color = signalColor,
-                            fontSize = 8.5.sp,
-                            letterSpacing = (-0.2).sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Visible,
-                        )
-                    }
-                }
             }
+        }
+    }
+}
+
+@Composable
+private fun SidebarSignalIndicator(
+    sessionState: FfiSessionState,
+    fallbackStats: FfiSessionStats,
+    fallbackExcessRttMs: Long,
+    fallbackRenderStalled: Boolean,
+    liveStatsFlow: StateFlow<FfiSessionStats>?,
+    liveExcessRttMsFlow: StateFlow<Long>?,
+    liveRenderStalledFlow: StateFlow<Boolean>?,
+    showConnectionHud: Boolean,
+    onToggleTelemetry: () -> Unit,
+) {
+    val stats = liveStatsFlow?.collectAsState()?.value ?: fallbackStats
+    val excessRttMs = liveExcessRttMsFlow?.collectAsState()?.value ?: fallbackExcessRttMs
+    val renderStalled = liveRenderStalledFlow?.collectAsState()?.value ?: fallbackRenderStalled
+    val activeTransport = resolveActiveTransport(sessionState, stats)
+    val directActive = isDirectPathActive(stats, activeTransport)
+    val rttMs = resolveDisplayRttMs(stats)
+    val signalColor = when {
+        sessionState !is FfiSessionState.Connected -> Color(0xFFFBBF24)
+        renderStalled || excessRttMs >= 150L || rttMs >= 500L -> Color(0xFFEF4444)
+        directActive || rttMs in 1L..80L || (rttMs > 0L && excessRttMs < 60L) -> Color(0xFF34D399)
+        else -> Color(0xFFFBBF24)
+    }
+    val signalBars = when {
+        sessionState !is FfiSessionState.Connected -> 1
+        renderStalled || excessRttMs >= 150L || rttMs >= 500L -> 1
+        directActive || rttMs in 1L..80L || (rttMs > 0L && excessRttMs < 40L) -> 4
+        excessRttMs < 80L -> 3
+        else -> 2
+    }
+    val signalBottomText = when (stats.directPath) {
+        FfiDirectPathKind.LAN_DIRECT -> "LAN"
+        FfiDirectPathKind.P2P_IPV6 -> "P2P"
+        FfiDirectPathKind.P2P_IPV4 -> "P2P"
+        FfiDirectPathKind.NONE -> if (isLanDirectTransport(activeTransport)) "LAN" else "${rttMs}ms"
+    }
+    val signalInteraction = remember { MutableInteractionSource() }
+    val signalPressed by signalInteraction.collectIsPressedAsState()
+    val signalScale by animateFloatAsState(
+        targetValue = if (signalPressed) 0.92f else 1f,
+        animationSpec = spring(dampingRatio = 0.42f, stiffness = 420f),
+        label = "sidebarSignalBounce",
+    )
+    RemoteGlassTileSurface(
+        active = showConnectionHud,
+        accentColor = Color.White,
+        shape = OverlayGlassCardShape14,
+        modifier = Modifier
+            .width(52.dp)
+            .graphicsLayer {
+                scaleX = signalScale
+                scaleY = signalScale
+            }
+            .clickable(
+                interactionSource = signalInteraction,
+                indication = null,
+                onClick = onToggleTelemetry,
+            )
+            .padding(horizontal = 2.dp, vertical = 6.dp),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            SignalStrengthBars(
+                activeBars = signalBars,
+                activeColor = signalColor,
+                modifier = Modifier.size(width = 21.dp, height = 14.dp),
+            )
+            Text(
+                text = signalBottomText,
+                color = signalColor,
+                fontSize = 8.5.sp,
+                letterSpacing = (-0.2).sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Visible,
+            )
         }
     }
 }

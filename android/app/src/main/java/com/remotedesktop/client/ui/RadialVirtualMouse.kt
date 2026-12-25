@@ -31,13 +31,15 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
@@ -183,7 +185,7 @@ fun RadialVirtualMouseOverlay(
     val latestOnCollapsedNormChanged by rememberUpdatedState(onCollapsedPosNormChanged)
     val latestOnInteractingChange by rememberUpdatedState(onInteractingChange)
 
-    var lastInteractMs by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
+    val lastInteractMsRef = remember { longArrayOf(SystemClock.elapsedRealtime()) }
     var dimmed by remember { mutableStateOf(false) }
 
     var activeRadialZone by remember { mutableStateOf(RadialMouseZone.OUTSIDE) }
@@ -263,6 +265,8 @@ fun RadialVirtualMouseOverlay(
                         rightSidebarWidthPx = rightSidebarWidthPx,
                         marginPx = marginPx,
                         leftBarWidthPx = leftBarWidthPx,
+                        safeTopPx = safeTopPx,
+                        safeBottomPx = safeBottomPx,
                     )
                 } else {
                     RadialMouseLayoutHelper.defaultCollapsedPos(
@@ -273,6 +277,8 @@ fun RadialVirtualMouseOverlay(
                         marginPx = marginPx,
                         leftBarWidthPx = leftBarWidthPx,
                         verticalBias = verticalBias,
+                        safeTopPx = safeTopPx,
+                        safeBottomPx = safeBottomPx,
                     )
                 }
                 val (nx, ny) = RadialMouseLayoutHelper.toNormalizedPos(
@@ -283,6 +289,8 @@ fun RadialVirtualMouseOverlay(
                     rightSidebarWidthPx = rightSidebarWidthPx,
                     marginPx = marginPx,
                     leftBarWidthPx = leftBarWidthPx,
+                    safeTopPx = safeTopPx,
+                    safeBottomPx = safeBottomPx,
                 )
                 savedNormX = nx
                 savedNormY = ny
@@ -328,15 +336,17 @@ fun RadialVirtualMouseOverlay(
     }
 
     fun snapEdgeShiftAtomic(shift: Offset) {
-        animScope.launch(start = CoroutineStart.UNDISPATCHED) {
-            edgeShiftAnim.snapTo(shift)
+        if (edgeShiftAnim.value != shift) {
+            animScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                edgeShiftAnim.snapTo(shift)
+            }
         }
         applyEdgeShiftAtomic(shift)
     }
 
     fun requestConcentricExpand() {
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        lastInteractMs = SystemClock.elapsedRealtime()
+        lastInteractMsRef[0] = SystemClock.elapsedRealtime()
         val box = currentSafeBox()
         val orbCenter = Offset(
             x = collapsedPos.x + collapsedSizePx * 0.5f,
@@ -526,8 +536,16 @@ fun RadialVirtualMouseOverlay(
         }
     }
 
-    DisposableEffect(Unit) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                releaseAllButtons()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
             releaseAllButtons()
             onPointerDragActiveChange(false)
             onLeftBarTriggersVisibleChange(false)
@@ -542,6 +560,8 @@ fun RadialVirtualMouseOverlay(
         containerHeightPx,
         leftBarWidthPx,
         rightSidebarWidthPx,
+        safeTopPx,
+        safeBottomPx,
         verticalBias,
         initialCollapsedNormX,
         initialCollapsedNormY,
@@ -558,6 +578,8 @@ fun RadialVirtualMouseOverlay(
                         rightSidebarWidthPx = rightSidebarWidthPx,
                         marginPx = marginPx,
                         leftBarWidthPx = leftBarWidthPx,
+                        safeTopPx = safeTopPx,
+                        safeBottomPx = safeBottomPx,
                     )
                 } else {
                     RadialMouseLayoutHelper.defaultCollapsedPos(
@@ -568,6 +590,8 @@ fun RadialVirtualMouseOverlay(
                         marginPx = marginPx,
                         leftBarWidthPx = leftBarWidthPx,
                         verticalBias = verticalBias,
+                        safeTopPx = safeTopPx,
+                        safeBottomPx = safeBottomPx,
                     )
                 }
                 collapsedPos = initPos
@@ -579,6 +603,8 @@ fun RadialVirtualMouseOverlay(
                     rightSidebarWidthPx = rightSidebarWidthPx,
                     marginPx = marginPx,
                     leftBarWidthPx = leftBarWidthPx,
+                    safeTopPx = safeTopPx,
+                    safeBottomPx = safeBottomPx,
                 )
                 savedNormX = nx
                 savedNormY = ny
@@ -596,6 +622,8 @@ fun RadialVirtualMouseOverlay(
                     rightSidebarWidthPx = rightSidebarWidthPx,
                     marginPx = marginPx,
                     leftBarWidthPx = leftBarWidthPx,
+                    safeTopPx = safeTopPx,
+                    safeBottomPx = safeBottomPx,
                 )
             }
         }
@@ -644,7 +672,7 @@ fun RadialVirtualMouseOverlay(
         } else {
             dimmed = false
             while (true) {
-                val elapsed = SystemClock.elapsedRealtime() - lastInteractMs
+                val elapsed = SystemClock.elapsedRealtime() - lastInteractMsRef[0]
                 val remaining = 2_800L - elapsed
                 if (remaining <= 0L) {
                     dimmed = true
@@ -655,7 +683,7 @@ fun RadialVirtualMouseOverlay(
         }
     }
 
-    val idleAlpha by animateFloatAsState(
+    val idleAlphaState = animateFloatAsState(
         targetValue = when {
             isInteracting -> 0.98f
             expanded -> if (dimmed) 0.76f else 0.94f
@@ -704,7 +732,7 @@ fun RadialVirtualMouseOverlay(
                         isRightButton = true,
                         pressed = leftBarRightHeld,
                         onPressedChange = { down ->
-                            lastInteractMs = SystemClock.elapsedRealtime()
+                            lastInteractMsRef[0] = SystemClock.elapsedRealtime()
                             leftBarRightHeld = down
                             if (down) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             setSourceButton("leftbar_right", if (down) FfiMouseButton.RIGHT else null)
@@ -718,7 +746,7 @@ fun RadialVirtualMouseOverlay(
                         isRightButton = false,
                         pressed = leftBarLeftHeld,
                         onPressedChange = { down ->
-                            lastInteractMs = SystemClock.elapsedRealtime()
+                            lastInteractMsRef[0] = SystemClock.elapsedRealtime()
                             leftBarLeftHeld = down
                             if (down) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             setSourceButton("leftbar_left", if (down) FfiMouseButton.LEFT else null)
@@ -742,7 +770,7 @@ fun RadialVirtualMouseOverlay(
                 modifier = Modifier
                     .size(collapsedSizeDp)
                     .graphicsLayer {
-                        alpha = idleAlpha
+                        alpha = idleAlphaState.value
                         clip = false
                     }
                     .clip(CircleShape)
@@ -771,7 +799,7 @@ fun RadialVirtualMouseOverlay(
                                 val pid = event.getPointerId(idx)
                                 if (collapsedDragTracker.begin(pid, raw.x, raw.y)) {
                                     isCollapsedDragging = true
-                                    lastInteractMs = SystemClock.elapsedRealtime()
+                                    lastInteractMsRef[0] = SystemClock.elapsedRealtime()
                                     true
                                 } else {
                                     false
@@ -791,7 +819,7 @@ fun RadialVirtualMouseOverlay(
                                 val delta = collapsedDragTracker.move(pid, raw.x, raw.y)
                                     ?: return@pointerInteropFilter true
                                 if (delta != Offset.Zero && collapsedDragTracker.totalMovedPx > tapSlopPx) {
-                                    lastInteractMs = SystemClock.elapsedRealtime()
+                                    lastInteractMsRef[0] = SystemClock.elapsedRealtime()
                                     val nextPos = RadialMouseLayoutHelper.clampCollapsedPos(
                                         pos = collapsedPos + delta,
                                         collapsedSizePx = collapsedSizePx,
@@ -800,6 +828,8 @@ fun RadialVirtualMouseOverlay(
                                         rightSidebarWidthPx = latestRightSidebarW,
                                         marginPx = marginPx,
                                         leftBarWidthPx = latestLeftBarW,
+                                        safeTopPx = latestSafeTopPx,
+                                        safeBottomPx = latestSafeBottomPx,
                                     )
                                     collapsedPos = nextPos
                                     val (nx, ny) = RadialMouseLayoutHelper.toNormalizedPos(
@@ -810,6 +840,8 @@ fun RadialVirtualMouseOverlay(
                                         rightSidebarWidthPx = latestRightSidebarW,
                                         marginPx = marginPx,
                                         leftBarWidthPx = latestLeftBarW,
+                                        safeTopPx = latestSafeTopPx,
+                                        safeBottomPx = latestSafeBottomPx,
                                     )
                                     savedNormX = nx
                                     savedNormY = ny
@@ -896,7 +928,7 @@ fun RadialVirtualMouseOverlay(
                 wheelCenterRadiusPx = wheelCenterRadiusPx,
                 buttonDragSlopPx = buttonDragSlopPx,
                 scrollStepPx = scrollStepPx,
-                idleAlpha = idleAlpha,
+                idleAlphaProvider = { idleAlphaState.value },
                 activeRadialZone = activeRadialZone,
                 leftBarLeftHeld = leftBarLeftHeld,
                 leftBarRightHeld = leftBarRightHeld,
@@ -906,7 +938,7 @@ fun RadialVirtualMouseOverlay(
                 wheelDragTracker = wheelDragTracker,
                 wheelGestureState = wheelGestureState,
                 latestTouchSettingsProvider = { latestTouchSettings },
-                onUpdateInteractMs = { lastInteractMs = it },
+                onUpdateInteractMs = { lastInteractMsRef[0] = it },
                 onActiveZoneChange = { activeRadialZone = it },
                 onCenterDraggingChange = { isCenterDragging = it },
                 onPetalDraggingChange = { isPetalDragging = it },

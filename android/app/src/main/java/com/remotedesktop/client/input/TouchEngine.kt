@@ -144,11 +144,16 @@ class TouchEngine(
          * Nonlinear trackpad acceleration curve: slow moves stay sub-1x for pixel precision,
          * brisk swipes accelerate smoothly across a 2560x1600 desktop without sluggishness.
          */
-        fun computeAccelerationGain(distancePx: Float, dtMs: Long): Float {
+        fun computeAccelerationGain(
+            distancePx: Float,
+            dtMs: Long,
+            density: Float = DEFAULT_DENSITY,
+        ): Float {
             if (!distancePx.isFinite() || distancePx <= 0f) return TRACKPAD_MIN_GAIN
-            val safeDtMs = dtMs.coerceIn(1L, 100L)
+            val safeDensity = if (density.isFinite() && density > 0f) density else DEFAULT_DENSITY
+            val safeDtMs = dtMs.coerceIn(4L, 100L)
             val speed = distancePx / (safeDtMs / 1000f)
-            val ratio = (speed / TRACKPAD_REF_SPEED).coerceIn(0f, 4f)
+            val ratio = (speed / (TRACKPAD_REF_SPEED * safeDensity)).coerceIn(0f, 4f)
             val gain = TRACKPAD_MIN_GAIN + (TRACKPAD_MAX_GAIN - TRACKPAD_MIN_GAIN) * ratio.pow(TRACKPAD_EXPONENT)
             return gain.coerceIn(TRACKPAD_MIN_GAIN, TRACKPAD_CAP_GAIN)
         }
@@ -617,8 +622,12 @@ class TouchEngine(
         dispatcher.onLocalCursorAbs(curX, curY)
         if (pressed) {
             dispatcher.sendMouseMoveAbs(normalizedToU16(curX), normalizedToU16(curY))
+            if (pressedButtons.add(button)) {
+                dispatcher.sendMouseButton(button, true)
+            }
+        } else if (pressedButtons.remove(button)) {
+            dispatcher.sendMouseButton(button, false)
         }
-        dispatcher.sendMouseButton(button, pressed)
     }
 
     /** Dispatches a mouse wheel event from the Radial Virtual Mouse Wheel. */
@@ -1210,7 +1219,7 @@ class TouchEngine(
     private fun emitTrackpadMove(dx: Float, dy: Float, dtMs: Long) {
         val dist = hypot(dx, dy)
         if (!dist.isFinite() || dist == 0f) return
-        val gain = computeAccelerationGain(dist, dtMs) * settings.pointerSensitivity
+        val gain = computeAccelerationGain(dist, dtMs, density) * settings.pointerSensitivity
         applyCursorScreenDeltaAndAutoPan(dx * gain, dy * gain)
     }
 

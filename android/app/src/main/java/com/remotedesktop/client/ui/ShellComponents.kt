@@ -45,6 +45,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -555,7 +557,7 @@ internal fun BlurredSecretChip(
         label = "secretIpBlur",
     )
     val supportsRealBlur = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-    val displayedText = if (revealed || supportsRealBlur) secretText else "•••.•••.•••"
+    val displayedText = if (revealed) secretText else "•••.•••.•••"
 
     Row(
         modifier = modifier
@@ -602,8 +604,10 @@ internal fun BlurredSecretChip(
                 maxLines = 1,
                 softWrap = false,
                 overflow = TextOverflow.Ellipsis,
-                modifier = if (supportsRealBlur && blurRadius > 0.dp) {
-                    Modifier.blur(blurRadius)
+                modifier = if (!revealed) {
+                    Modifier
+                        .clearAndSetSemantics { contentDescription = "已隐藏，点击显示" }
+                        .then(if (supportsRealBlur && blurRadius > 0.dp) Modifier.blur(blurRadius) else Modifier)
                 } else {
                     Modifier
                 },

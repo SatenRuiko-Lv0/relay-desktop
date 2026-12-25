@@ -41,6 +41,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -220,6 +221,7 @@ fun MainShell(
                         listOf<Any?>(
                             latestOnlineHosts,
                             latestHostPrefs,
+                            latestLocalHostRoomId,
                             latestEnableLiveStream,
                             latestPreviewQuality,
                             latestSilentActionInProgress,
@@ -248,12 +250,9 @@ fun MainShell(
     val startInset = safePadding.calculateLeftPadding(layoutDir)
     val endInset = safePadding.calculateRightPadding(layoutDir)
     val bottomInset = safePadding.calculateBottomPadding()
-    val imeBottomDp = with(density) { WindowInsets.ime.getBottom(this).toDp() }
-    val imeVisible = imeBottomDp > 0.dp
     val floatingBottomPadding = if (bottomInset > 0.dp) bottomInset + 10.dp else 18.dp
     val bottomBarClearance =
         if (enableFloatingBar) 66.dp + floatingBottomPadding + 14.dp else 80.dp + bottomInset
-    val effectiveBottomBarClearance = if (imeVisible) 0.dp else bottomBarClearance
     val surfaceBg = MaterialTheme.colorScheme.surface
     val enableBlur = LocalEnableBlur.current
     val enableLiquidGlass = LocalEnableLiquidGlass.current
@@ -299,7 +298,7 @@ fun MainShell(
                             topInset = statusTopInset,
                             startInset = startInset,
                             endInset = endInset,
-                            bottomBarClearance = effectiveBottomBarClearance,
+                            bottomBarClearance = bottomBarClearance,
                             importedRelayConfig = importedRelayConfig,
                             onlineHosts = onlineHosts,
                             hostPreviews = hostPreviews,
@@ -344,10 +343,11 @@ fun MainShell(
                             pairedHosts = pairedHosts,
                             onlineHosts = onlineHosts,
                             hostPrefs = hostPrefs,
+                            localHostRoomId = localHostRoomId,
                             topInset = statusTopInset,
                             startInset = startInset,
                             endInset = endInset,
-                            bottomBarClearance = effectiveBottomBarClearance,
+                            bottomBarClearance = bottomBarClearance,
                             onConnectRoom = onConnectPairedHost,
                             onConnectOnlineHost = onConnectOnlineHost,
                             onClearHistory = onClearHistory,
@@ -362,7 +362,7 @@ fun MainShell(
                             topInset = statusTopInset,
                             startInset = startInset,
                             endInset = endInset,
-                            bottomBarClearance = effectiveBottomBarClearance,
+                            bottomBarClearance = bottomBarClearance,
                             onUpdateUiSettings = onUpdateUiSettings,
                             p2pEnabled = p2pEnabled,
                             onSelectNetworkMode = onSelectNetworkMode,
@@ -370,11 +370,15 @@ fun MainShell(
                             onRefreshRelayGeoPolicy = onRefreshRelayGeoPolicy,
                             onUpdateRelayGeoPolicy = onUpdateRelayGeoPolicy,
                             onOpenVpsConfig = { showVpsDialog = true },
-                            onClearRelayUri = onClearRelayUri,
+                            onClearRelayUri = {
+                                onClearRelayUri()
+                                AndroidHostManager.onRelayConfigUpdated(context)
+                            },
                             savedUnlockHostCount = savedUnlockHostCount,
                             onClearAllUnlockCredentials = onClearAllUnlockCredentials,
                             fecMode = fecMode,
                             onSelectFecMode = onSelectFecMode,
+                            isActiveTab = pagerState.currentPage == 2,
                         )
                     }
                 }
@@ -391,50 +395,20 @@ fun MainShell(
                 )
             }
 
-            if (!imeVisible) {
-                if (enableFloatingBar) {
-                    FloatingPillNavBar(
-                        tabs = tabs,
-                        selectedIndex = pagerState.currentPage,
-                        pagePositionProvider = { pagerState.currentPage + pagerState.currentPageOffsetFraction },
-                        accentColor = accent,
-                        isDark = isDark,
-                        backdrop = shellBackdrop,
-                        onSelectTab = { idx ->
-                            scope.launch { pagerState.animateScrollToPage(idx) }
-                        },
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .padding(
-                                start = startInset + 16.dp,
-                                end = endInset + 16.dp,
-                                bottom = floatingBottomPadding,
-                            ),
-                    )
-                } else {
-                    NavigationBar(
-                        containerColor = MaterialTheme.colorScheme.surfaceContainer,
-                        tonalElevation = 2.dp,
-                        modifier = Modifier.align(Alignment.BottomCenter),
-                    ) {
-                        RootTab.entries.forEachIndexed { idx, tab ->
-                            val selected = pagerState.currentPage == idx
-                            NavigationBarItem(
-                                selected = selected,
-                                onClick = { scope.launch { pagerState.animateScrollToPage(idx) } },
-                                icon = { Icon(imageVector = tab.icon, contentDescription = tab.label) },
-                                label = {
-                                    Text(
-                                        text = tab.label,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                },
-                            )
-                        }
-                    }
-                }
-            }
+            MainShellBottomBar(
+                tabs = tabs,
+                selectedIndex = pagerState.currentPage,
+                pagePositionProvider = { pagerState.currentPage + pagerState.currentPageOffsetFraction },
+                enableFloatingBar = enableFloatingBar,
+                accent = accent,
+                isDark = isDark,
+                backdrop = shellBackdrop,
+                startInset = startInset,
+                endInset = endInset,
+                floatingBottomPadding = floatingBottomPadding,
+                onSelectTab = { idx -> scope.launch { pagerState.animateScrollToPage(idx) } },
+                modifier = Modifier.align(Alignment.BottomCenter),
+            )
         }
     }
 
@@ -458,8 +432,67 @@ fun MainShell(
             },
             onClear = {
                 onClearRelayUri()
+                AndroidHostManager.onRelayConfigUpdated(context)
                 showVpsDialog = false
             },
         )
+    }
+}
+
+@Composable
+private fun MainShellBottomBar(
+    tabs: List<PillNavTab>,
+    selectedIndex: Int,
+    pagePositionProvider: () -> Float,
+    enableFloatingBar: Boolean,
+    accent: Color,
+    isDark: Boolean,
+    backdrop: top.yukonga.miuix.kmp.blur.LayerBackdrop?,
+    startInset: Dp,
+    endInset: Dp,
+    floatingBottomPadding: Dp,
+    onSelectTab: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val density = LocalDensity.current
+    val imeVisible = WindowInsets.ime.getBottom(density) > 0
+    if (imeVisible) return
+    if (enableFloatingBar) {
+        FloatingPillNavBar(
+            tabs = tabs,
+            selectedIndex = selectedIndex,
+            pagePositionProvider = pagePositionProvider,
+            accentColor = accent,
+            isDark = isDark,
+            backdrop = backdrop,
+            onSelectTab = onSelectTab,
+            modifier = modifier.padding(
+                start = startInset + 16.dp,
+                end = endInset + 16.dp,
+                bottom = floatingBottomPadding,
+            ),
+        )
+    } else {
+        NavigationBar(
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+            tonalElevation = 2.dp,
+            modifier = modifier,
+        ) {
+            RootTab.entries.forEachIndexed { idx, tab ->
+                val selected = selectedIndex == idx
+                NavigationBarItem(
+                    selected = selected,
+                    onClick = { onSelectTab(idx) },
+                    icon = { Icon(imageVector = tab.icon, contentDescription = tab.label) },
+                    label = {
+                        Text(
+                            text = tab.label,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                )
+            }
+        }
     }
 }

@@ -505,20 +505,24 @@ internal fun HostsTabScreen(
                         knownMonitorSizes = knownHostMonitors[host.roomId].orEmpty(),
                         livePreviewHostLocked = livePreviewHostLocked,
                         silentActionInProgress = silentActionInProgress,
-                        onQuickLock = {
-                            onExecuteHostPowerAction(host, FfiSystemAction.LockScreen) { _, msg ->
-                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                        onQuickUnlock = {
-                            val savedPwd = onLoadHostUnlockPassword(host.roomId)
-                            if (!savedPwd.isNullOrEmpty()) {
-                                onExecuteHostPowerAction(host, FfiSystemAction.UnlockScreen(savedPwd)) { _, msg ->
+                        onQuickLock = if (isSelf) null else {
+                            {
+                                onExecuteHostPowerAction(host, FfiSystemAction.LockScreen) { _, msg ->
                                     Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                 }
-                            } else {
-                                unlockPasswordInput = ""
-                                unlockTargetHost = host
+                            }
+                        },
+                        onQuickUnlock = if (isSelf) null else {
+                            {
+                                val savedPwd = onLoadHostUnlockPassword(host.roomId)
+                                if (!savedPwd.isNullOrEmpty()) {
+                                    onExecuteHostPowerAction(host, FfiSystemAction.UnlockScreen(savedPwd)) { _, msg ->
+                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                    }
+                                } else {
+                                    unlockPasswordInput = ""
+                                    unlockTargetHost = host
+                                }
                             }
                         },
                         onPreparePreviewHandoff = onPreparePreviewHandoff,
@@ -604,11 +608,28 @@ internal fun HostsTabScreen(
         val currentPref = hostPrefs[activeSettingsHost.roomId] ?: HostDevicePrefs()
         val hasSavedUnlock = activeSettingsHost.roomId in savedUnlockHostKeys
         val isPaired = pairedHosts.any { it.roomId == activeSettingsHost.roomId }
+        val isSelfSettings = localHostRoomId != null && activeSettingsHost.roomId == localHostRoomId
+        val settingsPreview = hostPreviews[activeSettingsHost.roomId]
+        val settingsVisual = resolveHostCardVisualState(
+            host = activeSettingsHost,
+            preview = settingsPreview,
+            okGreen = okGreen,
+            warnAmber = warnAmber,
+        )
+        val settingsEffectiveLocked = if (
+            livePreviewRoomId == activeSettingsHost.roomId && livePreviewHostLocked != null
+        ) {
+            livePreviewHostLocked
+        } else {
+            settingsVisual.isLocked
+        }
         HostSettingsDialog(
             host = activeSettingsHost,
             pref = currentPref,
             hasSavedUnlockPassword = hasSavedUnlock,
             isPaired = isPaired,
+            isSelfHost = isSelfSettings,
+            effectiveLocked = settingsEffectiveLocked,
             silentActionInProgress = silentActionInProgress,
             accent = accent,
             okGreen = okGreen,
@@ -870,6 +891,13 @@ private fun WindowsLogoGlyph(
     }
 }
 
+private class TextureFitTag(
+    var vw: Int = 0,
+    var vh: Int = 0,
+    val matrix: Matrix = Matrix(),
+    var layoutListener: android.view.View.OnLayoutChangeListener? = null,
+)
+
 private fun applyTextureAspectFit(
     tv: TextureView,
     viewW: Int,
@@ -894,10 +922,9 @@ private fun applyTextureAspectFit(
         scaleX = videoRatio / viewRatio
         scaleY = 1f
     }
-    val matrix = Matrix().apply {
-        setScale(scaleX, scaleY, viewW / 2f, viewH / 2f)
-    }
-    tv.setTransform(matrix)
+    val fitTag = (tv.tag as? TextureFitTag) ?: TextureFitTag(videoW, videoH).also { tv.tag = it }
+    fitTag.matrix.setScale(scaleX, scaleY, viewW / 2f, viewH / 2f)
+    tv.setTransform(fitTag.matrix)
 }
 
 private fun captureTextureSnapshot(
@@ -915,9 +942,13 @@ private fun captureTextureSnapshot(
     val botStartY = (bmp.height * bottomStartFraction).toInt().coerceIn(topEndY, bmp.height - 1)
     val topY = if (monitorIndex == 1) botStartY else 0
     val cropH = if (monitorIndex == 1) bmp.height - botStartY else topEndY
-    return runCatching {
-        Bitmap.createBitmap(bmp, 0, topY, bmp.width, cropH.coerceAtLeast(1)).asImageBitmap()
-    }.getOrElse { bmp.asImageBitmap() }
+    val cropped = runCatching {
+        Bitmap.createBitmap(bmp, 0, topY, bmp.width, cropH.coerceAtLeast(1))
+    }.getOrNull() ?: return bmp.asImageBitmap()
+    if (cropped !== bmp) {
+        bmp.recycle()
+    }
+    return cropped.asImageBitmap()
 }
 
 private fun Outline.toComposePath(): Path = when (this) {
@@ -1175,26 +1206,38 @@ internal fun OnlineHostCard(
                     AndroidView(
                         factory = { ctx ->
                             TextureView(ctx).apply {
-                                isOpaque = false
+                                isOpaque = true
                                 surfaceTextureListener = activeLivePipeline
-                                tag = vSize
-                                addOnLayoutChangeListener { v, left, top, right, bottom, _, _, _, _ ->
+                                val fitTag = TextureFitTag(vSize.first, vSize.second)
+                                val listener = android.view.View.OnLayoutChangeListener { v, left, top, right, bottom, _, _, _, _ ->
                                     val tv = v as TextureView
-                                    val dims = tv.tag as? Pair<*, *>
-                                    val vw = (dims?.first as? Int) ?: 0
-                                    val vh = (dims?.second as? Int) ?: 0
-                                    applyTextureAspectFit(tv, right - left, bottom - top, vw, vh)
+                                    val t = tv.tag as? TextureFitTag ?: return@OnLayoutChangeListener
+                                    applyTextureAspectFit(tv, right - left, bottom - top, t.vw, t.vh)
                                 }
+                                fitTag.layoutListener = listener
+                                tag = fitTag
+                                addOnLayoutChangeListener(listener)
                                 textureViewRef = this
                             }
                         },
                         update = { tv ->
                             textureViewRef = tv
-                            tv.tag = vSize
+                            val fitTag = (tv.tag as? TextureFitTag) ?: TextureFitTag().also { tv.tag = it }
+                            fitTag.vw = vSize.first
+                            fitTag.vh = vSize.second
                             if (tv.surfaceTextureListener !== activeLivePipeline) {
                                 tv.surfaceTextureListener = activeLivePipeline
                             }
                             applyTextureAspectFit(tv, tv.width, tv.height, vSize.first, vSize.second)
+                        },
+                        onRelease = { tv ->
+                            (tv.tag as? TextureFitTag)?.layoutListener?.let { tv.removeOnLayoutChangeListener(it) }
+                            if (tv.surfaceTextureListener === activeLivePipeline) {
+                                tv.surfaceTextureListener = null
+                            }
+                            if (textureViewRef === tv) {
+                                textureViewRef = null
+                            }
                         },
                         modifier = Modifier.fillMaxSize(),
                     )
@@ -1574,7 +1617,7 @@ internal fun OnlineHostCard(
             }
 
             // Slim Liquid Glass footer strip BELOW preview + centered quick lock/unlock pill + settings gear button
-            val showQuickAction = !visual.isScreenOff && (onQuickLock != null || onQuickUnlock != null)
+            val showQuickAction = !isSelfHost && !visual.isScreenOff && (onQuickLock != null || onQuickUnlock != null)
             CompositionLocalProvider(
                 LocalDensity provides Density(
                     density = baseDensity.density,
@@ -1785,6 +1828,8 @@ private fun HostSettingsDialog(
     onPowerAction: (FfiSystemAction) -> Unit,
     onRemovePaired: () -> Unit,
     onRefreshPreview: () -> Unit,
+    isSelfHost: Boolean = false,
+    effectiveLocked: Boolean = host.locked,
 ) {
     val context = LocalContext.current
     val colors = MaterialTheme.colorScheme
@@ -1816,10 +1861,10 @@ private fun HostSettingsDialog(
                     modifier = Modifier
                         .size(7.dp)
                         .clip(CircleShape)
-                        .background(if (host.locked) warnAmber else okGreen),
+                        .background(if (effectiveLocked) warnAmber else okGreen),
                 )
                 Text(
-                    text = if (host.locked) "锁屏" else "在线",
+                    text = if (effectiveLocked) "锁屏" else "在线",
                     color = colors.onSurfaceVariant,
                     fontSize = 11.5.sp,
                     fontWeight = FontWeight.Medium,
@@ -1859,7 +1904,8 @@ private fun HostSettingsDialog(
                     fontSize = 11.5.sp,
                 )
 
-                // Tier B: Out-of-session quick power controls (lightweight tile row)
+                // Tier B: Out-of-session quick power controls (disabled for self-host)
+                if (!isSelfHost) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1973,6 +2019,7 @@ private fun HostSettingsDialog(
                             }
                         }
                     }
+                }
                 }
 
                 // Tier A: Per-host preferences & security

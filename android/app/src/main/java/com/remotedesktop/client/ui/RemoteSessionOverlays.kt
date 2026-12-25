@@ -1,5 +1,6 @@
 package com.remotedesktop.client.ui
 
+import android.os.SystemClock
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -168,17 +169,32 @@ fun LeftTelemetryOverlay(
     renderedFps: Double? = null,
     excessRttMs: Long = 0L,
     renderStalled: Boolean = false,
+    sessionConnectedAtElapsedMs: Long = 0L,
     modifier: Modifier = Modifier,
 ) {
     val activeTransport = resolveActiveTransport(sessionState, stats)
     val directActive = isDirectPathActive(stats, activeTransport)
-    var elapsedSec by remember { mutableLongStateOf(0L) }
+    val isConnected = sessionState is FfiSessionState.Connected
+    var elapsedSec by remember(sessionConnectedAtElapsedMs) {
+        mutableLongStateOf(
+            if (isConnected && sessionConnectedAtElapsedMs > 0L) {
+                ((SystemClock.elapsedRealtime() - sessionConnectedAtElapsedMs) / 1000L).coerceAtLeast(0L)
+            } else {
+                0L
+            },
+        )
+    }
 
-    LaunchedEffect(sessionState is FfiSessionState.Connected) {
-        if (sessionState is FfiSessionState.Connected) {
+    LaunchedEffect(isConnected, sessionConnectedAtElapsedMs) {
+        if (isConnected) {
+            val baseElapsedMs = if (sessionConnectedAtElapsedMs > 0L) {
+                sessionConnectedAtElapsedMs
+            } else {
+                SystemClock.elapsedRealtime()
+            }
             while (true) {
+                elapsedSec = ((SystemClock.elapsedRealtime() - baseElapsedMs) / 1000L).coerceAtLeast(0L)
                 delay(1000L)
-                elapsedSec += 1L
             }
         } else {
             elapsedSec = 0L

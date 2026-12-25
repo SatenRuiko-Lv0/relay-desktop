@@ -506,7 +506,10 @@ class MainShellAndControlsRobolectricTest {
             }
         }
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("203.0.113.142:9443", useUnmergedTree = true).performClick()
+        // Secret text must NOT be exposed in semantics while unrevealed
+        composeRule.onNodeWithContentDescription("已隐藏，点击显示", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNodeWithText("203.0.113.142:9443", useUnmergedTree = true).assertDoesNotExist()
+        composeRule.onNodeWithContentDescription("已隐藏，点击显示", useUnmergedTree = true).performClick()
         composeRule.waitForIdle()
 
         val cdNode = composeRule.onNodeWithText("5s", useUnmergedTree = true)

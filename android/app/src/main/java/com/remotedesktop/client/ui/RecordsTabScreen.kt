@@ -29,11 +29,17 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -287,6 +293,7 @@ internal fun RecordsTabScreen(
     pairedHosts: List<FfiPairedHost>,
     onlineHosts: List<FfiOnlineHost> = emptyList(),
     hostPrefs: Map<String, HostDevicePrefs> = emptyMap(),
+    localHostRoomId: String? = null,
     topInset: Dp,
     startInset: Dp,
     endInset: Dp,
@@ -317,7 +324,16 @@ internal fun RecordsTabScreen(
     val aliasByRoom = remember(hostPrefs) {
         hostPrefs.mapValues { it.value.alias }.filterValues { it.isNotBlank() }
     }
-    val nowMs = remember(connectionHistory) { System.currentTimeMillis() }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var nowMs by remember(connectionHistory) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                nowMs = System.currentTimeMillis()
+                delay(30_000L)
+            }
+        }
+    }
     val filteredHistory = remember(connectionHistory, periodFilter, nowMs) {
         filterHistoryByPeriod(connectionHistory, periodFilter, nowMs)
     }
@@ -573,7 +589,8 @@ internal fun RecordsTabScreen(
                             collapsedGroups.forEachIndexed { idx, group ->
                                 val onlineHost = onlineByRoom[group.roomId]
                                 val isOnline = onlineHost != null
-                                val canReconnect = isOnline || group.roomId in pairedRoomIds
+                                val isSelf = localHostRoomId != null && group.roomId == localHostRoomId
+                                val canReconnect = !isSelf && (isOnline || group.roomId in pairedRoomIds)
                                 val isExpanded = expandedGroups[group.key] == true
                                 val latestTime = formatRelativeHistoryTime(group.latestConnectedAtMs, nowMs)
                                 val subLine = "${group.dayLabel} · 共 ${formatCompactDuration(group.totalDurationSec)} · 最近 $latestTime"

@@ -27,9 +27,9 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -167,7 +167,7 @@ internal fun RadialMouseWheelPanel(
     wheelCenterRadiusPx: Float,
     buttonDragSlopPx: Float,
     scrollStepPx: Float,
-    idleAlpha: Float,
+    idleAlphaProvider: () -> Float,
     activeRadialZone: RadialMouseZone,
     leftBarLeftHeld: Boolean,
     leftBarRightHeld: Boolean,
@@ -201,7 +201,7 @@ internal fun RadialMouseWheelPanel(
         Spacer(
             modifier = Modifier
                 .fillMaxSize()
-                .alpha(idleAlpha)
+                .graphicsLayer { alpha = idleAlphaProvider() }
                 .pointerInteropFilter(requestDisallowInterceptTouchEvent = disallowIntercept) { event ->
                     when (event.actionMasked) {
                         MotionEvent.ACTION_DOWN,
@@ -339,6 +339,7 @@ internal fun RadialMouseWheelPanel(
                                             dyPx = delta.y,
                                             stepPx = scrollStepPx,
                                             scrollSpeed = ts.scrollSpeed,
+                                            naturalScroll = ts.naturalScroll,
                                         )
                                         wheelGestureState.scrollAccum = rem
                                         if (wheelDy.toInt() != 0) {
@@ -532,7 +533,7 @@ internal fun RadialMouseWheelPanel(
             modifier = Modifier
                 .align(Alignment.Center)
                 .size(wheelSizeDp)
-                .alpha(idleAlpha)
+                .graphicsLayer { alpha = idleAlphaProvider() }
                 .semantics { contentDescription = "RadialVirtualMouseWheel" },
         ) {
             Text(
@@ -591,7 +592,7 @@ internal fun RadialMouseWheelPanel(
                 .align(Alignment.TopEnd)
                 .padding(top = closeBtnPaddingDp, end = closeBtnPaddingDp)
                 .size(closeBtnTouchSizeDp)
-                .alpha(idleAlpha)
+                .graphicsLayer { alpha = idleAlphaProvider() }
                 .liquidPressScale()
                 .clip(CircleShape)
                 .clickable {
