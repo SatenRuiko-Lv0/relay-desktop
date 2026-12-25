@@ -494,6 +494,12 @@ pub fn ensure_not_reparse_point_pub(path: &std::path::Path) -> Result<(), String
     win_impl::ensure_not_reparse_point(path)
 }
 
+/// Applies a hardened `O:BA` / `SY+BA:F`, `AU+BU:RX` DACL (no non-admin write/delete-child).
+#[cfg(windows)]
+pub fn apply_hardened_acl_pub(path: &std::path::Path, is_dir: bool) -> Result<(), String> {
+    win_impl::apply_hardened_acl(path, is_dir)
+}
+
 /// Applies an `O:BA` / `SY+BA` full-control-only DACL (no user write/read) to a file or directory.
 #[cfg(windows)]
 pub fn apply_admin_only_acl(path: &std::path::Path, is_dir: bool) -> Result<(), String> {
@@ -2215,7 +2221,7 @@ mod win_impl {
         apply_sddl_acl(path, sddl, is_dir, true)
     }
 
-    fn apply_hardened_acl(path: &Path, is_dir: bool) -> Result<(), String> {
+    pub(crate) fn apply_hardened_acl(path: &Path, is_dir: bool) -> Result<(), String> {
         let sddl = if is_dir {
             "O:BAD:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GRGX;;;AU)(A;OICI;GRGX;;;BU)"
         } else {
@@ -3112,6 +3118,57 @@ mod win_impl {
         }
     }
 
+    const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(300);
+
+    /// Waits briefly after writing a pipe reply for the client to finish reading and close its
+    /// handle (normally <0.1ms via `ERROR_BROKEN_PIPE`) without hanging forever on a silent client.
+    /// Avoids both the NPFS response-discard race of immediate `DisconnectNamedPipe()` and the
+    /// indefinite local DoS hang of blocking `FlushFileBuffers()`.
+    fn drain_pipe_before_disconnect(
+        pipe: HANDLE,
+        stop_event: Option<HANDLE>,
+        timeout: Duration,
+    ) {
+        let Ok(ev) = (unsafe { CreateEventW(None, true, false, PCWSTR::null()) }) else {
+            return;
+        };
+        let _ev_guard = HandleGuard(ev);
+        let mut dummy = [0u8; 1];
+        let mut n_now = 0u32;
+        let mut ov = OVERLAPPED {
+            hEvent: ev,
+            ..Default::default()
+        };
+        let res = unsafe { ReadFile(pipe, Some(&mut dummy), Some(&mut n_now), Some(&mut ov)) };
+        if let Err(e) = res {
+            if e.code() == ERROR_IO_PENDING.to_hresult() {
+                let wait_ms = (timeout.as_millis() as u32).max(1);
+                let signaled = unsafe {
+                    if let Some(stop_ev) = stop_event {
+                        let handles = [ev, stop_ev];
+                        WaitForMultipleObjects(&handles, false, wait_ms) == WAIT_OBJECT_0
+                    } else {
+                        WaitForSingleObject(ev, wait_ms) == WAIT_OBJECT_0
+                    }
+                };
+                if !signaled {
+                    unsafe {
+                        let _ = CancelIoEx(pipe, Some(&ov));
+                    }
+                }
+                let mut completed = 0u32;
+                unsafe {
+                    let _ = GetOverlappedResult(pipe, &ov, &mut completed, true);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drain_pipe_before_disconnect_for_test(pipe: HANDLE, timeout: Duration) {
+        drain_pipe_before_disconnect(pipe, None, timeout);
+    }
+
     fn run_service_pipe_loop(stop_event: Option<HANDLE>, mut on_pipe_ready: impl FnMut()) {
         let pipe_wide = to_wide_null(SERVICE_PIPE_NAME);
         let mut sd_guard: Option<SecurityDescGuard> = None;
@@ -3277,9 +3334,8 @@ mod win_impl {
             };
 
             let _ = write_json_line_pipe(pipe, &resp);
+            drain_pipe_before_disconnect(pipe, stop_event, PIPE_DRAIN_TIMEOUT);
             unsafe {
-                // Do NOT call blocking FlushFileBuffers() on a 1-instance pipe: a malicious local
-                // client that connects and refuses to read would hang the service forever.
                 if DisconnectNamedPipe(pipe).is_err() {
                     SVC_ACTIVE_PIPE.store(0, Ordering::Release);
                     let _ = CloseHandle(pipe);
@@ -3668,7 +3724,7 @@ mod win_impl {
             if attr_size == 0 {
                 return Err("InitializeProcThreadAttributeList size query failed".into());
             }
-            let mut attr_buf = vec![0u8; attr_size];
+            let mut attr_buf = vec![0usize; attr_size.div_ceil(std::mem::size_of::<usize>())];
             let attr_list = LPPROC_THREAD_ATTRIBUTE_LIST(attr_buf.as_mut_ptr().cast());
             InitializeProcThreadAttributeList(Some(attr_list), 1, None, &mut attr_size)
                 .map_err(|e| format!("InitializeProcThreadAttributeList failed: {e}"))?;
@@ -5785,6 +5841,110 @@ mod tests {
             assert!(win_impl::button_flags(4, false).is_some());
             assert!(win_impl::button_flags(5, true).is_none());
             assert!(win_impl::button_flags(99, false).is_none());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn named_pipe_drain_preserves_delayed_response_and_times_out_silent_client() {
+        use std::sync::atomic::AtomicUsize;
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{
+            CloseHandle, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+        };
+        use windows::Win32::Storage::FileSystem::{
+            CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, OPEN_EXISTING,
+            PIPE_ACCESS_DUPLEX,
+        };
+        use windows::Win32::System::Pipes::{
+            ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+            PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+        };
+
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let pipe_name = format!(
+            r"\\.\pipe\RelayDesktopDrainTest_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let pipe_w: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
+        let server = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(pipe_w.as_ptr()),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                4096,
+                4096,
+                0,
+                None,
+            )
+        };
+        assert!(server != INVALID_HANDLE_VALUE && !server.is_invalid());
+
+        let expected = br#"{"ok":true,"message":"delayed_ok"}"#;
+        let srv_name = pipe_w.clone();
+        let client_delayed = std::thread::spawn(move || unsafe {
+            let cli = CreateFileW(
+                PCWSTR(srv_name.as_ptr()),
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                Default::default(),
+                None,
+            )
+            .expect("client connect delayed");
+            std::thread::sleep(Duration::from_millis(60));
+            let mut buf = [0u8; 128];
+            let mut got = 0u32;
+            ReadFile(cli, Some(&mut buf), Some(&mut got), None).expect("client read delayed");
+            let _ = CloseHandle(cli);
+            buf[..got as usize].to_vec()
+        });
+
+        unsafe {
+            let _ = ConnectNamedPipe(server, None);
+            let mut written = 0u32;
+            WriteFile(server, Some(expected), Some(&mut written), None).expect("server write");
+        }
+        win_impl::drain_pipe_before_disconnect_for_test(server, Duration::from_millis(500));
+        unsafe {
+            let _ = DisconnectNamedPipe(server);
+        }
+        assert_eq!(client_delayed.join().unwrap(), expected);
+
+        // Silent client: holds handle open without reading; drain must return on timeout.
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let silent_name = pipe_w.clone();
+        let client_silent = std::thread::spawn(move || unsafe {
+            let cli = CreateFileW(
+                PCWSTR(silent_name.as_ptr()),
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                Default::default(),
+                None,
+            )
+            .expect("client connect silent");
+            let _ = done_rx.recv_timeout(Duration::from_secs(2));
+            let _ = CloseHandle(cli);
+        });
+
+        unsafe {
+            let _ = ConnectNamedPipe(server, None);
+        }
+        let start = Instant::now();
+        win_impl::drain_pipe_before_disconnect_for_test(server, Duration::from_millis(120));
+        let elapsed = start.elapsed();
+        assert!(elapsed >= Duration::from_millis(80));
+        assert!(elapsed < Duration::from_secs(1));
+        let _ = done_tx.send(());
+        let _ = client_silent.join();
+        unsafe {
+            let _ = DisconnectNamedPipe(server);
+            let _ = CloseHandle(server);
         }
     }
 }

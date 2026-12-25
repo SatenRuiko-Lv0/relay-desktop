@@ -2253,7 +2253,7 @@ async function resolveSupportedVideoCodec(codecId, w, h, extradata) {
 }
 
 function scheduleViewerRecovery(gen) {
-  if (viewerRecovering || gen !== viewerDecoderGen || !viewerVideoConfig) return;
+  if (viewerRecovering || gen !== viewerDecoderGen || !viewerVideoConfig || !viewerVideoConfig.codecStr) return;
   if (!viewerWs || viewerWs.readyState !== WebSocket.OPEN) return;
   viewerRecovering = true;
   viewerWaitKeyFrame = true;
@@ -2261,7 +2261,7 @@ function scheduleViewerRecovery(gen) {
   viewerRecoverTimer = setTimeout(() => {
     viewerRecoverTimer = null;
     viewerRecovering = false;
-    if (gen !== viewerDecoderGen || !viewerVideoConfig) return;
+    if (gen !== viewerDecoderGen || !viewerVideoConfig || !viewerVideoConfig.codecStr) return;
     if (!viewerWs || viewerWs.readyState !== WebSocket.OPEN) return;
     configureViewerDecoder(viewerVideoConfig, gen);
   }, 50);
@@ -2269,6 +2269,10 @@ function scheduleViewerRecovery(gen) {
 
 function feedVideoChunk(isKey, ts, rawPayload, gen) {
   if (gen !== viewerDecoderGen || !viewerVideoConfig) return;
+  if (!viewerVideoConfig.codecStr) {
+    if (isKey) viewerPendingKeyFrame = { ts, payload: rawPayload };
+    return;
+  }
   if (!viewerDecoder || viewerDecoder.state === 'closed') {
     if (isKey) viewerPendingKeyFrame = { ts, payload: rawPayload };
     scheduleViewerRecovery(gen);
@@ -2410,6 +2414,8 @@ async function connectViewer(host) {
   const sessionGen = viewerSessionGen;
   viewerPlatform = host.platform || 'windows';
   viewerScreenOff = false;
+  const scrBtn = document.getElementById('btnAndScreenOff');
+  if (scrBtn) scrBtn.textContent = '息屏省电';
   document.getElementById('remoteDeviceListCard').style.display = 'none';
   document.getElementById('remoteViewerCard').style.display = '';
   document.getElementById('viewerTitle').textContent = (viewerPlatform === 'android' ? '📱 ' : '🖥️ ') + (host.host_name || host.room_id);
@@ -2531,6 +2537,9 @@ function disconnectViewer() {
   viewerVideoConfig = null;
   viewerPendingKeyFrame = null;
   viewerWaitKeyFrame = true;
+  viewerScreenOff = false;
+  const scrBtn = document.getElementById('btnAndScreenOff');
+  if (scrBtn) scrBtn.textContent = '息屏省电';
   if (viewerWs) {
     const oldWs = viewerWs;
     viewerWs = null;

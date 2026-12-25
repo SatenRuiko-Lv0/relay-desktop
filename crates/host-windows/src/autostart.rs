@@ -527,10 +527,13 @@ mod platform {
         let base_dir = crate::system_ops::known_program_data_dir().join("RelayDesktop");
         let tmp_dir = base_dir.join("tmp");
         crate::system_ops::ensure_not_reparse_point_pub(&base_dir)?;
+        std::fs::create_dir_all(&base_dir)
+            .map_err(|e| format!("failed to create RelayDesktop dir: {e}"))?;
+        crate::system_ops::ensure_not_reparse_point_pub(&base_dir)?;
+        crate::system_ops::apply_hardened_acl_pub(&base_dir, true)?;
         crate::system_ops::ensure_not_reparse_point_pub(&tmp_dir)?;
         std::fs::create_dir_all(&tmp_dir)
             .map_err(|e| format!("failed to create restricted task dir: {e}"))?;
-        crate::system_ops::ensure_not_reparse_point_pub(&base_dir)?;
         crate::system_ops::ensure_not_reparse_point_pub(&tmp_dir)?;
         crate::system_ops::apply_admin_only_acl(&tmp_dir, true)?;
 

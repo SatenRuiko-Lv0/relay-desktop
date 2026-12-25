@@ -460,7 +460,7 @@ pub async fn handle_viewer_websocket(
     let writer_queue = Arc::clone(&video_queue);
     let writer_notify = Arc::clone(&video_notify);
 
-    let ws_writer_task = tokio::spawn(async move {
+    let mut ws_writer_task = tokio::spawn(async move {
         loop {
             while let Ok(msg) = ctrl_rx.try_recv() {
                 if !matches!(
@@ -719,7 +719,12 @@ pub async fn handle_viewer_websocket(
     }
 
     drop(ctrl_tx);
-    let _ = tokio::time::timeout(Duration::from_millis(250), ws_writer_task).await;
+    if tokio::time::timeout(Duration::from_millis(250), &mut ws_writer_task)
+        .await
+        .is_err()
+    {
+        ws_writer_task.abort();
+    }
     warn!(room_id = %room_id, "closing web viewer session");
     let _ = handle.disconnect().await;
     session_task.abort();

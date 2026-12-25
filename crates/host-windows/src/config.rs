@@ -644,8 +644,13 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), HostError> {
     }
     #[cfg(windows)]
     {
+        let existed = dir.exists();
         fs::create_dir_all(dir)?;
-        apply_windows_private_dir_dacl(dir);
+        // Only apply the inheriting OICI DACL when creating the directory fresh so we never
+        // recursively re-ACL `<data_dir>\webview2\` or strip AppContainer ACEs on every write.
+        if !existed {
+            apply_windows_private_dacl(dir, true);
+        }
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -655,7 +660,7 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), HostError> {
 }
 
 #[cfg(windows)]
-fn apply_windows_private_dir_dacl(dir: &Path) {
+fn apply_windows_private_dacl(path: &Path, is_dir: bool) {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
@@ -754,12 +759,13 @@ fn apply_windows_private_dir_dacl(dir: &Path) {
         s.encode_wide().chain(std::iter::once(0)).collect()
     }
 
+    let inherit = if is_dir { "OICI" } else { "" };
     let sddl = match current_user_sid_sddl() {
-        Some(sid) => format!("D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"),
-        None => "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)".to_owned(),
+        Some(sid) => format!("D:P(A;{inherit};FA;;;{sid})(A;{inherit};FA;;;SY)(A;{inherit};FA;;;BA)"),
+        None => format!("D:P(A;{inherit};FA;;;OW)(A;{inherit};FA;;;SY)(A;{inherit};FA;;;BA)"),
     };
     let sddl_w = to_wide_null(OsStr::new(&sddl));
-    let path_w = to_wide_null(dir.as_os_str());
+    let path_w = to_wide_null(path.as_os_str());
     let mut sd = PSECURITY_DESCRIPTOR::default();
     let sd_ok = unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -770,7 +776,7 @@ fn apply_windows_private_dir_dacl(dir: &Path) {
         )
     };
     if let Err(err) = sd_ok {
-        warn!(path = %dir.display(), error = %err, "ConvertStringSecurityDescriptorToSecurityDescriptorW failed for private data dir");
+        warn!(path = %path.display(), error = %err, "ConvertStringSecurityDescriptorToSecurityDescriptorW failed for private path");
         return;
     }
     let _sd_guard = SdGuard(sd);
@@ -781,11 +787,11 @@ fn apply_windows_private_dir_dacl(dir: &Path) {
         GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
     };
     if let Err(err) = dacl_ok {
-        warn!(path = %dir.display(), error = %err, "GetSecurityDescriptorDacl failed for private data dir");
+        warn!(path = %path.display(), error = %err, "GetSecurityDescriptorDacl failed for private path");
         return;
     }
     if !dacl_present.as_bool() || dacl.is_null() {
-        warn!(path = %dir.display(), "private data dir security descriptor missing DACL");
+        warn!(path = %path.display(), "private path security descriptor missing DACL");
         return;
     }
     let status = unsafe {
@@ -800,7 +806,7 @@ fn apply_windows_private_dir_dacl(dir: &Path) {
         )
     };
     if status.0 != 0 {
-        warn!(path = %dir.display(), win32_code = status.0, "SetNamedSecurityInfoW failed to tighten private data dir DACL");
+        warn!(path = %path.display(), win32_code = status.0, "SetNamedSecurityInfoW failed to tighten private path DACL");
     }
 }
 
@@ -894,6 +900,9 @@ pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<(), HostError> {
             )
         }))
     })?;
+
+    #[cfg(windows)]
+    apply_windows_private_dacl(&tmp, false);
 
     if let Err(e) = file.write_all(data).and_then(|()| file.sync_all()) {
         drop(file);
