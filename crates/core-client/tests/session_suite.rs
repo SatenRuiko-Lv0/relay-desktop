@@ -3503,7 +3503,7 @@ async fn real_host_session_manager_and_relay_server_quic_first_before_host2_stan
                     let hub = Arc::clone(&q_hub);
                     tokio::spawn(async move {
                         let Ok(conn) = inc.await else { return; };
-                        let q_id = hub.register_quic_connection(conn.clone());
+                        let (q_id, _dgram_peer_rx) = hub.register_quic_connection(conn.clone());
                         while let Ok((mut send, mut recv)) = conn.accept_bi().await {
                             let hub = Arc::clone(&hub);
                             tokio::spawn(async move {
