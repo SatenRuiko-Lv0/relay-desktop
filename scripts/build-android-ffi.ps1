@@ -118,7 +118,7 @@ try {
 
     if ($Profile -eq "release") {
         $flagList.Add("-C")
-        $flagList.Add("strip=symbols")
+        $flagList.Add("strip=debuginfo")
         if ($env:USERPROFILE) {
             $flagList.Add("--remap-path-prefix=$($env:USERPROFILE)=/u")
         }
