@@ -989,6 +989,7 @@ object RootHostDaemon {
         return false
     }
 
+    @android.annotation.SuppressLint("BlockedPrivateApi") // Runs in UID 0 app_process root daemon (hidden APIs exempt).
     private fun ensureDisplayControlLoaded(): Boolean {
         if (displayControlLoaded) return displayControlGetIds != null && displayControlGetToken != null && surfaceControlSetPowerMode != null
         synchronized(this) {
