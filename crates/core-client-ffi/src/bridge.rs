@@ -30,9 +30,16 @@ static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
 pub fn runtime() -> Result<&'static Runtime, FfiError> {
     RUNTIME
         .get_or_init(|| {
-            Builder::new_multi_thread()
-                .enable_all()
-                .thread_name("rp-ffi-tokio")
+            let mut builder = Builder::new_multi_thread();
+            builder.enable_all().thread_name("rp-ffi-tokio");
+            #[cfg(target_os = "android")]
+            {
+                builder
+                    .worker_threads(2)
+                    .max_blocking_threads(16)
+                    .thread_keep_alive(std::time::Duration::from_secs(5));
+            }
+            builder
                 .build()
                 .map_err(|e| format!("failed to create tokio runtime: {e}"))
         })
@@ -64,6 +71,135 @@ where
 pub trait DirectoryWatcherListener: Send + Sync {
     fn on_online_hosts(&self, hosts: Vec<FfiOnlineHost>);
     fn on_host_preview(&self, preview: FfiHostPreview);
+}
+
+struct DirCallbackInner {
+    latest_hosts: Option<Vec<FfiOnlineHost>>,
+    previews: VecDeque<FfiHostPreview>,
+    closed: bool,
+}
+
+struct DirCallbackState {
+    mutex: Mutex<DirCallbackInner>,
+    cvar: Condvar,
+}
+
+/// Dedicated OS thread (`rp-ffi-dir-cb`) executing `DirectoryWatcherListener` callbacks off
+/// Tokio worker threads so JNI/bitmap work never stalls network I/O.
+pub struct DirectoryCallbackDispatcher {
+    state: Arc<DirCallbackState>,
+    thread_id: ThreadId,
+    join_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl DirectoryCallbackDispatcher {
+    pub fn spawn(listener: Arc<dyn DirectoryWatcherListener>) -> Result<Self, FfiError> {
+        let state = Arc::new(DirCallbackState {
+            mutex: Mutex::new(DirCallbackInner {
+                latest_hosts: None,
+                previews: VecDeque::with_capacity(8),
+                closed: false,
+            }),
+            cvar: Condvar::new(),
+        });
+        let thread_state = Arc::clone(&state);
+        let handle = thread::Builder::new()
+            .name("rp-ffi-dir-cb".into())
+            .spawn(move || loop {
+                enum DirItem {
+                    Hosts(Vec<FfiOnlineHost>),
+                    Preview(FfiHostPreview),
+                }
+                let next = {
+                    let mut inner = thread_state.mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if inner.closed {
+                            break None;
+                        }
+                        if let Some(hosts) = inner.latest_hosts.take() {
+                            break Some(DirItem::Hosts(hosts));
+                        }
+                        if let Some(prev) = inner.previews.pop_front() {
+                            break Some(DirItem::Preview(prev));
+                        }
+                        inner = thread_state
+                            .cvar
+                            .wait(inner)
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                let Some(item) = next else { break };
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match item {
+                    DirItem::Hosts(hosts) => listener.on_online_hosts(hosts),
+                    DirItem::Preview(prev) => listener.on_host_preview(prev),
+                }));
+            })
+            .map_err(|e| FfiError::Transport {
+                reason: format!("failed to spawn directory callback thread: {e}"),
+            })?;
+        let thread_id = handle.thread().id();
+        Ok(Self {
+            state,
+            thread_id,
+            join_handle: Mutex::new(Some(handle)),
+        })
+    }
+
+    pub fn push_hosts(&self, hosts: Vec<FfiOnlineHost>) {
+        let mut inner = self.state.mutex.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.closed {
+            return;
+        }
+        inner.latest_hosts = Some(hosts);
+        self.state.cvar.notify_one();
+    }
+
+    pub fn push_preview(&self, preview: FfiHostPreview) {
+        let mut inner = self.state.mutex.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.closed {
+            return;
+        }
+        // Coalesce pending preview frames per room so slow UI decoding stays fresh.
+        if let Some(existing) = inner
+            .previews
+            .iter_mut()
+            .find(|p| p.room_id == preview.room_id)
+        {
+            *existing = preview;
+        } else {
+            if inner.previews.len() >= 16 {
+                inner.previews.pop_front();
+            }
+            inner.previews.push_back(preview);
+        }
+        self.state.cvar.notify_one();
+    }
+
+    pub fn close_and_clear(&self) {
+        let mut inner = self.state.mutex.lock().unwrap_or_else(|e| e.into_inner());
+        inner.closed = true;
+        inner.latest_hosts = None;
+        inner.previews.clear();
+        self.state.cvar.notify_all();
+    }
+}
+
+impl Drop for DirectoryCallbackDispatcher {
+    fn drop(&mut self) {
+        self.close_and_clear();
+        if thread::current().id() != self.thread_id
+            && tokio::runtime::Handle::try_current().is_err()
+        {
+            if let Some(handle) = self
+                .join_handle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                let _ = handle.join();
+            }
+        }
+    }
 }
 
 /// UniFFI callback interface implemented on Kotlin/Android to receive session events.

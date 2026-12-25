@@ -1186,8 +1186,18 @@ fn reentrant_session_listener_does_not_deadlock_or_panic() {
         }
     }
 
-    // Trigger on_video_frame which calls stats() and disconnect() re-entrantly!
+    // Wait for host side to finish installing active_client (client Connected can race slightly ahead
+    // now that re-entrant request_idr() inside on_state_changed is non-blocking).
     rt.block_on(async {
+        let mut host_state = host_handle.subscribe_state();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !matches!(*host_state.borrow(), core_client::SessionState::Connected { .. }) {
+                host_state.changed().await.expect("host state closed");
+            }
+        })
+        .await
+        .expect("timed out waiting for host Connected");
+
         host_handle
             .session()
             .send_video_frame(VideoFrame {

@@ -488,3 +488,106 @@ async fn fetch_and_set_relay_geo_policy_over_directory() {
 
     let _ = relay.shutdown_tx.send(true);
 }
+
+#[tokio::test]
+async fn dropped_preview_and_quality_senders_do_not_starve_directory_loops() {
+    let relay = start_test_relay("tok-dropped-senders-0123456789abcdef").await;
+    let host_id = IdentityKeypair::generate();
+    let (st_tx, st_rx) = watch::channel(HostAnnounceStatus {
+        room_id: "room-drop-1".to_string(),
+        host_name: "Initial-PC".to_string(),
+        host_id_pub: host_id.public_bytes(),
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        in_session: false,
+        active_client_name: None,
+        locked: false,
+        screen_state: core_client::HostScreenState::Active,
+        platform: core_proto::HostPlatform::Windows,
+    });
+    let (pw_tx, _pw_rx) = watch::channel(false);
+    let (upload_tx, upload_rx) = watch::channel::<Option<core_client::HostPreviewUpload>>(None);
+    let (ann_stop_tx, ann_stop_rx) = watch::channel(false);
+    let ann_ep = relay.endpoint.clone();
+    let ann_task = tokio::spawn(async move {
+        core_client::run_host_directory_announcer_with_preview(
+            ann_ep,
+            st_rx,
+            pw_tx,
+            upload_rx,
+            ann_stop_rx,
+        )
+        .await;
+    });
+
+    // Wait for initial announce before dropping preview sender.
+    loop {
+        if let Ok(hosts) = discover_online_hosts(&relay.endpoint, Duration::from_secs(3)).await {
+            if hosts.iter().any(|h| h.room_id == "room-drop-1") {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    // Start directory watcher and immediately drop both preview_tx and quality_tx!
+    let (quality_tx, quality_rx) = watch::channel(core_client::PreviewQualityPreset::Hd);
+    let (watch_stop_tx, watch_stop_rx) = watch::channel(false);
+    let (hosts_tx, mut hosts_rx) = tokio::sync::mpsc::channel(16);
+    let watch_ep = relay.endpoint.clone();
+    let watch_task = tokio::spawn(async move {
+        core_client::run_directory_watcher_with_quality(
+            watch_ep,
+            quality_rx,
+            watch_stop_rx,
+            move |h| {
+                let _ = hosts_tx.try_send(h);
+            },
+            |_| {},
+        )
+        .await;
+    });
+
+    let first = tokio::time::timeout(Duration::from_secs(3), hosts_rx.recv())
+        .await
+        .expect("initial hosts timeout")
+        .expect("initial hosts closed");
+    assert_eq!(first[0].host_name, "Initial-PC");
+
+    drop(upload_tx);
+    drop(quality_tx);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // If either loop spun on Err(RecvError) inside biased select!, status/recv_text would starve.
+    st_tx.send_modify(|s| {
+        s.host_name = "Updated-After-Drop".to_string();
+        s.locked = true;
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let list = hosts_rx.recv().await.expect("hosts stream closed");
+            if list
+                .iter()
+                .any(|h| h.room_id == "room-drop-1" && h.host_name == "Updated-After-Drop" && h.locked)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("directory update starved after dropping preview_rx/quality_rx senders");
+
+    let _ = watch_stop_tx.send(true);
+    let _ = ann_stop_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(3), watch_task)
+        .await
+        .expect("watcher did not exit")
+        .expect("watcher panicked");
+    tokio::time::timeout(Duration::from_secs(3), ann_task)
+        .await
+        .expect("announcer did not exit")
+        .expect("announcer panicked");
+    let _ = relay.shutdown_tx.send(true);
+}

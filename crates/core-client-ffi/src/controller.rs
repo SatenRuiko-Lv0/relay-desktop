@@ -21,8 +21,8 @@ use core_proto::{
 use core_transport::{DefaultTransportConnector, NetworkRouteCache, SendMetrics, TransportConnector};
 
 use crate::bridge::{
-    self, forward_session_events, CallbackDispatcher, CallbackItem, DirectoryWatcherListener,
-    RateTracker, SessionListener,
+    self, forward_session_events, CallbackDispatcher, CallbackItem, DirectoryCallbackDispatcher,
+    DirectoryWatcherListener, RateTracker, SessionListener,
 };
 use crate::error::FfiError;
 use crate::pairing::{
@@ -43,6 +43,13 @@ struct ActiveSession {
     handle: SessionHandle,
     session_task: JoinHandle<()>,
     forwarder_task: JoinHandle<()>,
+}
+
+struct ActiveDirectoryWatch {
+    stop_tx: tokio::sync::watch::Sender<bool>,
+    quality_tx: tokio::sync::watch::Sender<PreviewQualityPreset>,
+    cb_dispatcher: Arc<DirectoryCallbackDispatcher>,
+    task: JoinHandle<()>,
 }
 
 fn shutdown_active_session(mut active: ActiveSession) {
@@ -94,9 +101,8 @@ pub struct SessionController {
     dispatcher: Arc<CallbackDispatcher>,
     config: RwLock<SessionConfig>,
     active: Mutex<Option<ActiveSession>>,
-    directory_watch_stop: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+    directory_watch: Mutex<Option<ActiveDirectoryWatch>>,
     desired_preview_quality: RwLock<PreviewQualityPreset>,
-    directory_preview_quality_tx: Mutex<Option<tokio::sync::watch::Sender<PreviewQualityPreset>>>,
     lifecycle_gen: Arc<AtomicU64>,
     last_state: Arc<RwLock<FfiSessionState>>,
     last_monitors: Arc<RwLock<FfiMonitorList>>,
@@ -141,9 +147,8 @@ impl SessionController {
             dispatcher,
             config: RwLock::new(config),
             active: Mutex::new(None),
-            directory_watch_stop: Mutex::new(None),
+            directory_watch: Mutex::new(None),
             desired_preview_quality: RwLock::new(PreviewQualityPreset::Hd),
-            directory_preview_quality_tx: Mutex::new(None),
             lifecycle_gen: Arc::new(AtomicU64::new(0)),
             last_state: Arc::new(RwLock::new(FfiSessionState::Disconnected)),
             last_monitors: Arc::new(RwLock::new(FfiMonitorList::default())),
@@ -562,25 +567,29 @@ impl SessionController {
     }
 
     /// Starts a live `/v1/directory` watcher streaming online host updates and decrypted preview
-    /// thumbnails to `listener`. Stops any previously active watcher first.
+    /// thumbnails to `listener` off Tokio worker threads. Stops any previously active watcher first.
     pub fn start_directory_watch(
         &self,
         relay_config: FfiRelayConfig,
         listener: Box<dyn DirectoryWatcherListener>,
     ) -> Result<(), FfiError> {
-        self.stop_directory_watch();
         let allow_empty = self.config.read().unwrap().allow_empty_token_for_test;
         let endpoint = validate_ffi_relay_config(relay_config, allow_empty)?;
         let rt = bridge::runtime()?;
+        let cb_dispatcher = Arc::new(DirectoryCallbackDispatcher::spawn(Arc::from(listener))?);
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let initial_quality = *self.desired_preview_quality.read().unwrap();
         let (quality_tx, quality_rx) = tokio::sync::watch::channel(initial_quality);
-        *self.directory_watch_stop.lock().unwrap() = Some(stop_tx);
-        *self.directory_preview_quality_tx.lock().unwrap() = Some(quality_tx);
-        let listener: Arc<dyn DirectoryWatcherListener> = Arc::from(listener);
-        let listener_hosts = Arc::clone(&listener);
-        let listener_prev = Arc::clone(&listener);
-        rt.spawn(async move {
+        let cb_hosts = Arc::clone(&cb_dispatcher);
+        let cb_prev = Arc::clone(&cb_dispatcher);
+
+        let mut watch_guard = self.directory_watch.lock().unwrap();
+        if let Some(prev) = watch_guard.take() {
+            let _ = prev.stop_tx.send(true);
+            prev.cb_dispatcher.close_and_clear();
+            prev.task.abort();
+        }
+        let task = rt.spawn(async move {
             run_directory_watcher_with_quality(
                 endpoint,
                 quality_rx,
@@ -588,18 +597,19 @@ impl SessionController {
                 move |hosts| {
                     let mapped: Vec<FfiOnlineHost> =
                         hosts.into_iter().map(FfiOnlineHost::from).collect();
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        listener_hosts.on_online_hosts(mapped);
-                    }));
+                    cb_hosts.push_hosts(mapped);
                 },
                 move |preview| {
-                    let mapped = preview.into();
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        listener_prev.on_host_preview(mapped);
-                    }));
+                    cb_prev.push_preview(preview.into());
                 },
             )
             .await;
+        });
+        *watch_guard = Some(ActiveDirectoryWatch {
+            stop_tx,
+            quality_tx,
+            cb_dispatcher,
+            task,
         });
         Ok(())
     }
@@ -609,8 +619,8 @@ impl SessionController {
     pub fn set_preview_quality(&self, quality: String) {
         let preset = PreviewQualityPreset::from_wire_str(&quality);
         *self.desired_preview_quality.write().unwrap() = preset;
-        if let Some(tx) = self.directory_preview_quality_tx.lock().unwrap().as_ref() {
-            let _ = tx.send_if_modified(|cur| {
+        if let Some(w) = self.directory_watch.lock().unwrap().as_ref() {
+            let _ = w.quality_tx.send_if_modified(|cur| {
                 if *cur != preset {
                     *cur = preset;
                     true
@@ -623,10 +633,11 @@ impl SessionController {
 
     /// Stops any active `/v1/directory` live watcher immediately.
     pub fn stop_directory_watch(&self) {
-        if let Some(tx) = self.directory_watch_stop.lock().unwrap().take() {
-            let _ = tx.send(true);
+        if let Some(prev) = self.directory_watch.lock().unwrap().take() {
+            let _ = prev.stop_tx.send(true);
+            prev.cb_dispatcher.close_and_clear();
+            prev.task.abort();
         }
-        *self.directory_preview_quality_tx.lock().unwrap() = None;
     }
 
     /// Queries the VPS `/v1/directory` for the active GeoIP access-guard policy & statistics.
@@ -683,7 +694,6 @@ impl SessionController {
         })?;
 
         let cfg = self.config.read().unwrap().clone();
-        self.stop_directory_watch();
         let endpoint = validate_ffi_relay_config(relay_config, cfg.allow_empty_token_for_test)?;
         let identity = self.store.load_or_create_identity()?;
 
@@ -1216,13 +1226,19 @@ impl SessionController {
             decode_ms,
             recv_queue_depth,
         };
-        self.send_with_timeout(async move { handle.send_media_ack(ack).await })
+        handle
+            .try_send_control(core_proto::FramePayload::MediaAck(ack))
+            .map_err(Into::into)
     }
 
     pub fn request_idr(&self, reason: FfiIdrReason) -> Result<(), FfiError> {
         let handle = self.require_connected_handle()?;
         let idr_reason: core_proto::IdrReason = reason.into();
-        self.send_with_timeout(async move { handle.request_idr(idr_reason).await })
+        handle
+            .try_send_control(core_proto::FramePayload::RequestIdr(
+                core_proto::RequestIdr { reason: idr_reason },
+            ))
+            .map_err(Into::into)
     }
 
     /// Returns the most recently received host monitor list snapshot (empty when disconnected

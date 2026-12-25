@@ -1,16 +1,22 @@
 [CmdletBinding()]
 param(
     [ValidateSet("debug", "release")]
-    [string]$Profile = "release"
+    [string]$Profile = "release",
+    [ValidateSet("arm64-v8a", "x86_64", "armeabi-v7a", "x86")]
+    [string[]]$Abis = @("arm64-v8a", "x86_64")
 )
 
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
+$Abis = @($Abis | Select-Object -Unique)
+if ($Abis.Count -eq 0) {
+    throw "At least one ABI must be specified via -Abis."
+}
 
 function Ensure-PathDir {
     param([string]$Dir)
-    if ((Test-Path -LiteralPath $Dir)) {
+    if ($Dir -and (Test-Path -LiteralPath $Dir)) {
         $parts = ($env:PATH -split ';') | Where-Object { $_ -and ($_.TrimEnd('\') -ine $Dir.TrimEnd('\')) }
         $env:PATH = (@($Dir) + $parts) -join ';'
     }
@@ -32,45 +38,99 @@ if (-not $env:ANDROID_HOME) {
 if (-not $env:ANDROID_NDK_HOME) {
     $ndkRoot = Join-Path $env:ANDROID_HOME "ndk"
     $latestNdk = Get-ChildItem -Path $ndkRoot -Directory -ErrorAction SilentlyContinue |
-        Sort-Object Name -Descending |
+        Sort-Object -Property @{
+            Expression = {
+                $v = $null
+                if ([System.Version]::TryParse($_.Name, [ref]$v)) { $v } else { [System.Version]::new(0, 0) }
+            }
+        }, Name -Descending |
         Select-Object -First 1 -ExpandProperty FullName
     if ($latestNdk) {
         $env:ANDROID_NDK_HOME = $latestNdk
     }
 }
+if (-not $env:ANDROID_NDK_HOME -or -not (Test-Path -LiteralPath $env:ANDROID_NDK_HOME)) {
+    throw "ANDROID_NDK_HOME is unset or does not exist: '$($env:ANDROID_NDK_HOME)'"
+}
 
-Ensure-PathDir "$env:JAVA_HOME\bin"
-Ensure-PathDir "$env:ANDROID_HOME\platform-tools"
-Ensure-PathDir "$env:ANDROID_HOME\emulator"
-Ensure-PathDir "$env:ANDROID_HOME\cmdline-tools\latest\bin"
+if ($env:JAVA_HOME) {
+    Ensure-PathDir (Join-Path $env:JAVA_HOME "bin")
+}
+Ensure-PathDir (Join-Path $env:ANDROID_HOME "platform-tools")
+Ensure-PathDir (Join-Path $env:ANDROID_HOME "emulator")
+Ensure-PathDir (Join-Path $env:ANDROID_HOME "cmdline-tools\latest\bin")
 
 Push-Location $RepoRoot
 try {
     $jniOut = "android/app/src/main/jniLibs"
     $javaOut = "android/app/src/main/java"
+    $jniOutAbs = Join-Path $RepoRoot $jniOut
 
     New-Item -ItemType Directory -Force -Path $jniOut | Out-Null
     New-Item -ItemType Directory -Force -Path $javaOut | Out-Null
 
-    $ndkArgs = @(
-        "ndk",
-        "-t", "arm64-v8a",
-        "-t", "x86_64",
+    # Clean stale ABI directories not in the requested build matrix and remove old outputs
+    # so a partial build failure cannot silently reuse stale .so artifacts.
+    Get-ChildItem -Path $jniOutAbs -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+        if ($Abis -notcontains $_.Name) {
+            Write-Host "[build-android-ffi] Removing stale jniLibs ABI dir: $($_.FullName)"
+            Remove-Item -LiteralPath $_.FullName -Recurse -Force
+        } else {
+            $oldSo = Join-Path $_.FullName "libcore_client_ffi.so"
+            if (Test-Path -LiteralPath $oldSo) {
+                Remove-Item -LiteralPath $oldSo -Force
+            }
+        }
+    }
+
+    $ndkArgs = @("ndk")
+    foreach ($abi in $Abis) {
+        $ndkArgs += @("-t", $abi)
+    }
+    $ndkArgs += @(
         "-P", "26",
         "-o", $jniOut,
         "build",
+        "--locked",
         "-p", "core-client-ffi"
     )
-    $prevRustFlags = $env:RUSTFLAGS
     if ($Profile -eq "release") {
         $ndkArgs += "--release"
-        $remapFlags = "--remap-path-prefix=$env:USERPROFILE=/u --remap-path-prefix=$RepoRoot=/w -C strip=debuginfo"
-        if ([string]::IsNullOrWhiteSpace($env:RUSTFLAGS)) {
-            $env:RUSTFLAGS = $remapFlags
-        } elseif (-not $env:RUSTFLAGS.Contains("--remap-path-prefix=")) {
-            $env:RUSTFLAGS = "$($env:RUSTFLAGS) $remapFlags"
+    }
+
+    $prevEncodedFlags = $env:CARGO_ENCODED_RUSTFLAGS
+    $prevRustFlags = $env:RUSTFLAGS
+    $sep = [string][char]0x1F
+    $flagList = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrEmpty($prevEncodedFlags)) {
+        foreach ($f in ($prevEncodedFlags -split [char]0x1F)) {
+            if ($f) { $flagList.Add($f) }
+        }
+    } elseif (-not [string]::IsNullOrWhiteSpace($prevRustFlags)) {
+        foreach ($f in ($prevRustFlags -split '\s+')) {
+            if ($f) { $flagList.Add($f) }
         }
     }
+
+    # Always align PT_LOAD segments to 16 KB for Android 15/16 devices.
+    $flagList.Add("-C")
+    $flagList.Add("link-arg=-Wl,-z,max-page-size=16384")
+
+    if ($Profile -eq "release") {
+        $flagList.Add("-C")
+        $flagList.Add("strip=symbols")
+        if ($env:USERPROFILE) {
+            $flagList.Add("--remap-path-prefix=$($env:USERPROFILE)=/u")
+        }
+        $flagList.Add("--remap-path-prefix=$RepoRoot=/w")
+        $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } elseif ($env:USERPROFILE) { Join-Path $env:USERPROFILE ".cargo" } else { "" }
+        if ($cargoHome) {
+            $flagList.Add("--remap-path-prefix=$cargoHome=/c")
+        }
+    }
+
+    $env:RUSTFLAGS = $null
+    $env:CARGO_ENCODED_RUSTFLAGS = ($flagList -join $sep)
 
     Write-Host "[build-android-ffi] Running: cargo $($ndkArgs -join ' ')"
     try {
@@ -79,22 +139,26 @@ try {
             throw "cargo ndk build failed with exit code $LASTEXITCODE"
         }
     } finally {
+        $env:CARGO_ENCODED_RUSTFLAGS = $prevEncodedFlags
         $env:RUSTFLAGS = $prevRustFlags
     }
 
-    $x86So = Join-Path $RepoRoot "android\app\src\main\jniLibs\x86_64\libcore_client_ffi.so"
-    $armSo = Join-Path $RepoRoot "android\app\src\main\jniLibs\arm64-v8a\libcore_client_ffi.so"
-    if (-not (Test-Path -LiteralPath $x86So) -or ((Get-Item -LiteralPath $x86So).Length -eq 0)) {
-        throw "Missing or empty x86_64 shared library: $x86So"
-    }
-    if (-not (Test-Path -LiteralPath $armSo) -or ((Get-Item -LiteralPath $armSo).Length -eq 0)) {
-        throw "Missing or empty arm64-v8a shared library: $armSo"
+    $builtLibs = @()
+    foreach ($abi in $Abis) {
+        $soPath = Join-Path $jniOutAbs "$abi\libcore_client_ffi.so"
+        if (-not (Test-Path -LiteralPath $soPath) -or ((Get-Item -LiteralPath $soPath).Length -eq 0)) {
+            throw "Missing or empty $abi shared library: $soPath"
+        }
+        $builtLibs += $soPath
     }
 
-    Write-Host "[build-android-ffi] Generating UniFFI Kotlin bindings..."
-    & cargo run -p core-client-ffi --bin uniffi-bindgen -- `
+    $bindgenAbi = if ($Abis -contains "arm64-v8a") { "arm64-v8a" } else { $Abis[0] }
+    $bindgenSo = Join-Path $jniOut "$bindgenAbi/libcore_client_ffi.so"
+
+    Write-Host "[build-android-ffi] Generating UniFFI Kotlin bindings from $bindgenSo..."
+    & cargo run --locked -p core-client-ffi --bin uniffi-bindgen -- `
         generate `
-        --library "android/app/src/main/jniLibs/x86_64/libcore_client_ffi.so" `
+        --library $bindgenSo `
         --language kotlin `
         --no-format `
         --out-dir $javaOut
@@ -108,8 +172,9 @@ try {
     }
 
     Write-Host "[build-android-ffi] Generated artifacts:"
-    Write-Host "  - $armSo"
-    Write-Host "  - $x86So"
+    foreach ($so in $builtLibs) {
+        Write-Host "  - $so"
+    }
     Write-Host "  - $ktFile"
 } finally {
     Pop-Location

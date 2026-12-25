@@ -20,7 +20,7 @@ use crate::heartbeat::HeartbeatTracker;
 use crate::pairing::wait_for_peer_paired;
 use crate::reconnect::ReconnectBackoff;
 use crate::session::{
-    clear_stats_transport, decode_pre_auth_control, extract_media_wire_record,
+    clear_stats_transport, decode_pre_auth_control, extract_aead_nonce, extract_media_wire_record,
     extract_wire_record, handle_p2p_refresh_candidates, handle_p2p_set_enabled,
     is_lan_direct_kind, live_ewma_rtt_ms, send_critical_event, spawn_lan_relay_keepalive_task,
     stop_writer_task, sync_stats_direct_fields, wait_watch_true, AeadSession,
@@ -95,7 +95,12 @@ async fn run_client_engine(
     state_tx: watch::Sender<SessionState>,
     stats: Arc<RwLock<SessionStats>>,
 ) {
-    let mut current_mode = config.transport_mode;
+    let is_noise_udp = credential.relay_config.is_noise_udp();
+    let mut current_mode = if is_noise_udp {
+        TransportMode::NoiseUdp
+    } else {
+        config.transport_mode
+    };
     let mut p2p_enabled = config.enable_lan_probe;
     let mut current_session_mode = config.initial_session_mode;
     let mut backoff = ReconnectBackoff::new(config.reconnect.clone());
@@ -151,6 +156,7 @@ async fn run_client_engine(
                 ever_connected = true;
                 if handle_attempt_error(
                     err,
+                    is_noise_udp,
                     &mut current_mode,
                     &mut p2p_enabled,
                     &mut backoff,
@@ -167,6 +173,7 @@ async fn run_client_engine(
             AttemptOutcome::FailedBeforeConnect(err) => {
                 if handle_attempt_error(
                     err,
+                    is_noise_udp,
                     &mut current_mode,
                     &mut p2p_enabled,
                     &mut backoff,
@@ -180,8 +187,10 @@ async fn run_client_engine(
                     break;
                 }
             }
-            AttemptOutcome::ModeSwitchRequested => {
-                ever_connected = true;
+            AttemptOutcome::ModeSwitchRequested { was_connected } => {
+                if was_connected {
+                    ever_connected = true;
+                }
                 backoff.reset();
                 continue;
             }
@@ -191,7 +200,7 @@ async fn run_client_engine(
 
 enum AttemptOutcome {
     UserDisconnected,
-    ModeSwitchRequested,
+    ModeSwitchRequested { was_connected: bool },
     FailedBeforeConnect(ClientError),
     EstablishedThenFailed(ClientError),
 }
@@ -199,6 +208,7 @@ enum AttemptOutcome {
 #[allow(clippy::too_many_arguments)]
 async fn handle_attempt_error(
     err: ClientError,
+    is_noise_udp: bool,
     current_mode: &mut TransportMode,
     p2p_enabled: &mut bool,
     backoff: &mut ReconnectBackoff,
@@ -278,8 +288,13 @@ async fn handle_attempt_error(
                         let _ = reply.send(Err(ClientError::NotConnected));
                     }
                     Some(SessionCommand::SwitchTransportMode(new_mode)) => {
-                        if *current_mode != new_mode {
-                            *current_mode = new_mode;
+                        let effective = if is_noise_udp {
+                            TransportMode::NoiseUdp
+                        } else {
+                            new_mode
+                        };
+                        if *current_mode != effective {
+                            *current_mode = effective;
                             backoff.reset();
                             return false;
                         }
@@ -312,14 +327,15 @@ async fn run_single_client_attempt(
     backoff: &mut ReconnectBackoff,
     reconnect_count: &mut u32,
 ) -> AttemptOutcome {
+    let is_noise_udp = credential.relay_config.is_noise_udp();
     let transport: Box<dyn Transport> = tokio::select! {
         biased;
-        cmd = drain_disconnect_while_connecting(cmd_rx, p2p_enabled) => {
+        cmd = drain_disconnect_while_connecting(cmd_rx, p2p_enabled, is_noise_udp) => {
             match cmd {
                 Some(TransportModeOrDisconnect::Disconnect) | None => return AttemptOutcome::UserDisconnected,
                 Some(TransportModeOrDisconnect::Mode(m)) => {
                     *current_mode = m;
-                    return AttemptOutcome::ModeSwitchRequested;
+                    return AttemptOutcome::ModeSwitchRequested { was_connected: false };
                 }
             }
         }
@@ -336,14 +352,14 @@ async fn run_single_client_attempt(
         set_state(state_tx, event_tx, SessionState::WaitingForPeer).await;
         let wait_outcome = tokio::select! {
             biased;
-            cmd = drain_disconnect_while_connecting(cmd_rx, p2p_enabled) => Err(cmd),
+            cmd = drain_disconnect_while_connecting(cmd_rx, p2p_enabled, is_noise_udp) => Err(cmd),
             res = wait_for_peer_paired(transport.as_ref(), config.peer_wait_timeout) => Ok(res),
         };
         match wait_outcome {
             Err(Some(TransportModeOrDisconnect::Mode(m))) => {
                 *current_mode = m;
                 let _ = transport.close().await;
-                return AttemptOutcome::ModeSwitchRequested;
+                return AttemptOutcome::ModeSwitchRequested { was_connected: false };
             }
             Err(_) => {
                 let _ = transport.close().await;
@@ -361,7 +377,7 @@ async fn run_single_client_attempt(
     set_state(state_tx, event_tx, SessionState::Authenticating).await;
     let auth_outcome = tokio::select! {
         biased;
-        cmd = drain_disconnect_while_connecting(cmd_rx, p2p_enabled) => Err(cmd),
+        cmd = drain_disconnect_while_connecting(cmd_rx, p2p_enabled, is_noise_udp) => Err(cmd),
         res = perform_client_e2ee_auth(
             transport.as_ref(),
             credential,
@@ -376,7 +392,7 @@ async fn run_single_client_attempt(
         Err(Some(TransportModeOrDisconnect::Mode(m))) => {
             *current_mode = m;
             let _ = transport.close().await;
-            return AttemptOutcome::ModeSwitchRequested;
+            return AttemptOutcome::ModeSwitchRequested { was_connected: false };
         }
         Err(_) => {
             let _ = transport.close().await;
@@ -392,7 +408,7 @@ async fn run_single_client_attempt(
     // Open Media ONLY AFTER AuthConfirm succeeds.
     let media_outcome = tokio::select! {
         biased;
-        cmd = drain_disconnect_while_connecting(cmd_rx, p2p_enabled) => Err(cmd),
+        cmd = drain_disconnect_while_connecting(cmd_rx, p2p_enabled, is_noise_udp) => Err(cmd),
         res = transport.open_media() => Ok(res),
     };
     match media_outcome {
@@ -400,7 +416,7 @@ async fn run_single_client_attempt(
             *current_mode = m;
             let _ = transport.close_media().await;
             let _ = transport.close().await;
-            return AttemptOutcome::ModeSwitchRequested;
+            return AttemptOutcome::ModeSwitchRequested { was_connected: false };
         }
         Err(_) => {
             let _ = transport.close_media().await;
@@ -531,6 +547,7 @@ async fn run_single_client_attempt(
         Arc::clone(&transport),
         &mut aead,
         config,
+        is_noise_udp,
         current_mode,
         p2p_enabled,
         current_session_mode,
@@ -568,7 +585,7 @@ async fn run_single_client_attempt(
 
     match loop_res {
         Ok(LoopExit::Disconnect) => AttemptOutcome::UserDisconnected,
-        Ok(LoopExit::SwitchMode) => AttemptOutcome::ModeSwitchRequested,
+        Ok(LoopExit::SwitchMode) => AttemptOutcome::ModeSwitchRequested { was_connected: true },
         Err(e) => AttemptOutcome::EstablishedThenFailed(e),
     }
 }
@@ -607,6 +624,7 @@ enum TransportModeOrDisconnect {
 async fn drain_disconnect_while_connecting(
     cmd_rx: &mut mpsc::Receiver<SessionCommand>,
     p2p_enabled: &mut bool,
+    is_noise_udp: bool,
 ) -> Option<TransportModeOrDisconnect> {
     loop {
         match cmd_rx.recv().await {
@@ -614,6 +632,10 @@ async fn drain_disconnect_while_connecting(
                 return Some(TransportModeOrDisconnect::Disconnect);
             }
             Some(SessionCommand::SwitchTransportMode(m)) => {
+                if is_noise_udp && m != TransportMode::NoiseUdp {
+                    tracing::debug!(requested = ?m, "ignoring incompatible transport mode switch on Noise-UDP endpoint");
+                    continue;
+                }
                 return Some(TransportModeOrDisconnect::Mode(m));
             }
             Some(SessionCommand::SetP2pEnabled(en)) => {
@@ -814,6 +836,7 @@ async fn run_active_client_loop(
     transport: Arc<dyn Transport>,
     aead: &mut AeadSession,
     config: &SessionConfig,
+    is_noise_udp: bool,
     current_mode: &mut TransportMode,
     p2p_enabled: &mut bool,
     current_session_mode: &mut Option<core_proto::SessionModeConfig>,
@@ -848,15 +871,20 @@ async fn run_active_client_loop(
 
     const CTRL_URGENT_QUEUE_CAP: usize = 256;
     const CTRL_BULK_QUEUE_CAP: usize = 32;
-    type CtrlItem = (
-        FramePayload,
-        Option<oneshot::Sender<Result<SendMetrics, ClientError>>>,
-    );
+    type CtrlReply = oneshot::Sender<Result<SendMetrics, ClientError>>;
+    type CtrlItem = (FramePayload, Option<CtrlReply>);
+    type MoveRelItem = (core_proto::MouseMoveRel, Option<CtrlReply>);
     let (ctrl_urgent_tx, mut ctrl_urgent_rx) = mpsc::channel::<CtrlItem>(CTRL_URGENT_QUEUE_CAP);
     let (ctrl_bulk_tx, mut ctrl_bulk_rx) = mpsc::channel::<CtrlItem>(CTRL_BULK_QUEUE_CAP);
     let latest_ack_slot: Arc<std::sync::Mutex<Option<CtrlItem>>> =
         Arc::new(std::sync::Mutex::new(None));
     let latest_ack_slot_tx = Arc::clone(&latest_ack_slot);
+    let latest_move_abs_slot: Arc<std::sync::Mutex<Option<CtrlItem>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let latest_move_abs_slot_tx = Arc::clone(&latest_move_abs_slot);
+    let latest_move_rel_slot: Arc<std::sync::Mutex<Option<MoveRelItem>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let latest_move_rel_slot_tx = Arc::clone(&latest_move_rel_slot);
     let latest_ack_notify = Arc::new(Notify::new());
     let latest_ack_notify_tx = Arc::clone(&latest_ack_notify);
     let (ctrl_fatal_tx, mut ctrl_fatal_rx) = mpsc::channel::<ClientError>(2);
@@ -867,6 +895,18 @@ async fn run_active_client_loop(
     let ctrl_lan_notify = Arc::clone(&lan_notify);
     let mut ctrl_last_kind = last_kind;
     let ctrl_writer_task = tokio::spawn(async move {
+        let take_coalesced_move = |abs_slot: &std::sync::Mutex<Option<CtrlItem>>,
+                                   rel_slot: &std::sync::Mutex<Option<MoveRelItem>>|
+         -> Option<CtrlItem> {
+            if let Some(v) = abs_slot.lock().unwrap().take() {
+                return Some(v);
+            }
+            rel_slot
+                .lock()
+                .unwrap()
+                .take()
+                .map(|(ev, r)| (FramePayload::MouseMoveRel(ev), r))
+        };
         loop {
             if *ctrl_stop_rx.borrow() {
                 break;
@@ -877,6 +917,10 @@ async fn run_active_client_loop(
                 let ack_taken = { latest_ack_slot.lock().unwrap().take() };
                 if let Some(v) = ack_taken {
                     Some(v)
+                } else if let Some(v) =
+                    take_coalesced_move(&latest_move_abs_slot, &latest_move_rel_slot)
+                {
+                    Some(v)
                 } else if let Ok(v) = ctrl_bulk_rx.try_recv() {
                     Some(v)
                 } else {
@@ -885,7 +929,8 @@ async fn run_active_client_loop(
                         _ = wait_watch_true(&mut ctrl_stop_rx) => None,
                         item = ctrl_urgent_rx.recv() => item,
                         _ = latest_ack_notify.notified() => {
-                            let taken = { latest_ack_slot.lock().unwrap().take() };
+                            let taken = { latest_ack_slot.lock().unwrap().take() }
+                                .or_else(|| take_coalesced_move(&latest_move_abs_slot, &latest_move_rel_slot));
                             match taken {
                                 Some(v) => Some(v),
                                 None => continue,
@@ -982,6 +1027,35 @@ async fn run_active_client_loop(
                 {
                     let _ = prev_reply.send(Ok(SendMetrics { send_stall_ms: 0 }));
                 }
+                latest_ack_notify_tx.notify_one();
+            }
+            FramePayload::MouseMoveAbs(_) if ctrl_urgent_tx.capacity() <= CTRL_URGENT_QUEUE_CAP / 2 => {
+                // Under congestion, coalesce mouse moves in a separate slot so discrete input,
+                // heartbeats, and RequestIdr can always claim the reserved urgent lane.
+                if let Some((_, Some(prev_reply))) =
+                    latest_move_abs_slot_tx.lock().unwrap().replace((payload, reply))
+                {
+                    let _ = prev_reply.send(Ok(SendMetrics { send_stall_ms: 0 }));
+                }
+                latest_ack_notify_tx.notify_one();
+            }
+            FramePayload::MouseMoveRel(ev) if ctrl_urgent_tx.capacity() <= CTRL_URGENT_QUEUE_CAP / 2 => {
+                let mut slot = latest_move_rel_slot_tx.lock().unwrap();
+                if let Some((prev_ev, prev_reply)) = slot.take() {
+                    if let Some(tx) = prev_reply {
+                        let _ = tx.send(Ok(SendMetrics { send_stall_ms: 0 }));
+                    }
+                    *slot = Some((
+                        core_proto::MouseMoveRel {
+                            dx: prev_ev.dx.saturating_add(ev.dx),
+                            dy: prev_ev.dy.saturating_add(ev.dy),
+                        },
+                        reply,
+                    ));
+                } else {
+                    *slot = Some((ev, reply));
+                }
+                drop(slot);
                 latest_ack_notify_tx.notify_one();
             }
             FramePayload::ClipboardSync(_) => {
@@ -1105,8 +1179,28 @@ async fn run_active_client_loop(
     let mut last_discontinuity_idr_at: Option<Instant> = None;
     let mut last_loss_idr_at: Option<Instant> = Some(Instant::now());
     let mut video_guard = VideoContinuityGuard::new();
+    let video_timer = tokio::time::sleep_until(Instant::now() + Duration::from_secs(3600));
+    tokio::pin!(video_timer);
+    let mut armed_video_deadline: Option<Instant> = None;
+    let p2p_retry_timer = tokio::time::sleep_until(Instant::now() + Duration::from_secs(3600));
+    tokio::pin!(p2p_retry_timer);
+    let mut armed_p2p_retry_deadline: Option<Instant> = None;
 
     let res = loop {
+        let next_video_deadline = video_guard.next_timeout_deadline();
+        if next_video_deadline != armed_video_deadline {
+            armed_video_deadline = next_video_deadline;
+            if let Some(d) = next_video_deadline {
+                video_timer.as_mut().reset(d);
+            }
+        }
+        let next_p2p_deadline = p2p_state.retry_at;
+        if next_p2p_deadline != armed_p2p_retry_deadline {
+            armed_p2p_retry_deadline = next_p2p_deadline;
+            if let Some(d) = next_p2p_deadline {
+                p2p_retry_timer.as_mut().reset(d);
+            }
+        }
         tokio::select! {
             biased;
 
@@ -1124,7 +1218,7 @@ async fn run_active_client_loop(
                 )
                 .await
                 {
-                    video_guard.on_transport_switch();
+                    video_guard.on_transport_switch(Instant::now());
                     last_loss_idr_at = Some(Instant::now());
                     // Request a fresh IDR immediately after switching onto direct LAN QUIC or falling
                     // back to relay so Host emits a fresh VideoConfig + IDR on the active transport.
@@ -1151,7 +1245,7 @@ async fn run_active_client_loop(
                 )
                 .await
                 {
-                    video_guard.on_transport_switch();
+                    video_guard.on_transport_switch(Instant::now());
                     last_loss_idr_at = Some(Instant::now());
                     queue_ctrl(
                         FramePayload::RequestIdr(RequestIdr {
@@ -1162,45 +1256,51 @@ async fn run_active_client_loop(
                 }
             }
 
-            _ = async {
-                if let Some(deadline) = video_guard.next_timeout_deadline() {
-                    tokio::time::sleep_until(deadline).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            }, if video_guard.next_timeout_deadline().is_some() => {
+            _ = &mut video_timer, if armed_video_deadline.is_some() => {
+                armed_video_deadline = None;
                 let now = Instant::now();
-                if let Some(last_seq_id) = video_guard.poll_timeout(now) {
-                    video_discontinuity_pending = true;
-                    send_critical_event(
-                        event_tx,
-                        SessionEvent::VideoDiscontinuity { last_seq_id },
-                    )
-                    .await;
-                    if last_drop_ack_at
-                        .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(80))
-                    {
-                        last_drop_ack_at = Some(now);
-                        queue_ctrl(
-                            FramePayload::MediaAck(core_proto::MediaAck {
-                                last_decoded_seq: last_seq_id,
-                                decode_ms: 0,
-                                recv_queue_depth: 0,
-                            }),
-                            None,
-                        );
+                match video_guard.poll_timeout_action(now) {
+                    Some(VideoTimeoutAction::Discontinuity { last_seq_id }) => {
+                        video_discontinuity_pending = true;
+                        send_critical_event(
+                            event_tx,
+                            SessionEvent::VideoDiscontinuity { last_seq_id },
+                        )
+                        .await;
+                        if last_drop_ack_at
+                            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(80))
+                        {
+                            last_drop_ack_at = Some(now);
+                            queue_ctrl(
+                                FramePayload::MediaAck(core_proto::MediaAck {
+                                    last_decoded_seq: last_seq_id,
+                                    decode_ms: 0,
+                                    recv_queue_depth: 0,
+                                }),
+                                None,
+                            );
+                        }
+                        if last_loss_idr_at
+                            .is_none_or(|t| now.saturating_duration_since(t) >= VIDEO_LOSS_IDR_COOLDOWN)
+                        {
+                            last_loss_idr_at = Some(now);
+                            queue_ctrl(
+                                FramePayload::RequestIdr(RequestIdr {
+                                    reason: IdrReason::PacketLoss,
+                                }),
+                                None,
+                            );
+                        }
                     }
-                    if last_loss_idr_at
-                        .is_none_or(|t| now.saturating_duration_since(t) >= VIDEO_LOSS_IDR_COOLDOWN)
-                    {
-                        last_loss_idr_at = Some(now);
+                    Some(VideoTimeoutAction::RetryIdr) => {
                         queue_ctrl(
                             FramePayload::RequestIdr(RequestIdr {
-                                reason: IdrReason::PacketLoss,
+                                reason: IdrReason::Recovery,
                             }),
                             None,
                         );
                     }
+                    None => {}
                 }
             }
 
@@ -1221,13 +1321,8 @@ async fn run_active_client_loop(
                 }
             }
 
-            _ = async {
-                if let Some(deadline) = p2p_state.retry_at {
-                    tokio::time::sleep_until(deadline).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            }, if p2p_state.retry_at.is_some() => {
+            _ = &mut p2p_retry_timer, if armed_p2p_retry_deadline.is_some() => {
+                armed_p2p_retry_deadline = None;
                 p2p_state.retry_at = None;
                 if p2p_state.enabled && !is_lan_direct_kind(transport.kind()) {
                     p2p_state.schedule_fallback_retry(Instant::now());
@@ -1263,7 +1358,9 @@ async fn run_active_client_loop(
                         break Ok(LoopExit::Disconnect);
                     }
                     Some(SessionCommand::SwitchTransportMode(new_mode)) => {
-                        if *current_mode != new_mode {
+                        if is_noise_udp && new_mode != TransportMode::NoiseUdp {
+                            tracing::debug!(requested = ?new_mode, "ignoring incompatible transport mode switch on Noise-UDP session");
+                        } else if *current_mode != new_mode {
                             *current_mode = new_mode;
                             break Ok(LoopExit::SwitchMode);
                         }
@@ -1295,7 +1392,7 @@ async fn run_active_client_loop(
                         )
                         .await
                         {
-                            video_guard.on_transport_switch();
+                            video_guard.on_transport_switch(Instant::now());
                             last_loss_idr_at = Some(Instant::now());
                             queue_ctrl(
                                 FramePayload::RequestIdr(RequestIdr {
@@ -1360,7 +1457,7 @@ async fn run_active_client_loop(
                 )
                 .await
                 {
-                    video_guard.on_transport_switch();
+                    video_guard.on_transport_switch(Instant::now());
                     last_loss_idr_at = Some(Instant::now());
                     queue_ctrl(
                         FramePayload::RequestIdr(RequestIdr {
@@ -1375,25 +1472,35 @@ async fn run_active_client_loop(
                     Err(e) => break Err(e),
                 };
                 let now = Instant::now();
-                tracker.on_rx_any(now);
-                {
-                    let mut s = stats.write().unwrap();
-                    s.rx_bytes = s.rx_bytes.saturating_add(bytes.len() as u64);
-                    s.rx_control_frames = s.rx_control_frames.saturating_add(1);
-                }
+                let wire_nonce = extract_aead_nonce(&bytes);
                 let frame = match aead.decrypt_and_validate(Channel::Control, &bytes) {
                     Ok(f) => {
                         *saw_host_mode_b = true;
-                        if let Some((floor, _)) = ctrl_fallback_replay_floor {
-                            if aead.control_last_seen_nonce().is_some_and(|n| n > floor) {
+                        if let Some((floor, deadline)) = ctrl_fallback_replay_floor {
+                            if now <= deadline {
+                                if wire_nonce.is_some_and(|n| n <= floor) {
+                                    tracing::debug!(
+                                        nonce = ?wire_nonce,
+                                        floor,
+                                        "discarded stale pre-upgrade relay control packet on client after LAN fallback"
+                                    );
+                                    continue;
+                                }
+                            } else {
                                 ctrl_fallback_replay_floor = None;
                             }
+                        }
+                        tracker.on_rx_any(now);
+                        {
+                            let mut s = stats.write().unwrap();
+                            s.rx_bytes = s.rx_bytes.saturating_add(bytes.len() as u64);
+                            s.rx_control_frames = s.rx_control_frames.saturating_add(1);
                         }
                         f
                     }
                     Err(ClientError::Proto(core_proto::ProtoError::ReplayNonce { nonce, .. }))
                         if ctrl_fallback_replay_floor
-                            .is_some_and(|(floor, deadline)| nonce <= floor && Instant::now() <= deadline) =>
+                            .is_some_and(|(floor, deadline)| nonce <= floor && now <= deadline) =>
                     {
                         tracing::debug!(
                             nonce,
@@ -1470,7 +1577,7 @@ async fn run_active_client_loop(
                 )
                 .await
                 {
-                    video_guard.on_transport_switch();
+                    video_guard.on_transport_switch(Instant::now());
                     last_loss_idr_at = Some(Instant::now());
                     queue_ctrl(
                         FramePayload::RequestIdr(RequestIdr {
@@ -1499,7 +1606,7 @@ async fn run_active_client_loop(
                 )
                 .await
                 {
-                    video_guard.on_transport_switch();
+                    video_guard.on_transport_switch(Instant::now());
                     last_loss_idr_at = Some(Instant::now());
                     queue_ctrl(
                         FramePayload::RequestIdr(RequestIdr {
@@ -1518,41 +1625,36 @@ async fn run_active_client_loop(
                         break Err(e);
                     }
                 };
-                tracker.on_rx_any(Instant::now());
-                {
-                    let mut s = stats.write().unwrap();
-                    s.rx_bytes = s.rx_bytes.saturating_add(bytes.len() as u64);
-                }
-                let wire_nonce = (bytes.len() >= 9
-                    && bytes[0] == core_proto::EnvelopeKind::Aead as u8)
-                    .then(|| {
-                        let mut nb = [0u8; 8];
-                        nb.copy_from_slice(&bytes[1..9]);
-                        u64::from_be_bytes(nb)
-                    });
+                let now = Instant::now();
+                let wire_nonce = extract_aead_nonce(&bytes);
                 let frame = match aead.decrypt_and_validate(Channel::Media, &bytes) {
                     Ok(f) => {
                         *saw_host_mode_b = true;
                         // With sliding-window media replay guard, explicitly filter authenticated
-                        // stale pre-upgrade packets (nonce <= floor) during the fallback grace window.
+                        // stale pre-upgrade packets (nonce <= floor) for the full fallback grace window.
                         if let Some((floor, deadline)) = fallback_replay_floor {
-                            if Instant::now() <= deadline
-                                && wire_nonce.is_some_and(|n| n <= floor)
-                            {
-                                tracing::debug!(
-                                    nonce = ?wire_nonce,
-                                    floor,
-                                    "discarded stale pre-upgrade relay media packet after LAN fallback"
-                                );
-                                continue;
+                            if now <= deadline {
+                                if wire_nonce.is_some_and(|n| n <= floor) {
+                                    tracing::debug!(
+                                        nonce = ?wire_nonce,
+                                        floor,
+                                        "discarded stale pre-upgrade relay media packet after LAN fallback"
+                                    );
+                                    continue;
+                                }
+                            } else {
+                                fallback_replay_floor = None;
                             }
-                            fallback_replay_floor = None;
+                        }
+                        {
+                            let mut s = stats.write().unwrap();
+                            s.rx_bytes = s.rx_bytes.saturating_add(bytes.len() as u64);
                         }
                         f
                     }
                     Err(ClientError::Proto(core_proto::ProtoError::ReplayNonce { nonce, .. }))
                         if fallback_replay_floor
-                            .is_some_and(|(floor, deadline)| nonce <= floor && Instant::now() <= deadline) =>
+                            .is_some_and(|(floor, deadline)| nonce <= floor && now <= deadline) =>
                     {
                         // Strictly discard stale lower-nonce pre-upgrade relay media packet that
                         // was already in flight before LAN direct reverted back to relay.
@@ -1567,10 +1669,10 @@ async fn run_active_client_loop(
                         break Err(e);
                     }
                 };
-                let now = Instant::now();
                 match &frame.payload {
                     FramePayload::VideoConfig(_) => {
                         video_guard.on_video_config(now);
+                        last_loss_idr_at = Some(now);
                         let _ = dispatch_client_media_frame(
                             frame,
                             event_tx,
@@ -1582,7 +1684,7 @@ async fn run_active_client_loop(
                     FramePayload::VideoFrame(_) => match video_guard.on_video_frame(frame, now) {
                         VideoGuardDecision::Emit(frames) => {
                             for f in frames {
-                                if let Some(dropped_seq) = dispatch_client_media_frame(
+                                match dispatch_client_media_frame(
                                     f,
                                     event_tx,
                                     stats,
@@ -1590,32 +1692,52 @@ async fn run_active_client_loop(
                                 )
                                 .await
                                 {
-                                    let dnow = Instant::now();
-                                    if last_drop_ack_at.is_none_or(|t| {
-                                        dnow.saturating_duration_since(t)
-                                            >= Duration::from_millis(80)
-                                    }) {
-                                        last_drop_ack_at = Some(dnow);
-                                        queue_ctrl(
-                                            FramePayload::MediaAck(core_proto::MediaAck {
-                                                last_decoded_seq: dropped_seq,
-                                                decode_ms: 0,
-                                                recv_queue_depth: 512,
-                                            }),
-                                            None,
-                                        );
+                                    MediaDispatchOutcome::Ok => {}
+                                    MediaDispatchOutcome::IdrDeliveryFailed => {
+                                        let dnow = Instant::now();
+                                        video_guard.on_idr_delivery_failed(dnow);
+                                        if last_discontinuity_idr_at.is_none_or(|t| {
+                                            dnow.saturating_duration_since(t)
+                                                >= Duration::from_millis(500)
+                                        }) {
+                                            last_discontinuity_idr_at = Some(dnow);
+                                            queue_ctrl(
+                                                FramePayload::RequestIdr(RequestIdr {
+                                                    reason: IdrReason::Recovery,
+                                                }),
+                                                None,
+                                            );
+                                        }
+                                        break;
                                     }
-                                    if last_discontinuity_idr_at.is_none_or(|t| {
-                                        dnow.saturating_duration_since(t)
-                                            >= Duration::from_millis(1_500)
-                                    }) {
-                                        last_discontinuity_idr_at = Some(dnow);
-                                        queue_ctrl(
-                                            FramePayload::RequestIdr(RequestIdr {
-                                                reason: IdrReason::Recovery,
-                                            }),
-                                            None,
-                                        );
+                                    MediaDispatchOutcome::DroppedSeq(dropped_seq) => {
+                                        let dnow = Instant::now();
+                                        if last_drop_ack_at.is_none_or(|t| {
+                                            dnow.saturating_duration_since(t)
+                                                >= Duration::from_millis(80)
+                                        }) {
+                                            last_drop_ack_at = Some(dnow);
+                                            queue_ctrl(
+                                                FramePayload::MediaAck(core_proto::MediaAck {
+                                                    last_decoded_seq: dropped_seq,
+                                                    decode_ms: 0,
+                                                    recv_queue_depth: 512,
+                                                }),
+                                                None,
+                                            );
+                                        }
+                                        if last_discontinuity_idr_at.is_none_or(|t| {
+                                            dnow.saturating_duration_since(t)
+                                                >= Duration::from_millis(1_500)
+                                        }) {
+                                            last_discontinuity_idr_at = Some(dnow);
+                                            queue_ctrl(
+                                                FramePayload::RequestIdr(RequestIdr {
+                                                    reason: IdrReason::Recovery,
+                                                }),
+                                                None,
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -1706,7 +1828,7 @@ async fn run_active_client_loop(
                 )
                 .await
                 {
-                    video_guard.on_transport_switch();
+                    video_guard.on_transport_switch(Instant::now());
                     last_loss_idr_at = Some(Instant::now());
                     queue_ctrl(
                         FramePayload::RequestIdr(RequestIdr {
@@ -1837,16 +1959,22 @@ where
     Ok(None)
 }
 
+enum MediaDispatchOutcome {
+    Ok,
+    DroppedSeq(u32),
+    IdrDeliveryFailed,
+}
+
 async fn dispatch_client_media_frame(
     frame: Frame,
     event_tx: &mpsc::Sender<SessionEvent>,
     stats: &Arc<RwLock<SessionStats>>,
     video_discontinuity_pending: &mut bool,
-) -> Option<u32> {
+) -> MediaDispatchOutcome {
     match frame.payload {
         FramePayload::VideoConfig(vc) => {
             send_critical_event(event_tx, SessionEvent::VideoConfig(vc)).await;
-            None
+            MediaDispatchOutcome::Ok
         }
         FramePayload::VideoFrame(vf) => {
             let is_idr = vf.is_idr;
@@ -1857,16 +1985,20 @@ async fn dispatch_client_media_frame(
                 s.last_decoded_video_seq = seq_id;
             }
             if is_idr {
-                *video_discontinuity_pending = false;
                 let ev = SessionEvent::VideoFrame {
                     seq_id,
                     timestamp_us: frame.header.timestamp_us,
                     frame: vf,
                 };
-                send_critical_event(event_tx, ev).await;
-                None
+                if send_critical_event(event_tx, ev).await {
+                    *video_discontinuity_pending = false;
+                    MediaDispatchOutcome::Ok
+                } else {
+                    *video_discontinuity_pending = true;
+                    MediaDispatchOutcome::IdrDeliveryFailed
+                }
             } else if *video_discontinuity_pending {
-                Some(seq_id)
+                MediaDispatchOutcome::DroppedSeq(seq_id)
             } else {
                 let ev = SessionEvent::VideoFrame {
                     seq_id,
@@ -1875,16 +2007,20 @@ async fn dispatch_client_media_frame(
                 };
                 if event_tx.try_send(ev).is_err() {
                     *video_discontinuity_pending = true;
-                    send_critical_event(event_tx, SessionEvent::VideoDiscontinuity { last_seq_id: seq_id }).await;
-                    Some(seq_id)
+                    send_critical_event(
+                        event_tx,
+                        SessionEvent::VideoDiscontinuity { last_seq_id: seq_id },
+                    )
+                    .await;
+                    MediaDispatchOutcome::DroppedSeq(seq_id)
                 } else {
-                    None
+                    MediaDispatchOutcome::Ok
                 }
             }
         }
         FramePayload::AudioConfig(ac) => {
             send_critical_event(event_tx, SessionEvent::AudioConfig(ac)).await;
-            None
+            MediaDispatchOutcome::Ok
         }
         FramePayload::AudioFrame(af) => {
             let _ = event_tx.try_send(SessionEvent::AudioFrame {
@@ -1892,15 +2028,18 @@ async fn dispatch_client_media_frame(
                 timestamp_us: frame.header.timestamp_us,
                 frame: af,
             });
-            None
+            MediaDispatchOutcome::Ok
         }
-        _ => None,
+        _ => MediaDispatchOutcome::Ok,
     }
 }
 
 const VIDEO_REORDER_WINDOW: i32 = 6;
 const VIDEO_REORDER_HOLD: Duration = Duration::from_millis(45);
 const VIDEO_LOSS_IDR_COOLDOWN: Duration = Duration::from_millis(350);
+const VIDEO_AWAITING_IDR_RETRY_INITIAL: Duration = Duration::from_millis(600);
+const VIDEO_AWAITING_IDR_RETRY_MAX: Duration = Duration::from_millis(2_000);
+const VIDEO_MAX_AWAITING_IDR_RETRIES: u32 = 5;
 
 #[inline]
 fn vseq_next(s: u16) -> u16 {
@@ -1930,46 +2069,84 @@ enum VideoGuardDecision {
     Discontinuity { last_seq_id: u32 },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VideoTimeoutAction {
+    Discontinuity { last_seq_id: u32 },
+    RetryIdr,
+}
+
 /// Per-video-frame continuity & bounded reorder guard keyed by `FrameHeader::reserved`
 /// (`1..=65535` non-zero sequence stamped by `MediaSendCipher`).
 ///
 /// Guarantees that lost/missing P-frames NEVER enter `MediaCodec` (preventing persistent
 /// macroblock corruption/"花屏") while absorbing brief out-of-order UDP delivery (up to
-/// `6` frames / `45ms`) seamlessly.
+/// `6` frames / `45ms`) seamlessly and accepting post-`VideoConfig`/recovery IDRs that
+/// arrive after newer unreliable P-frames.
 struct VideoContinuityGuard {
     awaiting_idr: bool,
     expected_vseq: Option<u16>,
+    last_emitted_vseq: Option<u16>,
     reorder_buf: Vec<(u16, Frame, Instant)>,
     gap_since: Option<Instant>,
+    video_config_grace_until: Option<Instant>,
+    idr_retry_at: Option<Instant>,
+    idr_retry_count: u32,
 }
 
 impl VideoContinuityGuard {
     fn new() -> Self {
+        Self::new_at(Instant::now())
+    }
+
+    fn new_at(now: Instant) -> Self {
         Self {
             awaiting_idr: true,
             expected_vseq: None,
+            last_emitted_vseq: None,
             reorder_buf: Vec::with_capacity(VIDEO_REORDER_WINDOW as usize + 1),
             gap_since: None,
+            video_config_grace_until: None,
+            idr_retry_at: Some(now + VIDEO_AWAITING_IDR_RETRY_INITIAL),
+            idr_retry_count: 0,
         }
+    }
+
+    fn arm_idr_retry(&mut self, now: Instant) {
+        self.idr_retry_count = 0;
+        self.idr_retry_at = Some(now + VIDEO_AWAITING_IDR_RETRY_INITIAL);
     }
 
     fn on_video_config(&mut self, now: Instant) {
         self.awaiting_idr = true;
+        self.expected_vseq = None;
         self.gap_since = None;
+        self.video_config_grace_until = Some(now + VIDEO_REORDER_HOLD);
         self.reorder_buf
             .retain(|(_, _, ts)| now.saturating_duration_since(*ts) < VIDEO_REORDER_HOLD);
+        self.arm_idr_retry(now);
     }
 
-    fn on_transport_switch(&mut self) {
+    fn on_transport_switch(&mut self, now: Instant) {
+        self.awaiting_idr = true;
+        self.expected_vseq = None;
+        self.last_emitted_vseq = None;
+        self.gap_since = None;
+        self.video_config_grace_until = Some(now + VIDEO_REORDER_HOLD);
+        self.reorder_buf.clear();
+        self.arm_idr_retry(now);
+    }
+
+    fn on_idr_delivery_failed(&mut self, now: Instant) {
         self.awaiting_idr = true;
         self.expected_vseq = None;
         self.gap_since = None;
         self.reorder_buf.clear();
+        self.arm_idr_retry(now);
     }
 
     fn next_timeout_deadline(&self) -> Option<Instant> {
         if self.awaiting_idr {
-            None
+            self.idr_retry_at
         } else {
             self.gap_since.map(|t| t + VIDEO_REORDER_HOLD)
         }
@@ -1979,6 +2156,7 @@ impl VideoContinuityGuard {
         while let Some(exp) = self.expected_vseq {
             if let Some(pos) = self.reorder_buf.iter().position(|(vs, _, _)| *vs == exp) {
                 let (_, next_frame, _) = self.reorder_buf.swap_remove(pos);
+                self.last_emitted_vseq = Some(exp);
                 self.expected_vseq = Some(vseq_next(exp));
                 out.push(next_frame);
             } else {
@@ -1987,12 +2165,8 @@ impl VideoContinuityGuard {
         }
     }
 
-    fn refresh_gap_since(&mut self, now: Instant) {
-        if self.reorder_buf.is_empty() {
-            self.gap_since = None;
-        } else {
-            self.gap_since = Some(now);
-        }
+    fn refresh_gap_since(&mut self) {
+        self.gap_since = self.reorder_buf.iter().map(|(_, _, ts)| *ts).min();
     }
 
     fn on_video_frame(&mut self, frame: Frame, now: Instant) -> VideoGuardDecision {
@@ -2002,18 +2176,22 @@ impl VideoContinuityGuard {
         }
         let is_idr = matches!(frame.payload, FramePayload::VideoFrame(ref vf) if vf.is_idr);
         if is_idr {
-            if let Some(exp) = self.expected_vseq {
-                if vseq_distance(exp, vseq) < 0 {
+            if let Some(last) = self.last_emitted_vseq {
+                if vseq_distance(last, vseq) <= 0 {
                     return VideoGuardDecision::DropSilent;
                 }
             }
             self.awaiting_idr = false;
+            self.idr_retry_at = None;
+            self.idr_retry_count = 0;
+            self.video_config_grace_until = None;
+            self.last_emitted_vseq = Some(vseq);
             self.expected_vseq = Some(vseq_next(vseq));
             self.reorder_buf
                 .retain(|(k, _, _)| vseq_distance(vseq, *k) > 0);
             let mut out = vec![frame];
             self.drain_consecutive(&mut out);
-            self.refresh_gap_since(now);
+            self.refresh_gap_since();
             return VideoGuardDecision::Emit(out);
         }
 
@@ -2038,6 +2216,12 @@ impl VideoContinuityGuard {
                 }
                 self.reorder_buf.push((vseq, frame, now));
             }
+            if self
+                .video_config_grace_until
+                .is_some_and(|until| now < until)
+            {
+                return VideoGuardDecision::Buffered;
+            }
             return VideoGuardDecision::NeedIdr { seq_id };
         }
 
@@ -2048,10 +2232,11 @@ impl VideoContinuityGuard {
         };
         let dist = vseq_distance(exp, vseq);
         if dist == 0 {
+            self.last_emitted_vseq = Some(exp);
             self.expected_vseq = Some(vseq_next(exp));
             let mut out = vec![frame];
             self.drain_consecutive(&mut out);
-            self.refresh_gap_since(now);
+            self.refresh_gap_since();
             VideoGuardDecision::Emit(out)
         } else if dist < 0 {
             VideoGuardDecision::DropSilent
@@ -2067,13 +2252,28 @@ impl VideoContinuityGuard {
             self.gap_since = None;
             self.awaiting_idr = true;
             self.expected_vseq = Some(vseq_next(vseq));
+            self.arm_idr_retry(now);
             VideoGuardDecision::Discontinuity { last_seq_id }
         }
     }
 
-    fn poll_timeout(&mut self, now: Instant) -> Option<u32> {
+    fn poll_timeout_action(&mut self, now: Instant) -> Option<VideoTimeoutAction> {
         if self.awaiting_idr {
-            return None;
+            let due = self.idr_retry_at?;
+            if now < due {
+                return None;
+            }
+            self.idr_retry_count = self.idr_retry_count.saturating_add(1);
+            if self.idr_retry_count >= VIDEO_MAX_AWAITING_IDR_RETRIES {
+                self.idr_retry_at = None;
+            } else {
+                let shift = (self.idr_retry_count - 1).min(4);
+                let next_delay = VIDEO_AWAITING_IDR_RETRY_INITIAL
+                    .saturating_mul(1u32 << shift)
+                    .min(VIDEO_AWAITING_IDR_RETRY_MAX);
+                self.idr_retry_at = Some(now + next_delay);
+            }
+            return Some(VideoTimeoutAction::RetryIdr);
         }
         let started = self.gap_since?;
         if now.saturating_duration_since(started) < VIDEO_REORDER_HOLD {
@@ -2095,7 +2295,8 @@ impl VideoContinuityGuard {
         self.gap_since = None;
         self.awaiting_idr = true;
         self.expected_vseq = Some(vseq_next(best_vseq));
-        Some(last_seq_id)
+        self.arm_idr_retry(now);
+        Some(VideoTimeoutAction::Discontinuity { last_seq_id })
     }
 }
 
@@ -2128,7 +2329,7 @@ mod video_continuity_tests {
     #[test]
     fn reorders_within_window_and_drops_stale_frames() {
         let t0 = Instant::now();
-        let mut g = VideoContinuityGuard::new();
+        let mut g = VideoContinuityGuard::new_at(t0);
 
         // Pre-IDR P-frame requests IDR instead of entering decoder.
         assert!(matches!(
@@ -2171,26 +2372,29 @@ mod video_continuity_tests {
     #[test]
     fn confirms_loss_on_timeout_or_large_gap_and_handles_wraparound() {
         let t0 = Instant::now();
-        let mut g = VideoContinuityGuard::new();
+        let mut g = VideoContinuityGuard::new_at(t0);
         assert_eq!(emitted_vseqs(g.on_video_frame(make_vf(1, 65534, true), t0)), vec![65534]);
         // P(65535) lost, P(1) arrives (wrapped!).
         assert!(matches!(
             g.on_video_frame(make_vf(2, 1, false), t0 + Duration::from_millis(2)),
             VideoGuardDecision::Buffered
         ));
-        assert!(g.poll_timeout(t0 + Duration::from_millis(20)).is_none());
+        assert!(g.poll_timeout_action(t0 + Duration::from_millis(20)).is_none());
         // After 45ms hold timeout -> confirms discontinuity with last_seq_id=2.
-        assert_eq!(g.poll_timeout(t0 + Duration::from_millis(50)), Some(2));
+        assert_eq!(
+            g.poll_timeout_action(t0 + Duration::from_millis(50)),
+            Some(VideoTimeoutAction::Discontinuity { last_seq_id: 2 })
+        );
         // Subsequent P(2) cannot pass until fresh IDR!
         assert!(matches!(
             g.on_video_frame(make_vf(3, 2, false), t0 + Duration::from_millis(55)),
             VideoGuardDecision::NeedIdr { seq_id: 3 }
         ));
-        // VideoConfig preserves fresh buffered post-IDR P(4) while awaiting IDR(3).
+        // VideoConfig preserves fresh buffered post-IDR P(4) and grants reorder grace while awaiting IDR(3).
         g.on_video_config(t0 + Duration::from_millis(60));
         assert!(matches!(
             g.on_video_frame(make_vf(5, 4, false), t0 + Duration::from_millis(61)),
-            VideoGuardDecision::NeedIdr { seq_id: 5 }
+            VideoGuardDecision::Buffered
         ));
         assert_eq!(
             emitted_vseqs(g.on_video_frame(make_vf(4, 3, true), t0 + Duration::from_millis(62))),
@@ -2202,10 +2406,51 @@ mod video_continuity_tests {
             VideoGuardDecision::Discontinuity { last_seq_id: 20 }
         ));
         // Transport switch resets state completely so a new smaller vseq IDR is accepted.
-        g.on_transport_switch();
+        g.on_transport_switch(t0 + Duration::from_millis(80));
         assert_eq!(
             emitted_vseqs(g.on_video_frame(make_vf(1, 1, true), t0 + Duration::from_millis(80))),
             vec![1]
         );
+    }
+
+    #[test]
+    fn accepts_post_video_config_idr_after_overtaking_p_frames_and_retries_static_desktop() {
+        let t0 = Instant::now();
+        let mut g = VideoContinuityGuard::new_at(t0);
+        // Establish baseline emission at vseq=10.
+        assert_eq!(emitted_vseqs(g.on_video_frame(make_vf(10, 10, true), t0)), vec![10]);
+
+        // VideoConfig arrives; reliable IDR(11) is delayed while unreliable P(12..20) overtake it
+        // and cause a Discontinuity pushing expected_vseq beyond 11.
+        g.on_video_config(t0 + Duration::from_millis(10));
+        assert!(matches!(
+            g.on_video_frame(make_vf(12, 12, false), t0 + Duration::from_millis(15)),
+            VideoGuardDecision::Buffered
+        ));
+        // After grace window expires (56ms >= 10+45ms), while P(12) is still fresh (41ms < 45ms),
+        // P(13) requests IDR.
+        assert!(matches!(
+            g.on_video_frame(make_vf(13, 13, false), t0 + Duration::from_millis(56)),
+            VideoGuardDecision::NeedIdr { seq_id: 13 }
+        ));
+        // Even if a prior Discontinuity bumped expected_vseq to 21, IDR(11) > last_emitted_vseq(10)
+        // must still be accepted instead of DropSilent, and drains fresh [12, 13]!
+        g.expected_vseq = Some(21);
+        assert_eq!(
+            emitted_vseqs(g.on_video_frame(make_vf(11, 11, true), t0 + Duration::from_millis(58))),
+            vec![11, 12, 13]
+        );
+
+        // Static desktop retry: on VideoConfig with 0 subsequent P-frames, bounded RetryIdr fires.
+        let t1 = t0 + Duration::from_millis(100);
+        g.on_video_config(t1);
+        let mut retries = 0u32;
+        while let Some(deadline) = g.next_timeout_deadline() {
+            assert_eq!(g.poll_timeout_action(deadline), Some(VideoTimeoutAction::RetryIdr));
+            retries += 1;
+            assert!(retries <= VIDEO_MAX_AWAITING_IDR_RETRIES);
+        }
+        assert_eq!(retries, VIDEO_MAX_AWAITING_IDR_RETRIES);
+        assert!(g.next_timeout_deadline().is_none());
     }
 }

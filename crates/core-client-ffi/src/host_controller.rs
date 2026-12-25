@@ -1,24 +1,26 @@
 //! UniFFI-exported Android Root Host controller hosting an `android`-platform peer inside the
 //! same unified APK using `core-client`'s `HostSessionManager` and Noise-UDP 0-RTT directory.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::collections::VecDeque;
+use std::fs;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, ThreadId};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use core_client::{
-    run_host_directory_announcer_with_directive, FileTrustStoreRepo, HostAnnounceStatus,
-    HostHandle, HostPreviewUpload, HostScreenState, HostSessionManager, InputEvent,
-    PreviewWatchDirective, RelayHostAcceptor, SessionConfig, SessionEvent, SessionState,
-    TrustStoreRepository,
+    load_or_create_host_identity_file, run_host_directory_announcer_with_directive,
+    FileTrustStoreRepo, HostAnnounceStatus, HostHandle, HostPreviewUpload, HostScreenState,
+    HostSessionManager, InputEvent, PreviewWatchDirective, RelayHostAcceptor, SessionConfig,
+    SessionEvent, SessionState, TrustStoreRepository,
 };
 use core_proto::{
-    ClipboardSync, HostLockState, HostPlatform, IdentityKeypair, VideoConfig, VideoFrame,
+    ClipboardSync, FramePayload, HostLockState, HostPlatform, IdentityKeypair, SessionMode,
+    VideoConfig, VideoFrame,
 };
 use core_transport::{DefaultTransportConnector, NetworkRouteCache, TransportMode};
 
@@ -61,10 +63,227 @@ pub trait HostEventListener: Send + Sync {
     fn on_preview_watch_changed(&self, active: bool, max_bytes: u32, quality: String);
 }
 
+enum HostCallbackItem {
+    StateChanged {
+        running: bool,
+        connected_client: Option<String>,
+        status_text: String,
+    },
+    InputTouch(Vec<FfiTouchPoint>),
+    InputMouseAbs {
+        x: u16,
+        y: u16,
+    },
+    InputMouseButton {
+        button: FfiMouseButton,
+        pressed: bool,
+    },
+    InputMouseWheel {
+        dx: i16,
+        dy: i16,
+    },
+    InputKey {
+        scancode: u16,
+        vk: u16,
+        pressed: bool,
+        modifiers: u8,
+    },
+    InputUnicode(String),
+    Clipboard {
+        seq_hash: u64,
+        text: String,
+    },
+    RequestIdr(FfiIdrReason),
+    DisplayConfig(FfiDisplayConfig),
+    QualityConfig(FfiQualityConfig),
+    SessionMode(FfiSessionModeConfig),
+    SystemAction(FfiSystemAction),
+    PreviewWatchChanged {
+        active: bool,
+        max_bytes: u32,
+        quality: String,
+    },
+}
+
+const MAX_COALESCIBLE_HOST_CB: usize = 256;
+
+struct HostCallbackInner {
+    queue: VecDeque<HostCallbackItem>,
+    latest_mouse_abs: Option<(u16, u16)>,
+    latest_preview_watch: Option<(bool, u32, String)>,
+    closed: bool,
+}
+
+struct HostCallbackState {
+    mutex: Mutex<HostCallbackInner>,
+    cvar: Condvar,
+}
+
+struct HostCallbackDispatcher {
+    state: Arc<HostCallbackState>,
+    thread_id: ThreadId,
+    join_handle: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+impl HostCallbackDispatcher {
+    fn spawn(listener: Arc<dyn HostEventListener>) -> Result<Self, FfiError> {
+        let state = Arc::new(HostCallbackState {
+            mutex: Mutex::new(HostCallbackInner {
+                queue: VecDeque::with_capacity(64),
+                latest_mouse_abs: None,
+                latest_preview_watch: None,
+                closed: false,
+            }),
+            cvar: Condvar::new(),
+        });
+        let thread_state = Arc::clone(&state);
+        let handle = thread::Builder::new()
+            .name("rp-ffi-host-cb".into())
+            .spawn(move || loop {
+                let item = {
+                    let mut inner = thread_state.mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if inner.closed {
+                            break None;
+                        }
+                        if let Some((active, max_bytes, quality)) =
+                            inner.latest_preview_watch.take()
+                        {
+                            break Some(HostCallbackItem::PreviewWatchChanged {
+                                active,
+                                max_bytes,
+                                quality,
+                            });
+                        }
+                        if let Some(ev) = inner.queue.pop_front() {
+                            break Some(ev);
+                        }
+                        if let Some((x, y)) = inner.latest_mouse_abs.take() {
+                            break Some(HostCallbackItem::InputMouseAbs { x, y });
+                        }
+                        inner = thread_state
+                            .cvar
+                            .wait(inner)
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                let Some(item) = item else { break };
+                guard_cb(|| match item {
+                    HostCallbackItem::StateChanged {
+                        running,
+                        connected_client,
+                        status_text,
+                    } => listener.on_host_state_changed(running, connected_client, status_text),
+                    HostCallbackItem::InputTouch(pts) => listener.on_input_touch(pts),
+                    HostCallbackItem::InputMouseAbs { x, y } => listener.on_input_mouse_abs(x, y),
+                    HostCallbackItem::InputMouseButton { button, pressed } => {
+                        listener.on_input_mouse_button(button, pressed)
+                    }
+                    HostCallbackItem::InputMouseWheel { dx, dy } => {
+                        listener.on_input_mouse_wheel(dx, dy)
+                    }
+                    HostCallbackItem::InputKey {
+                        scancode,
+                        vk,
+                        pressed,
+                        modifiers,
+                    } => listener.on_input_key(scancode, vk, pressed, modifiers),
+                    HostCallbackItem::InputUnicode(text) => listener.on_input_unicode(text),
+                    HostCallbackItem::Clipboard { seq_hash, text } => {
+                        listener.on_clipboard(seq_hash, text)
+                    }
+                    HostCallbackItem::RequestIdr(r) => listener.on_request_idr(r),
+                    HostCallbackItem::DisplayConfig(dc) => listener.on_display_config(dc),
+                    HostCallbackItem::QualityConfig(qc) => listener.on_quality_config(qc),
+                    HostCallbackItem::SessionMode(sm) => listener.on_session_mode(sm),
+                    HostCallbackItem::SystemAction(sa) => listener.on_system_action(sa),
+                    HostCallbackItem::PreviewWatchChanged {
+                        active,
+                        max_bytes,
+                        quality,
+                    } => listener.on_preview_watch_changed(active, max_bytes, quality),
+                });
+            })
+            .map_err(|e| FfiError::Transport {
+                reason: format!("failed to spawn host callback thread: {e}"),
+            })?;
+        let thread_id = handle.thread().id();
+        Ok(Self {
+            state,
+            thread_id,
+            join_handle: Mutex::new(Some(handle)),
+        })
+    }
+
+    fn push(&self, item: HostCallbackItem) {
+        let mut inner = self.state.mutex.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.closed {
+            return;
+        }
+        match item {
+            HostCallbackItem::InputMouseAbs { x, y } => {
+                inner.latest_mouse_abs = Some((x, y));
+            }
+            HostCallbackItem::PreviewWatchChanged {
+                active,
+                max_bytes,
+                quality,
+            } => {
+                inner.latest_preview_watch = Some((active, max_bytes, quality));
+            }
+            HostCallbackItem::InputTouch(_) | HostCallbackItem::InputMouseWheel { .. }
+                if inner.queue.len() >= MAX_COALESCIBLE_HOST_CB =>
+            {
+                if let Some(pos) = inner.queue.iter().position(|it| {
+                    matches!(
+                        it,
+                        HostCallbackItem::InputTouch(_) | HostCallbackItem::InputMouseWheel { .. }
+                    )
+                }) {
+                    inner.queue.remove(pos);
+                }
+                inner.queue.push_back(item);
+            }
+            other => {
+                inner.queue.push_back(other);
+            }
+        }
+        self.state.cvar.notify_one();
+    }
+
+    fn close_and_clear(&self) {
+        let mut inner = self.state.mutex.lock().unwrap_or_else(|e| e.into_inner());
+        inner.closed = true;
+        inner.queue.clear();
+        inner.latest_mouse_abs = None;
+        inner.latest_preview_watch = None;
+        self.state.cvar.notify_all();
+    }
+}
+
+impl Drop for HostCallbackDispatcher {
+    fn drop(&mut self) {
+        self.close_and_clear();
+        if thread::current().id() != self.thread_id
+            && tokio::runtime::Handle::try_current().is_err()
+        {
+            if let Some(handle) = self
+                .join_handle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
 struct ActiveAndroidHost {
     handle: HostHandle,
     announce_status_tx: watch::Sender<HostAnnounceStatus>,
     preview_upload_tx: watch::Sender<Option<HostPreviewUpload>>,
+    cb_dispatcher: Arc<HostCallbackDispatcher>,
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -74,64 +293,6 @@ fn unix_now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
-}
-
-fn write_identity_atomic(path: &Path, secret: &[u8; 32]) -> Result<(), FfiError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-            let mut b = fs::DirBuilder::new();
-            b.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                b.mode(0o700);
-            }
-            b.create(parent).map_err(|e| FfiError::Storage {
-                reason: format!("failed to create dir {}: {e}", parent.display()),
-            })?;
-        }
-    }
-    let tmp_path = path.with_extension("tmp");
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(&tmp_path).map_err(|e| FfiError::Storage {
-        reason: format!("failed to create {}: {e}", tmp_path.display()),
-    })?;
-    file.write_all(secret).map_err(|e| FfiError::Storage {
-        reason: format!("failed to write {}: {e}", tmp_path.display()),
-    })?;
-    file.sync_all().map_err(|e| FfiError::Storage {
-        reason: format!("failed to sync {}: {e}", tmp_path.display()),
-    })?;
-    drop(file);
-    fs::rename(&tmp_path, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        FfiError::Storage {
-            reason: format!("failed to rename identity file: {e}"),
-        }
-    })?;
-    Ok(())
-}
-
-fn load_or_create_host_identity(path: &Path) -> Result<IdentityKeypair, FfiError> {
-    if path.exists() {
-        let raw = fs::read(path).map_err(|e| FfiError::Storage {
-            reason: format!("failed to read {}: {e}", path.display()),
-        })?;
-        if raw.len() == 32 {
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(&raw);
-            return Ok(IdentityKeypair::from_secret_bytes(arr));
-        }
-    }
-    let id = IdentityKeypair::generate();
-    write_identity_atomic(path, &id.secret_bytes())?;
-    Ok(id)
 }
 
 fn guard_cb(f: impl FnOnce()) {
@@ -148,15 +309,18 @@ pub struct AndroidHostController {
     trust_repo: Arc<dyn TrustStoreRepository>,
     listener: Arc<dyn HostEventListener>,
     running: AtomicBool,
+    lifecycle_mu: Mutex<()>,
     active: Mutex<Option<ActiveAndroidHost>>,
 }
 
 impl AndroidHostController {
-    fn shutdown_active(&self) {
-        let taken = self.active.lock().unwrap().take();
+    fn shutdown_active_locked(&self) {
+        let taken = self.active.lock().unwrap_or_else(|e| e.into_inner()).take();
         self.running.store(false, Ordering::Release);
         if let Some(mut host) = taken {
+            host.cb_dispatcher.close_and_clear();
             let _ = host.shutdown_tx.send(true);
+            host.handle.signal_shutdown();
             let _ = bridge::block_on(async move {
                 let _ = tokio::time::timeout(Duration::from_millis(400), host.handle.shutdown())
                     .await;
@@ -169,20 +333,38 @@ impl AndroidHostController {
                     }
                 }
             });
+            drop(host.cb_dispatcher);
+        }
+    }
+
+    fn shutdown_active(&self) {
+        let had_active = {
+            let _lifecycle = self.lifecycle_mu.lock().unwrap_or_else(|e| e.into_inner());
+            let had = self.active.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+            self.shutdown_active_locked();
+            had
+        };
+        if had_active {
             let listener = Arc::clone(&self.listener);
             guard_cb(|| listener.on_host_state_changed(false, None, "已停止".into()));
         }
     }
 
     fn active_handle(&self) -> Option<HostHandle> {
-        self.active.lock().unwrap().as_ref().map(|a| a.handle.clone())
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|a| a.handle.clone())
     }
 }
 
 impl Drop for AndroidHostController {
     fn drop(&mut self) {
-        if let Some(host) = self.active.lock().unwrap().take() {
+        if let Some(host) = self.active.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            host.cb_dispatcher.close_and_clear();
             let _ = host.shutdown_tx.send(true);
+            host.handle.signal_shutdown();
             for t in host.tasks {
                 t.abort();
             }
@@ -215,7 +397,7 @@ impl AndroidHostController {
                 reason: format!("failed to create storage_dir {}: {e}", dir.display()),
             })?;
         }
-        let identity = load_or_create_host_identity(&dir.join(HOST_IDENTITY_FILE))?;
+        let identity = load_or_create_host_identity_file(&dir.join(HOST_IDENTITY_FILE))?;
         let dev_id = identity.device_id();
         let room_id = format!("mob-{}", &dev_id[..dev_id.len().min(12)]);
         let host_id_pub_hex = hex::encode(identity.public_bytes());
@@ -230,6 +412,7 @@ impl AndroidHostController {
             trust_repo,
             listener: Arc::from(listener),
             running: AtomicBool::new(false),
+            lifecycle_mu: Mutex::new(()),
             active: Mutex::new(None),
         }))
     }
@@ -258,7 +441,10 @@ impl AndroidHostController {
         p2p_enabled: bool,
     ) -> Result<(), FfiError> {
         let endpoint = validate_ffi_relay_config(relay_config, false)?;
-        self.shutdown_active();
+        let _lifecycle = self.lifecycle_mu.lock().unwrap_or_else(|e| e.into_inner());
+        self.shutdown_active_locked();
+
+        let cb_dispatcher = Arc::new(HostCallbackDispatcher::spawn(Arc::clone(&self.listener))?);
 
         let transport_mode = if endpoint.is_noise_udp() {
             TransportMode::NoiseUdp
@@ -340,7 +526,7 @@ impl AndroidHostController {
             .await;
         });
 
-        let preview_listener = Arc::clone(&self.listener);
+        let preview_cb = Arc::clone(&cb_dispatcher);
         let mut prev_shutdown = shutdown_rx.clone();
         let prev_task = rt.spawn(async move {
             loop {
@@ -356,23 +542,22 @@ impl AndroidHostController {
                             break;
                         }
                         let dir = *preview_directive_rx.borrow_and_update();
-                        let l = Arc::clone(&preview_listener);
-                        guard_cb(|| {
-                            l.on_preview_watch_changed(
-                                dir.active,
-                                dir.max_preview_bytes.min(u32::MAX as usize) as u32,
-                                dir.quality.as_str().to_owned(),
-                            );
+                        preview_cb.push(HostCallbackItem::PreviewWatchChanged {
+                            active: dir.active,
+                            max_bytes: dir.max_preview_bytes.min(u32::MAX as usize) as u32,
+                            quality: dir.quality.as_str().to_owned(),
                         });
                     }
                 }
             }
         });
 
-        let ev_listener = Arc::clone(&self.listener);
+        let ev_cb = Arc::clone(&cb_dispatcher);
         let ev_status_tx = announce_status_tx.clone();
         let mut ev_shutdown = shutdown_rx.clone();
         let ev_task = rt.spawn(async move {
+            let mut preview_peer_name: Option<String> = None;
+            let mut active_peer_name: Option<String> = None;
             loop {
                 tokio::select! {
                     biased;
@@ -387,19 +572,18 @@ impl AndroidHostController {
                         };
                         match ev {
                             SessionEvent::PeerAuthenticated { device_name, is_preview, .. } => {
-                                if !is_preview {
+                                if is_preview {
+                                    preview_peer_name = Some(device_name);
+                                } else {
+                                    active_peer_name = Some(device_name.clone());
                                     ev_status_tx.send_modify(|s| {
                                         s.in_session = true;
                                         s.active_client_name = Some(device_name.clone());
                                     });
-                                    let l = Arc::clone(&ev_listener);
-                                    let name_c = device_name.clone();
-                                    guard_cb(|| {
-                                        l.on_host_state_changed(
-                                            true,
-                                            Some(name_c),
-                                            format!("已连接：{device_name}"),
-                                        );
+                                    ev_cb.push(HostCallbackItem::StateChanged {
+                                        running: true,
+                                        connected_client: Some(device_name.clone()),
+                                        status_text: format!("已连接：{device_name}"),
                                     });
                                 }
                             }
@@ -410,73 +594,101 @@ impl AndroidHostController {
                                         | SessionState::Failed { .. }
                                         | SessionState::Replaced
                                 ) {
+                                    preview_peer_name = None;
+                                    active_peer_name = None;
                                     ev_status_tx.send_modify(|s| {
                                         s.in_session = false;
                                         s.active_client_name = None;
                                     });
-                                    let l = Arc::clone(&ev_listener);
-                                    guard_cb(|| {
-                                        l.on_host_state_changed(true, None, "待机中".into());
+                                    ev_cb.push(HostCallbackItem::StateChanged {
+                                        running: true,
+                                        connected_client: None,
+                                        status_text: "待机中".into(),
                                     });
                                 }
                             }
-                            SessionEvent::Input(inp) => {
-                                let l = Arc::clone(&ev_listener);
-                                match inp {
-                                    InputEvent::TouchEvent(te) => {
-                                        let pts: Vec<FfiTouchPoint> =
-                                            te.points.into_iter().map(Into::into).collect();
-                                        guard_cb(|| l.on_input_touch(pts));
-                                    }
-                                    InputEvent::MouseMoveAbs(m) => {
-                                        guard_cb(|| l.on_input_mouse_abs(m.x, m.y));
-                                    }
-                                    InputEvent::MouseButton(b) => {
-                                        let btn: FfiMouseButton = b.button.into();
-                                        guard_cb(|| l.on_input_mouse_button(btn, b.pressed));
-                                    }
-                                    InputEvent::MouseWheel(w) => {
-                                        guard_cb(|| l.on_input_mouse_wheel(w.dx, w.dy));
-                                    }
-                                    InputEvent::KeyEvent(k) => {
-                                        guard_cb(|| {
-                                            l.on_input_key(k.scancode, k.vk, k.pressed, k.modifiers)
-                                        });
-                                    }
-                                    InputEvent::UnicodeText(u) => {
-                                        guard_cb(|| l.on_input_unicode(u.text));
-                                    }
-                                    InputEvent::MouseMoveRel(_) => {}
+                            SessionEvent::Input(inp) => match inp {
+                                InputEvent::TouchEvent(te) => {
+                                    let pts: Vec<FfiTouchPoint> =
+                                        te.points.into_iter().map(Into::into).collect();
+                                    ev_cb.push(HostCallbackItem::InputTouch(pts));
                                 }
-                            }
+                                InputEvent::MouseMoveAbs(m) => {
+                                    ev_cb.push(HostCallbackItem::InputMouseAbs { x: m.x, y: m.y });
+                                }
+                                InputEvent::MouseButton(b) => {
+                                    ev_cb.push(HostCallbackItem::InputMouseButton {
+                                        button: b.button.into(),
+                                        pressed: b.pressed,
+                                    });
+                                }
+                                InputEvent::MouseWheel(w) => {
+                                    ev_cb.push(HostCallbackItem::InputMouseWheel {
+                                        dx: w.dx,
+                                        dy: w.dy,
+                                    });
+                                }
+                                InputEvent::KeyEvent(k) => {
+                                    ev_cb.push(HostCallbackItem::InputKey {
+                                        scancode: k.scancode,
+                                        vk: k.vk,
+                                        pressed: k.pressed,
+                                        modifiers: k.modifiers,
+                                    });
+                                }
+                                InputEvent::UnicodeText(u) => {
+                                    ev_cb.push(HostCallbackItem::InputUnicode(u.text));
+                                }
+                                InputEvent::MouseMoveRel(_) => {}
+                            },
                             SessionEvent::Clipboard(cb) => {
-                                let l = Arc::clone(&ev_listener);
-                                guard_cb(|| l.on_clipboard(cb.seq_hash, cb.text));
+                                ev_cb.push(HostCallbackItem::Clipboard {
+                                    seq_hash: cb.seq_hash,
+                                    text: cb.text,
+                                });
                             }
                             SessionEvent::IdrRequested { reason } => {
-                                let l = Arc::clone(&ev_listener);
-                                let ffi_reason: FfiIdrReason = reason.into();
-                                guard_cb(|| l.on_request_idr(ffi_reason));
+                                ev_cb.push(HostCallbackItem::RequestIdr(reason.into()));
                             }
                             SessionEvent::DisplayConfig(dc) => {
-                                let l = Arc::clone(&ev_listener);
-                                let ffi_dc: FfiDisplayConfig = dc.into();
-                                guard_cb(|| l.on_display_config(ffi_dc));
+                                ev_cb.push(HostCallbackItem::DisplayConfig(dc.into()));
                             }
                             SessionEvent::QualityConfig(qc) => {
-                                let l = Arc::clone(&ev_listener);
-                                let ffi_qc: FfiQualityConfig = qc.into();
-                                guard_cb(|| l.on_quality_config(ffi_qc));
+                                ev_cb.push(HostCallbackItem::QualityConfig(qc.into()));
                             }
                             SessionEvent::SessionModeChanged(sm) => {
-                                let l = Arc::clone(&ev_listener);
-                                let ffi_sm: FfiSessionModeConfig = sm.into();
-                                guard_cb(|| l.on_session_mode(ffi_sm));
+                                if sm.mode == SessionMode::Interactive {
+                                    if active_peer_name.is_none() {
+                                        let name = preview_peer_name
+                                            .clone()
+                                            .unwrap_or_else(|| "客户端".into());
+                                        active_peer_name = Some(name.clone());
+                                        ev_status_tx.send_modify(|s| {
+                                            s.in_session = true;
+                                            s.active_client_name = Some(name.clone());
+                                        });
+                                        ev_cb.push(HostCallbackItem::StateChanged {
+                                            running: true,
+                                            connected_client: Some(name.clone()),
+                                            status_text: format!("已连接：{name}"),
+                                        });
+                                    }
+                                } else {
+                                    active_peer_name = None;
+                                    ev_status_tx.send_modify(|s| {
+                                        s.in_session = false;
+                                        s.active_client_name = None;
+                                    });
+                                    ev_cb.push(HostCallbackItem::StateChanged {
+                                        running: true,
+                                        connected_client: None,
+                                        status_text: "待机中".into(),
+                                    });
+                                }
+                                ev_cb.push(HostCallbackItem::SessionMode(sm.into()));
                             }
                             SessionEvent::SystemAction(sa) => {
-                                let l = Arc::clone(&ev_listener);
-                                let ffi_sa: FfiSystemAction = sa.into();
-                                guard_cb(|| l.on_system_action(ffi_sa));
+                                ev_cb.push(HostCallbackItem::SystemAction(sa.into()));
                             }
                             _ => {}
                         }
@@ -485,16 +697,20 @@ impl AndroidHostController {
             }
         });
 
-        *self.active.lock().unwrap() = Some(ActiveAndroidHost {
+        cb_dispatcher.push(HostCallbackItem::StateChanged {
+            running: true,
+            connected_client: None,
+            status_text: "待机中".into(),
+        });
+        *self.active.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveAndroidHost {
             handle,
             announce_status_tx,
             preview_upload_tx,
+            cb_dispatcher,
             shutdown_tx,
             tasks: vec![manager_task, ann_task, prev_task, ev_task],
         });
         self.running.store(true, Ordering::Release);
-        let l = Arc::clone(&self.listener);
-        guard_cb(|| l.on_host_state_changed(true, None, "待机中".into()));
         Ok(())
     }
 
@@ -525,10 +741,15 @@ impl AndroidHostController {
             is_dual_atlas: false,
         };
         let sess = handle.session().clone();
-        bridge::block_on(async move {
-            let _ = tokio::time::timeout(MEDIA_SEND_TIMEOUT, sess.send_video_config(cfg)).await;
-        })?;
-        Ok(())
+        match bridge::block_on(async move {
+            tokio::time::timeout(MEDIA_SEND_TIMEOUT, sess.send_video_config(cfg)).await
+        })? {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(e.into()),
+            Err(_) => Err(FfiError::Timeout {
+                reason: "send_video_config timed out".into(),
+            }),
+        }
     }
 
     pub fn send_video_frame(
@@ -545,11 +766,10 @@ impl AndroidHostController {
         }
         let _ = timestamp_us;
         let frame = VideoFrame { is_idr, data };
-        let sess = handle.session().clone();
-        bridge::block_on(async move {
-            let _ = tokio::time::timeout(MEDIA_SEND_TIMEOUT, sess.send_video_frame(frame)).await;
-        })?;
-        Ok(())
+        handle
+            .session()
+            .try_send_media(FramePayload::VideoFrame(frame))
+            .map_err(Into::into)
     }
 
     pub fn update_host_status(
@@ -597,10 +817,15 @@ impl AndroidHostController {
             uipi_blocked_seq: 0,
         };
         let sess = handle.session().clone();
-        bridge::block_on(async move {
-            let _ = tokio::time::timeout(CTRL_SEND_TIMEOUT, sess.send_host_lock_state(state)).await;
-        })?;
-        Ok(())
+        match bridge::block_on(async move {
+            tokio::time::timeout(CTRL_SEND_TIMEOUT, sess.send_host_lock_state(state)).await
+        })? {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(e.into()),
+            Err(_) => Err(FfiError::Timeout {
+                reason: "send_host_lock_state timed out".into(),
+            }),
+        }
     }
 
     pub fn send_clipboard(&self, seq_hash: u64, text: String) -> Result<(), FfiError> {
@@ -613,10 +838,15 @@ impl AndroidHostController {
         let sync = ClipboardSync { seq_hash, text };
         sync.validate()?;
         let sess = handle.session().clone();
-        bridge::block_on(async move {
-            let _ = tokio::time::timeout(CTRL_SEND_TIMEOUT, sess.send_clipboard(sync)).await;
-        })?;
-        Ok(())
+        match bridge::block_on(async move {
+            tokio::time::timeout(CTRL_SEND_TIMEOUT, sess.send_clipboard(sync)).await
+        })? {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(e.into()),
+            Err(_) => Err(FfiError::Timeout {
+                reason: "send_clipboard timed out".into(),
+            }),
+        }
     }
 
     pub fn publish_preview_jpeg(

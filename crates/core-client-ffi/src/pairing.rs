@@ -359,7 +359,11 @@ pub async fn execute_pair_with_code(
         let conn_id: u64 = rand::thread_rng().gen_range(1..=u64::MAX);
         let mut tcfg =
             TransportConnectConfig::new(Role::Client, room_id.clone(), conn_id, endpoint.clone());
-        tcfg.mode = config.transport_mode;
+        tcfg.mode = if endpoint.is_noise_udp() {
+            core_transport::TransportMode::NoiseUdp
+        } else {
+            config.transport_mode
+        };
         tcfg.lan_listen_addr = config.lan_listen_addr;
         tcfg.lan_include_loopback = config.lan_include_loopback;
         tcfg.lan_direct_tls_sha256 = config.lan_direct_tls_sha256;
@@ -441,7 +445,11 @@ async fn run_code_pairing_over_transport(
 
     let req_frame = Frame::new(1, 0, FramePayload::PairRequest(req))?;
     let wire = encode_cleartext(&req_frame)?;
-    transport.send(Channel::Control, &wire).await?;
+    tokio::time::timeout(timeout, transport.send(Channel::Control, &wire))
+        .await
+        .map_err(|_| FfiError::Timeout {
+            reason: "timed out sending PAIR_REQUEST".into(),
+        })??;
 
     let resp_frame = tokio::time::timeout(timeout, async {
         loop {

@@ -32,9 +32,9 @@ pub struct AeadSession {
     ctrl_rx_cipher: DirectionalCipher,
     media_tx_cipher: DirectionalCipher,
     media_rx_cipher: DirectionalCipher,
-    ctrl_tx_nonce: NonceCounter,
+    ctrl_tx_nonce: Option<NonceCounter>,
     ctrl_rx_guard: ReplayGuard,
-    media_tx_nonce: NonceCounter,
+    media_tx_nonce: Option<NonceCounter>,
     media_rx_guard: ReplayGuard,
     session_epoch: Instant,
     next_ctrl_seq: AtomicU32,
@@ -64,9 +64,9 @@ impl AeadSession {
             ctrl_rx_cipher,
             media_tx_cipher,
             media_rx_cipher,
-            ctrl_tx_nonce: NonceCounter::new(),
+            ctrl_tx_nonce: Some(NonceCounter::new()),
             ctrl_rx_guard: ReplayGuard::with_sliding_window(),
-            media_tx_nonce: NonceCounter::new(),
+            media_tx_nonce: Some(NonceCounter::new()),
             media_rx_guard: ReplayGuard::with_sliding_window(),
             session_epoch: Instant::now(),
             next_ctrl_seq: AtomicU32::new(1),
@@ -131,29 +131,39 @@ impl AeadSession {
 
     /// AEAD-encrypts a `Channel::Control` frame (`Mode B`).
     pub fn encrypt_control(&mut self, frame: &Frame) -> Result<Vec<u8>, ClientError> {
+        let nonce = self
+            .ctrl_tx_nonce
+            .as_mut()
+            .ok_or_else(|| ClientError::Transport("control send cipher already taken".into()))?;
         Ok(encrypt_record_with_cipher(
             &self.ctrl_tx_cipher,
             Channel::Control,
             self.local_dir,
-            &mut self.ctrl_tx_nonce,
+            nonce,
             frame,
         )?)
     }
 
     /// AEAD-encrypts a `Channel::Media` frame (`Mode B`).
     pub fn encrypt_media(&mut self, frame: &Frame) -> Result<Vec<u8>, ClientError> {
+        let nonce = self
+            .media_tx_nonce
+            .as_mut()
+            .ok_or_else(|| ClientError::Transport("media send cipher already taken".into()))?;
         Ok(encrypt_record_with_cipher(
             &self.media_tx_cipher,
             Channel::Media,
             self.local_dir,
-            &mut self.media_tx_nonce,
+            nonce,
             frame,
         )?)
     }
 
     pub(crate) fn take_control_sender(&mut self) -> ControlSendCipher {
-        let mut nonce = NonceCounter::new();
-        std::mem::swap(&mut nonce, &mut self.ctrl_tx_nonce);
+        let nonce = self
+            .ctrl_tx_nonce
+            .take()
+            .expect("control send cipher already taken");
         let seq = self.next_ctrl_seq.swap(1, Ordering::Relaxed);
         let cipher = DirectionalCipher::new_with_suite(
             self.keys.key_for(Channel::Control, self.local_dir),
@@ -170,8 +180,10 @@ impl AeadSession {
     }
 
     pub(crate) fn take_media_sender(&mut self) -> MediaSendCipher {
-        let mut nonce = NonceCounter::new();
-        std::mem::swap(&mut nonce, &mut self.media_tx_nonce);
+        let nonce = self
+            .media_tx_nonce
+            .take()
+            .expect("media send cipher already taken");
         let seq = self.next_media_seq.swap(1, Ordering::Relaxed);
         let cipher = DirectionalCipher::new_with_suite(
             self.keys.key_for(Channel::Media, self.local_dir),
@@ -317,7 +329,17 @@ pub(crate) const fn is_lan_direct_kind(kind: TransportKind) -> bool {
         TransportKind::WssLanDirect
             | TransportKind::QuicLanDirect
             | TransportKind::TcpLanDirect
+            | TransportKind::NoiseUdpLanDirect
     )
+}
+
+/// Extracts the 64-bit big-endian AEAD wire nonce from a Mode B record header, if present.
+pub(crate) fn extract_aead_nonce(bytes: &[u8]) -> Option<u64> {
+    (bytes.len() >= 9 && bytes[0] == EnvelopeKind::Aead as u8).then(|| {
+        let mut nb = [0u8; 8];
+        nb.copy_from_slice(&bytes[1..9]);
+        u64::from_be_bytes(nb)
+    })
 }
 
 /// Grace period after LAN-to-relay fallback during which stale pre-upgrade lower-nonce packets
@@ -416,7 +438,7 @@ impl Drop for LanUpgradeCoordinator {
     }
 }
 
-const P2P_FALLBACK_BACKOFF_SECS: [u64; 3] = [15, 30, 60];
+const P2P_FALLBACK_BACKOFF_SECS: [u64; 5] = [15, 30, 60, 120, 300];
 
 pub(crate) struct P2pRefreshState {
     pub(crate) enabled: bool,
@@ -680,13 +702,15 @@ pub(crate) async fn stop_writer_task(stop_tx: &watch::Sender<bool>, mut task: Jo
 
 /// Delivers a critical lifecycle/config/IDR event without silently dropping it during transient
 /// input or frame bursts, while still bounding wait time so callers that drop/ignore `event_rx`
-/// cannot deadlock the session loop.
-pub(crate) async fn send_critical_event(tx: &mpsc::Sender<SessionEvent>, ev: SessionEvent) {
+/// cannot deadlock the session loop. Returns `true` only when the event was delivered.
+pub(crate) async fn send_critical_event(tx: &mpsc::Sender<SessionEvent>, ev: SessionEvent) -> bool {
     match tx.try_send(ev) {
-        Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
-        Err(mpsc::error::TrySendError::Full(ev)) => {
-            let _ = tokio::time::timeout(std::time::Duration::from_millis(250), tx.send(ev)).await;
-        }
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+        Err(mpsc::error::TrySendError::Full(ev)) => matches!(
+            tokio::time::timeout(std::time::Duration::from_millis(250), tx.send(ev)).await,
+            Ok(Ok(()))
+        ),
     }
 }
 
@@ -908,6 +932,20 @@ impl SessionHandle {
             .map_err(|err| match err {
                 mpsc::error::TrySendError::Full(_) => {
                     ClientError::Transport("control send queue full (backpressure)".into())
+                }
+                mpsc::error::TrySendError::Closed(_) => ClientError::Closed,
+            })
+    }
+
+    /// Enqueues a `Channel::Media` frame without blocking on the transport write path.
+    /// Surfaces backpressure immediately when the session command queue is full.
+    pub fn try_send_media(&self, payload: FramePayload) -> Result<(), ClientError> {
+        let (tx, _rx) = oneshot::channel();
+        self.cmd_tx
+            .try_send(SessionCommand::SendMedia { payload, reply: tx })
+            .map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => {
+                    ClientError::Transport("media send queue full (backpressure)".into())
                 }
                 mpsc::error::TrySendError::Closed(_) => ClientError::Closed,
             })
@@ -1180,5 +1218,52 @@ mod tests {
         tokio::task::yield_now().await;
         assert_eq!(started.load(Ordering::Acquire), 3);
         assert_eq!(aborted.load(Ordering::Acquire), 3);
+    }
+
+    #[test]
+    fn is_lan_direct_kind_includes_noise_udp_lan_direct() {
+        assert!(is_lan_direct_kind(TransportKind::WssLanDirect));
+        assert!(is_lan_direct_kind(TransportKind::QuicLanDirect));
+        assert!(is_lan_direct_kind(TransportKind::TcpLanDirect));
+        assert!(is_lan_direct_kind(TransportKind::NoiseUdpLanDirect));
+        assert!(!is_lan_direct_kind(TransportKind::Wss));
+        assert!(!is_lan_direct_kind(TransportKind::Quic));
+        assert!(!is_lan_direct_kind(TransportKind::TcpRelay));
+        assert!(!is_lan_direct_kind(TransportKind::NoiseUdp));
+        assert!(!is_lan_direct_kind(TransportKind::Mock));
+    }
+
+    #[test]
+    fn take_senders_prevent_nonce_reuse_via_option() {
+        let keys = SessionKeys {
+            cipher_suite: core_proto::CipherSuite::ChaCha20Poly1305,
+            k_h2c_ctrl: [0x11u8; 32],
+            k_c2h_ctrl: [0x22u8; 32],
+            k_h2c_media: [0x33u8; 32],
+            k_c2h_media: [0x44u8; 32],
+        };
+        let mut aead = AeadSession::new(keys, Direction::ClientToHost);
+        let _ctrl = aead.take_control_sender();
+        let _media = aead.take_media_sender();
+        let ping = Frame::new(
+            1,
+            0,
+            FramePayload::PingPong(core_proto::PingPong {
+                is_pong: false,
+                timestamp_us: 1,
+            }),
+        )
+        .unwrap();
+        assert!(aead.encrypt_control(&ping).is_err());
+        let vf = Frame::new(
+            1,
+            0,
+            FramePayload::VideoFrame(VideoFrame {
+                is_idr: true,
+                data: vec![0, 0, 0, 1, 0x65],
+            }),
+        )
+        .unwrap();
+        assert!(aead.encrypt_media(&vf).is_err());
     }
 }

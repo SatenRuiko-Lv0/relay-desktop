@@ -9,7 +9,7 @@ use std::time::Duration;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use core_proto::{
     ClientCapabilities, FecMode, IdentityKeypair, RelayEndpointConfig, TrustStore, VideoCodec,
@@ -22,17 +22,28 @@ use crate::heartbeat::{DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_HEARTBEAT_TIMEOUT};
 use crate::reconnect::ReconnectConfig;
 
 /// Persistent client-side pairing credential for a single host `room_id`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientCredential {
-    #[zeroize(skip)]
     pub room_id: String,
-    #[zeroize(skip)]
     pub host_id_pub: [u8; 32],
     pub trust_secret: [u8; 32],
-    #[zeroize(skip)]
     pub relay_config: RelayEndpointConfig,
-    #[zeroize(skip)]
     pub paired_at_sec: u64,
+}
+
+impl Zeroize for ClientCredential {
+    fn zeroize(&mut self) {
+        self.trust_secret.zeroize();
+        self.relay_config.relay_token.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for ClientCredential {}
+
+impl Drop for ClientCredential {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -64,17 +75,28 @@ impl From<LegacyRelayEndpointConfigV1> for RelayEndpointConfig {
     }
 }
 
-#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Serialize, Deserialize)]
 struct LegacyClientCredentialV1 {
-    #[zeroize(skip)]
     room_id: String,
-    #[zeroize(skip)]
     host_id_pub: [u8; 32],
     trust_secret: [u8; 32],
-    #[zeroize(skip)]
     relay_config: LegacyRelayEndpointConfigV1,
-    #[zeroize(skip)]
     paired_at_sec: u64,
+}
+
+impl Zeroize for LegacyClientCredentialV1 {
+    fn zeroize(&mut self) {
+        self.trust_secret.zeroize();
+        self.relay_config.relay_token.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for LegacyClientCredentialV1 {}
+
+impl Drop for LegacyClientCredentialV1 {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -139,7 +161,7 @@ pub trait TrustStoreRepository: Send + Sync {
 /// In-memory `CredentialStore` suitable for unit/integration tests and ephemeral sessions.
 #[derive(Default)]
 pub struct InMemoryCredentialStore {
-    identity: RwLock<Option<[u8; 32]>>,
+    identity: RwLock<Option<Zeroizing<[u8; 32]>>>,
     credentials: RwLock<HashMap<String, ClientCredential>>,
 }
 
@@ -152,12 +174,22 @@ impl InMemoryCredentialStore {
 impl CredentialStore for InMemoryCredentialStore {
     fn load_identity(&self) -> Result<Option<IdentityKeypair>, ClientError> {
         let guard = self.identity.read().unwrap();
-        Ok(guard.map(IdentityKeypair::from_secret_bytes))
+        Ok(guard.as_ref().map(|s| IdentityKeypair::from_secret_bytes(**s)))
     }
 
     fn save_identity(&self, id: &IdentityKeypair) -> Result<(), ClientError> {
-        *self.identity.write().unwrap() = Some(id.secret_bytes());
+        *self.identity.write().unwrap() = Some(Zeroizing::new(id.secret_bytes()));
         Ok(())
+    }
+
+    fn load_or_create_identity(&self) -> Result<IdentityKeypair, ClientError> {
+        let mut guard = self.identity.write().unwrap();
+        if let Some(ref s) = *guard {
+            return Ok(IdentityKeypair::from_secret_bytes(**s));
+        }
+        let id = IdentityKeypair::generate();
+        *guard = Some(Zeroizing::new(id.secret_bytes()));
+        Ok(id)
     }
 
     fn load_credential(&self, room_id: &str) -> Result<Option<ClientCredential>, ClientError> {
@@ -206,8 +238,10 @@ impl FileCredentialStore {
                 credentials: Vec::new(),
             });
         }
-        let bytes = fs::read(&self.path)
-            .map_err(|e| ClientError::Storage(format!("failed to read {}: {e}", self.path.display())))?;
+        let bytes = Zeroizing::new(
+            fs::read(&self.path)
+                .map_err(|e| ClientError::Storage(format!("failed to read {}: {e}", self.path.display())))?,
+        );
         match postcard::take_from_bytes::<PersistedCredentialState>(&bytes) {
             Ok((state, [])) => Ok(state),
             primary => {
@@ -231,8 +265,10 @@ impl FileCredentialStore {
     }
 
     fn write_state(&self, state: &PersistedCredentialState) -> Result<(), ClientError> {
-        let bytes = postcard::to_allocvec(state)
-            .map_err(|e| ClientError::Storage(format!("postcard encode error: {e}")))?;
+        let bytes = Zeroizing::new(
+            postcard::to_allocvec(state)
+                .map_err(|e| ClientError::Storage(format!("postcard encode error: {e}")))?,
+        );
         atomic_write_file(&self.path, &bytes)
     }
 }
@@ -249,6 +285,18 @@ impl CredentialStore for FileCredentialStore {
         let mut state = self.read_state()?;
         state.identity_secret = Some(id.secret_bytes());
         self.write_state(&state)
+    }
+
+    fn load_or_create_identity(&self) -> Result<IdentityKeypair, ClientError> {
+        let _guard = self.io_lock.write().unwrap();
+        let mut state = self.read_state()?;
+        if let Some(secret) = state.identity_secret {
+            return Ok(IdentityKeypair::from_secret_bytes(secret));
+        }
+        let id = IdentityKeypair::generate();
+        state.identity_secret = Some(id.secret_bytes());
+        self.write_state(&state)?;
+        Ok(id)
     }
 
     fn load_credential(&self, room_id: &str) -> Result<Option<ClientCredential>, ClientError> {
@@ -348,8 +396,10 @@ impl TrustStoreRepository for FileTrustStoreRepo {
         if !self.path.exists() {
             return Ok(TrustStore::new());
         }
-        let bytes = fs::read(&self.path)
-            .map_err(|e| ClientError::Storage(format!("failed to read {}: {e}", self.path.display())))?;
+        let bytes = Zeroizing::new(
+            fs::read(&self.path)
+                .map_err(|e| ClientError::Storage(format!("failed to read {}: {e}", self.path.display())))?,
+        );
         let (store, rest) = postcard::take_from_bytes::<TrustStore>(&bytes)
             .map_err(|e| ClientError::Storage(format!("corrupt trust store: {e}")))?;
         if !rest.is_empty() {
@@ -360,8 +410,10 @@ impl TrustStoreRepository for FileTrustStoreRepo {
 
     fn save_trust_store(&self, store: &TrustStore) -> Result<(), ClientError> {
         let _guard = self.io_lock.write().unwrap();
-        let bytes = postcard::to_allocvec(store)
-            .map_err(|e| ClientError::Storage(format!("postcard encode error: {e}")))?;
+        let bytes = Zeroizing::new(
+            postcard::to_allocvec(store)
+                .map_err(|e| ClientError::Storage(format!("postcard encode error: {e}")))?,
+        );
         atomic_write_file(&self.path, &bytes)
     }
 }
@@ -385,7 +437,9 @@ fn create_private_dir_all(dir: &Path) -> Result<(), ClientError> {
     })
 }
 
-fn atomic_write_file(path: &Path, data: &[u8]) -> Result<(), ClientError> {
+/// Atomically writes `data` to `path` with private permissions (`0700` dir, `0600` file on Unix),
+/// CSPRNG temp suffix, `sync_all`, rename, and Unix parent-directory `fsync`.
+pub fn atomic_write_file(path: &Path, data: &[u8]) -> Result<(), ClientError> {
     if let Some(parent) = path.parent() {
         create_private_dir_all(parent)?;
     }
@@ -442,7 +496,45 @@ fn atomic_write_file(path: &Path, data: &[u8]) -> Result<(), ClientError> {
             path.display()
         ))
     })?;
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        let dir_path = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(dir) = fs::File::open(dir_path) {
+            let _ = dir.sync_all();
+        }
+    }
     Ok(())
+}
+
+/// Loads a 32-byte Ed25519 host identity seed from `path`, or generates and atomically writes
+/// a new one if the file does not exist (or is empty). Returns an error if a non-empty file is
+/// corrupt rather than silently overwriting the host identity and breaking paired clients.
+pub fn load_or_create_host_identity_file(path: &Path) -> Result<IdentityKeypair, ClientError> {
+    if path.exists() {
+        let raw = Zeroizing::new(fs::read(path).map_err(|e| {
+            ClientError::Storage(format!("failed to read {}: {e}", path.display()))
+        })?);
+        if raw.len() == 32 {
+            let mut arr = Zeroizing::new([0u8; 32]);
+            arr.copy_from_slice(&raw);
+            return Ok(IdentityKeypair::from_secret_bytes(*arr));
+        }
+        if !raw.is_empty() {
+            return Err(ClientError::Storage(format!(
+                "corrupt host identity file {}: expected 32 bytes, got {}",
+                path.display(),
+                raw.len()
+            )));
+        }
+    }
+    let id = IdentityKeypair::generate();
+    let secret = Zeroizing::new(id.secret_bytes());
+    atomic_write_file(path, secret.as_slice())?;
+    Ok(id)
 }
 
 /// Persists a user's personal VPS `rp-cfg://v1/...` URI atomically to disk.
@@ -631,6 +723,51 @@ mod tests {
         assert!(reloaded.iter().any(|c| c.room_id == "legacy-room-01" && c.relay_config.noise_pub.is_none()));
         assert!(reloaded.iter().any(|c| c.room_id == "new-noise-room" && c.relay_config.noise_pub == Some([0x44u8; 32])));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_identity_file_errors_on_corrupt_non_empty_and_preserves_contents() {
+        let dir = std::env::temp_dir().join(format!(
+            "relay_host_id_test_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("host_id.key");
+
+        let created = load_or_create_host_identity_file(&path).unwrap();
+        let reloaded = load_or_create_host_identity_file(&path).unwrap();
+        assert_eq!(created.public_bytes(), reloaded.public_bytes());
+
+        let corrupt = b"corrupt-short-key";
+        fs::write(&path, corrupt).unwrap();
+        assert!(load_or_create_host_identity_file(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), corrupt);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_credential_store_load_or_create_identity_is_race_free() {
+        let dir = std::env::temp_dir().join(format!(
+            "relay_cred_race_test_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let store = std::sync::Arc::new(FileCredentialStore::new(dir.join("creds.postcard")));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let s = std::sync::Arc::clone(&store);
+            handles.push(std::thread::spawn(move || {
+                s.load_or_create_identity().unwrap().public_bytes()
+            }));
+        }
+        let pubs: Vec<[u8; 32]> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for p in &pubs[1..] {
+            assert_eq!(p, &pubs[0]);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

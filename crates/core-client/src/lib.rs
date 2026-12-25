@@ -15,9 +15,10 @@ pub mod session;
 pub use client_session::ClientSession;
 pub use core_transport::DirectPathKind;
 pub use config::{
-    clear_relay_config_uri, load_relay_config_uri, save_relay_config_uri, validate_endpoint_config,
-    ClientCredential, CredentialStore, FileCredentialStore, FileTrustStoreRepo,
-    InMemoryCredentialStore, InMemoryTrustStoreRepo, SessionConfig, TrustStoreRepository,
+    atomic_write_file, clear_relay_config_uri, load_or_create_host_identity_file,
+    load_relay_config_uri, save_relay_config_uri, validate_endpoint_config, ClientCredential,
+    CredentialStore, FileCredentialStore, FileTrustStoreRepo, InMemoryCredentialStore,
+    InMemoryTrustStoreRepo, SessionConfig, TrustStoreRepository,
 };
 pub use directory::{
     decrypt_host_preview, discover_online_hosts, encrypt_host_preview, enroll_with_vps_key,

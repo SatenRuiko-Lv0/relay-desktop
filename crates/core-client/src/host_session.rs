@@ -24,7 +24,7 @@ use crate::error::ClientError;
 use crate::heartbeat::HeartbeatTracker;
 use crate::pairing::{current_unix_ms, current_unix_sec, wait_for_peer_paired, HostPairingManager};
 use crate::session::{
-    clear_stats_transport, decode_pre_auth_control, extract_media_wire_record,
+    clear_stats_transport, decode_pre_auth_control, extract_aead_nonce, extract_media_wire_record,
     extract_wire_record, handle_p2p_refresh_candidates, handle_p2p_set_enabled,
     is_lan_direct_kind, live_ewma_rtt_ms, send_critical_event, spawn_lan_relay_keepalive_task,
     stop_writer_task, sync_stats_direct_fields, wait_watch_true, AeadSession, InputEvent,
@@ -251,6 +251,16 @@ impl RelayHostAcceptor {
     }
 }
 
+fn jittered_accept_backoff(attempt: u32) -> Duration {
+    const BASE: Duration = Duration::from_millis(250);
+    const CAP: Duration = Duration::from_secs(30);
+    let shift = attempt.min(10);
+    let exp = BASE.saturating_mul(1u32 << shift).min(CAP);
+    let max_jitter = (exp.as_millis() as u64 / 4).max(1);
+    let jitter_ms = rand::random::<u64>() % max_jitter;
+    exp.saturating_add(Duration::from_millis(jitter_ms)).min(CAP)
+}
+
 #[async_trait]
 impl HostTransportAcceptor for RelayHostAcceptor {
     fn relay_token(&self) -> Option<&str> {
@@ -269,6 +279,7 @@ impl HostTransportAcceptor for RelayHostAcceptor {
             None
         };
 
+        let mut retry_attempt: u32 = 0;
         loop {
             let conn_id = if self.use_zero_conn_id {
                 0
@@ -282,7 +293,11 @@ impl HostTransportAcceptor for RelayHostAcceptor {
                 conn_id,
                 self.endpoint.clone(),
             );
-            tcfg.mode = *self.mode.read().unwrap();
+            tcfg.mode = if self.endpoint.is_noise_udp() {
+                TransportMode::NoiseUdp
+            } else {
+                *self.mode.read().unwrap()
+            };
             tcfg.lan_listen_addr = *self.lan_listen_addr.read().unwrap();
             tcfg.lan_include_loopback = self
                 .lan_include_loopback
@@ -305,7 +320,9 @@ impl HostTransportAcceptor for RelayHostAcceptor {
                     | TransportError::InsecureNonLocalRejected(_)),
                 ) => return Err(e.into()),
                 Err(_) => {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let delay = jittered_accept_backoff(retry_attempt);
+                    retry_attempt = retry_attempt.saturating_add(1);
+                    tokio::time::sleep(delay).await;
                     continue;
                 }
             };
@@ -319,9 +336,18 @@ impl HostTransportAcceptor for RelayHostAcceptor {
                         biased;
                         r = transport.recv(Channel::Control) => r,
                         _ = keepalive.tick() => {
-                            if transport.send_keepalive().await.is_err() {
+                            if !matches!(
+                                tokio::time::timeout(
+                                    Duration::from_secs(5),
+                                    transport.send_keepalive(),
+                                )
+                                .await,
+                                Ok(Ok(()))
+                            ) {
                                 let _ = transport.close().await;
-                                tokio::time::sleep(Duration::from_millis(100)).await;
+                                let delay = jittered_accept_backoff(retry_attempt);
+                                retry_attempt = retry_attempt.saturating_add(1);
+                                tokio::time::sleep(delay).await;
                                 break false;
                             }
                             continue;
@@ -342,13 +368,17 @@ impl HostTransportAcceptor for RelayHostAcceptor {
                             }
                             RelayStatus::PeerDisconnected | RelayStatus::ReplacedByNewSession => {
                                 let _ = transport.close().await;
-                                tokio::time::sleep(Duration::from_millis(100)).await;
+                                let delay = jittered_accept_backoff(retry_attempt);
+                                retry_attempt = retry_attempt.saturating_add(1);
+                                tokio::time::sleep(delay).await;
                                 break false;
                             }
                         },
                         Ok(TransportMessage::WireRecord(_)) | Err(_) => {
                             let _ = transport.close().await;
-                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            let delay = jittered_accept_backoff(retry_attempt);
+                            retry_attempt = retry_attempt.saturating_add(1);
+                            tokio::time::sleep(delay).await;
                             break false;
                         }
                     }
@@ -384,11 +414,12 @@ struct ActiveHostClient {
 /// Shared state across the Host acceptor and active client tasks.
 ///
 /// Strict lock acquisition DAG (NEVER invert):
-/// `trust_store -> pairing_mgr -> active_client -> stats`
+/// `trust_write_mu -> trust_store -> pairing_mgr -> active_client -> stats`
 struct HostShared {
     room_id: String,
     host_identity: IdentityKeypair,
     trust_repo: Arc<dyn TrustStoreRepository>,
+    trust_write_mu: Mutex<()>,
     trust_store: RwLock<TrustStore>,
     pairing_mgr: Mutex<HostPairingManager>,
     active_client: Mutex<Option<ActiveHostClient>>,
@@ -477,14 +508,18 @@ impl HostHandle {
             .collect()
     }
 
-    /// Revokes `device_id`: persists `revoked = true` in `TrustStoreRepository` AND atomically
-    /// extracts any active session for `device_id` under `trust_store -> active_client` lock order,
-    /// then sends `AuthReject(DeviceRevoked)` and terminates it.
+    /// Revokes `device_id`: persists `revoked = true` in `TrustStoreRepository` BEFORE
+    /// committing in-memory `TrustStore`, and atomically extracts any active session for
+    /// `device_id` under `trust_write_mu -> trust_store -> active_client`, then sends
+    /// `AuthReject(DeviceRevoked)` and terminates it.
     pub async fn revoke_device(&self, device_id: &str) -> Result<bool, ClientError> {
         let (existed, active_to_kick) = {
+            let _w = self.shared.trust_write_mu.lock().unwrap();
+            let mut next_store = self.shared.trust_store.read().unwrap().clone();
+            let changed = next_store.revoke(device_id);
+            self.shared.trust_repo.save_trust_store(&next_store)?;
             let mut store = self.shared.trust_store.write().unwrap();
-            let changed = store.revoke(device_id);
-            self.shared.trust_repo.save_trust_store(&store)?;
+            *store = next_store;
             let kicked = {
                 let mut active = self.shared.active_client.lock().unwrap();
                 if active
@@ -553,10 +588,12 @@ impl HostHandle {
 
     /// Re-enables (unblocks) a previously revoked device in `TrustStore`.
     pub fn unrevoke_device(&self, device_id: &str) -> Result<bool, ClientError> {
-        let mut store = self.shared.trust_store.write().unwrap();
-        let changed = store.unrevoke(device_id);
+        let _w = self.shared.trust_write_mu.lock().unwrap();
+        let mut next_store = self.shared.trust_store.read().unwrap().clone();
+        let changed = next_store.unrevoke(device_id);
         if changed {
-            self.shared.trust_repo.save_trust_store(&store)?;
+            self.shared.trust_repo.save_trust_store(&next_store)?;
+            *self.shared.trust_store.write().unwrap() = next_store;
         }
         Ok(changed)
     }
@@ -564,10 +601,12 @@ impl HostHandle {
     /// Completely removes a device from `TrustStore` and kicks it if currently active.
     pub async fn remove_device(&self, device_id: &str) -> Result<bool, ClientError> {
         let (removed, active_to_kick) = {
-            let mut store = self.shared.trust_store.write().unwrap();
-            let removed = store.remove(device_id).is_some();
+            let _w = self.shared.trust_write_mu.lock().unwrap();
+            let mut next_store = self.shared.trust_store.read().unwrap().clone();
+            let removed = next_store.remove(device_id).is_some();
             if removed {
-                self.shared.trust_repo.save_trust_store(&store)?;
+                self.shared.trust_repo.save_trust_store(&next_store)?;
+                *self.shared.trust_store.write().unwrap() = next_store;
             }
             let kicked = {
                 let mut active = self.shared.active_client.lock().unwrap();
@@ -598,6 +637,22 @@ impl HostHandle {
             .await;
         }
         Ok(removed)
+    }
+
+    /// Synchronously signals the host manager, acceptor, and active client to shut down.
+    /// Safe to invoke from `Drop` without blocking or entering a Tokio runtime.
+    pub fn signal_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(client) = self
+            .shared
+            .active_client
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = client.signal_tx.try_send(ActiveControlSignal::Shutdown);
+        }
+        let _ = self.session.cmd_tx.try_send(SessionCommand::Disconnect);
     }
 
     /// Shuts down the host acceptor and any active client session.
@@ -643,6 +698,7 @@ impl HostSessionManager {
             pairing_mgr: Mutex::new(HostPairingManager::new(room_id, host_identity.clone())),
             host_identity,
             trust_repo,
+            trust_write_mu: Mutex::new(()),
             trust_store: RwLock::new(initial_store),
             active_client: Mutex::new(None),
             pending_interactive_auths: Mutex::new(0),
@@ -1006,66 +1062,73 @@ async fn handle_pending_host_connection(
             match frame.payload {
                 FramePayload::PairRequest(req) => {
                     let (resp, save_failed) = {
-                        let mut store = shared.trust_store.write().unwrap();
-                        let mut mgr = shared.pairing_mgr.lock().unwrap();
-                        let r = if shared.config.allow_vps_key_auto_enroll {
-                            if let Some(relay_token) = shared.vps_enroll_relay_token.as_deref() {
-                                let vps_res = handle_vps_key_enroll(
-                                    &shared.room_id,
-                                    relay_token,
-                                    &shared.host_identity,
-                                    &req,
-                                    current_unix_sec(),
-                                    &mut store,
-                                );
-                                if !vps_res.accepted
-                                    && vps_res.reject_reason.as_deref()
-                                        == Some("invalid VPS key enrollment proof")
-                                    && mgr.active_session().is_some()
-                                {
+                        let _w = shared.trust_write_mu.lock().unwrap();
+                        let mut next_store = shared.trust_store.read().unwrap().clone();
+                        let r = {
+                            let mut mgr = shared.pairing_mgr.lock().unwrap();
+                            if shared.config.allow_vps_key_auto_enroll {
+                                if let Some(relay_token) = shared.vps_enroll_relay_token.as_deref() {
+                                    let vps_res = handle_vps_key_enroll(
+                                        &shared.room_id,
+                                        relay_token,
+                                        &shared.host_identity,
+                                        &req,
+                                        current_unix_sec(),
+                                        &mut next_store,
+                                    );
+                                    if !vps_res.accepted
+                                        && vps_res.reject_reason.as_deref()
+                                            == Some("invalid VPS key enrollment proof")
+                                        && mgr.active_session().is_some()
+                                    {
+                                        mgr.handle_pair_request(
+                                            &req,
+                                            current_unix_ms(),
+                                            current_unix_sec(),
+                                            &mut next_store,
+                                        )
+                                    } else {
+                                        vps_res
+                                    }
+                                } else if mgr.active_session().is_some() {
                                     mgr.handle_pair_request(
                                         &req,
                                         current_unix_ms(),
                                         current_unix_sec(),
-                                        &mut store,
+                                        &mut next_store,
                                     )
                                 } else {
-                                    vps_res
+                                    PairResponse {
+                                        accepted: false,
+                                        host_id_pub: shared.host_identity.public_bytes(),
+                                        e_h_pub: [0u8; 32],
+                                        nonce_h: [0u8; 32],
+                                        proof_h: [0u8; 32],
+                                        sig_h: [0u8; 64],
+                                        reject_reason: Some(
+                                            "VPS key auto-enrollment requires relay_token".into(),
+                                        ),
+                                    }
                                 }
-                            } else if mgr.active_session().is_some() {
+                            } else {
                                 mgr.handle_pair_request(
                                     &req,
                                     current_unix_ms(),
                                     current_unix_sec(),
-                                    &mut store,
+                                    &mut next_store,
                                 )
-                            } else {
-                                PairResponse {
-                                    accepted: false,
-                                    host_id_pub: shared.host_identity.public_bytes(),
-                                    e_h_pub: [0u8; 32],
-                                    nonce_h: [0u8; 32],
-                                    proof_h: [0u8; 32],
-                                    sig_h: [0u8; 64],
-                                    reject_reason: Some(
-                                        "VPS key auto-enrollment requires relay_token".into(),
-                                    ),
-                                }
                             }
-                        } else {
-                            mgr.handle_pair_request(
-                                &req,
-                                current_unix_ms(),
-                                current_unix_sec(),
-                                &mut store,
-                            )
                         };
                         let mut failed = false;
                         if r.accepted {
-                            if shared.trust_repo.save_trust_store(&store).is_err() {
+                            if shared.trust_repo.save_trust_store(&next_store).is_err() {
                                 failed = true;
-                            } else if let Some(dev) = store.get(&req.client_device_id).cloned() {
-                                let _ = shared.event_tx.try_send(SessionEvent::DevicePaired(dev));
+                            } else {
+                                let paired_dev = next_store.get(&req.client_device_id).cloned();
+                                *shared.trust_store.write().unwrap() = next_store;
+                                if let Some(dev) = paired_dev {
+                                    let _ = shared.event_tx.try_send(SessionEvent::DevicePaired(dev));
+                                }
                             }
                         }
                         (r, failed)
@@ -1652,11 +1715,35 @@ async fn run_active_host_loop(
                     continue;
                 }
             };
-            let send_outcome = tokio::time::timeout(
-                HOST_CTRL_WRITE_TIMEOUT,
-                ctrl_transport.send(Channel::Control, &enc),
-            )
-            .await;
+            let send_outcome = tokio::select! {
+                biased;
+                _ = wait_watch_true(&mut ctrl_stop_rx) => {
+                    if let Some(r) = reply {
+                        let _ = r.send(Err(ClientError::Closed));
+                    }
+                    break;
+                }
+                rev = &mut ctrl_revoke_rx, if revoke_pending => {
+                    if let Some(r) = reply {
+                        let _ = r.send(Err(ClientError::Closed));
+                    }
+                    if let Ok((reject, done_tx)) = rev {
+                        if let Ok(enc_rev) = ctrl_cipher.build_and_encrypt(FramePayload::AuthReject(reject)) {
+                            let _ = tokio::time::timeout(
+                                HOST_REVOKE_FLUSH_TIMEOUT,
+                                ctrl_transport.send(Channel::Control, &enc_rev),
+                            )
+                            .await;
+                        }
+                        let _ = done_tx.send(());
+                    }
+                    break;
+                }
+                r = tokio::time::timeout(
+                    HOST_CTRL_WRITE_TIMEOUT,
+                    ctrl_transport.send(Channel::Control, &enc),
+                ) => r,
+            };
             let cur_kind = ctrl_transport.kind();
             if cur_kind != ctrl_last_kind {
                 ctrl_last_kind = cur_kind;
@@ -1845,7 +1932,18 @@ async fn run_active_host_loop(
         }
     });
 
+    let p2p_retry_timer = tokio::time::sleep_until(Instant::now() + Duration::from_secs(3600));
+    tokio::pin!(p2p_retry_timer);
+    let mut armed_p2p_retry_deadline: Option<Instant> = None;
+
     let exit = loop {
+        let next_p2p_deadline = p2p_state.retry_at;
+        if next_p2p_deadline != armed_p2p_retry_deadline {
+            armed_p2p_retry_deadline = next_p2p_deadline;
+            if let Some(d) = next_p2p_deadline {
+                p2p_retry_timer.as_mut().reset(d);
+            }
+        }
         tokio::select! {
             biased;
 
@@ -1915,13 +2013,8 @@ async fn run_active_host_loop(
                 }
             }
 
-            _ = async {
-                if let Some(deadline) = p2p_state.retry_at {
-                    tokio::time::sleep_until(deadline).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            }, if p2p_state.retry_at.is_some() => {
+            _ = &mut p2p_retry_timer, if armed_p2p_retry_deadline.is_some() => {
+                armed_p2p_retry_deadline = None;
                 p2p_state.retry_at = None;
                 if p2p_state.enabled && !is_lan_direct_kind(transport.kind()) {
                     p2p_state.schedule_fallback_retry(Instant::now());
@@ -1957,81 +2050,6 @@ async fn run_active_host_loop(
                 }
             }
 
-            cmd = cmd_rx.recv() => {
-                let Some(cmd) = cmd else { break HostLoopExit::Other; };
-                match cmd {
-                    SessionCommand::Disconnect => break HostLoopExit::Other,
-                    SessionCommand::SwitchTransportMode(_) => {}
-                    SessionCommand::SetP2pEnabled(enabled) => {
-                        shared.p2p_enabled.store(enabled, Ordering::Release);
-                        handle_p2p_set_enabled(
-                            enabled,
-                            shared.config.transport_mode != TransportMode::ForceWss,
-                            &mut p2p_state,
-                            &mut lan_upgrader,
-                            &transport,
-                            &shared.stats,
-                            &lan_notify,
-                            live_ewma_rtt_ms(tracker.ewma_rtt_ms()),
-                            &queue_ctrl,
-                        )
-                        .await;
-                        sync_host_transport_kind(
-                            shared,
-                            transport.as_ref(),
-                            &mut last_kind,
-                            aead,
-                            &mut ctrl_fallback_replay_floor,
-                            &mut p2p_state,
-                        )
-                        .await;
-                    }
-                    SessionCommand::RefreshP2pCandidates => {
-                        handle_p2p_refresh_candidates(
-                            shared.config.transport_mode != TransportMode::ForceWss,
-                            &mut p2p_state,
-                            &mut lan_upgrader,
-                            &transport,
-                            &shared.stats,
-                            &lan_notify,
-                            live_ewma_rtt_ms(tracker.ewma_rtt_ms()),
-                        );
-                    }
-                    SessionCommand::SendControl { payload, reply } => {
-                        queue_ctrl(payload, Some(reply));
-                    }
-                    SessionCommand::SendMedia { payload, reply } => {
-                        let reject_pre_idr_pframe = match &payload {
-                            FramePayload::VideoFrame(vf) => {
-                                if vf.is_idr {
-                                    sent_first_idr = true;
-                                    false
-                                } else {
-                                    !sent_first_idr
-                                }
-                            }
-                            _ => false,
-                        };
-                        if reject_pre_idr_pframe {
-                            let _ = reply.send(Err(ClientError::NotConnected));
-                            continue;
-                        }
-                        if let Err(err) = media_tx.try_send((payload, reply)) {
-                            match err {
-                                mpsc::error::TrySendError::Full((_, r)) => {
-                                    let _ = r.send(Err(ClientError::Transport(
-                                        "media send queue full (backpressure)".into(),
-                                    )));
-                                }
-                                mpsc::error::TrySendError::Closed((_, r)) => {
-                                    let _ = r.send(Err(ClientError::Closed));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
             ctrl_res = transport.recv(Channel::Control) => {
                 let Ok(msg) = ctrl_res else { break HostLoopExit::Other; };
                 sync_host_transport_kind(
@@ -2052,24 +2070,34 @@ async fn run_active_host_loop(
                     Err(_) => break HostLoopExit::Other,
                 };
                 let now = Instant::now();
-                tracker.on_rx_any(now);
-                {
-                    let mut s = shared.stats.write().unwrap();
-                    s.rx_bytes = s.rx_bytes.saturating_add(bytes.len() as u64);
-                    s.rx_control_frames = s.rx_control_frames.saturating_add(1);
-                }
+                let wire_nonce = extract_aead_nonce(&bytes);
                 let frame = match aead.decrypt_and_validate(Channel::Control, &bytes) {
                     Ok(f) => {
-                        if let Some((floor, _)) = ctrl_fallback_replay_floor {
-                            if aead.control_last_seen_nonce().is_some_and(|n| n > floor) {
+                        if let Some((floor, deadline)) = ctrl_fallback_replay_floor {
+                            if now <= deadline {
+                                if wire_nonce.is_some_and(|n| n <= floor) {
+                                    tracing::debug!(
+                                        nonce = ?wire_nonce,
+                                        floor,
+                                        "discarded stale pre-upgrade relay control packet on host after LAN fallback"
+                                    );
+                                    continue;
+                                }
+                            } else {
                                 ctrl_fallback_replay_floor = None;
                             }
+                        }
+                        tracker.on_rx_any(now);
+                        {
+                            let mut s = shared.stats.write().unwrap();
+                            s.rx_bytes = s.rx_bytes.saturating_add(bytes.len() as u64);
+                            s.rx_control_frames = s.rx_control_frames.saturating_add(1);
                         }
                         f
                     }
                     Err(ClientError::Proto(core_proto::ProtoError::ReplayNonce { nonce, .. }))
                         if ctrl_fallback_replay_floor
-                            .is_some_and(|(floor, deadline)| nonce <= floor && Instant::now() <= deadline) =>
+                            .is_some_and(|(floor, deadline)| nonce <= floor && now <= deadline) =>
                     {
                         tracing::debug!(
                             nonce,
@@ -2119,6 +2147,79 @@ async fn run_active_host_loop(
                 .await;
             }
 
+            cmd = cmd_rx.recv() => {
+                let Some(cmd) = cmd else { break HostLoopExit::Other; };
+                match cmd {
+                    SessionCommand::Disconnect => break HostLoopExit::Other,
+                    SessionCommand::SwitchTransportMode(_) => {}
+                    SessionCommand::SetP2pEnabled(enabled) => {
+                        shared.p2p_enabled.store(enabled, Ordering::Release);
+                        handle_p2p_set_enabled(
+                            enabled,
+                            shared.config.transport_mode != TransportMode::ForceWss,
+                            &mut p2p_state,
+                            &mut lan_upgrader,
+                            &transport,
+                            &shared.stats,
+                            &lan_notify,
+                            live_ewma_rtt_ms(tracker.ewma_rtt_ms()),
+                            &queue_ctrl,
+                        )
+                        .await;
+                        sync_host_transport_kind(
+                            shared,
+                            transport.as_ref(),
+                            &mut last_kind,
+                            aead,
+                            &mut ctrl_fallback_replay_floor,
+                            &mut p2p_state,
+                        )
+                        .await;
+                    }
+                    SessionCommand::RefreshP2pCandidates => {
+                        handle_p2p_refresh_candidates(
+                            shared.config.transport_mode != TransportMode::ForceWss,
+                            &mut p2p_state,
+                            &mut lan_upgrader,
+                            &transport,
+                            &shared.stats,
+                            &lan_notify,
+                            live_ewma_rtt_ms(tracker.ewma_rtt_ms()),
+                        );
+                    }
+                    SessionCommand::SendControl { payload, reply } => {
+                        queue_ctrl(payload, Some(reply));
+                    }
+                    SessionCommand::SendMedia { payload, reply } => {
+                        let (is_idr, reject_pre_idr_pframe) = match &payload {
+                            FramePayload::VideoFrame(vf) => (vf.is_idr, !vf.is_idr && !sent_first_idr),
+                            _ => (false, false),
+                        };
+                        if reject_pre_idr_pframe {
+                            let _ = reply.send(Err(ClientError::NotConnected));
+                            continue;
+                        }
+                        match media_tx.try_send((payload, reply)) {
+                            Ok(()) => {
+                                if is_idr {
+                                    sent_first_idr = true;
+                                }
+                            }
+                            Err(err) => match err {
+                                mpsc::error::TrySendError::Full((_, r)) => {
+                                    let _ = r.send(Err(ClientError::Transport(
+                                        "media send queue full (backpressure)".into(),
+                                    )));
+                                }
+                                mpsc::error::TrySendError::Closed((_, r)) => {
+                                    let _ = r.send(Err(ClientError::Closed));
+                                }
+                            },
+                        }
+                    }
+                }
+            }
+
             media_res = transport.recv(Channel::Media) => {
                 sync_host_transport_kind(
                     shared,
@@ -2151,7 +2252,6 @@ async fn run_active_host_loop(
                         break HostLoopExit::Other;
                     }
                 };
-                tracker.on_rx_any(Instant::now());
                 let frame = match aead.decrypt_and_validate(Channel::Media, &bytes) {
                     Ok(f) => f,
                     Err(e) => {
@@ -2295,42 +2395,58 @@ where
             .await;
         }
         FramePayload::MouseMoveRel(ev) => {
-            let _ = shared
-                .event_tx
-                .try_send(SessionEvent::Input(InputEvent::MouseMoveRel(ev)));
+            if !active_is_preview.load(Ordering::Acquire) {
+                let _ = shared
+                    .event_tx
+                    .try_send(SessionEvent::Input(InputEvent::MouseMoveRel(ev)));
+            }
         }
         FramePayload::MouseMoveAbs(ev) => {
-            let _ = shared
-                .event_tx
-                .try_send(SessionEvent::Input(InputEvent::MouseMoveAbs(ev)));
+            if !active_is_preview.load(Ordering::Acquire) {
+                let _ = shared
+                    .event_tx
+                    .try_send(SessionEvent::Input(InputEvent::MouseMoveAbs(ev)));
+            }
         }
         FramePayload::MouseButton(ev) => {
-            let _ = shared
-                .event_tx
-                .try_send(SessionEvent::Input(InputEvent::MouseButton(ev)));
+            if !active_is_preview.load(Ordering::Acquire) {
+                let _ = shared
+                    .event_tx
+                    .try_send(SessionEvent::Input(InputEvent::MouseButton(ev)));
+            }
         }
         FramePayload::MouseWheel(ev) => {
-            let _ = shared
-                .event_tx
-                .try_send(SessionEvent::Input(InputEvent::MouseWheel(ev)));
+            if !active_is_preview.load(Ordering::Acquire) {
+                let _ = shared
+                    .event_tx
+                    .try_send(SessionEvent::Input(InputEvent::MouseWheel(ev)));
+            }
         }
         FramePayload::TouchEvent(ev) => {
-            let _ = shared
-                .event_tx
-                .try_send(SessionEvent::Input(InputEvent::TouchEvent(ev)));
+            if !active_is_preview.load(Ordering::Acquire) {
+                let _ = shared
+                    .event_tx
+                    .try_send(SessionEvent::Input(InputEvent::TouchEvent(ev)));
+            }
         }
         FramePayload::KeyEvent(ev) => {
-            let _ = shared
-                .event_tx
-                .try_send(SessionEvent::Input(InputEvent::KeyEvent(ev)));
+            if !active_is_preview.load(Ordering::Acquire) {
+                let _ = shared
+                    .event_tx
+                    .try_send(SessionEvent::Input(InputEvent::KeyEvent(ev)));
+            }
         }
         FramePayload::UnicodeText(ev) => {
-            let _ = shared
-                .event_tx
-                .try_send(SessionEvent::Input(InputEvent::UnicodeText(ev)));
+            if !active_is_preview.load(Ordering::Acquire) {
+                let _ = shared
+                    .event_tx
+                    .try_send(SessionEvent::Input(InputEvent::UnicodeText(ev)));
+            }
         }
         FramePayload::ClipboardSync(cb) => {
-            let _ = shared.event_tx.try_send(SessionEvent::Clipboard(cb));
+            if !active_is_preview.load(Ordering::Acquire) {
+                let _ = shared.event_tx.try_send(SessionEvent::Clipboard(cb));
+            }
         }
         FramePayload::DisplayConfig(dc) => {
             send_critical_event(&shared.event_tx, SessionEvent::DisplayConfig(dc)).await;
@@ -2349,7 +2465,11 @@ where
             send_critical_event(&shared.event_tx, SessionEvent::MonitorsRequested).await;
         }
         FramePayload::SystemAction(action) => {
-            send_critical_event(&shared.event_tx, SessionEvent::SystemAction(action)).await;
+            if !active_is_preview.load(Ordering::Acquire)
+                || matches!(action, core_proto::SystemAction::QueryLockState)
+            {
+                send_critical_event(&shared.event_tx, SessionEvent::SystemAction(action)).await;
+            }
         }
         FramePayload::LanCandidates(cands) => {
             p2p_state.last_peer_cands = Some(cands.clone());

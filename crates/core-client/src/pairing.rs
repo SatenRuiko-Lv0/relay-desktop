@@ -231,7 +231,11 @@ pub async fn pair_with_bundle(
             conn_id,
             bundle.relay_config.clone(),
         );
-        tcfg.mode = config.transport_mode;
+        tcfg.mode = if bundle.relay_config.is_noise_udp() {
+            core_transport::TransportMode::NoiseUdp
+        } else {
+            config.transport_mode
+        };
 
         let transport = match connector.connect_control(tcfg).await {
             Ok(t) => t,
