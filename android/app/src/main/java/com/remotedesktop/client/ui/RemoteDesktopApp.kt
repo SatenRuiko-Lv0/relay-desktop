@@ -6,6 +6,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.view.Choreographer
 import android.view.MotionEvent
+import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.TextureView
 import android.view.View
@@ -1278,9 +1279,7 @@ private fun RemoteSessionScreen(
                 onRelease = { tv ->
                     textureLayoutListenerRef[0]?.let { tv.removeOnLayoutChangeListener(it) }
                     textureLayoutListenerRef[0] = null
-                    if (tv.surfaceTextureListener === mediaPipeline) {
-                        tv.surfaceTextureListener = null
-                    }
+                    detachTextureListenerAfterWindowDetach(tv, mediaPipeline)
                     if (sessionTextureViewRef === tv) {
                         sessionTextureViewRef = null
                     }
@@ -1314,7 +1313,7 @@ private fun RemoteSessionScreen(
                 onRelease = { sv ->
                     surfaceLayoutListenerRef[0]?.let { sv.removeOnLayoutChangeListener(it) }
                     surfaceLayoutListenerRef[0] = null
-                    sv.holder.removeCallback(mediaPipeline)
+                    detachSurfaceCallbackAfterWindowDetach(sv, mediaPipeline)
                     if (surfaceViewRef === sv) {
                         surfaceViewRef = null
                     }
@@ -1601,7 +1600,6 @@ private fun RemoteSessionScreen(
             },
             onPreviewTouchSettings = { updated ->
                 touchEngine.updateSettings(updated)
-                touchSettings = touchEngine.settings
             },
             onToggleKeyboardBar = {
                 val next = !keyboardBarVisible
@@ -2444,6 +2442,44 @@ private fun SessionImeLiftObserver(
         )
         onImeLiftChanged(nextLiftY)
     }
+}
+
+internal fun detachSurfaceCallbackAfterWindowDetach(
+    view: SurfaceView,
+    callback: SurfaceHolder.Callback,
+) {
+    if (!view.isAttachedToWindow) {
+        view.holder.removeCallback(callback)
+        return
+    }
+    view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+        override fun onViewAttachedToWindow(v: View) = Unit
+        override fun onViewDetachedFromWindow(v: View) {
+            v.removeOnAttachStateChangeListener(this)
+            view.holder.removeCallback(callback)
+        }
+    })
+}
+
+internal fun detachTextureListenerAfterWindowDetach(
+    view: TextureView,
+    listener: TextureView.SurfaceTextureListener,
+) {
+    if (!view.isAttachedToWindow) {
+        if (view.surfaceTextureListener === listener) {
+            view.surfaceTextureListener = null
+        }
+        return
+    }
+    view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+        override fun onViewAttachedToWindow(v: View) = Unit
+        override fun onViewDetachedFromWindow(v: View) {
+            v.removeOnAttachStateChangeListener(this)
+            if (view.surfaceTextureListener === listener) {
+                view.surfaceTextureListener = null
+            }
+        }
+    })
 }
 
 @Composable

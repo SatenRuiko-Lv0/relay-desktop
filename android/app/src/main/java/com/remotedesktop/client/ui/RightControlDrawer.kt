@@ -47,7 +47,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import kotlinx.coroutines.flow.StateFlow
 import androidx.compose.ui.platform.LocalDensity
@@ -188,20 +187,21 @@ internal fun UuRightControlDrawer(
                 bottom = safeInsets.bottom + 6.dp,
                 end = drawerEndInset,
             )
-            .testTag("RightControlDrawer")
-            .pointerInput(Unit) {
-                awaitPointerEventScope {
-                    while (true) {
-                        val event = awaitPointerEvent(PointerEventPass.Main)
-                        event.changes.forEach { ch ->
-                            if (!ch.isConsumed) {
-                                ch.consume()
-                            }
+            .testTag("RightControlDrawer"),
+    ) {
+        // Sibling background touch shield blocks unconsumed taps from leaking to the scrim behind
+        // the drawer without intercepting or cancelling child button clicks on slight finger jitter.
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            awaitPointerEvent().changes.forEach { it.consume() }
                         }
                     }
-                }
-            },
-    ) {
+                },
+        )
         RemoteLiquidGlassSurface(
             shape = OverlayGlassCardShape26,
             alphaScale = 1.15f,

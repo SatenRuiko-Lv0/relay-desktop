@@ -1232,9 +1232,7 @@ internal fun OnlineHostCard(
                         },
                         onRelease = { tv ->
                             (tv.tag as? TextureFitTag)?.layoutListener?.let { tv.removeOnLayoutChangeListener(it) }
-                            if (tv.surfaceTextureListener === activeLivePipeline) {
-                                tv.surfaceTextureListener = null
-                            }
+                            detachTextureListenerAfterWindowDetach(tv, activeLivePipeline)
                             if (textureViewRef === tv) {
                                 textureViewRef = null
                             }

@@ -47,7 +47,8 @@ class SecureUnlockCredentialStore internal constructor(
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val GCM_TAG_BITS = 128
         private const val GCM_IV_LEN = 12
-        private const val ENTRY_PREFIX = "cred_v1_"
+        private const val ENTRY_PREFIX_V1 = "cred_v1_"
+        private const val ENTRY_PREFIX_V2 = "cred_v2_"
     }
 
     private val prefs: SharedPreferences =
@@ -58,16 +59,21 @@ class SecureUnlockCredentialStore internal constructor(
         val norm = normalizeHostKey(hostKey) ?: return false
         synchronized(this) {
             if (allowMemoryFallback && testMemoryFallback.containsKey(norm)) return true
-            val encoded = prefs.getString(ENTRY_PREFIX + norm, null) ?: return false
-            if (encoded.isBlank()) {
-                prefs.edit().remove(ENTRY_PREFIX + norm).apply()
-                return false
-            }
             val key = getOrCreateSecretKey() ?: return false
-            return decryptBytes(norm, encoded, key)?.let { plain ->
-                plain.fill(0)
-                true
-            } ?: false
+            val v2Encoded = prefs.getString(ENTRY_PREFIX_V2 + norm, null)
+            if (v2Encoded != null) {
+                if (v2Encoded.isBlank()) {
+                    pruneEntry(ENTRY_PREFIX_V2, norm)
+                    return false
+                }
+                return decryptBytes(norm, v2Encoded, key, useAad = true)?.let { plain ->
+                    plain.fill(0)
+                    true
+                } ?: false
+            }
+            val legacyPlain = migrateLegacyV1Locked(norm, key) ?: return false
+            legacyPlain.fill(0)
+            return true
         }
     }
 
@@ -80,35 +86,18 @@ class SecureUnlockCredentialStore internal constructor(
                 if (!allowMemoryFallback) {
                     return false
                 }
-                prefs.edit().remove(ENTRY_PREFIX + norm).apply()
+                prefs.edit()
+                    .remove(ENTRY_PREFIX_V1 + norm)
+                    .remove(ENTRY_PREFIX_V2 + norm)
+                    .apply()
                 testMemoryFallback[norm] = credential
                 return true
             }
             val plainBytes = credential.toByteArray(StandardCharsets.UTF_8)
-            val aadBytes = norm.toByteArray(StandardCharsets.UTF_8)
             return try {
-                val cipher = Cipher.getInstance(TRANSFORMATION)
-                cipher.init(Cipher.ENCRYPT_MODE, key)
-                cipher.updateAAD(aadBytes)
-                val iv = cipher.iv
-                val encrypted = cipher.doFinal(plainBytes)
-                val blob = ByteArray(iv.size + encrypted.size)
-                try {
-                    System.arraycopy(iv, 0, blob, 0, iv.size)
-                    System.arraycopy(encrypted, 0, blob, iv.size, encrypted.size)
-                    val encoded = Base64.encodeToString(blob, Base64.NO_WRAP)
-                    testMemoryFallback.remove(norm)
-                    prefs.edit().putString(ENTRY_PREFIX + norm, encoded).apply()
-                } finally {
-                    encrypted.fill(0)
-                    blob.fill(0)
-                }
-                true
-            } catch (_: Throwable) {
-                false
+                writeEncryptedV2Locked(norm, plainBytes, key)
             } finally {
                 plainBytes.fill(0)
-                aadBytes.fill(0)
             }
         }
     }
@@ -119,9 +108,18 @@ class SecureUnlockCredentialStore internal constructor(
             if (allowMemoryFallback) {
                 testMemoryFallback[norm]?.let { return it }
             }
-            val encoded = prefs.getString(ENTRY_PREFIX + norm, null) ?: return null
             val key = getOrCreateSecretKey() ?: return null
-            val plainBytes = decryptBytes(norm, encoded, key) ?: return null
+            val v2Encoded = prefs.getString(ENTRY_PREFIX_V2 + norm, null)
+            val plainBytes = if (v2Encoded != null) {
+                if (v2Encoded.isBlank()) {
+                    pruneEntry(ENTRY_PREFIX_V2, norm)
+                    null
+                } else {
+                    decryptBytes(norm, v2Encoded, key, useAad = true)
+                }
+            } else {
+                migrateLegacyV1Locked(norm, key)
+            } ?: return null
             return try {
                 String(plainBytes, StandardCharsets.UTF_8)
             } finally {
@@ -134,7 +132,10 @@ class SecureUnlockCredentialStore internal constructor(
         val norm = normalizeHostKey(hostKey) ?: return
         synchronized(this) {
             testMemoryFallback.remove(norm)
-            prefs.edit().remove(ENTRY_PREFIX + norm).apply()
+            prefs.edit()
+                .remove(ENTRY_PREFIX_V1 + norm)
+                .remove(ENTRY_PREFIX_V2 + norm)
+                .apply()
         }
     }
 
@@ -150,25 +151,51 @@ class SecureUnlockCredentialStore internal constructor(
         if (allowMemoryFallback) {
             validHosts.addAll(testMemoryFallback.keys)
         }
-        val diskEntries = prefs.all.entries
-            .filter { it.key.startsWith(ENTRY_PREFIX) }
-            .mapNotNull { (k, v) ->
-                val hostKey = k.removePrefix(ENTRY_PREFIX)
-                val encoded = v as? String
-                if (hostKey.isEmpty() || encoded.isNullOrBlank()) {
-                    prefs.edit().remove(k).apply()
-                    null
-                } else {
-                    hostKey to encoded
+        val allEntries = prefs.all
+        val v2Entries = ArrayList<Pair<String, String>>()
+        val v1Entries = ArrayList<Pair<String, String>>()
+        for ((k, v) in allEntries) {
+            when {
+                k.startsWith(ENTRY_PREFIX_V2) -> {
+                    val hostKey = k.removePrefix(ENTRY_PREFIX_V2)
+                    val encoded = v as? String
+                    if (hostKey.isEmpty() || encoded.isNullOrBlank()) {
+                        prefs.edit().remove(k).apply()
+                    } else {
+                        v2Entries.add(hostKey to encoded)
+                    }
+                }
+                k.startsWith(ENTRY_PREFIX_V1) -> {
+                    val hostKey = k.removePrefix(ENTRY_PREFIX_V1)
+                    val encoded = v as? String
+                    if (hostKey.isEmpty() || encoded.isNullOrBlank()) {
+                        prefs.edit().remove(k).apply()
+                    } else {
+                        v1Entries.add(hostKey to encoded)
+                    }
                 }
             }
-        if (diskEntries.isNotEmpty()) {
+        }
+        if (v2Entries.isNotEmpty() || v1Entries.isNotEmpty()) {
             val key = getOrCreateSecretKey()
             if (key != null) {
-                for ((hostKey, encoded) in diskEntries) {
-                    val plain = decryptBytes(hostKey, encoded, key)
+                val handledV2 = HashSet<String>()
+                for ((hostKey, encoded) in v2Entries) {
+                    handledV2.add(hostKey)
+                    val plain = decryptBytes(hostKey, encoded, key, useAad = true)
                     if (plain != null) {
                         plain.fill(0)
+                        validHosts.add(hostKey)
+                    }
+                }
+                for ((hostKey, _) in v1Entries) {
+                    if (hostKey in handledV2) {
+                        pruneEntry(ENTRY_PREFIX_V1, hostKey)
+                        continue
+                    }
+                    val migrated = migrateLegacyV1Locked(hostKey, key)
+                    if (migrated != null) {
+                        migrated.fill(0)
                         validHosts.add(hostKey)
                     }
                 }
@@ -177,12 +204,59 @@ class SecureUnlockCredentialStore internal constructor(
         validHosts.size
     }
 
-    private fun decryptBytes(hostKey: String, encoded: String, key: SecretKey): ByteArray? {
-        val aadBytes = hostKey.toByteArray(StandardCharsets.UTF_8)
+    private fun writeEncryptedV2Locked(norm: String, plainBytes: ByteArray, key: SecretKey): Boolean {
+        val aadBytes = norm.toByteArray(StandardCharsets.UTF_8)
+        return try {
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            cipher.updateAAD(aadBytes)
+            val iv = cipher.iv
+            val encrypted = cipher.doFinal(plainBytes)
+            val blob = ByteArray(iv.size + encrypted.size)
+            try {
+                System.arraycopy(iv, 0, blob, 0, iv.size)
+                System.arraycopy(encrypted, 0, blob, iv.size, encrypted.size)
+                val encoded = Base64.encodeToString(blob, Base64.NO_WRAP)
+                testMemoryFallback.remove(norm)
+                prefs.edit()
+                    .putString(ENTRY_PREFIX_V2 + norm, encoded)
+                    .remove(ENTRY_PREFIX_V1 + norm)
+                    .apply()
+            } finally {
+                encrypted.fill(0)
+                blob.fill(0)
+            }
+            true
+        } catch (_: Throwable) {
+            false
+        } finally {
+            aadBytes.fill(0)
+        }
+    }
+
+    private fun migrateLegacyV1Locked(norm: String, key: SecretKey): ByteArray? {
+        val legacyEncoded = prefs.getString(ENTRY_PREFIX_V1 + norm, null) ?: return null
+        if (legacyEncoded.isBlank()) {
+            pruneEntry(ENTRY_PREFIX_V1, norm)
+            return null
+        }
+        val plainBytes = decryptBytes(norm, legacyEncoded, key, useAad = false) ?: return null
+        writeEncryptedV2Locked(norm, plainBytes, key)
+        return plainBytes
+    }
+
+    private fun decryptBytes(
+        hostKey: String,
+        encoded: String,
+        key: SecretKey,
+        useAad: Boolean,
+    ): ByteArray? {
+        val prefix = if (useAad) ENTRY_PREFIX_V2 else ENTRY_PREFIX_V1
+        val aadBytes = if (useAad) hostKey.toByteArray(StandardCharsets.UTF_8) else null
         return try {
             val blob = Base64.decode(encoded, Base64.NO_WRAP)
             if (blob.size <= GCM_IV_LEN) {
-                pruneEntry(hostKey)
+                pruneEntry(prefix, hostKey)
                 return null
             }
             val iv = blob.copyOfRange(0, GCM_IV_LEN)
@@ -190,7 +264,9 @@ class SecureUnlockCredentialStore internal constructor(
             try {
                 val cipher = Cipher.getInstance(TRANSFORMATION)
                 cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
-                cipher.updateAAD(aadBytes)
+                if (aadBytes != null) {
+                    cipher.updateAAD(aadBytes)
+                }
                 cipher.doFinal(ciphertext)
             } finally {
                 blob.fill(0)
@@ -198,26 +274,26 @@ class SecureUnlockCredentialStore internal constructor(
                 ciphertext.fill(0)
             }
         } catch (_: AEADBadTagException) {
-            pruneEntry(hostKey)
+            pruneEntry(prefix, hostKey)
             null
         } catch (_: UnrecoverableKeyException) {
-            pruneEntry(hostKey)
+            pruneEntry(prefix, hostKey)
             null
         } catch (_: KeyPermanentlyInvalidatedException) {
-            pruneEntry(hostKey)
+            pruneEntry(prefix, hostKey)
             null
         } catch (_: IllegalArgumentException) {
-            pruneEntry(hostKey)
+            pruneEntry(prefix, hostKey)
             null
         } catch (_: Throwable) {
             null
         } finally {
-            aadBytes.fill(0)
+            aadBytes?.fill(0)
         }
     }
 
-    private fun pruneEntry(hostKey: String) {
-        prefs.edit().remove(ENTRY_PREFIX + hostKey).apply()
+    private fun pruneEntry(prefix: String, hostKey: String) {
+        prefs.edit().remove(prefix + hostKey).apply()
     }
 
     private fun normalizeHostKey(raw: String): String? {

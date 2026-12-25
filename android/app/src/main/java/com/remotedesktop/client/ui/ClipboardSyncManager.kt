@@ -194,6 +194,7 @@ internal object ClipboardClipExtractor {
 class AndroidClipboardBridge(
     context: Context,
     private val canSend: () -> Boolean = { true },
+    private val canAutoSend: () -> Boolean = canSend,
     private val sendClipboardChecked: ((ULong, String) -> Boolean)? = null,
     private val clockMs: () -> Long = { SystemClock.elapsedRealtime() },
     private val onSendClipboard: (ULong, String) -> Unit = { _, _ -> },
@@ -276,6 +277,7 @@ class AndroidClipboardBridge(
 
     private fun pushLocalClipboardIfChanged(fromListener: Boolean): Boolean {
         if (!canSend()) return false
+        if (fromListener && !canAutoSend()) return false
         val cm = manager ?: return false
         val text = try {
             ClipboardClipExtractor.extractSafeText(cm.primaryClip)

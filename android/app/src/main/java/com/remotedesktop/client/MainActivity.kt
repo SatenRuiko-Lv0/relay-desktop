@@ -487,10 +487,8 @@ class MainActivity : ComponentActivity() {
 
         clipboardBridge = AndroidClipboardBridge(
             context = this,
-            canSend = {
-                !isDestroyed && hasWindowFocus() && isInteractiveSessionConnected() &&
-                    appPreferences.settings.value.autoClipboardSync
-            },
+            canSend = { !isDestroyed && hasWindowFocus() && isInteractiveSessionConnected() },
+            canAutoSend = { appPreferences.settings.value.autoClipboardSync },
             sendClipboardChecked = { seqHash, text -> rustBridge.sendClipboard(seqHash, text) },
         )
 

@@ -4,11 +4,16 @@ import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.SurfaceTexture
 import android.net.Uri
 import android.os.PersistableBundle
 import android.os.SystemClock
+import android.util.Base64
 import android.view.KeyEvent
+import android.view.TextureView
 import android.view.View
+import java.nio.charset.StandardCharsets
+import javax.crypto.Cipher
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -195,14 +200,30 @@ class Phase2AuditHardeningTest {
         assertEquals(1, store.savedHostCount())
 
         // Copy host-a ciphertext into host-b key -> AAD mismatch MUST fail decrypt and prune host-b!
-        val rawCipher = prefs.getString("cred_v1_host-a", null)
+        val rawCipher = prefs.getString("cred_v2_host-a", null)
         assertNotNull(rawCipher)
-        prefs.edit().putString("cred_v1_host-b", rawCipher).commit()
+        prefs.edit().putString("cred_v2_host-b", rawCipher).commit()
         assertFalse("Swapped ciphertext across hostKey must fail AAD check", store.hasCredential("host-b"))
-        assertNull(prefs.getString("cred_v1_host-b", null))
+        assertNull(prefs.getString("cred_v2_host-b", null))
         assertEquals(1, store.savedHostCount())
 
-        // Rotated/invalidated Keystore key -> hasCredential/savedHostCount return false/0 and prune dead entry
+        // Legacy cred_v1_ (encrypted WITHOUT AAD) transparently migrates to AAD-bound cred_v2_
+        val legacyCipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
+            init(Cipher.ENCRYPT_MODE, key)
+        }
+        val legacyCt = legacyCipher.doFinal("LegacyPass!9".toByteArray(StandardCharsets.UTF_8))
+        val legacyBlob = ByteArray(legacyCipher.iv.size + legacyCt.size).also {
+            System.arraycopy(legacyCipher.iv, 0, it, 0, legacyCipher.iv.size)
+            System.arraycopy(legacyCt, 0, it, legacyCipher.iv.size, legacyCt.size)
+        }
+        prefs.edit().putString("cred_v1_host-legacy", Base64.encodeToString(legacyBlob, Base64.NO_WRAP)).commit()
+        assertTrue(store.hasCredential("host-legacy"))
+        assertNull("Legacy cred_v1_ must be removed after migration", prefs.getString("cred_v1_host-legacy", null))
+        assertNotNull("Migrated cred_v2_ must exist", prefs.getString("cred_v2_host-legacy", null))
+        assertEquals("LegacyPass!9", store.loadCredential("host-legacy"))
+        assertEquals(2, store.savedHostCount())
+
+        // Rotated/invalidated Keystore key -> hasCredential/savedHostCount return false/0 and prune dead entries
         val rotatedKeyStore = SecureUnlockCredentialStore(
             context = ctx,
             keyProviderOverride = { generateTestAesKey() },
@@ -210,7 +231,45 @@ class Phase2AuditHardeningTest {
         )
         assertFalse(rotatedKeyStore.hasCredential("host-a"))
         assertEquals(0, rotatedKeyStore.savedHostCount())
-        assertNull(prefs.getString("cred_v1_host-a", null))
+        assertNull(prefs.getString("cred_v2_host-a", null))
+        assertNull(prefs.getString("cred_v2_host-legacy", null))
+    }
+
+    @Test
+    fun `manual clipboard push works when canAutoSend is false while listener push is suppressed`() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val sent = mutableListOf<String>()
+        val bridge = AndroidClipboardBridge(
+            context = ctx,
+            canSend = { true },
+            canAutoSend = { false },
+            onSendClipboard = { _, text -> sent.add(text) },
+        )
+        bridge.start()
+        try {
+            cm.setPrimaryClip(ClipData.newPlainText("user", "manual-only"))
+            assertTrue("Listener auto-push must be suppressed when canAutoSend=false", sent.isEmpty())
+            assertTrue("Manual push must still succeed when canSend=true", bridge.pushLocalClipboardIfChanged())
+            assertEquals(listOf("manual-only"), sent)
+        } finally {
+            bridge.stop()
+        }
+    }
+
+    @Test
+    fun `detachTextureListenerAfterWindowDetach keeps listener until detach completes`() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val tv = TextureView(ctx)
+        val listener = object : TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) = Unit
+            override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) = Unit
+            override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean = true
+            override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+        }
+        tv.surfaceTextureListener = listener
+        detachTextureListenerAfterWindowDetach(tv, listener)
+        assertNull("Unattached TextureView should clear listener immediately", tv.surfaceTextureListener)
     }
 
     @Test
@@ -274,8 +333,9 @@ class Phase2AuditHardeningTest {
     }
 
     @Test
-    fun `drawer whitespace tap does not leak to dismiss scrim underneath`() {
+    fun `drawer whitespace tap does not leak to scrim and child click survives 2px jitter`() {
         var scrimClicks by mutableIntStateOf(0)
+        var closes by mutableIntStateOf(0)
         composeRule.setContent {
             AppTheme(themeMode = ThemeMode.DARK, useMonet = false, enableFloatingBottomBar = false) {
                 Box(modifier = Modifier.size(800.dp, 400.dp)) {
@@ -322,7 +382,7 @@ class Phase2AuditHardeningTest {
                         onRequestIdr = {},
                         onResetZoom = {},
                         onDisconnect = {},
-                        onClose = {},
+                        onClose = { closes++ },
                     )
                 }
             }
@@ -333,6 +393,15 @@ class Phase2AuditHardeningTest {
         }
         composeRule.waitForIdle()
         assertEquals("Whitespace tap inside drawer must not dismiss scrim", 0, scrimClicks)
+
+        // Child button tap with 2px finger jitter MUST still trigger onClick
+        composeRule.onNodeWithContentDescription("关闭抽屉").performTouchInput {
+            down(center)
+            moveBy(Offset(2f, 2f))
+            up()
+        }
+        composeRule.waitForIdle()
+        assertEquals("Drawer child click must survive 2px jitter", 1, closes)
     }
 
     @Test

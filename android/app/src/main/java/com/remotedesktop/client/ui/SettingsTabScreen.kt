@@ -409,8 +409,6 @@ private fun SettingsHubContent(
     onOpenVpsConfig: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    var showConfirmClearRelay by remember { mutableStateOf(false) }
-    var showConfirmWipeCredentials by remember { mutableStateOf(false) }
     LazyColumn(
         contentPadding = PaddingValues(
             start = startInset + 16.dp,
@@ -1300,8 +1298,6 @@ private fun SettingsAppearanceSubPage(
     onUpdateUiSettings: ((AppUiSettings) -> AppUiSettings) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    var showConfirmClearRelay by remember { mutableStateOf(false) }
-    var showConfirmWipeCredentials by remember { mutableStateOf(false) }
     LazyColumn(
         contentPadding = PaddingValues(
             start = startInset + 16.dp,
