@@ -1024,6 +1024,7 @@ class RustBridge internal constructor(
 
     fun enableDirectVideoPull(enabled: Boolean): Long {
         if (!enabled) {
+            _directVideoQueueHandle.value = 0L
             runCatching { directPullDetachHook?.invoke() }
         }
         synchronized(directPullLock) {
@@ -1035,6 +1036,9 @@ class RustBridge internal constructor(
             val ctrl = controller ?: run {
                 if (!enabled) _directVideoQueueHandle.value = 0L
                 return 0L
+            }
+            if (!enabled) {
+                _directVideoQueueHandle.value = 0L
             }
             val handle = runCatching { ctrl.enableDirectVideoPull(enabled).toLong() }.getOrDefault(0L)
             val effective = if (enabled && !closed.get()) handle else 0L
@@ -1736,8 +1740,7 @@ class RustBridge internal constructor(
 
     fun startDirectoryWatch() {
         val gen = directoryWatchGen.incrementAndGet()
-        directoryWatchJob?.cancel()
-        directoryWatchJob = scope.launch {
+        val job = scope.launch {
             directoryWatchMutex.withLock {
                 if (closed.get() || directoryWatchGen.get() != gen) return@withLock
                 val ctrl = controller ?: return@withLock
@@ -1774,13 +1777,21 @@ class RustBridge internal constructor(
                 }
             }
         }
+        synchronized(directoryWatchLock) {
+            if (directoryWatchGen.get() == gen && !closed.get()) {
+                directoryWatchJob?.cancel()
+                directoryWatchJob = job
+            } else {
+                job.cancel()
+            }
+        }
     }
 
     fun stopDirectoryWatch() {
         directoryWatchGen.incrementAndGet()
-        directoryWatchJob?.cancel()
-        directoryWatchJob = null
         val hadActive = synchronized(directoryWatchLock) {
+            directoryWatchJob?.cancel()
+            directoryWatchJob = null
             val prev = activeWatchRelayConfig != null
             activeWatchRelayConfig = null
             prev

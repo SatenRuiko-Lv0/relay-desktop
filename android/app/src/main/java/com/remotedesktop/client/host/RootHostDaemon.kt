@@ -335,6 +335,10 @@ object RootHostDaemon {
                 }
             }
 
+            HostProtocolCodec.CMD_PASTE -> {
+                injectKeyTap(HostProtocolCodec.VkToAndroidKeyMapper.KEYCODE_PASTE)
+            }
+
             HostProtocolCodec.CMD_PREVIEW_WATCH -> {
                 val pw = HostProtocolCodec.decodePreviewWatch(payload)
                 previewActive.set(pw.active)
@@ -496,7 +500,6 @@ object RootHostDaemon {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         setInteger(MediaFormat.KEY_PRIORITY, 0)
                     }
-                    runCatching { setInteger(MediaFormat.KEY_LATENCY, 1) }
                 }
 
                 codec = MediaCodec.createEncoderByType(mime)
@@ -533,8 +536,11 @@ object RootHostDaemon {
                 try {
                     codec.configure(tunedFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 } catch (_: Throwable) {
-                    // Fallback without vendor/CBR/operating-rate hints on strict encoders
-                    codec.configure(baseFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    // Release the faulted instance and recreate cleanly before configuring baseFormat
+                    runCatching { codec?.release() }
+                    val fallbackCodec = MediaCodec.createEncoderByType(mime)
+                    codec = fallbackCodec
+                    fallbackCodec.configure(baseFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 }
                 inputSurface = codec.createInputSurface()
                 codec.start()
@@ -716,9 +722,10 @@ object RootHostDaemon {
     }
 
     /**
-     * SDK 36-compatible virtual display creation (removed `SurfaceControl.createDisplay` dropped):
-     * 1. `DisplayManager.createVirtualDisplay(String, int, int, int, Surface)` (verified on SDK 36)
-     * 2. Returns null -> caller uses `screencap -p` -> Surface software fallback
+     * Multi-tier virtual display creation across Android 8–16:
+     * 1. `DisplayManager.createVirtualDisplay(String, int, int, int, Surface)` (verified on SDK 34–36)
+     * 2. Legacy `SurfaceControl.createDisplay` strictly gated to Android 8–13 (`SDK_INT < 34`)
+     * 3. Returns null -> caller uses `screencap -p` -> Surface software fallback
      */
     private fun createVirtualDisplay(width: Int, height: Int, surface: Surface): VirtualDisplayHandle? {
         runCatching {
@@ -737,6 +744,43 @@ object RootHostDaemon {
             return object : VirtualDisplayHandle {
                 override fun release() {
                     runCatching { releaseMethod.invoke(vd) }
+                }
+            }
+        }
+
+        if (Build.VERSION.SDK_INT < 34) {
+            runCatching {
+                val scCls = Class.forName("android.view.SurfaceControl")
+                val createDisplay = scCls.getMethod("createDisplay", String::class.java, Boolean::class.javaPrimitiveType)
+                val displayToken = createDisplay.invoke(null, "relay-android-host", false) as IBinder
+                val openTx = scCls.getMethod("openTransaction")
+                val closeTx = scCls.getMethod("closeTransaction")
+                val setSurface = scCls.getMethod("setDisplaySurface", IBinder::class.java, Surface::class.java)
+                val setProjection = scCls.getMethod(
+                    "setDisplayProjection",
+                    IBinder::class.java,
+                    Int::class.javaPrimitiveType,
+                    Rect::class.java,
+                    Rect::class.java,
+                )
+                val setLayerStack = scCls.getMethod("setDisplayLayerStack", IBinder::class.java, Int::class.javaPrimitiveType)
+                val srcW = displayWidth.get()
+                val srcH = displayHeight.get()
+
+                openTx.invoke(null)
+                try {
+                    setSurface.invoke(null, displayToken, surface)
+                    setProjection.invoke(null, displayToken, 0, Rect(0, 0, srcW, srcH), Rect(0, 0, width, height))
+                    setLayerStack.invoke(null, displayToken, 0)
+                } finally {
+                    closeTx.invoke(null)
+                }
+
+                val destroyDisplay = scCls.getMethod("destroyDisplay", IBinder::class.java)
+                return object : VirtualDisplayHandle {
+                    override fun release() {
+                        runCatching { destroyDisplay.invoke(null, displayToken) }
+                    }
                 }
             }
         }
@@ -915,23 +959,25 @@ object RootHostDaemon {
             val asInterface = stubCls.getMethod("asInterface", IBinder::class.java)
             val iClipboard = asInterface.invoke(null, binder) ?: return@runCatching false
             val clip = ClipData.newPlainText("relay", text)
-            val callingPkg = "com.android.shell"
             val methods = iClipboard.javaClass.methods.filter { it.name == "setPrimaryClip" }
-            for (m in methods) {
-                val p = m.parameterTypes
-                val args: Array<Any?> = when {
-                    p.size == 2 && p[0] == ClipData::class.java && p[1] == String::class.java ->
-                        arrayOf(clip, callingPkg)
-                    p.size == 3 && p[0] == ClipData::class.java && p[1] == String::class.java && p[2] == Int::class.javaPrimitiveType ->
-                        arrayOf(clip, callingPkg, 0)
-                    p.size == 4 && p[0] == ClipData::class.java && p[1] == String::class.java && p[2] == String::class.java && p[3] == Int::class.javaPrimitiveType ->
-                        arrayOf(clip, callingPkg, null, 0)
-                    p.size == 5 && p[0] == ClipData::class.java && p[1] == String::class.java && p[2] == String::class.java && p[3] == Int::class.javaPrimitiveType && p[4] == Int::class.javaPrimitiveType ->
-                        arrayOf(clip, callingPkg, null, 0, 0)
-                    else -> continue
+            // UID 0 fallback tries "android" first (avoids SDK 34-36 SecurityException on "com.android.shell")
+            for (callingPkg in listOf("android", "com.android.shell")) {
+                for (m in methods) {
+                    val p = m.parameterTypes
+                    val args: Array<Any?> = when {
+                        p.size == 2 && p[0] == ClipData::class.java && p[1] == String::class.java ->
+                            arrayOf(clip, callingPkg)
+                        p.size == 3 && p[0] == ClipData::class.java && p[1] == String::class.java && p[2] == Int::class.javaPrimitiveType ->
+                            arrayOf(clip, callingPkg, 0)
+                        p.size == 4 && p[0] == ClipData::class.java && p[1] == String::class.java && p[2] == String::class.java && p[3] == Int::class.javaPrimitiveType ->
+                            arrayOf(clip, callingPkg, null, 0)
+                        p.size == 5 && p[0] == ClipData::class.java && p[1] == String::class.java && p[2] == String::class.java && p[3] == Int::class.javaPrimitiveType && p[4] == Int::class.javaPrimitiveType ->
+                            arrayOf(clip, callingPkg, null, 0, 0)
+                        else -> continue
+                    }
+                    val ok = runCatching { m.invoke(iClipboard, *args) }.isSuccess
+                    if (ok) return@runCatching true
                 }
-                m.invoke(iClipboard, *args)
-                return@runCatching true
             }
             false
         }.getOrDefault(false)
@@ -953,13 +999,45 @@ object RootHostDaemon {
                 val dcCls = runCatching {
                     Class.forName("com.android.server.display.DisplayControl")
                 }.getOrElse {
-                    // Android 14–16 keeps DisplayControl inside services.jar (SYSTEMSERVERCLASSPATH)
-                    runCatching { System.loadLibrary("android_servers") }
-                    val loader = PathClassLoader(
-                        "/system/framework/services.jar",
-                        RootHostDaemon::class.java.classLoader,
-                    )
-                    Class.forName("com.android.server.display.DisplayControl", true, loader)
+                    // Android 14–16 keeps DisplayControl in services.jar; register libandroid_servers
+                    // into the *loaded class's* classloader namespace so JNI natives resolve cleanly.
+                    val loader: ClassLoader = runCatching {
+                        val factoryCls = Class.forName("com.android.internal.os.ClassLoaderFactory")
+                        val create = factoryCls.getMethod(
+                            "createClassLoader",
+                            String::class.java,
+                            String::class.java,
+                            String::class.java,
+                            ClassLoader::class.java,
+                            Int::class.javaPrimitiveType,
+                            Boolean::class.javaPrimitiveType,
+                            String::class.java,
+                        )
+                        create.invoke(
+                            null,
+                            "/system/framework/services.jar",
+                            null,
+                            null,
+                            ClassLoader.getSystemClassLoader(),
+                            0,
+                            true,
+                            null,
+                        ) as ClassLoader
+                    }.getOrElse {
+                        PathClassLoader("/system/framework/services.jar", ClassLoader.getSystemClassLoader())
+                    }
+                    val loadedCls = loader.loadClass("com.android.server.display.DisplayControl")
+                    runCatching {
+                        val loadLib0 = Runtime::class.java.getDeclaredMethod(
+                            "loadLibrary0",
+                            Class::class.java,
+                            String::class.java,
+                        ).apply { isAccessible = true }
+                        loadLib0.invoke(Runtime.getRuntime(), loadedCls, "android_servers")
+                    }.onFailure {
+                        runCatching { System.loadLibrary("android_servers") }
+                    }
+                    loadedCls
                 }
                 displayControlGetIds = dcCls.getMethod("getPhysicalDisplayIds")
                 displayControlGetToken = dcCls.getMethod("getPhysicalDisplayToken", Long::class.javaPrimitiveType)

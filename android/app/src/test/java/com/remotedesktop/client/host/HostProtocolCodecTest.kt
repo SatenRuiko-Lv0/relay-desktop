@@ -199,6 +199,7 @@ class HostProtocolCodecTest {
             HostProtocolCodec.CMD_CLIPBOARD,
             HostProtocolCodec.encodeUtf8("hello 你好"),
         )
+        HostProtocolCodec.writeFrame(baos, HostProtocolCodec.CMD_PASTE, ByteArray(0))
         val bais = ByteArrayInputStream(baos.toByteArray())
         val auth = HostProtocolCodec.readFrame(bais)!!
         assertEquals(HostProtocolCodec.MSG_AUTH_NONCE, auth.type)
@@ -206,5 +207,8 @@ class HostProtocolCodecTest {
         val clip = HostProtocolCodec.readFrame(bais)!!
         assertEquals(HostProtocolCodec.CMD_CLIPBOARD, clip.type)
         assertEquals("hello 你好", HostProtocolCodec.decodeUtf8(clip.payload))
+        val paste = HostProtocolCodec.readFrame(bais)!!
+        assertEquals(HostProtocolCodec.CMD_PASTE, paste.type)
+        assertEquals(0, paste.payload.size)
     }
 }

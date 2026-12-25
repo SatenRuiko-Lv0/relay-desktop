@@ -416,8 +416,29 @@ class AudioPipeline internal constructor(
     private fun enqueueControlLocked(item: AudioItem, front: Boolean = false) {
         val offered = if (front) queue.offerFirst(item) else queue.offerLast(item)
         if (offered) return
-        dropOldestPacketLocked()
-        if (front) queue.offerFirst(item) else queue.offerLast(item)
+        if (!dropOldestPacketLocked()) {
+            // Queue is full of non-Packet items: evict one non-Shutdown item so control never drops silently
+            val it = queue.iterator()
+            while (it.hasNext()) {
+                val cur = it.next()
+                if (cur !is AudioItem.Shutdown) {
+                    it.remove()
+                    break
+                }
+            }
+        }
+        val retried = if (front) queue.offerFirst(item) else queue.offerLast(item)
+        if (!retried && front) {
+            queue.pollLast()
+            queue.offerFirst(item)
+        } else if (!retried) {
+            val evicted = queue.pollFirst()
+            if (evicted is AudioItem.Shutdown) {
+                queue.pollLast()
+                queue.offerFirst(evicted)
+            }
+            queue.offerLast(item)
+        }
     }
 
     private fun dropOldestPacketLocked(): Boolean {
@@ -577,9 +598,9 @@ class AudioPipeline internal constructor(
             }
         } finally {
             releaseAll()
-            running.set(false)
             if (workerThread === Thread.currentThread()) {
                 workerThread = null
+                running.set(false)
             }
         }
     }

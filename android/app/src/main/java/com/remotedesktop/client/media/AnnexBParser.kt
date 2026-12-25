@@ -105,41 +105,6 @@ object AnnexBParser {
         FfiVideoCodec.AV1 -> false
     }
 
-    private fun isAudNal(codec: FfiVideoCodec, firstByte: Byte): Boolean = when (codec) {
-        FfiVideoCodec.H264 -> (firstByte.toInt() and 0x1F) == 9
-        FfiVideoCodec.HEVC -> ((firstByte.toInt() ushr 1) and 0x3F) == 35
-        FfiVideoCodec.AV1 -> false
-    }
-
-    /**
-     * Returns the byte offset immediately after a leading AUD NAL unit (H.264 type 9 / HEVC type 35)
-     * so missing parameter sets are inserted *after* the AUD per H.264 §7.4.1.2.3 / H.265 §7.4.2.4.4.
-     * Returns `0` when the frame does not start with an AUD.
-     */
-    private fun findAudInsertionOffset(data: ByteArray, codec: FfiVideoCodec): Int {
-        if (codec == FfiVideoCodec.AV1) return 0
-        var offset = 0
-        forEachNalRange(data) { bodyStart, bodyEnd ->
-            if (bodyEnd > bodyStart && isAudNal(codec, data[bodyStart])) {
-                offset = bodyEnd
-            }
-            false
-        }
-        return offset
-    }
-
-    private fun findAudInsertionOffset(buf: ByteBuffer, len: Int, codec: FfiVideoCodec): Int {
-        if (codec == FfiVideoCodec.AV1) return 0
-        var offset = 0
-        forEachNalRange(buf, len) { bodyStart, bodyEnd ->
-            if (bodyEnd > bodyStart && isAudNal(codec, buf.get(bodyStart))) {
-                offset = bodyEnd
-            }
-            false
-        }
-        return offset
-    }
-
     /**
      * Extracts all H.264 SPS (NAL type 7) and PPS (NAL type 8) parameter sets from [annexB],
      * preserving multiple SPS/PPS units in order with normalized 4-byte Annex-B start codes.

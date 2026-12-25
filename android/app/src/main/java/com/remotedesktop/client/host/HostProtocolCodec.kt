@@ -45,6 +45,7 @@ object HostProtocolCodec {
     const val CMD_STOP_STREAM: Byte = 0x1D
     const val CMD_CLIPBOARD: Byte = 0x1E
     const val CMD_SHUTDOWN: Byte = 0x1F
+    const val CMD_PASTE: Byte = 0x20
 
     // Codec tags
     const val CODEC_H264: Byte = 0

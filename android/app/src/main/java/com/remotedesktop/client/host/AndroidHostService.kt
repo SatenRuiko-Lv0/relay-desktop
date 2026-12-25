@@ -5,13 +5,17 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.LocalServerSocket
 import android.net.LocalSocket
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
@@ -22,6 +26,7 @@ import java.io.OutputStream
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -83,10 +88,12 @@ class AndroidHostService : Service(), HostEventListener {
     private val destroying = AtomicBoolean(false)
     private val daemonRestarts = AtomicInteger(0)
     private val daemonOutRef = AtomicReference<OutputStream?>(null)
+    private val controllerLock = Any()
     private val controllerRef = AtomicReference<AndroidHostController?>(null)
     private val serverSocketRef = AtomicReference<LocalServerSocket?>(null)
     private val daemonProcRef = AtomicReference<Process?>(null)
     private val activeClientRef = AtomicReference<String?>(null)
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val cmdChannel = Channel<DaemonCmd>(capacity = CMD_CHANNEL_CAPACITY)
     private val shutdownExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "rp-host-shutdown").apply { isDaemon = true }
@@ -139,9 +146,11 @@ class AndroidHostService : Service(), HostEventListener {
         }
         shutdownExecutor.shutdownNow()
 
-        controllerRef.getAndSet(null)?.let { ctrl ->
-            runCatching { ctrl.stop() }
-            runCatching { ctrl.close() }
+        synchronized(controllerLock) {
+            controllerRef.getAndSet(null)?.let { ctrl ->
+                runCatching { ctrl.stop() }
+                runCatching { ctrl.close() }
+            }
         }
         runCatching { daemonOutRef.getAndSet(null)?.close() }
         runCatching { serverSocketRef.getAndSet(null)?.close() }
@@ -164,52 +173,63 @@ class AndroidHostService : Service(), HostEventListener {
     }
 
     private fun startController() {
-        val relayCfg = loadSavedRelayConfig()
-        if (relayCfg == null) {
-            val msg = "未配置中继节点，请在设置中先配置 VPS 接入码"
-            AndroidHostManager.onServiceState(false, null, msg)
-            updateNotification(msg)
-            return
-        }
-        val st = AndroidHostManager.state.value
-        val storageDir = File(filesDir, "relay_desktop").apply { mkdirs() }.absolutePath
-        val existing = controllerRef.get()
-        val ctrl = existing ?: runCatching {
-            AndroidHostController(storageDir, this)
-        }.onFailure { t ->
-            Log.e(TAG, "Failed to init AndroidHostController", t)
-            AndroidHostManager.onServiceState(false, null, "初始化失败：${t.message}")
-            updateNotification("初始化失败")
-        }.getOrNull() ?: return
+        synchronized(controllerLock) {
+            if (destroying.get()) return
+            val relayCfg = loadSavedRelayConfig()
+            if (relayCfg == null) {
+                controllerRef.getAndSet(null)?.let { old ->
+                    runCatching { old.stop() }
+                    runCatching { old.close() }
+                }
+                if (activeClientRef.getAndSet(null) != null) {
+                    sendDaemonCmd(HostProtocolCodec.CMD_STOP_STREAM, ByteArray(0))
+                    releaseLocks()
+                }
+                val msg = "未配置中继节点，请在设置中先配置 VPS 接入码"
+                AndroidHostManager.onServiceState(false, null, msg)
+                updateNotification(msg)
+                return
+            }
+            val st = AndroidHostManager.state.value
+            val storageDir = File(filesDir, "relay_desktop").apply { mkdirs() }.absolutePath
+            val existing = controllerRef.get()
+            val ctrl = existing ?: runCatching {
+                AndroidHostController(storageDir, this)
+            }.onFailure { t ->
+                Log.e(TAG, "Failed to init AndroidHostController", t)
+                AndroidHostManager.onServiceState(false, null, "初始化失败：${t.message}")
+                updateNotification("初始化失败")
+            }.getOrNull() ?: return
 
-        if (existing == null) {
-            controllerRef.set(ctrl)
-            AndroidHostManager.onServiceRoomId(applicationContext, ctrl.roomId())
-        }
+            if (existing == null) {
+                controllerRef.set(ctrl)
+                AndroidHostManager.onServiceRoomId(applicationContext, ctrl.roomId())
+            }
 
-        val corePrefs = getSharedPreferences("relay_desktop_core_prefs", Context.MODE_PRIVATE)
-        val p2pEnabled = corePrefs.getBoolean("p2p_enabled", true)
-        val fecMode = when (corePrefs.getString("fec_mode", "auto")?.lowercase()) {
-            "off", "none" -> FfiFecMode.OFF
-            "always", "aggressive" -> FfiFecMode.ALWAYS
-            else -> FfiFecMode.AUTO
-        }
+            val corePrefs = getSharedPreferences("relay_desktop_core_prefs", Context.MODE_PRIVATE)
+            val p2pEnabled = corePrefs.getBoolean("p2p_enabled", true)
+            val fecMode = when (corePrefs.getString("fec_mode", "auto")?.lowercase()) {
+                "off", "none" -> FfiFecMode.OFF
+                "always", "aggressive" -> FfiFecMode.ALWAYS
+                else -> FfiFecMode.AUTO
+            }
 
-        runCatching {
-            ctrl.start(
-                relayConfig = relayCfg,
-                hostName = st.hostName.ifBlank { Build.MODEL ?: "Android-Host" },
-                width = 1080u,
-                height = 2400u,
-                fps = st.targetFps.coerceIn(15, 120).toUByte(),
-                fecMode = fecMode,
-                p2pEnabled = p2pEnabled,
-            )
-            updateNotification("被控端待机中 · ${st.hostName}")
-        }.onFailure { t ->
-            Log.e(TAG, "Failed to start AndroidHostController", t)
-            AndroidHostManager.onServiceState(false, null, "连接中继失败：${t.message}")
-            updateNotification("连接中继失败")
+            runCatching {
+                ctrl.start(
+                    relayConfig = relayCfg,
+                    hostName = st.hostName.ifBlank { Build.MODEL ?: "Android-Host" },
+                    width = 1080u,
+                    height = 2400u,
+                    fps = st.targetFps.coerceIn(15, 120).toUByte(),
+                    fecMode = fecMode,
+                    p2pEnabled = p2pEnabled,
+                )
+                updateNotification("被控端待机中 · ${st.hostName}")
+            }.onFailure { t ->
+                Log.e(TAG, "Failed to start AndroidHostController", t)
+                AndroidHostManager.onServiceState(false, null, "连接中继失败：${t.message}")
+                updateNotification("连接中继失败")
+            }
         }
     }
 
@@ -582,17 +602,56 @@ class AndroidHostService : Service(), HostEventListener {
         )
     }
 
+    private fun setAppClipboardText(text: String): Boolean {
+        val writeBlock = {
+            runCatching {
+                val cm = applicationContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    ?: return@runCatching false
+                cm.setPrimaryClip(ClipData.newPlainText("relay", text))
+                true
+            }.getOrDefault(false)
+        }
+        if (Looper.myLooper() === Looper.getMainLooper()) {
+            return writeBlock()
+        }
+        val okRef = AtomicBoolean(false)
+        val latch = CountDownLatch(1)
+        val posted = mainHandler.post {
+            try {
+                okRef.set(writeBlock())
+            } finally {
+                latch.countDown()
+            }
+        }
+        if (!posted) return false
+        runCatching { latch.await(300L, TimeUnit.MILLISECONDS) }
+        return okRef.get()
+    }
+
     override fun onInputUnicode(text: String) {
-        sendDaemonCmd(HostProtocolCodec.CMD_UNICODE, HostProtocolCodec.encodeUtf8(text))
+        if (text.isEmpty()) return
+        val asciiSafe = text.all { it.code in 0x20..0x7E }
+        if (asciiSafe) {
+            sendDaemonCmd(HostProtocolCodec.CMD_UNICODE, HostProtocolCodec.encodeUtf8(text))
+            return
+        }
+        // Write clipboard from the app process (valid UID/package on Android 14-16), then paste via root
+        if (setAppClipboardText(text)) {
+            sendDaemonCmd(HostProtocolCodec.CMD_PASTE, ByteArray(0))
+        } else {
+            sendDaemonCmd(HostProtocolCodec.CMD_UNICODE, HostProtocolCodec.encodeUtf8(text))
+        }
     }
 
     override fun onClipboard(seqHash: ULong, text: String) {
         if (text.isEmpty()) return
         val bytes = HostProtocolCodec.encodeUtf8(text)
-        if (bytes.size <= MAX_CLIPBOARD_BYTES) {
-            sendDaemonCmd(HostProtocolCodec.CMD_CLIPBOARD, bytes)
-        } else {
+        if (bytes.size > MAX_CLIPBOARD_BYTES) {
             Log.d(TAG, "Ignoring oversized clipboard seq=$seqHash bytes=${bytes.size}")
+            return
+        }
+        if (!setAppClipboardText(text)) {
+            sendDaemonCmd(HostProtocolCodec.CMD_CLIPBOARD, bytes)
         }
     }
 
