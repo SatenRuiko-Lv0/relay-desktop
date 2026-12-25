@@ -2021,6 +2021,31 @@ fn net06_sliding_window_replay_guard_accepts_late_unseen_and_rejects_duplicates(
         guard.check(37),
         Err(ProtoError::ReplayNonce { nonce: 37, last: 100 })
     ));
+
+    // 1024-slot media sliding window accepts unseen nonces up to 1023 behind last,
+    // rejects >= 1024 behind last, and rejects duplicates across the entire 1024-slot range.
+    let mut media_guard = ReplayGuard::with_media_sliding_window();
+    media_guard.check(2000).unwrap();
+    media_guard.commit(2000);
+    // 1023 behind last (977) accepted once, then rejected as duplicate:
+    media_guard.check(977).unwrap();
+    media_guard.commit(977);
+    assert!(matches!(
+        media_guard.check(977),
+        Err(ProtoError::ReplayNonce { nonce: 977, last: 2000 })
+    ));
+    // 120 behind last (1880) accepted once, then rejected as duplicate:
+    media_guard.check(1880).unwrap();
+    media_guard.commit(1880);
+    assert!(matches!(
+        media_guard.check(1880),
+        Err(ProtoError::ReplayNonce { nonce: 1880, last: 2000 })
+    ));
+    // 1024 behind last (976) strictly rejected:
+    assert!(matches!(
+        media_guard.check(976),
+        Err(ProtoError::ReplayNonce { nonce: 976, last: 2000 })
+    ));
 }
 
 #[test]

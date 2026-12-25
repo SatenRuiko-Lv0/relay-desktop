@@ -2264,6 +2264,14 @@ async fn run_active_host_loop(
                 };
                 let frame = match aead.decrypt_and_validate(Channel::Media, &bytes) {
                     Ok(f) => f,
+                    Err(ClientError::Proto(core_proto::ProtoError::ReplayNonce { nonce, last })) => {
+                        tracing::debug!(
+                            nonce,
+                            last,
+                            "discarded stale/duplicate out-of-window media record on host"
+                        );
+                        continue;
+                    }
                     Err(e) => {
                         let _ = shared.event_tx.try_send(SessionEvent::ProtocolViolation {
                             channel: Channel::Media,

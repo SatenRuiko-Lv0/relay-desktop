@@ -62,7 +62,9 @@ fn wrapping_seq_ge(a: u32, b: u32) -> bool {
 
 #[inline]
 fn reliable_barrier_hold(stream: &ReliableStreamEndpoint) -> Duration {
-    NOISE_RELIABLE_BARRIER_MIN_HOLD.max(stream.rto().saturating_mul(2))
+    NOISE_RELIABLE_BARRIER_MIN_HOLD
+        .max(stream.rto().saturating_mul(2))
+        .min(Duration::from_millis(600))
 }
 
 struct PacedPlaintextPkt {
@@ -679,11 +681,14 @@ fn spawn_noise_session_actor(
             socket,
             mut remote,
             keys,
+            rtt,
             ..
         } = outcome;
         let mut cipher = NoiseDataCipher::new(keys);
         let mut ctrl_stream = ReliableStreamEndpoint::new(NOISE_STREAM_CONTROL_OR_DIR);
         let mut media_stream = ReliableStreamEndpoint::new(NOISE_STREAM_RELIABLE_MEDIA);
+        ctrl_stream.set_initial_rtt(rtt);
+        media_stream.set_initial_rtt(rtt);
         let mut fec_rx = FecReassembler::new();
         let mut fec_selector = AdaptiveFecSelector::new(fec_mode);
         let mut msg_seq: u32 = 1;
@@ -839,7 +844,9 @@ struct ReliableBarrier {
                                 .max(ctrl_stream.peer_rx_loss_permille())
                                 .max(reported_e2e_loss_pm);
                             let parity_pct = fec_selector.select_parity_pct(peer_loss, high_redundancy, now);
-                            if reliable_barrier.is_none() && payload.len() <= UDP_FEC_MAX_MSG_BYTES {
+                            if (reliable_barrier.is_none() || media_stream.queued_chunks() >= 256)
+                                && payload.len() <= UDP_FEC_MAX_MSG_BYTES
+                            {
                                 let id = msg_seq;
                                 msg_seq = msg_seq.wrapping_add(1);
                                 if msg_seq == 0 {
@@ -894,8 +901,12 @@ struct ReliableBarrier {
                             // Fresh barriers (oversized IDR) set `trigger_seq` and `deadline`; redirected
                             // `<= 96 KiB` P-frames only advance `last_seq` so high-RTT streams never lock on Stream 1.
                             let starts_new_barrier = payload.len() > UDP_FEC_MAX_MSG_BYTES;
-                            let res = media_stream.queue_message(&payload).map_err(TransportError::from);
-                            if res.is_ok() {
+                            let queue_res = media_stream.queue_message(&payload);
+                            let queue_full_backpressure = matches!(
+                                &queue_res,
+                                Err(core_proto::ProtoError::InvalidPayload(_))
+                            );
+                            if queue_res.is_ok() {
                                 let seq = media_stream.last_queued_seq();
                                 if starts_new_barrier {
                                     reliable_barrier = Some(ReliableBarrier {
@@ -915,7 +926,12 @@ struct ReliableBarrier {
                                 paced_reliable_tx.len() + paced_dgram_tx.len(),
                             );
                             if let Some(tx) = done {
-                                let _ = tx.send(res.map(|()| est_backlog_ms));
+                                let reply = if queue_full_backpressure {
+                                    Ok(1500)
+                                } else {
+                                    queue_res.map(|()| est_backlog_ms).map_err(TransportError::from)
+                                };
+                                let _ = tx.send(reply);
                             }
                             if flush_paced_tx(
                                 &socket,
@@ -1207,7 +1223,7 @@ struct ReliableBarrier {
                     }
                     let room = MAX_PACED_RELIABLE_PKTS.saturating_sub(paced_reliable_tx.len());
                     if room > 0 {
-                        let drain_cap = room.min(48);
+                        let drain_cap = room.min(192);
                         let mut m_out = media_stream.drain_send_packets(now, drain_cap);
                         let rem = room.saturating_sub(m_out.len()).min(48);
                         if rem > 0 {

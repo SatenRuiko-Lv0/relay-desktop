@@ -1307,9 +1307,10 @@ async fn run_active_client_loop(
                                 None,
                             );
                         }
-                        if last_loss_idr_at
-                            .is_none_or(|t| now.saturating_duration_since(t) >= VIDEO_LOSS_IDR_COOLDOWN)
-                        {
+                        if last_loss_idr_at.is_none_or(|t| {
+                            now.saturating_duration_since(t)
+                                >= effective_idr_cooldown(tracker.ewma_rtt_ms())
+                        }) {
                             last_loss_idr_at = Some(now);
                             queue_ctrl(
                                 FramePayload::RequestIdr(RequestIdr {
@@ -1679,13 +1680,12 @@ async fn run_active_client_loop(
                         }
                         f
                     }
-                    Err(ClientError::Proto(core_proto::ProtoError::ReplayNonce { nonce, .. }))
-                        if fallback_replay_floor
-                            .is_some_and(|(floor, deadline)| nonce <= floor && now <= deadline) =>
-                    {
-                        // Strictly discard stale lower-nonce pre-upgrade relay media packet that
-                        // was already in flight before LAN direct reverted back to relay.
-                        tracing::debug!(nonce, "discarded stale pre-upgrade relay media packet after LAN fallback");
+                    Err(ClientError::Proto(core_proto::ProtoError::ReplayNonce { nonce, last })) => {
+                        tracing::debug!(
+                            nonce,
+                            last,
+                            "discarded stale/duplicate out-of-window media record on client"
+                        );
                         continue;
                     }
                     Err(e) => {
@@ -1790,7 +1790,8 @@ async fn run_active_client_loop(
                                 );
                             }
                             if last_loss_idr_at.is_none_or(|t| {
-                                now.saturating_duration_since(t) >= VIDEO_LOSS_IDR_COOLDOWN
+                                now.saturating_duration_since(t)
+                                    >= effective_idr_cooldown(tracker.ewma_rtt_ms())
                             }) {
                                 last_loss_idr_at = Some(now);
                                 queue_ctrl(
@@ -1816,7 +1817,8 @@ async fn run_active_client_loop(
                                 );
                             }
                             if last_loss_idr_at.is_none_or(|t| {
-                                now.saturating_duration_since(t) >= VIDEO_LOSS_IDR_COOLDOWN
+                                now.saturating_duration_since(t)
+                                    >= effective_idr_cooldown(tracker.ewma_rtt_ms())
                             }) {
                                 last_loss_idr_at = Some(now);
                                 queue_ctrl(
@@ -1865,6 +1867,7 @@ async fn run_active_client_loop(
                     );
                 }
                 let now = Instant::now();
+                video_guard.set_rtt_ms(tracker.ewma_rtt_ms());
                 if let Some(elapsed_ms) = tracker.is_timed_out(now) {
                     break Err(ClientError::HeartbeatTimeout { elapsed_ms });
                 }
@@ -2069,6 +2072,17 @@ const VIDEO_AWAITING_IDR_RETRY_MAX: Duration = Duration::from_millis(2_000);
 const VIDEO_MAX_AWAITING_IDR_RETRIES: u32 = 5;
 
 #[inline]
+fn effective_idr_cooldown(ewma_rtt_ms: f64) -> Duration {
+    if ewma_rtt_ms <= 0.0 {
+        VIDEO_LOSS_IDR_COOLDOWN
+    } else {
+        VIDEO_LOSS_IDR_COOLDOWN
+            .max(Duration::from_millis((ewma_rtt_ms * 1.5) as u64))
+            .min(Duration::from_millis(2500))
+    }
+}
+
+#[inline]
 fn vseq_next(s: u16) -> u16 {
     if s == u16::MAX { 1 } else { s + 1 }
 }
@@ -2118,6 +2132,9 @@ struct VideoContinuityGuard {
     video_config_grace_until: Option<Instant>,
     idr_retry_at: Option<Instant>,
     idr_retry_count: u32,
+    reorder_hold: Duration,
+    idr_retry_initial: Duration,
+    idr_retry_max: Duration,
 }
 
 impl VideoContinuityGuard {
@@ -2135,21 +2152,37 @@ impl VideoContinuityGuard {
             video_config_grace_until: None,
             idr_retry_at: Some(now + VIDEO_AWAITING_IDR_RETRY_INITIAL),
             idr_retry_count: 0,
+            reorder_hold: VIDEO_REORDER_HOLD,
+            idr_retry_initial: VIDEO_AWAITING_IDR_RETRY_INITIAL,
+            idr_retry_max: VIDEO_AWAITING_IDR_RETRY_MAX,
+        }
+    }
+
+    fn set_rtt_ms(&mut self, ewma_rtt_ms: f64) {
+        if ewma_rtt_ms > 0.0 {
+            self.reorder_hold = Duration::from_millis((ewma_rtt_ms / 4.0) as u64)
+                .clamp(VIDEO_REORDER_HOLD, Duration::from_millis(120));
+            self.idr_retry_initial = Duration::from_millis((ewma_rtt_ms * 1.8) as u64)
+                .clamp(VIDEO_AWAITING_IDR_RETRY_INITIAL, Duration::from_millis(3000));
+            self.idr_retry_max = VIDEO_AWAITING_IDR_RETRY_MAX
+                .max(self.idr_retry_initial.saturating_mul(2))
+                .min(Duration::from_millis(6000));
         }
     }
 
     fn arm_idr_retry(&mut self, now: Instant) {
         self.idr_retry_count = 0;
-        self.idr_retry_at = Some(now + VIDEO_AWAITING_IDR_RETRY_INITIAL);
+        self.idr_retry_at = Some(now + self.idr_retry_initial);
     }
 
     fn on_video_config(&mut self, now: Instant) {
         self.awaiting_idr = true;
         self.expected_vseq = None;
         self.gap_since = None;
-        self.video_config_grace_until = Some(now + VIDEO_REORDER_HOLD);
+        self.video_config_grace_until = Some(now + self.reorder_hold);
+        let hold = self.reorder_hold;
         self.reorder_buf
-            .retain(|(_, _, ts)| now.saturating_duration_since(*ts) < VIDEO_REORDER_HOLD);
+            .retain(|(_, _, ts)| now.saturating_duration_since(*ts) < hold);
         self.arm_idr_retry(now);
     }
 
@@ -2158,7 +2191,7 @@ impl VideoContinuityGuard {
         self.expected_vseq = None;
         self.last_emitted_vseq = None;
         self.gap_since = None;
-        self.video_config_grace_until = Some(now + VIDEO_REORDER_HOLD);
+        self.video_config_grace_until = Some(now + self.reorder_hold);
         self.reorder_buf.clear();
         self.arm_idr_retry(now);
     }
@@ -2175,7 +2208,7 @@ impl VideoContinuityGuard {
         if self.awaiting_idr {
             self.idr_retry_at
         } else {
-            self.gap_since.map(|t| t + VIDEO_REORDER_HOLD)
+            self.gap_since.map(|t| t + self.reorder_hold)
         }
     }
 
@@ -2225,8 +2258,9 @@ impl VideoContinuityGuard {
         // Non-IDR (P-frame).
         if self.awaiting_idr {
             let seq_id = frame.header.seq_id;
+            let hold = self.reorder_hold;
             self.reorder_buf
-                .retain(|(_, _, ts)| now.saturating_duration_since(*ts) < VIDEO_REORDER_HOLD);
+                .retain(|(_, _, ts)| now.saturating_duration_since(*ts) < hold);
             if let Some(pos) = self.reorder_buf.iter().position(|(k, _, _)| *k == vseq) {
                 self.reorder_buf[pos] = (vseq, frame, now);
             } else {
@@ -2295,15 +2329,16 @@ impl VideoContinuityGuard {
                 self.idr_retry_at = None;
             } else {
                 let shift = (self.idr_retry_count - 1).min(4);
-                let next_delay = VIDEO_AWAITING_IDR_RETRY_INITIAL
+                let next_delay = self
+                    .idr_retry_initial
                     .saturating_mul(1u32 << shift)
-                    .min(VIDEO_AWAITING_IDR_RETRY_MAX);
+                    .min(self.idr_retry_max);
                 self.idr_retry_at = Some(now + next_delay);
             }
             return Some(VideoTimeoutAction::RetryIdr);
         }
         let started = self.gap_since?;
-        if now.saturating_duration_since(started) < VIDEO_REORDER_HOLD {
+        if now.saturating_duration_since(started) < self.reorder_hold {
             return None;
         }
         let exp = self.expected_vseq?;
@@ -2479,5 +2514,18 @@ mod video_continuity_tests {
         }
         assert_eq!(retries, VIDEO_MAX_AWAITING_IDR_RETRIES);
         assert!(g.next_timeout_deadline().is_none());
+    }
+
+    #[test]
+    fn high_rtt_scales_idr_cooldown_retry_and_reorder_hold() {
+        let t0 = Instant::now();
+        let mut g = VideoContinuityGuard::new_at(t0);
+        g.set_rtt_ms(750.0);
+        assert!(effective_idr_cooldown(750.0) >= Duration::from_millis(1125));
+        assert!(g.idr_retry_initial >= Duration::from_millis(1350));
+        assert_eq!(g.reorder_hold, Duration::from_millis(120));
+        assert!(g.idr_retry_max >= Duration::from_millis(2700));
+        g.on_video_config(t0);
+        assert!(g.next_timeout_deadline().unwrap() >= t0 + Duration::from_millis(1350));
     }
 }

@@ -6840,3 +6840,280 @@ async fn milestone2_preview_non_preempting_interactive_takeover_and_inplace_upgr
     b_up_handle.disconnect().await.unwrap();
     host_handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn high_rtt_media_replay_window_and_non_fatal_out_of_window_drop() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use core_proto::RelayStatus;
+    use core_transport::{
+        SendMetrics, StallMetrics, StallTracker, Transport, TransportConnectConfig,
+        TransportConnector, TransportError, TransportKind, TransportMessage,
+    };
+    use tokio::sync::Mutex as AsyncMutex;
+
+    struct DirectTestTransport {
+        ctrl_tx: mpsc::Sender<TransportMessage>,
+        ctrl_rx: AsyncMutex<mpsc::Receiver<TransportMessage>>,
+        media_rx: AsyncMutex<mpsc::Receiver<TransportMessage>>,
+        media_open: AtomicBool,
+        closed: AtomicBool,
+        stall: StallTracker,
+    }
+    #[async_trait::async_trait]
+    impl Transport for DirectTestTransport {
+        fn kind(&self) -> TransportKind {
+            TransportKind::NoiseUdp
+        }
+        fn conn_id(&self) -> u64 {
+            1
+        }
+        fn initial_control_status(&self) -> RelayStatus {
+            RelayStatus::PeerPaired
+        }
+        fn is_media_open(&self) -> bool {
+            self.media_open.load(Ordering::Acquire)
+        }
+        async fn send(&self, ch: Channel, rec: &[u8]) -> Result<SendMetrics, TransportError> {
+            if self.closed.load(Ordering::Acquire) {
+                return Err(TransportError::Closed);
+            }
+            if ch == Channel::Control {
+                let _ = self
+                    .ctrl_tx
+                    .send(TransportMessage::WireRecord(bytes::Bytes::copy_from_slice(
+                        rec,
+                    )))
+                    .await;
+            }
+            Ok(SendMetrics { send_stall_ms: 0 })
+        }
+        async fn recv(&self, ch: Channel) -> Result<TransportMessage, TransportError> {
+            match ch {
+                Channel::Control => self
+                    .ctrl_rx
+                    .lock()
+                    .await
+                    .recv()
+                    .await
+                    .ok_or(TransportError::Closed),
+                Channel::Media => self
+                    .media_rx
+                    .lock()
+                    .await
+                    .recv()
+                    .await
+                    .ok_or(TransportError::Closed),
+            }
+        }
+        async fn open_media(&self) -> Result<(), TransportError> {
+            self.media_open.store(true, Ordering::Release);
+            Ok(())
+        }
+        async fn close_media(&self) -> Result<(), TransportError> {
+            self.media_open.store(false, Ordering::Release);
+            Ok(())
+        }
+        fn stall_metrics(&self, _ch: Channel) -> StallMetrics {
+            self.stall.snapshot()
+        }
+        fn take_media_peak_stall_ms(&self) -> u64 {
+            0
+        }
+        async fn close(&self) -> Result<(), TransportError> {
+            self.closed.store(true, Ordering::Release);
+            Ok(())
+        }
+    }
+    struct OnceConn(AsyncMutex<Option<Box<dyn Transport>>>);
+    #[async_trait::async_trait]
+    impl TransportConnector for OnceConn {
+        async fn connect_control(
+            &self,
+            _cfg: TransportConnectConfig,
+        ) -> Result<Box<dyn Transport>, TransportError> {
+            self.0.lock().await.take().ok_or(TransportError::Closed)
+        }
+    }
+
+    let (endpoint, _) = make_endpoint_with_cert("tok-media-replay");
+    let host_id = IdentityKeypair::generate();
+    let client_id = IdentityKeypair::generate();
+    let (store, cred) = seed_paired_trust(&host_id, &client_id, "room-media-replay", endpoint);
+
+    let (h2c_ctrl_tx, h2c_ctrl_rx) = mpsc::channel(32);
+    let (c2h_ctrl_tx, mut c2h_ctrl_rx) = mpsc::channel(32);
+    let (h2c_media_tx, h2c_media_rx) = mpsc::channel(2048);
+
+    let tr = Box::new(DirectTestTransport {
+        ctrl_tx: c2h_ctrl_tx,
+        ctrl_rx: AsyncMutex::new(h2c_ctrl_rx),
+        media_rx: AsyncMutex::new(h2c_media_rx),
+        media_open: AtomicBool::new(false),
+        closed: AtomicBool::new(false),
+        stall: StallTracker::default(),
+    });
+    let (cli_handle, mut cli_events, cli_task) = ClientSession::connect(
+        cred,
+        client_id,
+        Arc::new(OnceConn(AsyncMutex::new(Some(tr)))),
+        fast_session_config(),
+    )
+    .unwrap();
+
+    let Some(TransportMessage::WireRecord(hb)) = c2h_ctrl_rx.recv().await else {
+        panic!("expected hello");
+    };
+    let FramePayload::AuthHello(hello) =
+        core_client::decode_pre_auth_control(&hb).unwrap().payload
+    else {
+        panic!("hello");
+    };
+    let (h_hs, chal) =
+        HostAuthHandshake::process_hello(&host_id, "room-media-replay", &store, &hello).unwrap();
+    h2c_ctrl_tx
+        .send(TransportMessage::WireRecord(
+            encode_cleartext(&Frame::new(1, 0, FramePayload::AuthChallenge(chal)).unwrap())
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let Some(TransportMessage::WireRecord(cb)) = c2h_ctrl_rx.recv().await else {
+        panic!("expected confirm");
+    };
+    let FramePayload::AuthConfirm(confirm) =
+        core_client::decode_pre_auth_control(&cb).unwrap().payload
+    else {
+        panic!("confirm");
+    };
+    let keys = h_hs.process_confirm(&confirm).unwrap();
+    let mut host_aead = AeadSession::new(keys, Direction::HostToClient);
+
+    wait_for_event(&mut cli_events, Duration::from_secs(2), |e| {
+        matches!(e, SessionEvent::StateChanged(SessionState::Connected { .. }))
+    })
+    .await;
+
+    // 1. Encrypt an early IDR (nonce 0), overtake it with 120 datagram P-frames (nonces 1..=120),
+    //    then deliver nonce 0 -> must decrypt cleanly via 1024-slot media ReplayGuard!
+    let late_idr = host_aead
+        .build_and_encrypt(
+            Channel::Media,
+            FramePayload::VideoFrame(VideoFrame {
+                is_idr: true,
+                data: vec![0, 0, 0, 1, 0x65, 0x11],
+            }),
+        )
+        .unwrap();
+    for i in 1u8..=120 {
+        let p = host_aead
+            .build_and_encrypt(
+                Channel::Media,
+                FramePayload::VideoFrame(VideoFrame {
+                    is_idr: false,
+                    data: vec![0, 0, 0, 1, 0x41, i],
+                }),
+            )
+            .unwrap();
+        h2c_media_tx
+            .send(TransportMessage::WireRecord(p.into()))
+            .await
+            .unwrap();
+    }
+    h2c_media_tx
+        .send(TransportMessage::WireRecord(late_idr.into()))
+        .await
+        .unwrap();
+
+    let saw_late_idr = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(ev) = cli_events.recv().await {
+            match ev {
+                ev @ SessionEvent::ProtocolViolation { .. } => {
+                    panic!("120-nonce overtaken IDR must not trigger ProtocolViolation: {ev:?}");
+                }
+                SessionEvent::VideoFrame { frame, .. }
+                    if frame.is_idr && frame.data.last() == Some(&0x11) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    })
+    .await
+    .unwrap();
+    assert!(saw_late_idr);
+
+    // 2. Encrypt nonce 121 (held back), push 1050 frames (nonces 122..=1171) so nonce 121 falls
+    //    >1024 behind last_seen_nonce, deliver stale nonce 121, then fresh IDR nonce 1172 ->
+    //    nonce 121 MUST be dropped silently (NO ProtocolViolation / NO disconnect!) and 1172 delivered.
+    let stale_oob = host_aead
+        .build_and_encrypt(
+            Channel::Media,
+            FramePayload::VideoFrame(VideoFrame {
+                is_idr: true,
+                data: vec![0, 0, 0, 1, 0x65, 0x22],
+            }),
+        )
+        .unwrap();
+    for _ in 0..1050 {
+        let p = host_aead
+            .build_and_encrypt(
+                Channel::Media,
+                FramePayload::AudioFrame(core_proto::AudioFrame {
+                    data: vec![1, 2, 3, 4],
+                }),
+            )
+            .unwrap();
+        h2c_media_tx
+            .send(TransportMessage::WireRecord(p.into()))
+            .await
+            .unwrap();
+    }
+    let fresh_idr = host_aead
+        .build_and_encrypt(
+            Channel::Media,
+            FramePayload::VideoFrame(VideoFrame {
+                is_idr: true,
+                data: vec![0, 0, 0, 1, 0x65, 0x33],
+            }),
+        )
+        .unwrap();
+    h2c_media_tx
+        .send(TransportMessage::WireRecord(stale_oob.into()))
+        .await
+        .unwrap();
+    h2c_media_tx
+        .send(TransportMessage::WireRecord(fresh_idr.into()))
+        .await
+        .unwrap();
+
+    let saw_fresh_idr = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = cli_events.recv().await {
+            match ev {
+                ev @ SessionEvent::ProtocolViolation { .. } => {
+                    panic!("out-of-window media ReplayNonce must be non-fatal: {ev:?}");
+                }
+                SessionEvent::VideoFrame { frame, .. }
+                    if frame.is_idr && frame.data.last() == Some(&0x22) =>
+                {
+                    panic!("out-of-window stale IDR must be dropped");
+                }
+                SessionEvent::VideoFrame { frame, .. }
+                    if frame.is_idr && frame.data.last() == Some(&0x33) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    })
+    .await
+    .unwrap();
+    assert!(saw_fresh_idr);
+
+    cli_handle.disconnect().await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), cli_task).await;
+}

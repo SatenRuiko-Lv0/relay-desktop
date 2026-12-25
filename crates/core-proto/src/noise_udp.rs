@@ -78,11 +78,11 @@ const REL_ACK_HEADER_LEN: usize = 1 + 4 + 8 + 2; // stream_id + cum_ack + sack_b
 
 const REL_FLAG_MSG_START: u8 = 0x01;
 const REL_FLAG_MSG_END: u8 = 0x02;
-const REL_SEND_WINDOW: usize = 64;
+const REL_SEND_WINDOW: usize = 192;
 const MAX_REL_TX_QUEUE_CHUNKS: usize = 2048;
 const REL_MAX_REORDER_BUF: usize = 512;
 const REL_MIN_RTO: Duration = Duration::from_millis(60);
-const REL_MAX_RTO: Duration = Duration::from_millis(800);
+const REL_MAX_RTO: Duration = Duration::from_millis(3000);
 const REL_DEFAULT_SRTT: Duration = Duration::from_millis(120);
 const REL_FAST_RTX_SACK_GAPS: u8 = 2;
 
@@ -1228,6 +1228,10 @@ impl ReliableStreamEndpoint {
         self.highest_cum_ack
     }
 
+    pub fn set_initial_rtt(&mut self, rtt: Duration) {
+        self.srtt = rtt.clamp(Duration::from_millis(30), Duration::from_millis(1500));
+    }
+
     pub fn rto(&self) -> Duration {
         self.srtt.mul_f32(2.0).clamp(REL_MIN_RTO, REL_MAX_RTO)
     }
@@ -1366,7 +1370,7 @@ impl ReliableStreamEndpoint {
                         let next_ms = (self.srtt.as_millis() as u64 * 7
                             + sample.as_millis() as u64)
                             / 8;
-                        self.srtt = Duration::from_millis(next_ms.clamp(20, 400));
+                        self.srtt = Duration::from_millis(next_ms.clamp(20, 2000));
                     }
                 }
             }

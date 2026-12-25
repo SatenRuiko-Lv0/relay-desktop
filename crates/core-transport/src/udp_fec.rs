@@ -24,10 +24,10 @@ pub const UDP_FEC_MAX_MSG_BYTES: usize = 96 * 1024;
 const UDP_FEC_FLAG_PARITY: u8 = 0x01;
 const UDP_FEC_FLAG_HIGH_REDUNDANCY: u8 = 0x02;
 
-const MAX_INFLIGHT_MSGS: usize = 32;
+const MAX_INFLIGHT_MSGS: usize = 64;
 const COMPLETED_RING_CAP: usize = 128;
-const INFLIGHT_MAX_AGE: Duration = Duration::from_millis(250);
-const MAX_BEHIND_HIGHEST_COMPLETED: u32 = 16;
+const INFLIGHT_MAX_AGE: Duration = Duration::from_millis(600);
+const MAX_BEHIND_HIGHEST_COMPLETED: u32 = 64;
 
 /// Precomputed GF(256) log/exp + 256×256 multiply tables with primitive polynomial `0x11D`
 /// (`x^8+x^4+x^3+x^2+1`).
@@ -634,16 +634,16 @@ mod tests {
         assert!(rx.push_datagram(&old_frame[0], t0).is_none());
 
         // Complete a much newer msg_id -> old_frame becomes stale and is evicted
-        let new_frame = encode_fec_datagrams(25, &make_payload(500), 1200, false).unwrap();
+        let new_frame = encode_fec_datagrams(70, &make_payload(500), 1200, false).unwrap();
         assert!(rx.push_datagram(&new_frame[0], t0).is_some());
         for d in &old_frame[1..] {
             assert!(rx.push_datagram(d, t0).is_none(), "stale frame must remain evicted");
         }
 
-        // Age-based eviction after 250ms
-        let aged = encode_fec_datagrams(26, &make_payload(2500), 1200, false).unwrap();
+        // Age-based eviction after 600ms
+        let aged = encode_fec_datagrams(71, &make_payload(2500), 1200, false).unwrap();
         assert!(rx.push_datagram(&aged[0], t0).is_none());
-        let t_later = t0 + Duration::from_millis(300);
+        let t_later = t0 + Duration::from_millis(650);
         assert!(rx.push_datagram(&aged[1], t_later).is_none());
         assert!(rx.push_datagram(&aged[2], t_later).is_none());
     }

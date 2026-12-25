@@ -173,35 +173,53 @@ impl NonceCounter {
 /// Receiver-side anti-replay guard for a `(Channel, Direction)` stream.
 ///
 /// Defaults to strict monotonic mode (`ReplayGuard::new()`); `ReplayGuard::with_sliding_window()`
-/// enables a 64-slot RFC 6479 bitmap so late-arriving unseen frames (e.g. `MouseButton(UP)` /
-/// `KeyEvent(UP)` arriving via high-latency WAN relay just after LAN Direct Control commits)
-/// are accepted once while duplicates and stale nonces beyond 64 slots remain strictly rejected.
-#[derive(Debug, Clone, Default)]
+/// enables a 64-slot RFC 6479 bitmap for Control frames, and
+/// `ReplayGuard::with_media_sliding_window()` enables a 1024-slot bitmap for Media frames where
+/// reliable Stream-1 IDRs can be overtaken by hundreds of unreliable datagram P-frames/audio frames
+/// across high-RTT multi-hop relays.
+#[derive(Debug, Clone)]
 pub struct ReplayGuard {
     last_seen_nonce: Option<u64>,
-    sliding_window: bool,
-    window_bitmap: u64,
+    window_size: u64,
+    window_bitmap: [u64; 16],
+}
+
+impl Default for ReplayGuard {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ReplayGuard {
-    /// Width of the sliding-window anti-replay bitmap in nonces.
+    /// Width of the Control sliding-window anti-replay bitmap in nonces.
     pub const SLIDING_WINDOW_SIZE: u64 = 64;
+    /// Width of the Media sliding-window anti-replay bitmap in nonces.
+    pub const MEDIA_SLIDING_WINDOW_SIZE: u64 = 1024;
 
     /// Creates a fresh strict monotonic replay guard (`last_seen_nonce = None`).
     pub const fn new() -> Self {
         Self {
             last_seen_nonce: None,
-            sliding_window: false,
-            window_bitmap: 0,
+            window_size: 0,
+            window_bitmap: [0u64; 16],
         }
     }
 
-    /// Creates a fresh 64-slot sliding-window anti-replay guard.
+    /// Creates a fresh 64-slot sliding-window anti-replay guard (for Control).
     pub const fn with_sliding_window() -> Self {
         Self {
             last_seen_nonce: None,
-            sliding_window: true,
-            window_bitmap: 0,
+            window_size: Self::SLIDING_WINDOW_SIZE,
+            window_bitmap: [0u64; 16],
+        }
+    }
+
+    /// Creates a fresh 1024-slot sliding-window anti-replay guard (for Media).
+    pub const fn with_media_sliding_window() -> Self {
+        Self {
+            last_seen_nonce: None,
+            window_size: Self::MEDIA_SLIDING_WINDOW_SIZE,
+            window_bitmap: [0u64; 16],
         }
     }
 
@@ -215,12 +233,16 @@ impl ReplayGuard {
     pub fn check(&self, nonce: u64) -> Result<(), ProtoError> {
         if let Some(last) = self.last_seen_nonce {
             if nonce <= last {
-                if !self.sliding_window {
+                if self.window_size == 0 {
                     return Err(ProtoError::ReplayNonce { nonce, last });
                 }
                 let diff = last - nonce;
-                if diff >= Self::SLIDING_WINDOW_SIZE || (self.window_bitmap & (1u64 << diff)) != 0
-                {
+                if diff >= self.window_size {
+                    return Err(ProtoError::ReplayNonce { nonce, last });
+                }
+                let word = (diff / 64) as usize;
+                let bit = diff % 64;
+                if (self.window_bitmap[word] & (1u64 << bit)) != 0 {
                     return Err(ProtoError::ReplayNonce { nonce, last });
                 }
             }
@@ -230,30 +252,48 @@ impl ReplayGuard {
 
     /// Records `nonce` after AEAD tag and inner frame validation have succeeded.
     pub fn commit(&mut self, nonce: u64) {
-        if !self.sliding_window {
+        if self.window_size == 0 {
             debug_assert!(self.last_seen_nonce.is_none_or(|last| nonce > last));
             self.last_seen_nonce = Some(nonce);
-            self.window_bitmap = 1;
+            self.window_bitmap = [0u64; 16];
+            self.window_bitmap[0] = 1;
             return;
         }
         match self.last_seen_nonce {
             None => {
                 self.last_seen_nonce = Some(nonce);
-                self.window_bitmap = 1;
+                self.window_bitmap = [0u64; 16];
+                self.window_bitmap[0] = 1;
             }
             Some(last) if nonce > last => {
                 let shift = nonce - last;
-                if shift >= Self::SLIDING_WINDOW_SIZE {
-                    self.window_bitmap = 1;
+                if shift >= self.window_size {
+                    self.window_bitmap = [0u64; 16];
+                    self.window_bitmap[0] = 1;
                 } else {
-                    self.window_bitmap = (self.window_bitmap << shift) | 1;
+                    let word_shift = (shift / 64) as usize;
+                    let bit_shift = (shift % 64) as u32;
+                    let mut next = [0u64; 16];
+                    for i in 0..16 {
+                        let src_idx = i + word_shift;
+                        if src_idx < 16 {
+                            next[src_idx] |= self.window_bitmap[i] << bit_shift;
+                            if bit_shift > 0 && src_idx + 1 < 16 {
+                                next[src_idx + 1] |= self.window_bitmap[i] >> (64 - bit_shift);
+                            }
+                        }
+                    }
+                    next[0] |= 1;
+                    self.window_bitmap = next;
                 }
                 self.last_seen_nonce = Some(nonce);
             }
             Some(last) => {
                 let diff = last - nonce;
-                if diff < Self::SLIDING_WINDOW_SIZE {
-                    self.window_bitmap |= 1u64 << diff;
+                if diff < self.window_size {
+                    let word = (diff / 64) as usize;
+                    let bit = diff % 64;
+                    self.window_bitmap[word] |= 1u64 << bit;
                 }
             }
         }
