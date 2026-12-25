@@ -419,6 +419,16 @@ pub fn bgra_to_nv12_scaled(
     Ok(())
 }
 
+#[inline(always)]
+fn avg2x2_bgra(r0: &[u8], r1: &[u8], oa: usize, ob: usize) -> (u8, u8, u8) {
+    let b = ((r0[oa] as u16 + r0[ob] as u16 + r1[oa] as u16 + r1[ob] as u16 + 2) >> 2) as u8;
+    let g = ((r0[oa + 1] as u16 + r0[ob + 1] as u16 + r1[oa + 1] as u16 + r1[ob + 1] as u16 + 2)
+        >> 2) as u8;
+    let r = ((r0[oa + 2] as u16 + r0[ob + 2] as u16 + r1[oa + 2] as u16 + r1[ob + 2] as u16 + 2)
+        >> 2) as u8;
+    (r, g, b)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn convert_bgra_scaled_band(
     bgra: &[u8],
@@ -437,9 +447,13 @@ fn convert_bgra_scaled_band(
         let dy0 = row_pair * 2;
         let dy1 = dy0 + 1;
         let sy0 = ((dy0 * src_h) / dst_h).min(src_h - 1);
+        let sy0b = (sy0 + 1).min(src_h - 1);
         let sy1 = ((dy1 * src_h) / dst_h).min(src_h - 1);
-        let src0 = &bgra[sy0 * src_stride..sy0 * src_stride + src_stride];
-        let src1 = &bgra[sy1 * src_stride..sy1 * src_stride + src_stride];
+        let sy1b = (sy1 + 1).min(src_h - 1);
+        let src0a = &bgra[sy0 * src_stride..sy0 * src_stride + src_stride];
+        let src0b = &bgra[sy0b * src_stride..sy0b * src_stride + src_stride];
+        let src1a = &bgra[sy1 * src_stride..sy1 * src_stride + src_stride];
+        let src1b = &bgra[sy1b * src_stride..sy1b * src_stride + src_stride];
 
         let (dst_y0, dst_y1) = y_chunk[local_pair * 2 * dst_w..(local_pair + 1) * 2 * dst_w]
             .split_at_mut(dst_w);
@@ -451,22 +465,12 @@ fn convert_bgra_scaled_band(
             let (ox0a, ox0b) = x_map[x0];
             let (ox1a, ox1b) = x_map[x1];
 
-            // 2-tap horizontal average per destination pixel reduces aliasing on thin desktop text
-            let b00 = ((src0[ox0a] as u16 + src0[ox0b] as u16 + 1) >> 1) as u8;
-            let g00 = ((src0[ox0a + 1] as u16 + src0[ox0b + 1] as u16 + 1) >> 1) as u8;
-            let r00 = ((src0[ox0a + 2] as u16 + src0[ox0b + 2] as u16 + 1) >> 1) as u8;
-
-            let b01 = ((src0[ox1a] as u16 + src0[ox1b] as u16 + 1) >> 1) as u8;
-            let g01 = ((src0[ox1a + 1] as u16 + src0[ox1b + 1] as u16 + 1) >> 1) as u8;
-            let r01 = ((src0[ox1a + 2] as u16 + src0[ox1b + 2] as u16 + 1) >> 1) as u8;
-
-            let b10 = ((src1[ox0a] as u16 + src1[ox0b] as u16 + 1) >> 1) as u8;
-            let g10 = ((src1[ox0a + 1] as u16 + src1[ox0b + 1] as u16 + 1) >> 1) as u8;
-            let r10 = ((src1[ox0a + 2] as u16 + src1[ox0b + 2] as u16 + 1) >> 1) as u8;
-
-            let b11 = ((src1[ox1a] as u16 + src1[ox1b] as u16 + 1) >> 1) as u8;
-            let g11 = ((src1[ox1a + 1] as u16 + src1[ox1b + 1] as u16 + 1) >> 1) as u8;
-            let r11 = ((src1[ox1a + 2] as u16 + src1[ox1b + 2] as u16 + 1) >> 1) as u8;
+            // 2x2 box average per destination pixel reduces both horizontal and vertical aliasing
+            // on thin desktop text during CPU fallback downscaling.
+            let (r00, g00, b00) = avg2x2_bgra(src0a, src0b, ox0a, ox0b);
+            let (r01, g01, b01) = avg2x2_bgra(src0a, src0b, ox1a, ox1b);
+            let (r10, g10, b10) = avg2x2_bgra(src1a, src1b, ox0a, ox0b);
+            let (r11, g11, b11) = avg2x2_bgra(src1a, src1b, ox1a, ox1b);
 
             dst_y0[x0] = rgb_to_y(r00, g00, b00);
             dst_y0[x1] = rgb_to_y(r01, g01, b01);
@@ -643,5 +647,23 @@ mod tests {
             convert_bgra_scaled_band(&bgra, sh, stride, dw, dh, &x_map, 0, dh / 2, ey, euv);
             assert_eq!(got, expected, "scaled mismatch at {sw}x{sh}->{dw}x{dh}");
         }
+    }
+
+    #[test]
+    fn scaled_nv12_preserves_thin_horizontal_line_via_vertical_average() {
+        // White 8x8 frame with a 1px black line on odd row y=1 (skipped by point sampling sy0=0).
+        let (sw, sh, dw, dh) = (8usize, 8usize, 4usize, 4usize);
+        let stride = sw * 4;
+        let mut bgra = vec![255u8; stride * sh];
+        for x in 0..sw {
+            let off = stride + x * 4;
+            bgra[off] = 0;
+            bgra[off + 1] = 0;
+            bgra[off + 2] = 0;
+        }
+        let mut out = Vec::new();
+        bgra_to_nv12_scaled(&bgra, sw, sh, stride, dw, dh, &mut out).unwrap();
+        // Destination row 0 blends source rows 0 (white=255) and 1 (black=0) -> gray (~128 -> Y<180).
+        assert!(out[0] < 180, "expected vertical average to retain row 1 line, got Y={}", out[0]);
     }
 }

@@ -1,6 +1,44 @@
 use crate::capture::{CaptureBounds, CapturedFrame, ScreenCapturer};
 use crate::error::HostError;
 
+/// Use per-dirty-rect GPU→staging copies when total dirty area stays below 30% of the frame.
+const PARTIAL_DIRTY_AREA_PCT: u64 = 30;
+
+/// Computes clamped partial dirty-rect boxes when `has_last_bgra` is true and total dirty area
+/// stays strictly below [`PARTIAL_DIRTY_AREA_PCT`] of the frame. Returning `None` when
+/// `has_last_bgra` is false prevents copying small rects into stale/uninitialized staging memory.
+pub(crate) fn compute_partial_dirty_boxes(
+    has_last_bgra: bool,
+    rects: Option<&[(i32, i32, i32, i32)]>,
+    max_w: u32,
+    max_h: u32,
+) -> Option<Vec<(u32, u32, u32, u32)>> {
+    if !has_last_bgra {
+        return None;
+    }
+    let rects = rects?;
+    let total_pixels = (max_w as u64).saturating_mul(max_h as u64).max(1);
+    let mut boxes = Vec::with_capacity(rects.len());
+    let mut area: u64 = 0;
+    for &(l, t, r, b) in rects {
+        let cl = l.max(0) as u32;
+        let ct = t.max(0) as u32;
+        let cr = (r.max(0) as u32).min(max_w);
+        let cb = (b.max(0) as u32).min(max_h);
+        if cr > cl && cb > ct {
+            area = area.saturating_add((cr - cl) as u64 * (cb - ct) as u64);
+            boxes.push((cl, ct, cr, cb));
+        }
+    }
+    if !boxes.is_empty()
+        && area.saturating_mul(100) < total_pixels.saturating_mul(PARTIAL_DIRTY_AREA_PCT)
+    {
+        Some(boxes)
+    } else {
+        None
+    }
+}
+
 #[cfg(windows)]
 mod win_impl {
     use std::sync::Arc;
@@ -34,8 +72,6 @@ mod win_impl {
     const MAX_INITIAL_EMPTY_PRESENT_SKIPS: u8 = 5;
     const BGRA_POOL_LEN: usize = 4;
     const GPU_RING_LEN: usize = 6;
-    /// Use per-dirty-rect GPU→staging copies when total dirty area stays below 30% of the frame.
-    const PARTIAL_DIRTY_AREA_PCT: u64 = 30;
 
     pub struct DxgiCapturer {
         monitor_index: u32,
@@ -56,6 +92,8 @@ mod win_impl {
         bgra_pool: Vec<std::sync::Arc<Vec<u8>>>,
         gpu_ring: Vec<Arc<GpuCapturedSurface>>,
         gpu_bind_flags: Option<u32>,
+        gpu_ring_unsupported: bool,
+        last_dim_mismatch: Option<(u32, u32)>,
         zero_copy_gpu: bool,
         meta_buf: Vec<u8>,
         has_desktop_image: bool,
@@ -95,6 +133,8 @@ mod win_impl {
                     bgra_pool: Vec::with_capacity(BGRA_POOL_LEN),
                     gpu_ring: Vec::with_capacity(GPU_RING_LEN),
                     gpu_bind_flags: None,
+                    gpu_ring_unsupported: false,
+                    last_dim_mismatch: None,
                     zero_copy_gpu: false,
                     meta_buf: Vec::new(),
                     has_desktop_image: false,
@@ -104,6 +144,9 @@ mod win_impl {
         }
 
         unsafe fn acquire_gpu_ring_slot(&mut self) -> Option<Arc<GpuCapturedSurface>> {
+            if self.gpu_ring_unsupported {
+                return None;
+            }
             if let Some(slot) = self
                 .gpu_ring
                 .iter()
@@ -205,6 +248,12 @@ mod win_impl {
                     }
                 }
             }
+            if self.gpu_bind_flags.is_none() {
+                tracing::debug!(
+                    "DXGI GPU ring unavailable (ID3D11VideoDevice/VPIV unsupported); caching fallback to staging"
+                );
+                self.gpu_ring_unsupported = true;
+            }
             None
         }
 
@@ -259,6 +308,7 @@ mod win_impl {
                 self.bgra_pool.clear();
                 self.gpu_ring.clear();
                 self.gpu_bind_flags = None;
+                self.gpu_ring_unsupported = false;
                 self.has_desktop_image = false;
                 self.empty_present_skips = 0;
                 Ok(())
@@ -573,8 +623,10 @@ mod win_impl {
 
                     // Outcome distinguishes real frames (`Some(frame)`), early non-image skips
                     // (`Ok(None)` with `early_skip = true`, retry within the same frame slot),
-                    // and terminal skips (`early_skip = false`).
+                    // terminal skips (`early_skip = false`), and mode/dimension mismatches that
+                    // require `recreate()` strictly after `ReleaseFrame()`.
                     let mut early_skip = false;
+                    let mut need_recreate = false;
                     let res = (|| -> Result<Option<CapturedFrame>, HostError> {
                         // Skip pure pointer/metadata updates (`LastPresentTime == 0 && AccumulatedFrames == 0`):
                         // - Before the first desktop present, the DXGI surface can be uninitialized all-black.
@@ -663,8 +715,38 @@ mod win_impl {
                             .map_err(|e| HostError::Capture(format!("resource cast to Texture2D: {e}")))?;
                         let mut gpu_desc = D3D11_TEXTURE2D_DESC::default();
                         gpu_tex.GetDesc(&mut gpu_desc);
-                        let max_w = (self.width as u32).min(gpu_desc.Width);
-                        let max_h = (self.height as u32).min(gpu_desc.Height);
+                        if gpu_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+                            return Err(HostError::Capture(format!(
+                                "unsupported DXGI desktop format {:?} (expected B8G8R8A8_UNORM)",
+                                gpu_desc.Format
+                            )));
+                        }
+                        if gpu_desc.Width < 2
+                            || gpu_desc.Height < 2
+                            || (gpu_desc.Width & !1) != self.width as u32
+                            || (gpu_desc.Height & !1) != self.height as u32
+                        {
+                            let dims = (gpu_desc.Width, gpu_desc.Height);
+                            if self.last_dim_mismatch != Some(dims) {
+                                tracing::info!(
+                                    expected_w = self.width,
+                                    expected_h = self.height,
+                                    got_w = gpu_desc.Width,
+                                    got_h = gpu_desc.Height,
+                                    "DXGI output dimensions changed; recreating duplication"
+                                );
+                                self.last_dim_mismatch = Some(dims);
+                                need_recreate = true;
+                                return Ok(None);
+                            }
+                            return Err(HostError::Capture(format!(
+                                "DXGI output dimensions {}x{} persistently mismatch {}x{}",
+                                gpu_desc.Width, gpu_desc.Height, self.width, self.height
+                            )));
+                        }
+                        self.last_dim_mismatch = None;
+                        let max_w = self.width as u32;
+                        let max_h = self.height as u32;
                         if self.zero_copy_gpu {
                             if let Some(gpu_slot) = self.acquire_gpu_ring_slot() {
                                 let src_box = D3D11_BOX {
@@ -714,27 +796,12 @@ mod win_impl {
                                 return Ok(Some(frame));
                             }
                         }
-                        let total_pixels = (max_w as u64).saturating_mul(max_h as u64).max(1);
-                        let partial_boxes: Option<Vec<(u32, u32, u32, u32)>> =
-                            dirty_rects_only.as_ref().and_then(|rects| {
-                                let mut boxes = Vec::with_capacity(rects.len());
-                                let mut area: u64 = 0;
-                                for &(l, t, r, b) in rects {
-                                    let cl = l.max(0) as u32;
-                                    let ct = t.max(0) as u32;
-                                    let cr = (r.max(0) as u32).min(max_w);
-                                    let cb = (b.max(0) as u32).min(max_h);
-                                    if cr > cl && cb > ct {
-                                        area = area.saturating_add((cr - cl) as u64 * (cb - ct) as u64);
-                                        boxes.push((cl, ct, cr, cb));
-                                    }
-                                }
-                                if !boxes.is_empty() && area.saturating_mul(100) < total_pixels.saturating_mul(PARTIAL_DIRTY_AREA_PCT) {
-                                    Some(boxes)
-                                } else {
-                                    None
-                                }
-                            });
+                        let partial_boxes = compute_partial_dirty_boxes(
+                            self.last_bgra.is_some(),
+                            dirty_rects_only.as_deref(),
+                            max_w,
+                            max_h,
+                        );
 
                         if let Some(ref boxes) = partial_boxes {
                             for &(l, t, r, b) in boxes {
@@ -879,6 +946,10 @@ mod win_impl {
                     })();
 
                     let _ = self.duplication.ReleaseFrame();
+                    if need_recreate {
+                        self.recreate()?;
+                        return Ok(None);
+                    }
                     match res {
                         Ok(None) if early_skip && Instant::now() < deadline => continue,
                         other => return other,
@@ -923,5 +994,25 @@ impl ScreenCapturer for DxgiCapturer {
 
     fn capture_next(&mut self) -> Result<Option<CapturedFrame>, HostError> {
         Err(HostError::Capture("DxgiCapturer requires Windows".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_dirty_boxes_gated_on_last_bgra_and_area_threshold() {
+        let small = [(10, 10, 60, 60)];
+        // Without cached `last_bgra` (e.g. zero-copy fallback), partial copy MUST be disabled!
+        assert_eq!(compute_partial_dirty_boxes(false, Some(&small), 1920, 1080), None);
+        // With cached `last_bgra` and small dirty area (<30%), partial boxes are returned.
+        assert_eq!(
+            compute_partial_dirty_boxes(true, Some(&small), 1920, 1080),
+            Some(vec![(10, 10, 60, 60)])
+        );
+        // Large dirty area (>=30%) falls back to full-frame copy.
+        let large = [(0, 0, 1200, 1000)];
+        assert_eq!(compute_partial_dirty_boxes(true, Some(&large), 1920, 1080), None);
     }
 }

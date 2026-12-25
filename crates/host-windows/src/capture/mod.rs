@@ -734,7 +734,9 @@ impl ScreenCapturer for AutoCapturer {
 
         match self.inner.capture_next() {
             Ok(v) => Ok(v),
-            Err(HostError::AccessDenied(reason)) if self.inner.name() == "DxgiCapturer" => {
+            Err(HostError::AccessDenied(reason))
+                if self.mode == CaptureMode::Auto && self.inner.name() == "DxgiCapturer" =>
+            {
                 tracing::warn!(%reason, "DXGI hit E_ACCESSDENIED mid-capture, switching to WGC");
                 let fps = self.inner.fps();
                 let (w, h) = self.inner.dimensions();

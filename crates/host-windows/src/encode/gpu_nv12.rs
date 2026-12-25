@@ -24,13 +24,33 @@ mod win_impl {
         DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Media::MediaFoundation::{
-        IMF2DBuffer, IMFSample, MFCreateDXGISurfaceBuffer, MFCreateSample,
+        IMF2DBuffer, IMFMediaBuffer, IMFSample, MFCreateDXGISurfaceBuffer, MFCreateSample,
     };
 
     use crate::error::HostError;
 
-    // 6-slot VRAM ring keeps async hardware MFT queued inputs isolated from the next VideoProcessorBlt.
-    const NV12_RING_LEN: usize = 6;
+    // 8-slot VRAM ring keeps async hardware MFT queued inputs (including 4-attempt startup prefill)
+    // isolated from the next VideoProcessorBlt without overwriting in-flight surfaces.
+    const NV12_RING_LEN: usize = 8;
+
+    /// Reads the live COM reference count of `buf` via `AddRef` + `Release` without QueryInterface.
+    unsafe fn buffer_refcount(buf: &IMFMediaBuffer) -> u32 {
+        let raw = buf.as_raw();
+        if raw.is_null() {
+            return 0;
+        }
+        let vtbl = *(raw as *const *const windows::core::IUnknown_Vtbl);
+        let _ = ((*vtbl).AddRef)(raw);
+        ((*vtbl).Release)(raw)
+    }
+
+    struct Nv12RingSlot {
+        _nv12_tex: ID3D11Texture2D,
+        out_view: ID3D11VideoProcessorOutputView,
+        buffer: IMFMediaBuffer,
+        contig_len: u32,
+        baseline_refcount: u32,
+    }
 
     /// Hardware D3D11 `ID3D11VideoProcessor` converting `BGRA8` frames directly into a ring of
     /// `DXGI_FORMAT_NV12` VRAM textures in BT.709 limited-range color space for zero-readback
@@ -49,7 +69,7 @@ mod win_impl {
             usize,
             ID3D11VideoProcessorInputView,
         )>,
-        nv12_ring: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView, IMFSample)>,
+        nv12_ring: Vec<Nv12RingSlot>,
         ring_idx: usize,
         src_width: u32,
         src_height: u32,
@@ -274,8 +294,6 @@ mod win_impl {
                 let out_view = out_view.ok_or_else(|| {
                     HostError::Encode("CreateVideoProcessorOutputView returned None".into())
                 })?;
-                let sample = MFCreateSample()
-                    .map_err(|e| HostError::Encode(format!("MFCreateSample(DXGI) failed: {e}")))?;
                 let buffer =
                     MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &nv12_tex, 0, false)
                         .map_err(|e| {
@@ -287,10 +305,14 @@ mod win_impl {
                     .and_then(|b2d| b2d.GetContiguousLength().ok())
                     .unwrap_or((dw * dh * 3) / 2);
                 let _ = buffer.SetCurrentLength(contig_len);
-                sample
-                    .AddBuffer(&buffer)
-                    .map_err(|e| HostError::Encode(format!("AddBuffer(DXGI) failed: {e}")))?;
-                nv12_ring.push((nv12_tex, out_view, sample));
+                let baseline_refcount = buffer_refcount(&buffer).max(1);
+                nv12_ring.push(Nv12RingSlot {
+                    _nv12_tex: nv12_tex,
+                    out_view,
+                    buffer,
+                    contig_len,
+                    baseline_refcount,
+                });
             }
 
             Ok(Self {
@@ -325,26 +347,64 @@ mod win_impl {
             )
         }
 
-        /// Uploads BGRA bytes into the input texture, runs GPU `VideoProcessorBlt` (converting
-        /// `BGRA8 -> NV12` and scaling `(src_width, src_height) -> (dst_width, dst_height)`) into
-        /// the next NV12 VRAM texture, and wraps it into an `IMFSample` via `MFCreateDXGISurfaceBuffer`.
-        ///
-        /// # Safety
-        /// `bgra` must contain at least `src_stride * self.src_height` bytes with
-        /// `src_stride >= self.src_width * 4`, and Media Foundation must already be initialized (`MFStartup`).
-        pub(crate) unsafe fn convert_to_dxgi_sample(
-            &mut self,
-            bgra: &[u8],
-            src_stride: usize,
+        /// Finds an NV12 ring slot whose `IMFMediaBuffer` is no longer held by the async MFT,
+        /// briefly waiting up to 5 ms before failing so live VRAM surfaces are never aliased.
+        unsafe fn acquire_free_ring_slot(&mut self) -> Result<usize, HostError> {
+            let len = self.nv12_ring.len();
+            for wait_round in 0..6 {
+                for offset in 0..len {
+                    let idx = (self.ring_idx + offset) % len;
+                    let slot = &self.nv12_ring[idx];
+                    if buffer_refcount(&slot.buffer) <= slot.baseline_refcount {
+                        self.ring_idx = (idx + 1) % len;
+                        return Ok(idx);
+                    }
+                }
+                if wait_round < 5 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+            Err(HostError::Encode(
+                "NV12 VRAM ring exhausted (all slots still in flight in async MFT)".into(),
+            ))
+        }
+
+        /// Builds a fresh `IMFSample` wrapper around `slot` so in-flight samples never have their
+        /// timestamps mutated or get re-submitted to `ProcessInput`.
+        unsafe fn build_sample_for_slot(
+            &self,
+            slot_idx: usize,
             pts_100ns: i64,
             duration_100ns: i64,
         ) -> Result<IMFSample, HostError> {
+            let slot = &self.nv12_ring[slot_idx];
+            let _ = slot.buffer.SetCurrentLength(slot.contig_len);
+            let sample = MFCreateSample()
+                .map_err(|e| HostError::Encode(format!("MFCreateSample(DXGI) failed: {e}")))?;
+            sample
+                .AddBuffer(&slot.buffer)
+                .map_err(|e| HostError::Encode(format!("AddBuffer(DXGI) failed: {e}")))?;
+            sample
+                .SetSampleTime(pts_100ns)
+                .map_err(|e| HostError::Encode(format!("SetSampleTime(DXGI) failed: {e}")))?;
+            sample
+                .SetSampleDuration(duration_100ns)
+                .map_err(|e| HostError::Encode(format!("SetSampleDuration(DXGI) failed: {e}")))?;
+            Ok(sample)
+        }
+
+        /// Uploads CPU BGRA bytes once into `self.bgra_upload` so async prefill retries can call
+        /// [`Self::convert_uploaded_to_nv12_sample`] without repeating the PCIe upload.
+        pub(crate) unsafe fn upload_bgra(
+            &self,
+            bgra: &[u8],
+            src_stride: usize,
+        ) -> Result<(), HostError> {
             let row_bytes = (self.src_width as usize) * 4;
             let h = self.src_height as usize;
             if src_stride < row_bytes || bgra.len() < src_stride.saturating_mul(h) {
                 return Err(HostError::Encode("GPU BGRA buffer too small".into()));
             }
-
             self.context.UpdateSubresource(
                 &self.bgra_upload,
                 0,
@@ -353,11 +413,17 @@ mod win_impl {
                 src_stride as u32,
                 0,
             );
+            Ok(())
+        }
 
-            let slot = self.ring_idx % self.nv12_ring.len();
-            self.ring_idx = self.ring_idx.wrapping_add(1);
-            let (ref _nv12_tex, ref nv12_out_view, ref sample) = self.nv12_ring[slot];
-
+        /// Converts the previously uploaded `self.bgra_upload` into the next free NV12 ring slot
+        /// and returns a freshly created `IMFSample`.
+        pub(crate) unsafe fn convert_uploaded_to_nv12_sample(
+            &mut self,
+            pts_100ns: i64,
+            duration_100ns: i64,
+        ) -> Result<IMFSample, HostError> {
+            let slot_idx = self.acquire_free_ring_slot()?;
             let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
                 OutputIndex: 0,
@@ -373,7 +439,7 @@ mod win_impl {
             }];
             let blt_res = self.video_context.VideoProcessorBlt(
                 &self.processor,
-                nv12_out_view,
+                &self.nv12_ring[slot_idx].out_view,
                 0,
                 &streams,
             );
@@ -382,13 +448,25 @@ mod win_impl {
             std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurfaceRight);
             blt_res.map_err(|e| HostError::Encode(format!("VideoProcessorBlt failed: {e}")))?;
 
-            sample
-                .SetSampleTime(pts_100ns)
-                .map_err(|e| HostError::Encode(format!("SetSampleTime(DXGI) failed: {e}")))?;
-            sample
-                .SetSampleDuration(duration_100ns)
-                .map_err(|e| HostError::Encode(format!("SetSampleDuration(DXGI) failed: {e}")))?;
-            Ok(sample.clone())
+            self.build_sample_for_slot(slot_idx, pts_100ns, duration_100ns)
+        }
+
+        /// Uploads BGRA bytes into the input texture, runs GPU `VideoProcessorBlt` (converting
+        /// `BGRA8 -> NV12` and scaling `(src_width, src_height) -> (dst_width, dst_height)`) into
+        /// the next free NV12 VRAM texture, and wraps it into a fresh `IMFSample`.
+        ///
+        /// # Safety
+        /// `bgra` must contain at least `src_stride * self.src_height` bytes with
+        /// `src_stride >= self.src_width * 4`, and Media Foundation must already be initialized (`MFStartup`).
+        pub(crate) unsafe fn convert_to_dxgi_sample(
+            &mut self,
+            bgra: &[u8],
+            src_stride: usize,
+            pts_100ns: i64,
+            duration_100ns: i64,
+        ) -> Result<IMFSample, HostError> {
+            self.upload_bgra(bgra, src_stride)?;
+            self.convert_uploaded_to_nv12_sample(pts_100ns, duration_100ns)
         }
 
         /// Runs GPU `VideoProcessorBlt` directly from a caller-owned D3D11 BGRA8 texture on the
@@ -451,10 +529,7 @@ mod win_impl {
                 view
             };
 
-            let slot = self.ring_idx % self.nv12_ring.len();
-            self.ring_idx = self.ring_idx.wrapping_add(1);
-            let (ref _nv12_tex, ref nv12_out_view, ref sample) = self.nv12_ring[slot];
-
+            let slot_idx = self.acquire_free_ring_slot()?;
             let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
                 OutputIndex: 0,
@@ -470,7 +545,7 @@ mod win_impl {
             }];
             let blt_res = self.video_context.VideoProcessorBlt(
                 &self.processor,
-                nv12_out_view,
+                &self.nv12_ring[slot_idx].out_view,
                 0,
                 &streams,
             );
@@ -480,13 +555,7 @@ mod win_impl {
                 HostError::Encode(format!("VideoProcessorBlt(shared zero-copy) failed: {e}"))
             })?;
 
-            sample
-                .SetSampleTime(pts_100ns)
-                .map_err(|e| HostError::Encode(format!("SetSampleTime(DXGI) failed: {e}")))?;
-            sample
-                .SetSampleDuration(duration_100ns)
-                .map_err(|e| HostError::Encode(format!("SetSampleDuration(DXGI) failed: {e}")))?;
-            Ok(sample.clone())
+            self.build_sample_for_slot(slot_idx, pts_100ns, duration_100ns)
         }
     }
 }

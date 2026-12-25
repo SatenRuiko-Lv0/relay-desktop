@@ -266,20 +266,20 @@ impl HostFlowBridge {
     /// Control stream.
     pub fn on_control_rtt_sample(&mut self, last_rtt_ms: u64, now_ms: u64) -> FlowDecision {
         self.last_now_ms = self.last_now_ms.max(now_ms);
-        if last_rtt_ms == 0 {
-            return self.map_decision(self.qos.snapshot());
-        }
+        // `SessionEvent::StatsUpdated` is emitted only on real PONG replies, so 0 means sub-ms
+        // LAN RTT (< 1 ms); clamp to 1 ms instead of dropping the sample.
+        let sample_ms = last_rtt_ms.max(1);
         let media_idle = self
             .last_media_ack_at_ms
             .is_none_or(|t| now_ms.saturating_sub(t) >= CONTROL_RTT_FALLBACK_IDLE_MS)
             && self.sent_video_frames.is_empty();
         if self.ewma_rtt_ms == 0 {
-            self.record_display_rtt(last_rtt_ms);
+            self.record_display_rtt(sample_ms);
         }
         let decision = if media_idle {
-            let d = self.qos.on_rtt_sample(last_rtt_ms, now_ms);
+            let d = self.qos.on_rtt_sample(sample_ms, now_ms);
             if d.evaluated {
-                self.record_display_rtt(last_rtt_ms);
+                self.record_display_rtt(sample_ms);
             }
             d
         } else {
@@ -892,5 +892,15 @@ mod tests {
             "expected WAN interactive startup FPS >= 30, got {}",
             bridge.target_fps()
         );
+    }
+
+    #[test]
+    fn sub_ms_control_rtt_sample_clamps_to_1ms() {
+        let mut bridge = HostFlowBridge::new(FlowConfig::default()).unwrap();
+        bridge.apply_direct_path_profile(DirectPathKind::LanDirect);
+        bridge.on_control_rtt_sample(0, 1_000);
+        assert_eq!(bridge.raw_rtt_ms(), 1);
+        assert_eq!(bridge.ewma_rtt_ms(), 1);
+        assert_eq!(bridge.baseline_rtt_ms(), 1);
     }
 }

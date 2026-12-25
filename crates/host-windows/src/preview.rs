@@ -331,32 +331,16 @@ mod wic_ctx {
 }
 
 #[cfg(windows)]
-fn scale_bgra_to_bgr24_wic(
-    src: &[u8],
-    src_w: u32,
-    src_h: u32,
-    src_stride: usize,
+fn scale_wic_bitmap_to_bgr24(
+    factory: &windows::Win32::Graphics::Imaging::IWICImagingFactory,
+    src_bmp: &windows::Win32::Graphics::Imaging::IWICBitmap,
     dst_w: u32,
     dst_h: u32,
 ) -> Result<Vec<u8>, HostError> {
     use windows::Win32::Graphics::Imaging::{
-        GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone,
-        WICBitmapInterpolationModeFant, WICBitmapInterpolationModeHighQualityCubic,
-        WICBitmapPaletteTypeCustom,
+        GUID_WICPixelFormat24bppBGR, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
+        WICBitmapInterpolationModeHighQualityCubic, WICBitmapPaletteTypeCustom,
     };
-
-    let sw = src_w.max(1) as usize;
-    let sh = src_h.max(1) as usize;
-    let min_row = sw
-        .checked_mul(4)
-        .ok_or_else(|| HostError::Capture("preview source row overflow".into()))?;
-    let needed = src_stride
-        .checked_mul(sh - 1)
-        .and_then(|v| v.checked_add(min_row))
-        .ok_or_else(|| HostError::Capture("preview source size overflow".into()))?;
-    if src_stride < min_row || src.len() < needed || src_stride > u32::MAX as usize {
-        return Err(HostError::Capture("invalid preview source buffer".into()));
-    }
     let dw = dst_w.max(2);
     let dh = dst_h.max(2);
     let dst_stride = dw
@@ -365,30 +349,18 @@ fn scale_bgra_to_bgr24_wic(
     let dst_len = (dst_stride as usize)
         .checked_mul(dh as usize)
         .ok_or_else(|| HostError::Capture("preview dst size overflow".into()))?;
-
-    wic_ctx::with_wic_factory(|factory| unsafe {
-        let src_bmp = factory
-            .CreateBitmapFromMemory(
-                src_w,
-                src_h,
-                &GUID_WICPixelFormat32bppBGRA,
-                src_stride as u32,
-                &src[..needed],
-            )
-            .map_err(|e| HostError::Capture(format!("WIC CreateBitmapFromMemory failed: {e}")))?;
-
+    unsafe {
         let scaler = factory
             .CreateBitmapScaler()
             .map_err(|e| HostError::Capture(format!("WIC CreateBitmapScaler failed: {e}")))?;
         if scaler
-            .Initialize(&src_bmp, dw, dh, WICBitmapInterpolationModeFant)
+            .Initialize(src_bmp, dw, dh, WICBitmapInterpolationModeFant)
             .is_err()
         {
             scaler
-                .Initialize(&src_bmp, dw, dh, WICBitmapInterpolationModeHighQualityCubic)
+                .Initialize(src_bmp, dw, dh, WICBitmapInterpolationModeHighQualityCubic)
                 .map_err(|e| HostError::Capture(format!("WIC scaler Initialize failed: {e}")))?;
         }
-
         let converter = factory
             .CreateFormatConverter()
             .map_err(|e| HostError::Capture(format!("WIC CreateFormatConverter failed: {e}")))?;
@@ -408,6 +380,124 @@ fn scale_bgra_to_bgr24_wic(
             .CopyPixels(std::ptr::null(), dst_stride, &mut bgr24)
             .map_err(|e| HostError::Capture(format!("WIC CopyPixels failed: {e}")))?;
         Ok(bgr24)
+    }
+}
+
+/// Caches materialized CPU BGRA pixels (and on Windows, a single `IWICBitmap` upload) across
+/// every quality/resolution ladder step so `CreateBitmapFromMemory` runs at most once per frame.
+struct PreparedPreviewSource {
+    bgra: Arc<Vec<u8>>,
+    sw: u32,
+    sh: u32,
+    stride: usize,
+    #[cfg(windows)]
+    wic_bmp: Option<windows::Win32::Graphics::Imaging::IWICBitmap>,
+}
+
+impl PreparedPreviewSource {
+    fn from_frame(frame: &CapturedFrame) -> Result<Option<Self>, HostError> {
+        let bgra = frame.ensure_cpu_bgra()?;
+        let sw = frame.width as u32;
+        let sh = frame.height as u32;
+        let stride = if frame.bgra.is_empty() {
+            (sw as usize) * 4
+        } else {
+            frame.stride
+        };
+        if is_captured_frame_black(&bgra, sw, sh, stride) {
+            return Ok(None);
+        }
+        #[cfg(windows)]
+        let wic_bmp = {
+            use windows::Win32::Graphics::Imaging::GUID_WICPixelFormat32bppBGRA;
+            let sw_u = sw.max(1) as usize;
+            let sh_u = sh.max(1) as usize;
+            let min_row = sw_u.saturating_mul(4);
+            let needed = stride
+                .checked_mul(sh_u - 1)
+                .and_then(|v| v.checked_add(min_row));
+            if stride >= min_row
+                && stride <= u32::MAX as usize
+                && needed.is_some_and(|n| bgra.len() >= n)
+            {
+                let need = needed.unwrap();
+                wic_ctx::with_wic_factory(|factory| unsafe {
+                    factory
+                        .CreateBitmapFromMemory(
+                            sw,
+                            sh,
+                            &GUID_WICPixelFormat32bppBGRA,
+                            stride as u32,
+                            &bgra[..need],
+                        )
+                        .map_err(|e| {
+                            HostError::Capture(format!("WIC CreateBitmapFromMemory failed: {e}"))
+                        })
+                })
+                .ok()
+            } else {
+                None
+            }
+        };
+        Ok(Some(Self {
+            bgra,
+            sw,
+            sh,
+            stride,
+            #[cfg(windows)]
+            wic_bmp,
+        }))
+    }
+
+    fn scale_to_bgr24(&self, dst_w: u32, dst_h: u32) -> Vec<u8> {
+        #[cfg(windows)]
+        if let Some(ref bmp) = self.wic_bmp {
+            if let Ok(buf) =
+                wic_ctx::with_wic_factory(|factory| scale_wic_bitmap_to_bgr24(factory, bmp, dst_w, dst_h))
+            {
+                return buf;
+            }
+        }
+        let scaled_bgra =
+            downscale_bgra_to_preview(&self.bgra, self.sw, self.sh, self.stride, dst_w, dst_h);
+        bgra_to_bgr24(&scaled_bgra, dst_w, dst_h)
+    }
+}
+
+#[cfg(windows)]
+fn scale_bgra_to_bgr24_wic(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    src_stride: usize,
+    dst_w: u32,
+    dst_h: u32,
+) -> Result<Vec<u8>, HostError> {
+    use windows::Win32::Graphics::Imaging::GUID_WICPixelFormat32bppBGRA;
+
+    let sw = src_w.max(1) as usize;
+    let sh = src_h.max(1) as usize;
+    let min_row = sw
+        .checked_mul(4)
+        .ok_or_else(|| HostError::Capture("preview source row overflow".into()))?;
+    let needed = src_stride
+        .checked_mul(sh - 1)
+        .and_then(|v| v.checked_add(min_row))
+        .ok_or_else(|| HostError::Capture("preview source size overflow".into()))?;
+    if src_stride < min_row || src.len() < needed || src_stride > u32::MAX as usize {
+        return Err(HostError::Capture("invalid preview source buffer".into()));
+    }
+    wic_ctx::with_wic_factory(|factory| unsafe {
+        let src_bmp = factory
+            .CreateBitmapFromMemory(
+                src_w,
+                src_h,
+                &GUID_WICPixelFormat32bppBGRA,
+                src_stride as u32,
+                &src[..needed],
+            )
+            .map_err(|e| HostError::Capture(format!("WIC CreateBitmapFromMemory failed: {e}")))?;
+        scale_wic_bitmap_to_bgr24(factory, &src_bmp, dst_w, dst_h)
     })
 }
 
@@ -564,24 +654,19 @@ pub fn encode_bgra_to_jpeg(
     encode_bgr24_to_jpeg(&bgr24, w, h, quality)
 }
 
-fn encode_frame_with_ladder(
-    frame: &CapturedFrame,
+fn encode_prepared_with_ladder(
+    src: &PreparedPreviewSource,
     ladder: &[(u32, u32, f32)],
     budget: usize,
 ) -> Result<Option<(u16, u16, Vec<u8>)>, HostError> {
-    let sw = frame.width as u32;
-    let sh = frame.height as u32;
-    if is_captured_frame_black(&frame.bgra, sw, sh, frame.stride) {
-        return Ok(None);
-    }
     let mut cached_dims: Option<(u32, u32, Vec<u8>)> = None;
     let mut last_attempt: Option<(u16, u16, Vec<u8>)> = None;
     for &(max_w, max_h, q) in ladder {
-        let (dw, dh) = compute_preview_dims_capped(sw, sh, max_w, max_h);
+        let (dw, dh) = compute_preview_dims_capped(src.sw, src.sh, max_w, max_h);
         let bgr = match cached_dims.as_ref() {
             Some((cw, ch, buf)) if *cw == dw && *ch == dh => buf,
             _ => {
-                let scaled = scale_bgra_to_bgr24_hq(&frame.bgra, sw, sh, frame.stride, dw, dh);
+                let scaled = src.scale_to_bgr24(dw, dh);
                 cached_dims = Some((dw, dh, scaled));
                 &cached_dims.as_ref().unwrap().2
             }
@@ -594,6 +679,17 @@ fn encode_frame_with_ladder(
         }
     }
     Ok(last_attempt)
+}
+
+fn encode_frame_with_ladder(
+    frame: &CapturedFrame,
+    ladder: &[(u32, u32, f32)],
+    budget: usize,
+) -> Result<Option<(u16, u16, Vec<u8>)>, HostError> {
+    let Some(src) = PreparedPreviewSource::from_frame(frame)? else {
+        return Ok(None);
+    };
+    encode_prepared_with_ladder(&src, ladder, budget)
 }
 
 /// Downscales a captured BGRA frame with WIC Fant interpolation, filters out pure-black/screen-off
@@ -782,10 +878,12 @@ pub fn encode_captured_frames_to_multi_preview_with_policy(
     };
 
     let mut entries: Vec<DecodedMultiPreviewEntry> = Vec::with_capacity(count);
-    let mut surviving_inputs: Vec<&MonitorPreviewInput> = Vec::with_capacity(count);
+    let mut surviving_sources: Vec<PreparedPreviewSource> = Vec::with_capacity(count);
     for input in &sorted {
-        let Some((_dw, _dh, jpeg)) = encode_frame_with_ladder(&input.frame, ladder, per_budget)?
-        else {
+        let Some(src) = PreparedPreviewSource::from_frame(&input.frame)? else {
+            continue;
+        };
+        let Some((_dw, _dh, jpeg)) = encode_prepared_with_ladder(&src, ladder, per_budget)? else {
             continue;
         };
         let orig_w = if input.orig_width > 0 {
@@ -805,14 +903,46 @@ pub fn encode_captured_frames_to_multi_preview_with_policy(
             orig_height: orig_h,
             jpeg,
         });
-        surviving_inputs.push(input);
+        surviving_sources.push(src);
     }
 
     if entries.is_empty() {
         return Ok(None);
     }
     if entries.len() == 1 {
-        return encode_captured_frame_to_preview_with_policy(&surviving_inputs[0].frame, policy);
+        let hard_cap = policy.effective_hard_cap();
+        let soft_cap = hard_cap.saturating_sub(if hard_cap >= 200 * 1024 {
+            8 * 1024
+        } else {
+            6 * 1024
+        });
+        let single_ladder: &[(u32, u32, f32)] = if hard_cap >= 200 * 1024 {
+            match policy.quality {
+                PreviewQualityPreset::Ultra => &[
+                    (1120, 700, 0.86),
+                    (960, 600, 0.80),
+                    (800, 500, 0.72),
+                    (640, 400, 0.58),
+                ],
+                _ => &[
+                    (960, 600, 0.80),
+                    (960, 600, 0.68),
+                    (800, 500, 0.60),
+                    (640, 400, 0.48),
+                ],
+            }
+        } else {
+            &[(640, 360, 0.66), (640, 360, 0.50), (512, 320, 0.40)]
+        };
+        let Some((dw, dh, jpeg)) =
+            encode_prepared_with_ladder(&surviving_sources[0], single_ladder, soft_cap)?
+        else {
+            return Ok(None);
+        };
+        if jpeg.len() > hard_cap {
+            return Ok(None);
+        }
+        return Ok(Some((dw, dh, jpeg)));
     }
 
     let mut packed = pack_multi_preview_container(&entries);
@@ -826,12 +956,10 @@ pub fn encode_captured_frames_to_multi_preview_with_policy(
             (208, 130, 0.20),
         ];
         for &(ew, eh, eq) in emergency_tiers {
-            let mut shrunk = Vec::with_capacity(surviving_inputs.len());
-            for (idx, input) in surviving_inputs.iter().enumerate() {
-                let sw = input.frame.width as u32;
-                let sh = input.frame.height as u32;
-                let (dw, dh) = compute_preview_dims_capped(sw, sh, ew, eh);
-                let bgr = scale_bgra_to_bgr24_hq(&input.frame.bgra, sw, sh, input.frame.stride, dw, dh);
+            let mut shrunk = Vec::with_capacity(surviving_sources.len());
+            for (idx, src) in surviving_sources.iter().enumerate() {
+                let (dw, dh) = compute_preview_dims_capped(src.sw, src.sh, ew, eh);
+                let bgr = src.scale_to_bgr24(dw, dh);
                 let jpeg = encode_bgr24_to_jpeg(&bgr, dw, dh, eq)?;
                 shrunk.push(DecodedMultiPreviewEntry {
                     monitor_index: entries[idx].monitor_index,

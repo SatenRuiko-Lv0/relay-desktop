@@ -17,7 +17,8 @@ mod win_impl {
     use windows::core::{factory, IInspectable, Interface};
     use windows::Foundation::TypedEventHandler;
     use windows::Graphics::Capture::{
-        Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+        Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem,
+        GraphicsCaptureSession,
     };
     use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
     use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -38,13 +39,57 @@ mod win_impl {
         CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
     };
     use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-    use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
+    use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 
     use super::*;
     use crate::capture::enumerate_win32_monitors;
     use crate::pipeline::{check_strided_then_full_rows, hash_frame_bytes};
 
     const BGRA_POOL_LEN: usize = 2;
+
+    /// Balances `RoInitialize(RO_INIT_MULTITHREADED)` with `RoUninitialize()` on drop (including
+    /// early init errors). Kept as the last field of `WgcCapturer` so all WinRT objects release
+    /// before WinRT uninitializes.
+    struct RoInitGuard(bool);
+
+    impl RoInitGuard {
+        fn init_mta() -> Self {
+            // In `windows` 0.61, both S_OK (0) and S_FALSE (1) map to `Ok(())` and require a
+            // matching `RoUninitialize()`; RPC_E_CHANGED_MODE maps to `Err(_)` and must not.
+            Self(unsafe { RoInitialize(RO_INIT_MULTITHREADED).is_ok() })
+        }
+    }
+
+    impl Drop for RoInitGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe {
+                    RoUninitialize();
+                }
+            }
+        }
+    }
+
+    /// Ensures `Direct3D11CaptureFrame::Close()` executes on every early return or `?` error path.
+    struct FrameCloseGuard<'a>(Option<&'a Direct3D11CaptureFrame>);
+
+    impl<'a> FrameCloseGuard<'a> {
+        fn new(frame: &'a Direct3D11CaptureFrame) -> Self {
+            Self(Some(frame))
+        }
+
+        fn close_now(&mut self) {
+            if let Some(frame) = self.0.take() {
+                let _ = frame.Close();
+            }
+        }
+    }
+
+    impl Drop for FrameCloseGuard<'_> {
+        fn drop(&mut self) {
+            self.close_now();
+        }
+    }
 
     pub struct WgcCapturer {
         device: ID3D11Device,
@@ -66,6 +111,7 @@ mod win_impl {
         last_hash: Option<u64>,
         last_bgra: Option<std::sync::Arc<Vec<u8>>>,
         bgra_pool: Vec<std::sync::Arc<Vec<u8>>>,
+        _ro_guard: RoInitGuard,
     }
 
     // SAFETY: `WgcCapturer` is only ever moved across thread boundaries while exclusively owned
@@ -90,9 +136,7 @@ mod win_impl {
             if fps == 0 {
                 return Err(HostError::Capture("WgcCapturer fps must be > 0".into()));
             }
-            unsafe {
-                let _ = RoInitialize(RO_INIT_MULTITHREADED);
-            }
+            let ro_guard = RoInitGuard::init_mta();
             let supported = GraphicsCaptureSession::IsSupported()
                 .map_err(|e| HostError::Capture(format!("GraphicsCaptureSession::IsSupported failed: {e}")))?;
             if !supported {
@@ -217,6 +261,7 @@ mod win_impl {
                     last_hash: None,
                     last_bgra: None,
                     bgra_pool: Vec::with_capacity(BGRA_POOL_LEN),
+                    _ro_guard: ro_guard,
                 })
             }
         }
@@ -342,17 +387,18 @@ mod win_impl {
                 return Ok(None);
             };
 
+            let mut frame_guard = FrameCloseGuard::new(&frame);
             let content_size = frame
                 .ContentSize()
                 .map_err(|e| HostError::Capture(format!("WGC frame.ContentSize failed: {e}")))?;
             if content_size.Width <= 0 || content_size.Height <= 0 {
-                let _ = frame.Close();
+                frame_guard.close_now();
                 return Ok(None);
             }
             if content_size.Width != self.content_size.Width
                 || content_size.Height != self.content_size.Height
             {
-                let _ = frame.Close();
+                frame_guard.close_now();
                 self.pool
                     .Recreate(
                         &self.winrt_device,
@@ -447,7 +493,7 @@ mod win_impl {
                     0,
                     Some(&src_box),
                 );
-                let _ = frame.Close();
+                frame_guard.close_now();
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 self.context
                     .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))

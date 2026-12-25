@@ -30,7 +30,10 @@ fn downmix_frame_to_stereo(frame: &[f32], src_channels: usize) -> (f32, f32) {
     match src_channels {
         1 => (frame[0], frame[0]),
         2 => (frame[0], frame[1]),
-        3 => (frame[0] + 0.707 * frame[2], frame[1] + 0.707 * frame[2]),
+        3 => (
+            (frame[0] + 0.707 * frame[2]).clamp(-1.0, 1.0),
+            (frame[1] + 0.707 * frame[2]).clamp(-1.0, 1.0),
+        ),
         4 => (
             (frame[0] + 0.707 * frame[2]).clamp(-1.0, 1.0),
             (frame[1] + 0.707 * frame[3]).clamp(-1.0, 1.0),
@@ -119,6 +122,12 @@ pub fn downmix_and_resample_to_48k_stereo_f32(
         return;
     }
 
+    if src_rate >= 64_000 {
+        let passes = (src_rate / AUDIO_SAMPLE_RATE).clamp(1, 3) as usize;
+        let mut prev_state = [[0.0f32; 2]; 3];
+        apply_anti_alias_prefilter(&mut stereo_buf, passes, &mut prev_state, false);
+    }
+
     let dst_frames = ((src_frames as u64).saturating_mul(AUDIO_SAMPLE_RATE as u64) / src_rate as u64)
         .max(1) as usize;
     out.reserve(dst_frames * 2);
@@ -137,11 +146,44 @@ pub fn downmix_and_resample_to_48k_stereo_f32(
     }
 }
 
+/// Applies `passes` cascaded causal 2-tap `[0.5, 0.5]` anti-alias prefilter stages in-place
+/// on interleaved stereo frames before downsampling from `>= 64 kHz` (e.g. `96 kHz` / `192 kHz`).
+/// DC gain is exact `1.0` and Nyquist (`+1, -1`) is nulled on the first pass.
+fn apply_anti_alias_prefilter(
+    stereo: &mut [f32],
+    passes: usize,
+    prev_state: &mut [[f32; 2]; 3],
+    carry_state: bool,
+) {
+    let frames = stereo.len() / 2;
+    if frames == 0 {
+        return;
+    }
+    let active = passes.clamp(1, 3);
+    for (stage, prev) in prev_state.iter_mut().take(active).enumerate() {
+        let mut p = if carry_state {
+            *prev
+        } else {
+            [stereo[0], stereo[1]]
+        };
+        for f in stereo.chunks_exact_mut(2) {
+            let cur = [f[0], f[1]];
+            f[0] = (cur[0] + p[0]) * 0.5;
+            f[1] = (cur[1] + p[1]) * 0.5;
+            p = cur;
+        }
+        let _ = stage;
+        *prev = p;
+    }
+}
+
 /// Stateful continuous-phase stereo linear resampler to `48 kHz` (eliminates packet-boundary
 /// clicks and fractional sample clock drift on 44.1 kHz / 96 kHz endpoints).
 pub struct StereoResampler {
     phase: f64,
     prev_tail: Option<[f32; 2]>,
+    prefilter_prev: [[f32; 2]; 3],
+    prefilter_primed: bool,
     stereo_scratch: Vec<f32>,
 }
 
@@ -156,6 +198,8 @@ impl StereoResampler {
         Self {
             phase: 0.0,
             prev_tail: None,
+            prefilter_prev: [[0.0; 2]; 3],
+            prefilter_primed: false,
             stereo_scratch: Vec::with_capacity(4096),
         }
     }
@@ -163,6 +207,8 @@ impl StereoResampler {
     pub fn reset(&mut self) {
         self.phase = 0.0;
         self.prev_tail = None;
+        self.prefilter_prev = [[0.0; 2]; 3];
+        self.prefilter_primed = false;
     }
 
     pub fn push_interleaved_f32(
@@ -196,6 +242,17 @@ impl StereoResampler {
         if src_rate == AUDIO_SAMPLE_RATE {
             out.extend_from_slice(&self.stereo_scratch);
             return;
+        }
+
+        if src_rate >= 64_000 {
+            let passes = (src_rate / AUDIO_SAMPLE_RATE).clamp(1, 3) as usize;
+            apply_anti_alias_prefilter(
+                &mut self.stereo_scratch,
+                passes,
+                &mut self.prefilter_prev,
+                self.prefilter_primed,
+            );
+            self.prefilter_primed = true;
         }
 
         let step = src_rate as f64 / AUDIO_SAMPLE_RATE as f64;
@@ -265,6 +322,31 @@ impl OpusStreamEncoder {
         self.silent_frames = 0;
     }
 
+    pub fn has_pending_fifo(&self) -> bool {
+        !self.fifo.is_empty()
+    }
+
+    /// Zero-pads and encodes any partial (`< 20 ms`) audio tail trapped in `fifo` when Windows
+    /// loopback halts packet delivery on silence, preventing clipped endings.
+    pub fn flush_tail_with_silence(
+        &mut self,
+        out_packets: &mut Vec<Vec<u8>>,
+    ) -> Result<(), HostError> {
+        const FRAME_FLOATS: usize = AUDIO_FRAME_SAMPLES_PER_CH * (AUDIO_CHANNELS as usize);
+        if self.fifo.is_empty() {
+            return Ok(());
+        }
+        if self.silent_frames >= SILENCE_HOLD_FRAMES {
+            self.fifo.clear();
+            return Ok(());
+        }
+        let rem = self.fifo.len() % FRAME_FLOATS;
+        if rem > 0 {
+            self.fifo.resize(self.fifo.len() + (FRAME_FLOATS - rem), 0.0);
+        }
+        self.push_48k_stereo_f32(&[], out_packets)
+    }
+
     /// Feeds interleaved `48 kHz` stereo `f32` samples and appends encoded 20 ms Opus packets to
     /// `out_packets`. Emits 0 packets after [`SILENCE_HOLD_FRAMES`] consecutive silent frames.
     pub fn push_48k_stereo_f32(
@@ -314,16 +396,18 @@ impl OpusStreamEncoder {
 mod win_impl {
     use std::time::{Duration, Instant};
     use windows::core::GUID;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Media::Audio::{
         eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator,
         MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED,
-        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX,
-        WAVEFORMATEXTENSIBLE,
+        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
+        WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
     };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
         COINIT_MULTITHREADED,
     };
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
     const WAVE_FORMAT_PCM_TAG: u32 = 0x0001;
     const WAVE_FORMAT_IEEE_FLOAT_TAG: u32 = 0x0003;
@@ -333,6 +417,19 @@ mod win_impl {
     const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_GUID: GUID =
         GUID::from_u128(0x0000_0003_0000_0010_8000_00aa_0038_9b71);
     const ENDPOINT_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+    const SILENCE_DROUGHT_FLUSH_AFTER: Duration = Duration::from_millis(40);
+
+    struct EventHandleGuard(HANDLE);
+
+    impl Drop for EventHandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
 
     use super::*;
 
@@ -386,6 +483,9 @@ mod win_impl {
         last_endpoint_check: Instant,
         audio_client: IAudioClient,
         capture_client: IAudioCaptureClient,
+        event_handle: Option<EventHandleGuard>,
+        last_packet_at: Option<Instant>,
+        flushed_drought: bool,
         src_rate: u32,
         src_channels: usize,
         sample_fmt: SampleFormat,
@@ -418,14 +518,54 @@ mod win_impl {
                     .map_err(|e| HostError::Capture(format!("GetMixFormat failed: {e}")))?;
                 let parsed = parse_mix_format(mix_fmt_ptr);
                 // 100 ms shared-mode loopback ring absorbs Windows timer ticks with zero added latency.
-                let init_res = audio_client.Initialize(
-                    AUDCLNT_SHAREMODE_SHARED,
-                    AUDCLNT_STREAMFLAGS_LOOPBACK,
-                    1_000_000,
-                    0,
-                    mix_fmt_ptr,
-                    None,
-                );
+                // Prefer AUDCLNT_STREAMFLAGS_EVENTCALLBACK to eliminate 8ms polling jitter, falling
+                // back cleanly to plain loopback polling if a driver rejects event mode.
+                let mut event_handle = None;
+                let ev_opt = CreateEventW(None, false, false, None)
+                    .ok()
+                    .filter(|h| !h.is_invalid());
+                let init_res = if let Some(ev) = ev_opt {
+                    match audio_client.Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                        1_000_000,
+                        0,
+                        mix_fmt_ptr,
+                        None,
+                    ) {
+                        Ok(()) => {
+                            if audio_client.SetEventHandle(ev).is_ok() {
+                                event_handle = Some(EventHandleGuard(ev));
+                                Ok(())
+                            } else {
+                                let _ = CloseHandle(ev);
+                                Err(windows::core::Error::from_hresult(
+                                    windows::core::HRESULT(-1),
+                                ))
+                            }
+                        }
+                        Err(_) => {
+                            let _ = CloseHandle(ev);
+                            audio_client.Initialize(
+                                AUDCLNT_SHAREMODE_SHARED,
+                                AUDCLNT_STREAMFLAGS_LOOPBACK,
+                                1_000_000,
+                                0,
+                                mix_fmt_ptr,
+                                None,
+                            )
+                        }
+                    }
+                } else {
+                    audio_client.Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        AUDCLNT_STREAMFLAGS_LOOPBACK,
+                        1_000_000,
+                        0,
+                        mix_fmt_ptr,
+                        None,
+                    )
+                };
                 CoTaskMemFree(Some(mix_fmt_ptr.cast()));
                 init_res.map_err(|e| {
                     HostError::Capture(format!("IAudioClient Initialize(LOOPBACK) failed: {e}"))
@@ -438,13 +578,21 @@ mod win_impl {
                     .Start()
                     .map_err(|e| HostError::Capture(format!("IAudioClient Start failed: {e}")))?;
 
-                tracing::info!(src_rate, src_channels, "WASAPI loopback capturer started");
+                tracing::info!(
+                    src_rate,
+                    src_channels,
+                    event_driven = event_handle.is_some(),
+                    "WASAPI loopback capturer started"
+                );
                 Ok(Self {
                     enumerator,
                     active_endpoint_id,
                     last_endpoint_check: Instant::now(),
                     audio_client,
                     capture_client,
+                    event_handle,
+                    last_packet_at: None,
+                    flushed_drought: false,
                     src_rate,
                     src_channels,
                     sample_fmt,
@@ -452,6 +600,18 @@ mod win_impl {
                     pcm_scratch: Vec::with_capacity(4096),
                     resample_scratch: Vec::with_capacity(4096),
                 })
+            }
+        }
+
+        /// Waits for the next WASAPI loopback buffer event (or sleeps briefly when using polling
+        /// fallback). Returns quickly after `timeout_ms` so silence-drought tail flushes fire.
+        pub fn wait_for_packet(&self, timeout_ms: u32) {
+            if let Some(ref ev) = self.event_handle {
+                unsafe {
+                    let _ = WaitForSingleObject(ev.0, timeout_ms);
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(timeout_ms.min(8) as u64));
             }
         }
 
@@ -484,8 +644,20 @@ mod win_impl {
                         }
                     };
                     if packet_frames == 0 {
+                        if !self.flushed_drought
+                            && encoder.has_pending_fifo()
+                            && self
+                                .last_packet_at
+                                .is_some_and(|t| t.elapsed() >= SILENCE_DROUGHT_FLUSH_AFTER)
+                        {
+                            self.resampler.reset();
+                            encoder.flush_tail_with_silence(out_packets)?;
+                            self.flushed_drought = true;
+                        }
                         return Ok(false);
                     }
+                    self.last_packet_at = Some(Instant::now());
+                    self.flushed_drought = false;
                     let mut data_ptr = std::ptr::null_mut();
                     let mut num_frames = 0u32;
                     let mut flags = 0u32;
@@ -508,6 +680,7 @@ mod win_impl {
                         }
                         let is_silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0;
                         if is_silent || data_ptr.is_null() {
+                            self.resampler.reset();
                             let stereo_samples = ((num_frames as u64)
                                 .saturating_mul(AUDIO_SAMPLE_RATE as u64)
                                 / self.src_rate.max(1) as u64) as usize
@@ -740,5 +913,41 @@ mod tests {
         pcm_i32_to_f32(&i32_samples, 24, &mut out);
         assert!((out[0] - 0.5).abs() < 1e-5);
         assert!((out[1] + 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn downmix_3ch_clamps_and_96khz_prefilter_suppresses_nyquist_aliasing() {
+        let mut out = Vec::new();
+        let ch3 = [0.9f32, 0.8, 0.9];
+        downmix_and_resample_to_48k_stereo_f32(&ch3, 48_000, 3, &mut out);
+        assert_eq!(out, vec![1.0, 1.0]);
+
+        // Alternating +1/-1 @ 96 kHz is exact 48 kHz Nyquist; prefilter must attenuate it strongly.
+        let mut nyquist = Vec::with_capacity(96 * 2);
+        for i in 0..96 {
+            let s = if i % 2 == 0 { 1.0f32 } else { -1.0f32 };
+            nyquist.push(s);
+            nyquist.push(s);
+        }
+        let mut rs = StereoResampler::new();
+        rs.push_interleaved_f32(&nyquist, 96_000, 2, &mut out);
+        // Skip the single initial-condition sample (i=0); steady-state samples must null Nyquist.
+        let max_amp = out[2..].iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        assert!(max_amp < 0.05, "expected steady-state Nyquist null, got max={max_amp}");
+    }
+
+    #[test]
+    fn opus_encoder_flush_tail_with_silence_emits_trapped_partial_frame() {
+        let mut enc = OpusStreamEncoder::new().unwrap();
+        let mut packets = Vec::new();
+        let partial: Vec<f32> = (0..(480 * 2))
+            .map(|i| ((i as f32) * 0.05).sin() * 0.3)
+            .collect();
+        enc.push_48k_stereo_f32(&partial, &mut packets).unwrap();
+        assert!(packets.is_empty());
+        assert!(enc.has_pending_fifo());
+        enc.flush_tail_with_silence(&mut packets).unwrap();
+        assert_eq!(packets.len(), 1);
+        assert!(!enc.has_pending_fifo());
     }
 }

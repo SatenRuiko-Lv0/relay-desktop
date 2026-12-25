@@ -208,6 +208,79 @@ pub fn parse_and_normalize_for_codec(
     }
 }
 
+/// Clamps MFT sample duration to `[base_dur, 2 * base_dur]` so post-idle resumes do not grant
+/// half the VBV buffer to the first frame (causing IDR/P spikes and subsequent macroblocking).
+pub(crate) fn clamp_mft_frame_duration_100ns(delta_100ns: Option<i64>, fps: u8) -> i64 {
+    let base_dur_100ns = (10_000_000i64 / fps.max(1) as i64).max(1);
+    let max_dur_100ns = base_dur_100ns.saturating_mul(2);
+    delta_100ns
+        .unwrap_or(base_dur_100ns)
+        .clamp(base_dur_100ns, max_dur_100ns)
+}
+
+/// Adaptive `(MinQP, MaxQP)` bounds letting WAN/preview low bitrates meet target rate control
+/// without overflowing VBV while preserving crisp detail at high LAN bitrates.
+pub(crate) fn compute_mft_qp_bounds(bitrate_kbps: u32) -> (u32, u32) {
+    let max_qp = if bitrate_kbps <= 1_500 {
+        50
+    } else if bitrate_kbps <= 4_000 {
+        46
+    } else {
+        42
+    };
+    (18, max_qp)
+}
+
+/// Computes long GOP length (`5 min`) capped strictly below `u16::MAX` (`<= 30_000`) so high-Hz
+/// modes (e.g. `240 fps`) never overflow driver GOP fields.
+pub(crate) fn compute_mft_gop_size(fps: u8) -> u32 {
+    (fps.max(1) as u32).saturating_mul(300).min(30_000)
+}
+
+/// Tracks 1-frame-pipelined async HW MFT `ForceKeyFrame` state without emitting double back-to-back
+/// IDRs when `ProcessInput(N)` outputs buffered P-frame `N-1`. Returns `(rearm_force_idr, in_pipe)`.
+pub(crate) fn advance_idr_pipeline_state(
+    is_async: bool,
+    need_idr: bool,
+    fed_input: bool,
+    got_idr: bool,
+    in_pipeline: u8,
+) -> (bool, u8) {
+    if got_idr {
+        return (false, 0);
+    }
+    if !is_async {
+        return (need_idr, 0);
+    }
+    if !fed_input {
+        return (need_idr, in_pipeline);
+    }
+    if need_idr {
+        (false, in_pipeline.saturating_add(1).min(2))
+    } else if in_pipeline >= 2 {
+        // Driver failed to produce an IDR after 2 subsequent inputs; re-assert once.
+        (true, 0)
+    } else if in_pipeline > 0 {
+        (false, in_pipeline + 1)
+    } else {
+        (false, 0)
+    }
+}
+
+pub(crate) fn is_hevc_reorder_rejection(err: &HostError) -> bool {
+    err.to_string().contains("sps_max_num_reorder_pics")
+}
+
+/// Adds a zero-copy bonus when a hardware MFT candidate resides on the same adapter as the DXGI
+/// capture device, avoiding 16 MB GPU->CPU readback + PCIe upload per frame on hybrid laptops.
+pub(crate) fn rank_hw_mft_with_shared_match(base_score: u32, candidate_matches_shared: bool) -> u32 {
+    if candidate_matches_shared {
+        base_score.saturating_add(250)
+    } else {
+        base_score
+    }
+}
+
 /// Computes a low-burst VBV buffer size scaled by bitrate (`0.35s` independent of FPS) with
 /// resolution-aware floors/caps (`160..512 KiB` up to 1000p, `320..1024 KiB` above 1000p when
 /// bitrate >= `2000 kbps`; allowing down to `32 KiB` below `2000 kbps`).
@@ -833,6 +906,8 @@ mod win_impl {
         cached_extradata: Vec<u8>,
         pending_force_idr: bool,
         pending_extradata: bool,
+        idr_pending_in_pipeline: u8,
+        force_h264_fallback: bool,
         logged_sps_vui: bool,
         pts_100ns: i64,
         last_encode_at: Option<Instant>,
@@ -924,6 +999,9 @@ mod win_impl {
                 log_sps_vui_once(mft.backend_name, &cached_extradata, &mut logged_sps_vui);
             }
 
+            let force_h264_fallback = preference == EncoderPreference::Auto
+                && codec == VideoCodec::Hevc
+                && mft.codec == VideoCodec::H264;
             Ok(Self {
                 preference,
                 requested_codec: codec,
@@ -939,6 +1017,8 @@ mod win_impl {
                 cached_extradata,
                 pending_force_idr: true,
                 pending_extradata: true,
+                idr_pending_in_pipeline: 0,
+                force_h264_fallback,
                 logged_sps_vui,
                 pts_100ns: 0,
                 last_encode_at: None,
@@ -949,12 +1029,19 @@ mod win_impl {
             self.pacing_fps = pacing_fps.clamp(5, self.fps.max(5));
         }
 
+        /// Returns `true` when an async HW MFT has already accepted a `ForceKeyFrame=1` input
+        /// whose corresponding IDR has not yet emerged from the 1-frame encode pipeline.
+        pub fn has_idr_pending_in_pipeline(&self) -> bool {
+            self.idr_pending_in_pipeline > 0
+        }
+
         fn encode_with_current_mft(
             &mut self,
             frame: &CapturedFrame,
             force_idr: bool,
         ) -> Result<EncodedFrame, HostError> {
-            let need_idr = force_idr || self.pending_force_idr;
+            let mut need_idr =
+                (force_idr || self.pending_force_idr) && self.idr_pending_in_pipeline == 0;
             if need_idr {
                 if let Some(ref api) = self.mft.codec_api {
                     unsafe {
@@ -966,14 +1053,10 @@ mod win_impl {
             }
 
             let now = Instant::now();
-            let base_dur_100ns = (10_000_000i64 / self.fps.max(1) as i64).max(1);
-            // Clamped monotonic wall-clock delta `[base_dur, 200ms]`: keeps timestamp-driven RCs
-            // accurate under dynamic pacing without emptying VBV across long static idles.
-            let duration_100ns = self
+            let delta_100ns = self
                 .last_encode_at
-                .map(|prev| (now.saturating_duration_since(prev).as_nanos() / 100) as i64)
-                .unwrap_or(base_dur_100ns)
-                .clamp(base_dur_100ns, 2_000_000);
+                .map(|prev| (now.saturating_duration_since(prev).as_nanos() / 100) as i64);
+            let duration_100ns = clamp_mft_frame_duration_100ns(delta_100ns, self.fps);
             let pts = self.pts_100ns;
             self.src_width = frame.width;
             self.src_height = frame.height;
@@ -1046,35 +1129,32 @@ mod win_impl {
                 const MAX_ASYNC_PREFILL_ATTEMPTS: usize = 4;
                 let mut cur_pts = pts;
                 let mut result = None;
-                let in_sample = if let Some(ref mut gpu) = self.mft.gpu_nv12 {
-                    if let Some(gpu_surf) = zero_copy_gpu_surf {
+                // Upload CPU BGRA once before prefill loop; each attempt builds a fresh IMFSample
+                // backed by a distinct free NV12 ring slot or sysmem buffer so in-flight samples
+                // are never mutated or aliased across retries.
+                if zero_copy_gpu_surf.is_none() {
+                    if let Some(ref gpu) = self.mft.gpu_nv12 {
                         unsafe {
-                            gpu.convert_texture_to_nv12_sample(
-                                gpu_surf,
-                                cur_pts,
-                                duration_100ns,
-                            )?
+                            gpu.upload_bgra(bgra_slice, frame.stride)?;
+                        }
+                    }
+                }
+                for _attempt in 0..MAX_ASYNC_PREFILL_ATTEMPTS {
+                    let in_sample = if let Some(ref mut gpu) = self.mft.gpu_nv12 {
+                        if let Some(gpu_surf) = zero_copy_gpu_surf {
+                            unsafe {
+                                gpu.convert_texture_to_nv12_sample(
+                                    gpu_surf,
+                                    cur_pts,
+                                    duration_100ns,
+                                )?
+                            }
+                        } else {
+                            unsafe { gpu.convert_uploaded_to_nv12_sample(cur_pts, duration_100ns)? }
                         }
                     } else {
-                        unsafe {
-                            gpu.convert_to_dxgi_sample(
-                                bgra_slice,
-                                frame.stride,
-                                cur_pts,
-                                duration_100ns,
-                            )?
-                        }
-                    }
-                } else {
-                    unsafe { create_nv12_sample(&self.nv12_buf, cur_pts, duration_100ns)? }
-                };
-                for attempt in 0..MAX_ASYNC_PREFILL_ATTEMPTS {
-                    if attempt > 0 {
-                        unsafe {
-                            let _ = in_sample.SetSampleTime(cur_pts);
-                            let _ = in_sample.SetSampleDuration(duration_100ns);
-                        }
-                    }
+                        unsafe { create_nv12_sample(&self.nv12_buf, cur_pts, duration_100ns)? }
+                    };
                     match unsafe {
                         encode_async_sample(&mut self.mft, &in_sample, self.width, self.height)?
                     } {
@@ -1084,9 +1164,6 @@ mod win_impl {
                                 self.last_encode_at = Some(now);
                             } else {
                                 self.pts_100ns = cur_pts;
-                                if need_idr {
-                                    self.pending_force_idr = true;
-                                }
                             }
                             result = Some((sample, fed_input));
                             break;
@@ -1098,8 +1175,13 @@ mod win_impl {
                                     self.pending_extradata = true;
                                 }
                             }
+                            if need_idr {
+                                self.idr_pending_in_pipeline =
+                                    self.idr_pending_in_pipeline.saturating_add(1).min(2);
+                                need_idr = false;
+                            }
                             // HW MFT startup pipeline prefill requested another input before its
-                            // first METransformHaveOutput; advance PTS and feed next prefill sample.
+                            // first METransformHaveOutput; advance PTS and feed next fresh sample.
                             cur_pts = cur_pts.saturating_add(duration_100ns);
                             self.pts_100ns = cur_pts;
                             self.last_encode_at = Some(now);
@@ -1160,10 +1242,18 @@ mod win_impl {
                 &mut self.cached_extradata,
             );
             parsed.fed_input = fed_input;
-            // If the MFT returned a buffered P-frame despite requesting a forced keyframe
-            // (common on async HW MFTs), keep `pending_force_idr` armed so the next frame retries.
-            if need_idr && !parsed.is_idr {
+            let (rearm_idr, next_in_pipe) = advance_idr_pipeline_state(
+                self.mft.is_async,
+                need_idr,
+                fed_input,
+                parsed.is_idr,
+                self.idr_pending_in_pipeline,
+            );
+            self.idr_pending_in_pipeline = next_in_pipe;
+            if rearm_idr {
                 self.pending_force_idr = true;
+            } else if parsed.is_idr {
+                self.pending_force_idr = false;
             }
             if self.pending_extradata
                 && parsed.sps_pps_extradata.is_none()
@@ -1293,6 +1383,14 @@ mod win_impl {
             validate_encoder_params(width, height, fps, bitrate_kbps)?;
             let sw = (src_width.max(2) & !1).max(2);
             let sh = (src_height.max(2) & !1).max(2);
+            let effective_codec = if self.force_h264_fallback
+                && self.preference == EncoderPreference::Auto
+                && codec == VideoCodec::Hevc
+            {
+                VideoCodec::H264
+            } else {
+                codec
+            };
             let (mft, ext) = init_mft_with_fallback(
                 sw,
                 sh,
@@ -1301,9 +1399,15 @@ mod win_impl {
                 fps,
                 bitrate_kbps,
                 self.preference,
-                codec,
+                effective_codec,
                 shared_d3d11.as_ref(),
             )?;
+            if self.preference == EncoderPreference::Auto
+                && effective_codec == VideoCodec::Hevc
+                && mft.codec == VideoCodec::H264
+            {
+                self.force_h264_fallback = true;
+            }
             self.requested_codec = codec;
             self.src_width = sw;
             self.src_height = sh;
@@ -1316,6 +1420,7 @@ mod win_impl {
             self.cached_extradata = ext;
             self.pending_force_idr = true;
             self.pending_extradata = true;
+            self.idr_pending_in_pipeline = 0;
             self.logged_sps_vui = false;
             self.last_encode_at = None;
             if self.mft.codec == VideoCodec::H264 && !self.cached_extradata.is_empty() {
@@ -1342,8 +1447,14 @@ mod win_impl {
                 {
                     let failed_backend = self.mft.backend_name;
                     let failed_codec = self.mft.codec;
-                    // Step 1: If GPU DXGI NV12 path failed, retry sysmem HW MFT on the same codec.
-                    if self.mft.gpu_nv12.is_some() {
+                    let hevc_reorder_rejected =
+                        failed_codec == VideoCodec::Hevc && is_hevc_reorder_rejection(&hw_err);
+                    if hevc_reorder_rejected {
+                        self.force_h264_fallback = true;
+                    }
+                    // Step 1: If GPU DXGI NV12 path failed (and it wasn't an HEVC reorder-pics
+                    // rejection, which sysmem HEVC shares), retry sysmem HW MFT on the same codec.
+                    if self.mft.gpu_nv12.is_some() && !hevc_reorder_rejected {
                         tracing::warn!(
                             backend = failed_backend,
                             error = %hw_err,
@@ -1365,6 +1476,9 @@ mod win_impl {
                             self.cached_extradata = ext;
                             self.pending_force_idr = true;
                             self.pending_extradata = true;
+                            self.idr_pending_in_pipeline = 0;
+                            self.logged_sps_vui = false;
+                            self.last_encode_at = None;
                             if let Ok(mut out) = self.encode_with_current_mft(frame, true) {
                                 if out.sps_pps_extradata.is_none()
                                     && !self.cached_extradata.is_empty()
@@ -1402,6 +1516,9 @@ mod win_impl {
                             self.cached_extradata = ext;
                             self.pending_force_idr = true;
                             self.pending_extradata = true;
+                            self.idr_pending_in_pipeline = 0;
+                            self.logged_sps_vui = false;
+                            self.last_encode_at = None;
                             if let Ok(mut out) = self.encode_with_current_mft(frame, true) {
                                 if out.sps_pps_extradata.is_none()
                                     && !self.cached_extradata.is_empty()
@@ -1430,6 +1547,9 @@ mod win_impl {
                     self.cached_extradata = ext;
                     self.pending_force_idr = true;
                     self.pending_extradata = true;
+                    self.idr_pending_in_pipeline = 0;
+                    self.logged_sps_vui = false;
+                    self.last_encode_at = None;
                     let mut out = self.encode_with_current_mft(frame, true)?;
                     if out.sps_pps_extradata.is_none() && !self.cached_extradata.is_empty() {
                         out.sps_pps_extradata = Some(self.cached_extradata.clone());
@@ -1759,16 +1879,22 @@ mod win_impl {
             }
 
             let activates = std::slice::from_raw_parts_mut(activates_ptr, count as usize);
-            // Rank discrete GPU hardware encoders (NVIDIA NVENC `VEN_10DE`, AMD AMF `VEN_1002`)
-            // ahead of integrated GPUs (`VEN_8086`) for lowest encode latency at 1600p/4K@60fps.
+            // Rank discrete GPU hardware encoders ahead of iGPUs on single-GPU/sysmem paths,
+            // while granting a zero-copy bonus to candidates matching `shared_d3d11`'s LUID so
+            // hybrid laptops avoid 16 MB GPU->CPU readback + PCIe upload per frame.
             let probe = probe_native_hw_runtimes();
+            let hw_adapter_count = count_hardware_dxgi_adapters();
             let mut ranked: Vec<(u32, IMFActivate)> = Vec::with_capacity(activates.len());
             for slot in activates.iter_mut() {
                 if let Some(activate) = slot.take() {
                     let vendor = read_activate_string(&activate, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute);
                     let friendly = read_activate_string(&activate, &MFT_FRIENDLY_NAME_Attribute)
                         .unwrap_or_default();
-                    let score = score_hw_mft_candidate(vendor.as_deref(), &friendly, probe);
+                    let base_score = score_hw_mft_candidate(vendor.as_deref(), &friendly, probe);
+                    let matches_shared = shared_d3d11.is_some_and(|(_, sluid)| {
+                        vendor_attr_matches_luid(vendor.as_deref(), *sluid, hw_adapter_count)
+                    });
+                    let score = rank_hw_mft_with_shared_match(base_score, matches_shared);
                     ranked.push((score, activate));
                 }
             }
@@ -1812,6 +1938,57 @@ mod win_impl {
         activate.GetString(key, &mut buf, None).ok()?;
         let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         Some(String::from_utf16_lossy(&buf[..end]))
+    }
+
+    unsafe fn count_hardware_dxgi_adapters() -> usize {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return 0;
+        };
+        let mut count = 0usize;
+        let mut idx = 0u32;
+        while let Ok(adapter1) = factory.EnumAdapters1(idx) {
+            if let Ok(desc) = adapter1.GetDesc1() {
+                // DXGI_ADAPTER_FLAG_SOFTWARE == 2
+                if (desc.Flags & 2) == 0 {
+                    count += 1;
+                }
+            }
+            idx += 1;
+        }
+        count
+    }
+
+    /// Matches `vendor_attr` against an exact DXGI adapter `target_luid` (supporting same-vendor
+    /// dual-GPU machines), falling back to single-hardware-adapter match when `vendor_attr` is
+    /// absent/empty.
+    unsafe fn vendor_attr_matches_luid(
+        vendor_attr: Option<&str>,
+        target_luid: i64,
+        hw_adapter_count: usize,
+    ) -> bool {
+        let parsed_vendor = vendor_attr
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.strip_prefix("VEN_").map(str::to_owned))
+            .and_then(|hex| u32::from_str_radix(&hex, 16).ok());
+        let Some(target_vendor) = parsed_vendor else {
+            return hw_adapter_count == 1;
+        };
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return false;
+        };
+        let mut idx = 0u32;
+        while let Ok(adapter1) = factory.EnumAdapters1(idx) {
+            if let Ok(desc) = adapter1.GetDesc1() {
+                let luid = ((desc.AdapterLuid.HighPart as i64) << 32)
+                    | (desc.AdapterLuid.LowPart as i64);
+                if desc.VendorId == target_vendor && luid == target_luid {
+                    return true;
+                }
+            }
+            idx += 1;
+        }
+        false
     }
 
     unsafe fn find_matching_dxgi_adapter(vendor_attr: Option<&str>) -> Option<IDXGIAdapter> {
@@ -1947,23 +2124,11 @@ mod win_impl {
                 })?;
         }
 
-        let target_vendor_opt = vendor_id
-            .as_deref()
-            .and_then(|s| s.to_ascii_uppercase().strip_prefix("VEN_").map(str::to_owned))
-            .and_then(|h| u32::from_str_radix(&h, 16).ok());
         let d3d_dev = if let Some((sdev, sluid)) = shared_d3d11 {
-            let shared_info = query_device_vendor_and_luid(sdev);
-            let vendor_match = match (target_vendor_opt, shared_info) {
-                (Some(tv), Some((sv, _))) => tv == sv,
-                _ => false,
-            };
-            let luid_match = find_matching_dxgi_adapter(vendor_id.as_deref())
-                .and_then(|a| a.GetDesc().ok())
-                .is_some_and(|d| {
-                    (((d.AdapterLuid.HighPart as i64) << 32) | (d.AdapterLuid.LowPart as i64))
-                        == *sluid
-                });
-            if vendor_match || luid_match {
+            let hw_adapter_count = count_hardware_dxgi_adapters();
+            let luid_match =
+                vendor_attr_matches_luid(vendor_id.as_deref(), *sluid, hw_adapter_count);
+            if luid_match {
                 sdev.clone()
             } else {
                 create_hw_d3d11_device(&friendly, vendor_id.as_deref())?
@@ -2117,8 +2282,9 @@ mod win_impl {
         set_u32("MeanBitRate", &CODECAPI_AVEncCommonMeanBitRate, mean_bps);
         set_u32("BufferSize", &CODECAPI_AVEncCommonBufferSize, vbv_bytes);
         set_u32("QualityVsSpeed", &CODECAPI_AVEncCommonQualityVsSpeed, 50);
-        set_u32("MinQP", &CODECAPI_AVEncVideoMinQP, 14);
-        set_u32("MaxQP", &CODECAPI_AVEncVideoMaxQP, 36);
+        let (min_qp, max_qp) = compute_mft_qp_bounds(bitrate_kbps);
+        set_u32("MinQP", &CODECAPI_AVEncVideoMinQP, min_qp);
+        set_u32("MaxQP", &CODECAPI_AVEncVideoMaxQP, max_qp);
         set_u32("DefaultBPictureCount", &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
         if let Err(err) = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true)) {
             tracing::debug!(backend = backend_name, stage, prop = "AVLowLatencyMode", %err, "ICodecAPI SetValue ignored");
@@ -2130,13 +2296,11 @@ mod win_impl {
                 tracing::debug!(backend = backend_name, stage, prop = "H264CABACEnable", %err, "ICodecAPI SetValue ignored");
             }
         }
-        if post_output_type {
-            // Near-infinite GOP (5 minutes) for reliable streams; IDRs emit only on join, switch,
-            // or explicit client recovery RequestIdr.
-            let gop = (fps.max(1) as u32).saturating_mul(300);
-            set_u32("MPVGOPSize", &CODECAPI_AVEncMPVGOPSize, gop);
-            set_u32("MaxKeyframeDistance", &CODECAPI_AVEncVideoMaxKeyframeDistance, gop);
-        }
+        // Set long GOP (capped <= 30_000) both pre- and post-SetOutputType so drivers never
+        // fall back to short 1-2s IDRs or overflow u16 GOP fields at 240fps.
+        let gop = compute_mft_gop_size(fps);
+        set_u32("MPVGOPSize", &CODECAPI_AVEncMPVGOPSize, gop);
+        set_u32("MaxKeyframeDistance", &CODECAPI_AVEncVideoMaxKeyframeDistance, gop);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2707,6 +2871,10 @@ impl MfH264Encoder {
 
     pub fn set_pacing_fps(&mut self, _pacing_fps: u8) {}
 
+    pub fn has_idr_pending_in_pipeline(&self) -> bool {
+        false
+    }
+
     pub fn supports_reliable_live_bitrate(&self) -> bool {
         true
     }
@@ -2976,5 +3144,39 @@ mod tests {
         if let Some(dims) = enc.gpu_nv12_dims() {
             assert_eq!(dims, (1920, 1080, 800, 450));
         }
+    }
+
+    #[test]
+    fn mf_rate_control_and_idr_pipeline_helpers_prevent_spikes_and_double_idr() {
+        // 60fps base dur = 166_666 (16.66ms); 200ms idle delta must clamp to 2*base (333_332).
+        let base60 = 10_000_000i64 / 60;
+        assert_eq!(clamp_mft_frame_duration_100ns(None, 60), base60);
+        assert_eq!(clamp_mft_frame_duration_100ns(Some(2_000_000), 60), base60 * 2);
+        assert_eq!(clamp_mft_frame_duration_100ns(Some(1_000), 60), base60);
+
+        // Low-bitrate WAN gets generous MaxQP so RC hits target cleanly.
+        assert_eq!(compute_mft_qp_bounds(800), (18, 50));
+        assert_eq!(compute_mft_qp_bounds(3_000), (18, 46));
+        assert_eq!(compute_mft_qp_bounds(16_000), (18, 42));
+
+        // 240fps GOP must never overflow u16::MAX.
+        assert_eq!(compute_mft_gop_size(240), 30_000);
+        assert_eq!(compute_mft_gop_size(60), 18_000);
+
+        // Async 1-frame-pipelined MFT: ForceKeyFrame fed on N returning P-frame N-1 must NOT
+        // re-arm ForceKeyFrame on N+1 (no double-IDR), and clears once IDR emerges.
+        assert_eq!(advance_idr_pipeline_state(true, true, true, false, 0), (false, 1));
+        assert_eq!(advance_idr_pipeline_state(true, false, true, true, 1), (false, 0));
+        // If driver drops ForceKeyFrame after 2 follow-up inputs, re-arm once.
+        assert_eq!(advance_idr_pipeline_state(true, false, true, false, 1), (false, 2));
+        assert_eq!(advance_idr_pipeline_state(true, false, true, false, 2), (true, 0));
+        // Undrained call (fed_input=false) keeps ForceKeyFrame armed.
+        assert_eq!(advance_idr_pipeline_state(true, true, false, false, 0), (true, 0));
+
+        assert!(is_hevc_reorder_rejection(&HostError::Encode(
+            "HEVC encoder lazily reported sps_max_num_reorder_pics=Some(1) > 0".into()
+        )));
+        assert!(!is_hevc_reorder_rejection(&HostError::Encode("timeout".into())));
+        assert!(rank_hw_mft_with_shared_match(100, true) > rank_hw_mft_with_shared_match(320, false));
     }
 }
