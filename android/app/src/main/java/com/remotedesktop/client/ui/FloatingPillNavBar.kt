@@ -28,6 +28,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -79,6 +80,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.util.fastCoerceIn
 import androidx.compose.ui.util.lerp
 import com.kyant.capsule.ContinuousCapsule
@@ -352,7 +356,7 @@ fun FloatingPillNavBar(
         dampedDragAnimation.animateToValue(index.toFloat())
     }
 
-    val interactiveHighlight = remember(animationScope, tabWidthPx, dampedDragAnimation) {
+    val interactiveHighlight = remember(animationScope, dampedDragAnimation, pillShape) {
         InteractiveHighlight(
             animationScope = animationScope,
             position = { size, _ ->
@@ -362,7 +366,29 @@ fun FloatingPillNavBar(
                     size.height / 2f + panelRubberOffset.y * 0.6f,
                 )
             },
+            shape = pillShape,
         )
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, dampedDragAnimation, interactiveHighlight) {
+        fun resetInteractionState() {
+            isHolding = false
+            targetRawPull = Offset.Zero
+            tugHapticFired = false
+            dampedDragAnimation.release()
+            interactiveHighlight.onRelease()
+        }
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                resetInteractionState()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            resetInteractionState()
+        }
     }
 
     val baseHighlight = if (activeGlass) rememberGravityRotatedHighlight(IosClearSpecular, extraDegrees = -45f) else null
@@ -484,7 +510,6 @@ fun FloatingPillNavBar(
                             translationX = panelRubberOffset.x
                             translationY = panelRubberOffset.y
                         }
-                        .then(interactiveHighlight.modifier)
                         .height(58.dp)
                         .padding(horizontal = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -512,8 +537,8 @@ fun FloatingPillNavBar(
                         .graphicsLayer {
                             val progressOffset = dampedDragAnimation.value * tabWidthPx
                             val baseTx = if (isLtr) progressOffset else -progressOffset
-                            translationX = baseTx + panelRubberOffset.x * 1.36f
-                            translationY = panelRubberOffset.y * 1.32f
+                            translationX = baseTx + panelRubberOffset.x * 1.12f
+                            translationY = panelRubberOffset.y * 1.08f
                         }
                         .drawBackdrop(
                             backdrop = combinedBackdrop,
@@ -537,8 +562,8 @@ fun FloatingPillNavBar(
                             layerBlock = {
                                 val nx = if (maxPullXPx > 0f) abs(panelRubberOffset.x) / maxPullXPx else 0f
                                 val ny = if (maxPullYPx > 0f) abs(panelRubberOffset.y) / maxPullYPx else 0f
-                                scaleX = dampedDragAnimation.scaleX * (1f + nx * 0.16f - ny * 0.07f)
-                                scaleY = dampedDragAnimation.scaleY * (1f + ny * 0.16f - nx * 0.07f)
+                                scaleX = dampedDragAnimation.scaleX * (1f + nx * 0.10f - ny * 0.04f)
+                                scaleY = dampedDragAnimation.scaleY * (1f + ny * 0.10f - nx * 0.04f)
                                 val velocity = dampedDragAnimation.velocity / 10f
                                 scaleX /= 1f - (velocity * 0.75f).fastCoerceIn(-0.24f, 0.24f)
                                 scaleY *= 1f - (velocity * 0.25f).fastCoerceIn(-0.24f, 0.24f)
@@ -570,8 +595,8 @@ fun FloatingPillNavBar(
                         .graphicsLayer {
                             val progressOffset = dampedDragAnimation.value * tabWidthPx
                             val baseTx = if (isLtr) progressOffset else -progressOffset
-                            translationX = baseTx + panelRubberOffset.x * 1.25f
-                            translationY = panelRubberOffset.y * 1.15f
+                            translationX = baseTx + panelRubberOffset.x * 1.10f
+                            translationY = panelRubberOffset.y * 1.06f
                         }
                         .clip(pillShape)
                         .background(accentColor.copy(alpha = 0.16f), pillShape)

@@ -169,6 +169,16 @@ internal data class RawMonitorPreviewEntry(
     val jpegBytes: ByteArray,
 )
 
+internal fun describeBridgeError(t: Throwable, fallback: String): String {
+    val raw = t.message?.trim().orEmpty()
+    if (raw.isNotEmpty()) return raw
+    return when (t) {
+        is FfiException.ReplacedByNewSession -> "当前会话已被新连接替换，请重试"
+        is FfiException.NotConnected -> "连接已断开，请重试"
+        else -> fallback
+    }
+}
+
 internal const val MAX_PREVIEW_PAYLOAD_BYTES = 262_144
 
 internal fun parseHostPreviewContainer(
@@ -1822,9 +1832,9 @@ class RustBridge internal constructor(
                 "发现 ${found.size} 台在线电脑"
             }
         } catch (t: Throwable) {
-            Log.w(TAG, "discoverOnlineHosts failed: ${t.message}")
+            Log.w(TAG, "discoverOnlineHosts failed: ${t::class.simpleName} (${t.message})")
             if (t !is FfiException.NotConnected) {
-                _lastError.value = t.message ?: "无法连接 VPS 主机目录"
+                _lastError.value = describeBridgeError(t, "无法连接 VPS 主机目录")
             }
         } finally {
             _isDiscoveringHosts.value = false
@@ -1860,7 +1870,7 @@ class RustBridge internal constructor(
             throw t
         } catch (t: Throwable) {
             if (!isSupersededConnectError(t)) {
-                _lastError.value = t.message ?: "连接 ${host.hostName} 失败"
+                _lastError.value = describeBridgeError(t, "连接 ${host.hostName} 失败")
             }
         }
     }
@@ -2101,9 +2111,10 @@ class RustBridge internal constructor(
             "ultra" -> 1400u to 15u.toUByte()
             else -> 900u to 12u.toUByte()
         }
+        val startGen = sessionOpGen.get()
         scope.launch {
             sessionOpMutex.withLock {
-                if (closed.get() || _silentActionInProgress.value) return@withLock
+                if (closed.get() || _silentActionInProgress.value || sessionOpGen.get() != startGen) return@withLock
                 if (System.currentTimeMillis() < (previewBackoffUntilMs[host.roomId] ?: 0L)) return@withLock
                 val active = isActiveSessionState(_sessionState.value)
                 if (!_isPreviewSession.value && active) return@withLock
@@ -2158,7 +2169,10 @@ class RustBridge internal constructor(
                 } catch (t: Throwable) {
                     clearPreviewSessionState()
                     previewBackoffUntilMs[host.roomId] = System.currentTimeMillis() + PREVIEW_FAILURE_BACKOFF_MS
-                    Log.d(TAG, "Live preview stream start skipped for ${host.roomId}: ${t.message}")
+                    Log.d(
+                        TAG,
+                        "Live preview stream start skipped for ${host.roomId}: ${t::class.simpleName} (${t.message})",
+                    )
                 }
             }
         }
@@ -2295,7 +2309,7 @@ class RustBridge internal constructor(
                 throw t
             } catch (t: Throwable) {
                 if (!isSupersededConnectError(t)) {
-                    _lastError.value = t.message ?: "Pairing failed"
+                    _lastError.value = describeBridgeError(t, "Pairing failed")
                 }
             }
         }
@@ -2331,7 +2345,7 @@ class RustBridge internal constructor(
                     throw t
                 } catch (t: Throwable) {
                     if (!isSupersededConnectError(t)) {
-                        _lastError.value = t.message ?: "Connect failed"
+                        _lastError.value = describeBridgeError(t, "Connect failed")
                     }
                 }
             }
@@ -2352,7 +2366,7 @@ class RustBridge internal constructor(
                     throw t
                 } catch (t: Throwable) {
                     if (!isSupersededConnectError(t)) {
-                        _lastError.value = t.message ?: "Reconnect failed"
+                        _lastError.value = describeBridgeError(t, "Reconnect failed")
                     }
                 }
             }

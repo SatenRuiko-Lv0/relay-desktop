@@ -77,6 +77,7 @@ class DampedDragAnimation(
     private val scaleYAnimation = Animatable(initialScale, 0.001f)
 
     private val mutatorMutex = MutatorMutex()
+    private var pressToken: Long = 0L
     private var pressJob: Job? = null
     private var releaseJob: Job? = null
     private var valueJob: Job? = null
@@ -157,7 +158,8 @@ class DampedDragAnimation(
         }
     }
 
-    fun press() {
+    private fun pressInternal(): Long {
+        val token = ++pressToken
         releaseJob?.cancel()
         pressJob?.cancel()
         velocityTracker.resetTracking()
@@ -168,9 +170,21 @@ class DampedDragAnimation(
             launch { scaleXAnimation.animateTo(pressedScale, scaleXAnimationSpec) }
             launch { scaleYAnimation.animateTo(pressedScale, scaleYAnimationSpec) }
         }
+        return token
+    }
+
+    private fun releaseIfCurrent(token: Long) {
+        if (pressToken == token) {
+            release()
+        }
+    }
+
+    fun press() {
+        pressInternal()
     }
 
     fun release() {
+        pressToken++
         releaseJob?.cancel()
         releaseJob = animationScope.launch {
             awaitFrame()
@@ -222,18 +236,21 @@ class DampedDragAnimation(
         releaseJob?.cancel()
         valueJob = animationScope.launch {
             mutatorMutex.mutate {
-                press()
-                val clamped = value.coerceIn(valueRange)
-                useLiveVelocity = false
-                liveVelocityState.floatValue = 0f
-                val settleVelJob = if (velocityAnimation.value != 0f) {
-                    launch { velocityAnimation.animateTo(0f, velocityAnimationSpec) }
-                } else {
-                    null
+                val token = pressInternal()
+                try {
+                    val clamped = value.coerceIn(valueRange)
+                    useLiveVelocity = false
+                    liveVelocityState.floatValue = 0f
+                    val settleVelJob = if (velocityAnimation.value != 0f) {
+                        launch { velocityAnimation.animateTo(0f, velocityAnimationSpec) }
+                    } else {
+                        null
+                    }
+                    valueAnimation.animateTo(clamped, valueAnimationSpec)
+                    settleVelJob?.join()
+                } finally {
+                    releaseIfCurrent(token)
                 }
-                valueAnimation.animateTo(clamped, valueAnimationSpec)
-                settleVelJob?.join()
-                release()
             }
         }
     }
@@ -259,20 +276,28 @@ suspend fun PointerInputScope.inspectDragGestures(
     awaitEachGesture {
         val initialDown = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
         val down = awaitFirstDown(requireUnconsumed = false)
+        var finished = false
         onDragStart(down)
-        onDrag(initialDown, Offset.Zero)
-        val upEvent = dragPointer(
-            pointerId = initialDown.id,
-            onDrag = { change ->
-                val delta = change.positionChange()
-                if (consumeDrag) change.consume()
-                onDrag(change, delta)
-            },
-        )
-        if (upEvent == null) {
-            onDragCancel()
-        } else {
-            onDragEnd(upEvent)
+        try {
+            onDrag(initialDown, Offset.Zero)
+            val upEvent = dragPointer(
+                pointerId = initialDown.id,
+                onDrag = { change ->
+                    val delta = change.positionChange()
+                    if (consumeDrag) change.consume()
+                    onDrag(change, delta)
+                },
+            )
+            finished = true
+            if (upEvent == null) {
+                onDragCancel()
+            } else {
+                onDragEnd(upEvent)
+            }
+        } finally {
+            if (!finished) {
+                onDragCancel()
+            }
         }
     }
 }
@@ -289,62 +314,78 @@ private suspend fun PointerInputScope.inspectHorizontalDragOrTap(
     val slop = viewConfiguration.touchSlop
     awaitEachGesture {
         val down = awaitFirstDown(requireUnconsumed = false)
+        var finished = false
         onPressVisual()
         var pointer = down.id
         var lockedHorizontal = false
         var totalDx = 0f
         var totalDy = 0f
 
-        while (true) {
-            val event = awaitPointerEvent()
-            val change = event.changes.fastFirstOrNull { it.id == pointer }
-            if (change == null) {
-                onYieldOrCancel()
-                return@awaitEachGesture
-            }
-            if (change.changedToUpIgnoreConsumed()) {
-                val otherDown = event.changes.fastFirstOrNull { it.pressed }
-                if (otherDown != null) {
-                    pointer = otherDown.id
-                    continue
-                }
-                if (change.isConsumed && !lockedHorizontal) {
+        try {
+            while (true) {
+                val event = awaitPointerEvent()
+                val change = event.changes.fastFirstOrNull { it.id == pointer }
+                if (change == null) {
+                    finished = true
                     onYieldOrCancel()
-                } else if (lockedHorizontal) {
-                    if (consumeDrag) change.consume()
-                    onHorizontalDragEnd()
-                } else {
-                    change.consume()
-                    onTapUp(down.position)
+                    return@awaitEachGesture
                 }
-                return@awaitEachGesture
-            }
-            if (change.isConsumed) {
-                onYieldOrCancel()
-                return@awaitEachGesture
-            }
-            val delta = change.positionChange()
-            if (delta == Offset.Zero) continue
-
-            if (!lockedHorizontal) {
-                totalDx += delta.x
-                totalDy += delta.y
-                val dist = hypot(totalDx, totalDy)
-                if (dist > slop) {
-                    if (abs(totalDy) > abs(totalDx)) {
-                        // Yield vertical gesture to parent LazyColumn / Scrollable cleanly without consuming!
-                        onYieldOrCancel()
-                        return@awaitEachGesture
-                    } else {
-                        lockedHorizontal = true
-                        onHorizontalDragStart(down.position)
-                        if (consumeDrag) change.consume()
-                        onHorizontalDrag(change, Offset(totalDx, totalDy))
+                if (change.changedToUpIgnoreConsumed()) {
+                    val otherDown = event.changes.fastFirstOrNull { it.pressed }
+                    if (otherDown != null) {
+                        pointer = otherDown.id
+                        continue
                     }
+                    finished = true
+                    if (change.isConsumed && !lockedHorizontal) {
+                        onYieldOrCancel()
+                    } else if (lockedHorizontal) {
+                        if (consumeDrag) change.consume()
+                        onHorizontalDragEnd()
+                    } else {
+                        change.consume()
+                        onTapUp(down.position)
+                    }
+                    return@awaitEachGesture
                 }
-            } else {
-                if (consumeDrag) change.consume()
-                onHorizontalDrag(change, delta)
+                if (!change.pressed) {
+                    finished = true
+                    onYieldOrCancel()
+                    return@awaitEachGesture
+                }
+                if (change.isConsumed) {
+                    finished = true
+                    onYieldOrCancel()
+                    return@awaitEachGesture
+                }
+                val delta = change.positionChange()
+                if (delta == Offset.Zero) continue
+
+                if (!lockedHorizontal) {
+                    totalDx += delta.x
+                    totalDy += delta.y
+                    val dist = hypot(totalDx, totalDy)
+                    if (dist > slop) {
+                        if (abs(totalDy) > abs(totalDx)) {
+                            // Yield vertical gesture to parent LazyColumn / Scrollable cleanly without consuming!
+                            finished = true
+                            onYieldOrCancel()
+                            return@awaitEachGesture
+                        } else {
+                            lockedHorizontal = true
+                            onHorizontalDragStart(down.position)
+                            if (consumeDrag) change.consume()
+                            onHorizontalDrag(change, Offset(totalDx, totalDy))
+                        }
+                    }
+                } else {
+                    if (consumeDrag) change.consume()
+                    onHorizontalDrag(change, delta)
+                }
+            }
+        } finally {
+            if (!finished) {
+                onYieldOrCancel()
             }
         }
     }
@@ -380,6 +421,8 @@ private suspend inline fun AwaitPointerEventScope.awaitDragOrUp(
             } else {
                 pointer = otherDown.id
             }
+        } else if (!dragEvent.pressed) {
+            return null
         } else if (dragEvent.previousPosition != dragEvent.position) {
             return dragEvent
         }

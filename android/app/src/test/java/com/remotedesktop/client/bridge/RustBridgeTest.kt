@@ -1749,4 +1749,24 @@ class RustBridgeTest {
 
         bridge.close()
     }
+
+    @Test
+    fun `describeBridgeError maps blank FfiException messages to readable Chinese errors`() {
+        assertEquals(
+            "当前会话已被新连接替换，请重试",
+            describeBridgeError(FfiException.ReplacedByNewSession(), "fallback"),
+        )
+        assertEquals(
+            "连接已断开，请重试",
+            describeBridgeError(FfiException.NotConnected(), "fallback"),
+        )
+        assertEquals(
+            "custom detail",
+            describeBridgeError(IllegalStateException("  custom detail  "), "fallback"),
+        )
+        assertEquals(
+            "fallback",
+            describeBridgeError(IllegalStateException("   "), "fallback"),
+        )
+    }
 }

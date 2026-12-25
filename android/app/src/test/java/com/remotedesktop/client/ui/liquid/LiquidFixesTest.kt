@@ -9,8 +9,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import com.kyant.capsule.ContinuousCapsule
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
@@ -340,6 +342,115 @@ class LiquidFixesTest {
                 }
             }
         }
+        composeRule.waitForIdle()
+    }
+
+    @Test
+    fun `DampedDragAnimation animateToValue cancelled mid-flight still settles scale to 1f`() {
+        lateinit var anim: DampedDragAnimation
+        composeRule.setContent {
+            val scope = rememberCoroutineScope()
+            anim = DampedDragAnimation(
+                animationScope = scope,
+                initialValue = 0f,
+                valueRange = 0f..1f,
+                visibilityThreshold = 0.001f,
+                initialScale = 1f,
+                pressedScale = 1.46f,
+                onDragStarted = {},
+                onDragStopped = {},
+                onDrag = { _, _, _ -> },
+            )
+        }
+        composeRule.waitForIdle()
+
+        composeRule.mainClock.autoAdvance = false
+        composeRule.runOnIdle { anim.animateToValue(1f) }
+        composeRule.mainClock.advanceTimeBy(80)
+        assertTrue("animateToValue should inflate scale while running", anim.scaleX > 1.02f)
+
+        composeRule.runOnIdle { anim.snapValue(0.5f) }
+        composeRule.mainClock.advanceTimeBy(1500)
+        composeRule.mainClock.autoAdvance = true
+        composeRule.waitForIdle()
+
+        assertEquals(0.5f, anim.value, 0.02f)
+        assertEquals(1f, anim.scaleX, 0.02f)
+        assertEquals(1f, anim.scaleY, 0.02f)
+        assertEquals(0f, anim.pressProgress, 0.02f)
+    }
+
+    @Test
+    fun `DampedDragAnimation invokes onDragCancelled when disposed mid-drag`() {
+        var showBox by mutableStateOf(true)
+        var cancelledCount = 0
+        composeRule.setContent {
+            val scope = rememberCoroutineScope()
+            val anim = remember(scope) {
+                DampedDragAnimation(
+                    animationScope = scope,
+                    initialValue = 0f,
+                    valueRange = 0f..1f,
+                    visibilityThreshold = 0.001f,
+                    initialScale = 1f,
+                    pressedScale = 1.4f,
+                    onDragStarted = {},
+                    onDragStopped = {},
+                    onDragCancelled = { cancelledCount++ },
+                    onDrag = { _, _, _ -> },
+                )
+            }
+            if (showBox) {
+                Box(
+                    modifier = Modifier
+                        .width(120.dp)
+                        .height(58.dp)
+                        .then(anim.modifier)
+                        .testTag("drag_dispose_box"),
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("drag_dispose_box").performTouchInput {
+            down(Offset(40f, 29f))
+        }
+        composeRule.waitForIdle()
+
+        composeRule.runOnIdle { showBox = false }
+        composeRule.waitForIdle()
+
+        assertEquals(1, cancelledCount)
+    }
+
+    @Test
+    fun `InteractiveHighlight with ContinuousCapsule shape composes and releases safely`() {
+        lateinit var highlight: InteractiveHighlight
+        composeRule.setContent {
+            val scope = rememberCoroutineScope()
+            highlight = remember(scope) {
+                InteractiveHighlight(
+                    animationScope = scope,
+                    shape = ContinuousCapsule,
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .width(240.dp)
+                    .height(66.dp)
+                    .then(highlight.modifier)
+                    .then(highlight.gestureModifier)
+                    .testTag("clipped_highlight_box"),
+            )
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("clipped_highlight_box").performTouchInput {
+            down(Offset(80f, 33f))
+            moveBy(Offset(20f, 0f))
+        }
+        composeRule.waitForIdle()
+        composeRule.runOnIdle { highlight.onRelease() }
         composeRule.waitForIdle()
     }
 }

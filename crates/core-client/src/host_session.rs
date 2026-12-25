@@ -326,6 +326,7 @@ impl HostTransportAcceptor for RelayHostAcceptor {
                     continue;
                 }
             };
+            let connected_at = std::time::Instant::now();
 
             if transport.initial_control_status() == RelayStatus::RegisteredWaiting {
                 let mut keepalive = tokio::time::interval(Duration::from_secs(20));
@@ -345,6 +346,9 @@ impl HostTransportAcceptor for RelayHostAcceptor {
                                 Ok(Ok(()))
                             ) {
                                 let _ = transport.close().await;
+                                if connected_at.elapsed() >= Duration::from_secs(5) {
+                                    retry_attempt = 0;
+                                }
                                 let delay = jittered_accept_backoff(retry_attempt);
                                 retry_attempt = retry_attempt.saturating_add(1);
                                 tokio::time::sleep(delay).await;
@@ -368,6 +372,9 @@ impl HostTransportAcceptor for RelayHostAcceptor {
                             }
                             RelayStatus::PeerDisconnected | RelayStatus::ReplacedByNewSession => {
                                 let _ = transport.close().await;
+                                if connected_at.elapsed() >= Duration::from_secs(5) {
+                                    retry_attempt = 0;
+                                }
                                 let delay = jittered_accept_backoff(retry_attempt);
                                 retry_attempt = retry_attempt.saturating_add(1);
                                 tokio::time::sleep(delay).await;
@@ -376,6 +383,9 @@ impl HostTransportAcceptor for RelayHostAcceptor {
                         },
                         Ok(TransportMessage::WireRecord(_)) | Err(_) => {
                             let _ = transport.close().await;
+                            if connected_at.elapsed() >= Duration::from_secs(5) {
+                                retry_attempt = 0;
+                            }
                             let delay = jittered_accept_backoff(retry_attempt);
                             retry_attempt = retry_attempt.saturating_add(1);
                             tokio::time::sleep(delay).await;

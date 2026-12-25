@@ -41,8 +41,8 @@ use crate::udp_fec::{
 
 const NOISE_ADDR_CACHE_TTL: Duration = Duration::from_secs(300);
 const NOISE_ADDR_STAGGER: Duration = Duration::from_millis(120);
-const NOISE_WARM_FALLBACK_DELAY: Duration = Duration::from_millis(400);
-const NOISE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const NOISE_WARM_FALLBACK_DELAY: Duration = Duration::from_millis(1200);
+const NOISE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 const NOISE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 const NOISE_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 const NOISE_ACTOR_TICK: Duration = Duration::from_millis(15);
@@ -255,16 +255,25 @@ fn unix_now_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn live_addr_cache() -> &'static StdMutex<HashMap<String, (SocketAddr, Instant)>> {
-    static CACHE: OnceLock<StdMutex<HashMap<String, (SocketAddr, Instant)>>> = OnceLock::new();
+#[derive(Clone, Copy)]
+struct CachedLiveAddr {
+    addr: SocketAddr,
+    updated_at: Instant,
+    smoothed_rtt: Duration,
+}
+
+fn live_addr_cache() -> &'static StdMutex<HashMap<String, CachedLiveAddr>> {
+    static CACHE: OnceLock<StdMutex<HashMap<String, CachedLiveAddr>>> = OnceLock::new();
     CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
-fn get_cached_live_addr(key: &str) -> Option<SocketAddr> {
+fn get_cached_live_addr(key: &str) -> Option<CachedLiveAddr> {
     let now = Instant::now();
     let mut map = live_addr_cache().lock().unwrap();
     match map.get(key).copied() {
-        Some((addr, ts)) if now.saturating_duration_since(ts) < NOISE_ADDR_CACHE_TTL => Some(addr),
+        Some(entry) if now.saturating_duration_since(entry.updated_at) < NOISE_ADDR_CACHE_TTL => {
+            Some(entry)
+        }
         Some(_) => {
             map.remove(key);
             None
@@ -273,20 +282,53 @@ fn get_cached_live_addr(key: &str) -> Option<SocketAddr> {
     }
 }
 
-fn set_cached_live_addr(key: &str, addr: SocketAddr) {
+fn set_cached_live_addr(key: &str, addr: SocketAddr, measured_rtt: Duration) {
+    let sample = measured_rtt.clamp(Duration::from_millis(20), Duration::from_millis(5000));
+    let now = Instant::now();
     let mut map = live_addr_cache().lock().unwrap();
     if map.len() >= 128 && !map.contains_key(key) {
-        let now = Instant::now();
-        map.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < NOISE_ADDR_CACHE_TTL);
+        map.retain(|_, entry| now.saturating_duration_since(entry.updated_at) < NOISE_ADDR_CACHE_TTL);
         if map.len() >= 128 {
             map.clear();
         }
     }
-    map.insert(key.to_owned(), (addr, Instant::now()));
+    let smoothed_rtt = match map.get(key).copied() {
+        Some(prev)
+            if prev.addr == addr
+                && now.saturating_duration_since(prev.updated_at) < NOISE_ADDR_CACHE_TTL =>
+        {
+            if sample > prev.smoothed_rtt {
+                prev.smoothed_rtt / 2 + sample / 2
+            } else {
+                (prev.smoothed_rtt.saturating_mul(3) + sample) / 4
+            }
+        }
+        _ => sample,
+    };
+    map.insert(
+        key.to_owned(),
+        CachedLiveAddr {
+            addr,
+            updated_at: now,
+            smoothed_rtt,
+        },
+    );
 }
 
 fn clear_cached_live_addr(key: &str) {
     live_addr_cache().lock().unwrap().remove(key);
+}
+
+fn handshake_retry_delays(hint_rtt: Option<Duration>) -> [Duration; 3] {
+    let base = hint_rtt
+        .map(|r| r.mul_f64(2.5))
+        .unwrap_or(Duration::from_millis(900))
+        .clamp(Duration::from_millis(500), Duration::from_millis(2500));
+    [
+        base,
+        base.saturating_mul(2).min(Duration::from_millis(4500)),
+        base.saturating_mul(3).min(Duration::from_millis(6500)),
+    ]
 }
 
 async fn resolve_noise_addrs(addr_str: &str) -> Result<Vec<SocketAddr>, TransportError> {
@@ -339,6 +381,8 @@ struct HandshakeOutcome {
     remote: SocketAddr,
     keys: NoiseSessionKeys,
     early_resp: Vec<u8>,
+    used_early_payload: bool,
+    rtt: Duration,
 }
 
 async fn handshake_single_addr(
@@ -346,15 +390,14 @@ async fn handshake_single_addr(
     server_pub: [u8; 32],
     psk: [u8; 32],
     early_payload: Vec<u8>,
+    allow_early_on_retry: bool,
+    hint_rtt: Option<Duration>,
     timeout: Duration,
 ) -> Result<HandshakeOutcome, TransportError> {
     let socket = bind_udp_for_remote(remote).await?;
-    let retries = [
-        Duration::from_millis(250),
-        Duration::from_millis(600),
-        Duration::from_millis(1200),
-    ];
-    let mut attempts: Vec<NoiseClientPending> = Vec::with_capacity(retries.len() + 1);
+    let retries = handshake_retry_delays(hint_rtt);
+    let mut attempts: Vec<(NoiseClientPending, bool, tokio::time::Instant)> =
+        Vec::with_capacity(retries.len() + 1);
     let (pending, init_pkt) = initiate_0rtt(
         &server_pub,
         &psk,
@@ -362,12 +405,12 @@ async fn handshake_single_addr(
         unix_now_ms(),
         &early_payload,
     )?;
-    socket.send_to(&init_pkt, remote).await?;
-    attempts.push(pending);
-
-    let deadline = tokio::time::Instant::now() + timeout;
-    let mut retry_idx = 0usize;
     let started = tokio::time::Instant::now();
+    socket.send_to(&init_pkt, remote).await?;
+    attempts.push((pending, !early_payload.is_empty(), started));
+
+    let deadline = started + timeout;
+    let mut retry_idx = 0usize;
     let mut rx_buf = vec![0u8; NOISE_MAX_DATAGRAM_RX];
 
     loop {
@@ -386,15 +429,18 @@ async fn handshake_single_addr(
         let wait = next_wake.saturating_duration_since(now);
         match tokio::time::timeout(wait, socket.recv_from(&mut rx_buf)).await {
             Ok(Ok((n, src))) => {
-                for pending in &attempts {
+                for (pending, carried_early, sent_at) in &attempts {
                     if let Ok((keys, _srv_ts, early_resp)) =
                         pending.complete_handshake(&rx_buf[..n])
                     {
+                        let rtt = tokio::time::Instant::now().saturating_duration_since(*sent_at);
                         return Ok(HandshakeOutcome {
                             socket,
                             remote: src,
                             keys,
                             early_resp,
+                            used_early_payload: *carried_early,
+                            rtt,
                         });
                     }
                 }
@@ -409,16 +455,23 @@ async fn handshake_single_addr(
                 if retry_idx < retries.len() {
                     retry_idx += 1;
                     // Fresh ephemeral key & timestamp on each retry so server replay cache never drops retries.
+                    // Non-idempotent callers omit early_payload on retries to avoid duplicate registration kicks.
+                    let retry_early: &[u8] = if allow_early_on_retry {
+                        early_payload.as_slice()
+                    } else {
+                        &[]
+                    };
                     let (retry_pending, retry_pkt) = initiate_0rtt(
                         &server_pub,
                         &psk,
                         random_session_id(),
                         unix_now_ms(),
-                        &early_payload,
+                        retry_early,
                     )?;
+                    let sent_at = tokio::time::Instant::now();
                     let _ = socket.send_to(&retry_pkt, remote).await;
                     if attempts.len() < 4 {
-                        attempts.push(retry_pending);
+                        attempts.push((retry_pending, !retry_early.is_empty(), sent_at));
                     }
                 }
             }
@@ -431,11 +484,21 @@ async fn race_happy_eyeballs_noise(
     server_pub: [u8; 32],
     psk: [u8; 32],
     early_payload: &[u8],
+    allow_early_on_retry: bool,
+    hint_rtt: Option<Duration>,
     timeout: Duration,
 ) -> Result<HandshakeOutcome, TransportError> {
     if addrs.len() == 1 {
-        return handshake_single_addr(addrs[0], server_pub, psk, early_payload.to_vec(), timeout)
-            .await;
+        return handshake_single_addr(
+            addrs[0],
+            server_pub,
+            psk,
+            early_payload.to_vec(),
+            allow_early_on_retry,
+            hint_rtt,
+            timeout,
+        )
+        .await;
     }
 
     let mut join_set: JoinSet<Result<HandshakeOutcome, TransportError>> = JoinSet::new();
@@ -444,7 +507,16 @@ async fn race_happy_eyeballs_noise(
     for (idx, &remote) in addrs.iter().enumerate() {
         let payload_copy = early_payload.to_vec();
         join_set.spawn(async move {
-            handshake_single_addr(remote, server_pub, psk, payload_copy, timeout).await
+            handshake_single_addr(
+                remote,
+                server_pub,
+                psk,
+                payload_copy,
+                allow_early_on_retry,
+                hint_rtt,
+                timeout,
+            )
+            .await
         });
         if idx + 1 < addrs.len() {
             let stagger = tokio::time::sleep(NOISE_ADDR_STAGGER);
@@ -487,46 +559,56 @@ async fn race_happy_eyeballs_noise(
 /// Connects via Noise-IKpsk2:
 /// - Single address or cached live address: sends `early_payload` directly in `0x10` (**true 0-RTT**).
 /// - Cold multi-address (e.g., dual-stack `A + AAAA`):
-///   - When `allow_early_on_race == true` (read-only directory ops), races `0x10` carrying `early_payload`.
-///   - When `allow_early_on_race == false` (Control registration), probes empty `0x10` first so only
-///     the winning stack registers `"RP"`.
+///   - When `allow_early_duplicates == true` (read-only directory ops), races `0x10` carrying `early_payload`.
+///   - When `allow_early_duplicates == false` (Control/persistent dir registration), probes empty `0x10`
+///     first and omits `early_payload` on retries so only the winning session registers.
 async fn connect_noise_endpoint(
     endpoint: &RelayEndpointConfig,
     early_payload: &[u8],
-    allow_early_on_race: bool,
+    allow_early_duplicates: bool,
     timeout: Duration,
-) -> Result<(HandshakeOutcome, bool), TransportError> {
+) -> Result<HandshakeOutcome, TransportError> {
     let (addr_str, server_pub, psk) = extract_noise_key_and_addr(endpoint)?;
     let addrs = resolve_noise_addrs(&addr_str).await?;
+    let cached = get_cached_live_addr(&addr_str);
 
     if addrs.len() == 1 {
+        let hint_rtt = cached.filter(|c| c.addr == addrs[0]).map(|c| c.smoothed_rtt);
         let out = handshake_single_addr(
             addrs[0],
             server_pub,
             psk,
             early_payload.to_vec(),
+            allow_early_duplicates,
+            hint_rtt,
             timeout,
         )
         .await?;
-        set_cached_live_addr(&addr_str, out.remote);
-        return Ok((out, true));
+        set_cached_live_addr(&addr_str, out.remote, out.rtt);
+        return Ok(out);
     }
 
-    if let Some(cached) = get_cached_live_addr(&addr_str) {
-        if addrs.contains(&cached) {
-            let warm_timeout = NOISE_WARM_FALLBACK_DELAY.min(timeout);
+    if let Some(entry) = cached {
+        if addrs.contains(&entry.addr) {
+            let warm_timeout = entry
+                .smoothed_rtt
+                .mul_f64(2.5)
+                .clamp(NOISE_WARM_FALLBACK_DELAY, Duration::from_millis(3000))
+                .min(timeout);
             match handshake_single_addr(
-                cached,
+                entry.addr,
                 server_pub,
                 psk,
                 early_payload.to_vec(),
+                allow_early_duplicates,
+                Some(entry.smoothed_rtt),
                 warm_timeout,
             )
             .await
             {
                 Ok(out) => {
-                    set_cached_live_addr(&addr_str, out.remote);
-                    return Ok((out, true));
+                    set_cached_live_addr(&addr_str, out.remote, out.rtt);
+                    return Ok(out);
                 }
                 Err(_) => {
                     clear_cached_live_addr(&addr_str);
@@ -535,14 +617,23 @@ async fn connect_noise_endpoint(
         }
     }
 
-    let race_payload = if allow_early_on_race {
+    let race_payload = if allow_early_duplicates {
         early_payload
     } else {
         &[]
     };
-    let out = race_happy_eyeballs_noise(&addrs, server_pub, psk, race_payload, timeout).await?;
-    set_cached_live_addr(&addr_str, out.remote);
-    Ok((out, allow_early_on_race))
+    let out = race_happy_eyeballs_noise(
+        &addrs,
+        server_pub,
+        psk,
+        race_payload,
+        allow_early_duplicates,
+        None,
+        timeout,
+    )
+    .await?;
+    set_cached_live_addr(&addr_str, out.remote, out.rtt);
+    Ok(out)
 }
 
 enum NoiseCmd {
@@ -1280,13 +1371,14 @@ impl NoiseUdpTransport {
         };
         let reg_bytes = reg.encode()?;
         let can_early = reg_bytes.len() <= NOISE_INIT_MAX_EARLY_PAYLOAD;
-        let (outcome, sent_early) = connect_noise_endpoint(
+        let outcome = connect_noise_endpoint(
             &config.endpoint,
             if can_early { &reg_bytes } else { &[] },
             false,
             NOISE_HANDSHAKE_TIMEOUT,
         )
         .await?;
+        let sent_early = outcome.used_early_payload;
         let early_resp = outcome.early_resp.clone();
 
         let (ctrl_in_tx, mut ctrl_in_rx) = mpsc::channel::<Vec<u8>>(512);
@@ -1640,14 +1732,14 @@ impl NoiseUdpDirectoryChannel {
         early.extend_from_slice(NOISE_DIR_EARLY_PREFIX);
         early.extend_from_slice(req_json.as_bytes());
         let fits_early = early.len() <= NOISE_INIT_MAX_EARLY_PAYLOAD;
-        let (outcome, sent_early) = connect_noise_endpoint(
+        let outcome = connect_noise_endpoint(
             endpoint,
             if fits_early { &early } else { &[] },
             fits_early,
             timeout,
         )
         .await?;
-        if sent_early && !outcome.early_resp.is_empty() {
+        if outcome.used_early_payload && !outcome.early_resp.is_empty() {
             return String::from_utf8(outcome.early_resp)
                 .map_err(|e| TransportError::InvalidConfig(format!("invalid dir utf8: {e}")));
         }
@@ -1701,13 +1793,14 @@ impl NoiseUdpDirectoryChannel {
         early.extend_from_slice(NOISE_DIR_EARLY_PREFIX);
         early.extend_from_slice(initial_req_json.as_bytes());
         let fits_early = early.len() <= NOISE_INIT_MAX_EARLY_PAYLOAD;
-        let (outcome, sent_early) = connect_noise_endpoint(
+        let outcome = connect_noise_endpoint(
             endpoint,
             if fits_early { &early } else { &[] },
-            fits_early,
+            false,
             timeout,
         )
         .await?;
+        let sent_early = outcome.used_early_payload;
         let early_resp = outcome.early_resp.clone();
         let (ctrl_in_tx, mut ctrl_in_rx) = mpsc::channel::<Vec<u8>>(128);
         let (shared, actor) = spawn_noise_session_actor(
@@ -1888,6 +1981,8 @@ mod tests {
                 remote: server_addr,
                 keys: client_keys,
                 early_resp: Vec::new(),
+                used_early_payload: false,
+                rtt: Duration::from_millis(10),
             },
             core_proto::FecMode::Off,
             ctrl_in_tx,
@@ -2033,6 +2128,8 @@ mod tests {
                 remote: server_addr,
                 keys: client_keys,
                 early_resp: Vec::new(),
+                used_early_payload: false,
+                rtt: Duration::from_millis(10),
             },
             core_proto::FecMode::Off,
             ctrl_in_tx,
@@ -2106,5 +2203,181 @@ mod tests {
         assert!(saw_dgram, "reliable_barrier must clear and return continuous 30fps P-frames to NOISE_INNER_MEDIA_DGRAM");
         shared.cmd_tx.send(NoiseCmd::Close).await.unwrap();
         let _ = actor.await;
+    }
+
+    #[test]
+    fn handshake_retry_delays_adapts_to_rtt() {
+        assert_eq!(
+            handshake_retry_delays(None),
+            [
+                Duration::from_millis(900),
+                Duration::from_millis(1800),
+                Duration::from_millis(2700),
+            ]
+        );
+        assert_eq!(
+            handshake_retry_delays(Some(Duration::from_millis(20))),
+            [
+                Duration::from_millis(500),
+                Duration::from_millis(1000),
+                Duration::from_millis(1500),
+            ]
+        );
+        assert_eq!(
+            handshake_retry_delays(Some(Duration::from_millis(800))),
+            [
+                Duration::from_millis(2000),
+                Duration::from_millis(4000),
+                Duration::from_millis(6000),
+            ]
+        );
+        assert_eq!(
+            handshake_retry_delays(Some(Duration::from_millis(2000))),
+            [
+                Duration::from_millis(2500),
+                Duration::from_millis(4500),
+                Duration::from_millis(6500),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn high_rtt_retry_omits_early_payload_when_disallowed() {
+        let (srv_priv, srv_pub) = generate_noise_static_keypair();
+        let psk = derive_psk_bytes("test-no-duplicate-early-token");
+        let server_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server_sock.local_addr().unwrap();
+
+        let srv_task = tokio::spawn(async move {
+            let mut replay = NoiseInitReplayCache::new();
+            let mut buf = [0u8; 2048];
+
+            let (n0, cli0) =
+                tokio::time::timeout(Duration::from_secs(2), server_sock.recv_from(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let acc0 = accept_0rtt(
+                &srv_priv,
+                &srv_pub,
+                &psk,
+                &mut replay,
+                &buf[..n0],
+                unix_now_ms(),
+                Instant::now(),
+            )
+            .unwrap();
+            let early0 = acc0.early_payload.to_vec();
+            assert!(!early0.is_empty(), "attempt #0 must carry early_payload");
+            let resp0 = acc0.encode_init_resp(unix_now_ms(), b"ok-0rtt").unwrap();
+
+            // Retry #1 fires at 500ms while Attempt #0 response is delayed to 650ms.
+            let (n1, _) =
+                tokio::time::timeout(Duration::from_secs(2), server_sock.recv_from(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let acc1 = accept_0rtt(
+                &srv_priv,
+                &srv_pub,
+                &psk,
+                &mut replay,
+                &buf[..n1],
+                unix_now_ms(),
+                Instant::now(),
+            )
+            .unwrap();
+            assert!(
+                acc1.early_payload.is_empty(),
+                "retry #1 must omit early_payload when allow_early_on_retry is false"
+            );
+
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            server_sock.send_to(&resp0, cli0).await.unwrap();
+        });
+
+        let out = handshake_single_addr(
+            server_addr,
+            srv_pub,
+            psk,
+            b"RP-reg-payload".to_vec(),
+            false,
+            Some(Duration::from_millis(20)),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        srv_task.await.unwrap();
+        assert!(out.used_early_payload);
+        assert_eq!(out.early_resp, b"ok-0rtt");
+    }
+
+    #[tokio::test]
+    async fn dropped_initial_0rtt_recovers_with_empty_retry() {
+        let (srv_priv, srv_pub) = generate_noise_static_keypair();
+        let psk = derive_psk_bytes("test-dropped-0rtt-token");
+        let server_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server_sock.local_addr().unwrap();
+
+        let srv_task = tokio::spawn(async move {
+            let mut replay = NoiseInitReplayCache::new();
+            let mut buf = [0u8; 2048];
+
+            // Drop Attempt #0 completely.
+            let (n0, _) =
+                tokio::time::timeout(Duration::from_secs(2), server_sock.recv_from(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let acc0 = accept_0rtt(
+                &srv_priv,
+                &srv_pub,
+                &psk,
+                &mut replay,
+                &buf[..n0],
+                unix_now_ms(),
+                Instant::now(),
+            )
+            .unwrap();
+            assert!(!acc0.early_payload.is_empty(), "attempt #0 must carry early_payload");
+
+            // Accept Retry #1 which must have empty early_payload.
+            let (n1, cli1) =
+                tokio::time::timeout(Duration::from_secs(2), server_sock.recv_from(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let acc1 = accept_0rtt(
+                &srv_priv,
+                &srv_pub,
+                &psk,
+                &mut replay,
+                &buf[..n1],
+                unix_now_ms(),
+                Instant::now(),
+            )
+            .unwrap();
+            assert!(
+                acc1.early_payload.is_empty(),
+                "retry #1 must omit early_payload when allow_early_on_retry is false"
+            );
+            let resp1 = acc1.encode_init_resp(unix_now_ms(), &[]).unwrap();
+            server_sock.send_to(&resp1, cli1).await.unwrap();
+        });
+
+        let out = handshake_single_addr(
+            server_addr,
+            srv_pub,
+            psk,
+            b"RP-reg-payload".to_vec(),
+            false,
+            Some(Duration::from_millis(20)),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        srv_task.await.unwrap();
+        assert!(!out.used_early_payload);
+        assert!(out.early_resp.is_empty());
     }
 }
