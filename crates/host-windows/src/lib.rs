@@ -311,6 +311,28 @@ pub(crate) enum GopEvictionAction {
     BumpVcfgAndIdr,
 }
 
+/// Decides whether `run_encode_thread` should admit a frame or defer it under backpressure/pacing.
+/// `pipeline_flush` (async HW MFT already holds a `ForceKeyFrame=1` input waiting for one more
+/// input to drain its IDR) bypasses `drop_p_until_idr` and pacing just like `force_idr` so a
+/// static desktop can never deadlock with its IDR trapped inside the MFT.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_gate_should_allow(
+    force_idr: bool,
+    pipeline_flush: bool,
+    same_epoch_saturated: bool,
+    should_pause: bool,
+    drop_p_until_idr: bool,
+    queued_len: usize,
+    backpressure_depth: usize,
+    pace_drop: bool,
+) -> bool {
+    if force_idr || pipeline_flush {
+        !same_epoch_saturated
+    } else {
+        !should_pause && !drop_p_until_idr && queued_len < backpressure_depth && !pace_drop
+    }
+}
+
 /// Decides recovery action when `push_gop_safe` returns an evicted packet on the active epoch.
 /// Evicting a tail P-frame to admit an incoming IDR is clean and MUST NOT trigger `drop_p_until_idr`
 /// or a redundant second IDR unless an irreplaceable `VideoConfig` was evicted.
@@ -4212,13 +4234,19 @@ fn run_capture_thread(
                     let boundary_changed = cur_gen != seen_gen
                         || cur_epoch != seen_epoch
                         || cur_vcfg_gen != seen_vcfg_gen;
+                    let flush_pipe = if last_frame.is_some() {
+                        idr_in_pipeline.swap(false, Ordering::AcqRel)
+                    } else {
+                        false
+                    };
                     let wants_keyframe =
-                        boundary_changed || force_idr_flag.load(Ordering::Acquire);
+                        boundary_changed || flush_pipe || force_idr_flag.load(Ordering::Acquire);
                     if wants_keyframe {
                         let static_idr_cooldown = Duration::from_millis(
                             static_idr_resend_cooldown_ms(ewma_rtt.load(Ordering::Acquire)),
                         );
                         let cooldown_elapsed = boundary_changed
+                            || flush_pipe
                             || last_resend_at
                                 .is_none_or(|t| t.elapsed() >= static_idr_cooldown);
                         if cooldown_elapsed {
@@ -4234,9 +4262,14 @@ fn run_capture_thread(
                                 seen_gen = cur_gen;
                                 seen_epoch = cur_epoch;
                                 seen_vcfg_gen = cur_vcfg_gen;
-                                last_resend_at = Some(Instant::now());
+                                if !flush_pipe {
+                                    last_resend_at = Some(Instant::now());
+                                }
                                 if cap_tx.push(replay).is_err() {
                                     break;
+                                }
+                                if flush_pipe {
+                                    continue;
                                 }
                             }
                         }
@@ -4470,8 +4503,9 @@ fn run_capture_thread(
                     let cur_vcfg_gen = vcfg_req_gen.load(Ordering::Acquire);
                     let boundary_changed =
                         cur_gen != seen_gen || cur_epoch != seen_epoch || cur_vcfg_gen != seen_vcfg_gen;
+                    let flush_pipe = idr_in_pipeline.swap(false, Ordering::AcqRel);
                     let wants_keyframe =
-                        boundary_changed || force_idr_flag.load(Ordering::Acquire);
+                        boundary_changed || flush_pipe || force_idr_flag.load(Ordering::Acquire);
                     let pair_hash = top
                         .frame_hash
                         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
@@ -4531,6 +4565,7 @@ fn run_capture_thread(
                     }
                     let content_changed = pair_hash != last_atlas_hash;
                     let cooldown_ok = boundary_changed
+                        || flush_pipe
                         || last_resend_at.is_none_or(|t| {
                             t.elapsed()
                                 >= Duration::from_millis(static_idr_resend_cooldown_ms(
@@ -4718,6 +4753,8 @@ fn run_capture_thread(
                             last_preview_locked = false;
                             last_preview_sent_at = Some(Instant::now());
                         } else if has_multi_interactive {
+                            last_preview_state = HostScreenState::Active;
+                            last_preview_locked = false;
                             last_preview_sent_at = Some(Instant::now());
                         }
                     }
@@ -4739,7 +4776,11 @@ fn run_capture_thread(
                     let cur_vcfg_gen = vcfg_req_gen.load(Ordering::Acquire);
                     let boundary_changed =
                         cur_gen != seen_gen || cur_epoch != seen_epoch || cur_vcfg_gen != seen_vcfg_gen;
-                    let flush_pipe = idr_in_pipeline.swap(false, Ordering::AcqRel);
+                    let flush_pipe = if last_frame.is_some() {
+                        idr_in_pipeline.swap(false, Ordering::AcqRel)
+                    } else {
+                        false
+                    };
                     let wants_keyframe =
                         boundary_changed || flush_pipe || force_idr_flag.load(Ordering::Acquire);
                     if wants_keyframe {
@@ -5117,33 +5158,51 @@ fn run_encode_thread(
                 .max(1_000_000u64 / nominal_fps.max(1) as u64),
         );
         let throttled = paced_fps < nominal_fps;
+        let pipeline_flush = encoder
+            .as_ref()
+            .is_some_and(|e| e.has_idr_pending_in_pipeline());
         let queued_len = enc_tx.len();
+        let same_epoch_saturated = cur_epoch == last_pushed_epoch
+            && !params_changed
+            && (queued_len >= ENCODED_TX_CHANNEL_CAP
+                || (queued_len >= backpressure_depth && last_pushed_was_idr));
         let mut pending_next_deadline: Option<Instant> = None;
-        if force_idr {
-            let same_epoch_saturated = cur_epoch == last_pushed_epoch
-                && !params_changed
-                && (queued_len >= ENCODED_TX_CHANNEL_CAP
-                    || (queued_len >= backpressure_depth && last_pushed_was_idr));
-            if same_epoch_saturated {
+        if force_idr || pipeline_flush {
+            if !encode_gate_should_allow(
+                force_idr,
+                pipeline_flush,
+                same_epoch_saturated,
+                pacing.should_pause,
+                drop_p_until_idr.load(Ordering::Acquire),
+                queued_len,
+                backpressure_depth,
+                false,
+            ) {
                 if explicit_idr && !wants_vcfg_gen {
                     force_idr_flag.store(true, Ordering::Release);
+                }
+                if pipeline_flush {
+                    idr_in_pipeline.store(true, Ordering::Release);
                 }
                 continue;
             }
         } else {
-            if pacing.should_pause
-                || drop_p_until_idr.load(Ordering::Acquire)
-                || queued_len >= backpressure_depth
-            {
-                continue;
-            }
             let (drop_now, next_dl) = should_pace_drop_and_advance(
                 next_encode_deadline,
                 Instant::now(),
                 pace_interval,
                 throttled,
             );
-            if drop_now {
+            if !encode_gate_should_allow(
+                false,
+                false,
+                same_epoch_saturated,
+                pacing.should_pause,
+                drop_p_until_idr.load(Ordering::Acquire),
+                queued_len,
+                backpressure_depth,
+                drop_now,
+            ) {
                 continue;
             }
             pending_next_deadline = Some(next_dl);
@@ -5159,9 +5218,6 @@ fn run_encode_thread(
             last_static_refine_at = Some(Instant::now());
         }
 
-        let pipeline_flush = encoder
-            .as_ref()
-            .is_some_and(|e| e.has_idr_pending_in_pipeline());
         let Some(filter_decision) =
             filter.check_encode(frame.frame_hash, enc_w, enc_h, force_idr || pipeline_flush)
         else {
@@ -5604,5 +5660,13 @@ mod pacing_tests {
         assert_eq!(gop_eviction_action(false, false, false, true), GopEvictionAction::None);
 
         assert!(is_lan_direct_kind(TransportKind::NoiseUdpLanDirect));
+
+        // Async MFT pipeline flush must bypass drop_p_until_idr, backpressure_depth, and pacing
+        // so a trapped IDR never deadlocks on a static desktop.
+        assert!(encode_gate_should_allow(false, true, false, false, true, 1, 1, true));
+        assert!(!encode_gate_should_allow(false, true, true, false, false, 3, 1, false));
+        // Regular P-frames remain gated by drop_p_until_idr and pacing.
+        assert!(!encode_gate_should_allow(false, false, false, false, true, 0, 1, false));
+        assert!(!encode_gate_should_allow(false, false, false, false, false, 0, 1, true));
     }
 }

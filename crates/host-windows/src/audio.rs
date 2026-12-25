@@ -533,17 +533,16 @@ mod win_impl {
                         mix_fmt_ptr,
                         None,
                     ) {
-                        Ok(()) => {
-                            if audio_client.SetEventHandle(ev).is_ok() {
+                        Ok(()) => match audio_client.SetEventHandle(ev) {
+                            Ok(()) => {
                                 event_handle = Some(EventHandleGuard(ev));
                                 Ok(())
-                            } else {
-                                let _ = CloseHandle(ev);
-                                Err(windows::core::Error::from_hresult(
-                                    windows::core::HRESULT(-1),
-                                ))
                             }
-                        }
+                            Err(e) => {
+                                let _ = CloseHandle(ev);
+                                Err(e)
+                            }
+                        },
                         Err(_) => {
                             let _ = CloseHandle(ev);
                             audio_client.Initialize(

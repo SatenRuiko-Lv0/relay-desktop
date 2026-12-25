@@ -266,8 +266,11 @@ impl HostFlowBridge {
     /// Control stream.
     pub fn on_control_rtt_sample(&mut self, last_rtt_ms: u64, now_ms: u64) -> FlowDecision {
         self.last_now_ms = self.last_now_ms.max(now_ms);
-        // `SessionEvent::StatsUpdated` is emitted only on real PONG replies, so 0 means sub-ms
-        // LAN RTT (< 1 ms); clamp to 1 ms instead of dropping the sample.
+        // Only treat 0 ms as sub-millisecond RTT on LAN direct links; on WAN/Relay 0 means
+        // unmeasured and clamping it to 1 ms would poison `baseline_rtt_ms` and trigger Red tier.
+        if last_rtt_ms == 0 && !self.is_lan_direct {
+            return self.map_decision(self.qos.snapshot());
+        }
         let sample_ms = last_rtt_ms.max(1);
         let media_idle = self
             .last_media_ack_at_ms
@@ -895,12 +898,19 @@ mod tests {
     }
 
     #[test]
-    fn sub_ms_control_rtt_sample_clamps_to_1ms() {
-        let mut bridge = HostFlowBridge::new(FlowConfig::default()).unwrap();
-        bridge.apply_direct_path_profile(DirectPathKind::LanDirect);
-        bridge.on_control_rtt_sample(0, 1_000);
-        assert_eq!(bridge.raw_rtt_ms(), 1);
-        assert_eq!(bridge.ewma_rtt_ms(), 1);
-        assert_eq!(bridge.baseline_rtt_ms(), 1);
+    fn sub_ms_control_rtt_sample_clamps_to_1ms_on_lan_and_is_ignored_on_wan() {
+        let mut wan = HostFlowBridge::new(FlowConfig::default()).unwrap();
+        wan.apply_direct_path_profile(DirectPathKind::None);
+        wan.on_control_rtt_sample(0, 1_000);
+        assert_eq!(wan.raw_rtt_ms(), 0);
+        assert_eq!(wan.ewma_rtt_ms(), 0);
+        assert_eq!(wan.baseline_rtt_ms(), 0);
+
+        let mut lan = HostFlowBridge::new(FlowConfig::default()).unwrap();
+        lan.apply_direct_path_profile(DirectPathKind::LanDirect);
+        lan.on_control_rtt_sample(0, 1_000);
+        assert_eq!(lan.raw_rtt_ms(), 1);
+        assert_eq!(lan.ewma_rtt_ms(), 1);
+        assert_eq!(lan.baseline_rtt_ms(), 1);
     }
 }

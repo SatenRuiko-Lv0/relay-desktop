@@ -1623,6 +1623,11 @@ mod win_impl {
                         }
                         let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(max_bps));
                     }
+                    let (_, new_max_qp) = compute_mft_qp_bounds(clamped);
+                    let (_, prev_max_qp) = compute_mft_qp_bounds(prev_kbps);
+                    if new_max_qp != prev_max_qp {
+                        let _ = api.SetValue(&CODECAPI_AVEncVideoMaxQP, &VARIANT::from(new_max_qp));
+                    }
                     if self.mft.vbv_live_supported {
                         let vbv_bytes = compute_vbv_bytes_for_dims(
                             clamped,
