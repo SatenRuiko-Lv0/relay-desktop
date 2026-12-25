@@ -447,7 +447,7 @@ pub fn unregister_queue(handle: u64) {
 pub extern "system" fn Java_com_remotedesktop_client_bridge_NativeVideoPull_nativePollFrame<
     'local,
 >(
-    mut env: jni::JNIEnv<'local>,
+    env: jni::JNIEnv<'local>,
     _class: jni::objects::JClass<'local>,
     handle: jni::sys::jlong,
     dst: jni::objects::JByteBuffer<'local>,

@@ -1020,6 +1020,32 @@ async fn run_active_client_loop(
 
     let queue_ctrl = |payload: FramePayload,
                       reply: Option<oneshot::Sender<Result<SendMetrics, ClientError>>>| {
+        let push_urgent = |item: CtrlItem| {
+            if let Err(err) = ctrl_urgent_tx.try_send(item) {
+                let maybe_r = match err {
+                    mpsc::error::TrySendError::Full((_, r)) => {
+                        r.map(|tx| (tx, ClientError::Transport("control send queue full".into())))
+                    }
+                    mpsc::error::TrySendError::Closed((_, r)) => {
+                        r.map(|tx| (tx, ClientError::Closed))
+                    }
+                };
+                if let Some((tx, ce)) = maybe_r {
+                    let _ = tx.send(Err(ce));
+                }
+            }
+        };
+        let flush_pending_moves = || {
+            if ctrl_urgent_tx.capacity() <= 2 {
+                return;
+            }
+            if let Some(item) = latest_move_abs_slot_tx.lock().unwrap().take() {
+                push_urgent(item);
+            }
+            if let Some((ev, r)) = latest_move_rel_slot_tx.lock().unwrap().take() {
+                push_urgent((FramePayload::MouseMoveRel(ev), r));
+            }
+        };
         match payload {
             FramePayload::MediaAck(_) => {
                 if let Some((_, Some(prev_reply))) =
@@ -1074,19 +1100,20 @@ async fn run_active_client_loop(
                 }
             }
             other => {
-                if let Err(err) = ctrl_urgent_tx.try_send((other, reply)) {
-                    let maybe_r = match err {
-                        mpsc::error::TrySendError::Full((_, r)) => {
-                            r.map(|tx| (tx, ClientError::Transport("control send queue full".into())))
-                        }
-                        mpsc::error::TrySendError::Closed((_, r)) => {
-                            r.map(|tx| (tx, ClientError::Closed))
-                        }
-                    };
-                    if let Some((tx, ce)) = maybe_r {
-                        let _ = tx.send(Err(ce));
-                    }
+                // Flush any coalesced pending mouse move ahead of pointer/input events so clicks
+                // and wheel actions always execute at the latest cursor position.
+                if matches!(
+                    other,
+                    FramePayload::MouseMoveAbs(_)
+                        | FramePayload::MouseMoveRel(_)
+                        | FramePayload::MouseButton(_)
+                        | FramePayload::MouseWheel(_)
+                        | FramePayload::KeyEvent(_)
+                        | FramePayload::TouchEvent(_)
+                ) {
+                    flush_pending_moves();
                 }
+                push_urgent((other, reply));
             }
         }
     };

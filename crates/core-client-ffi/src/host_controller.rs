@@ -29,8 +29,8 @@ use crate::error::FfiError;
 use crate::pairing::validate_ffi_relay_config;
 use crate::types::{
     FfiDisplayConfig, FfiFecMode, FfiHostScreenState, FfiIdrReason, FfiMouseButton,
-    FfiQualityConfig, FfiRelayConfig, FfiSessionModeConfig, FfiSystemAction, FfiTouchPoint,
-    FfiVideoCodec,
+    FfiQualityConfig, FfiRelayConfig, FfiSessionModeConfig, FfiSystemAction, FfiTouchPhase,
+    FfiTouchPoint, FfiVideoCodec,
 };
 
 const HOST_IDENTITY_FILE: &str = "android_host_identity.key";
@@ -107,9 +107,18 @@ enum HostCallbackItem {
 
 const MAX_COALESCIBLE_HOST_CB: usize = 256;
 
+fn is_evictable_host_cb(item: &HostCallbackItem) -> bool {
+    match item {
+        HostCallbackItem::InputTouch(pts) => {
+            !pts.is_empty() && pts.iter().all(|p| p.phase == FfiTouchPhase::Move)
+        }
+        HostCallbackItem::InputMouseWheel { .. } => true,
+        _ => false,
+    }
+}
+
 struct HostCallbackInner {
     queue: VecDeque<HostCallbackItem>,
-    latest_mouse_abs: Option<(u16, u16)>,
     latest_preview_watch: Option<(bool, u32, String)>,
     closed: bool,
 }
@@ -130,7 +139,6 @@ impl HostCallbackDispatcher {
         let state = Arc::new(HostCallbackState {
             mutex: Mutex::new(HostCallbackInner {
                 queue: VecDeque::with_capacity(64),
-                latest_mouse_abs: None,
                 latest_preview_watch: None,
                 closed: false,
             }),
@@ -157,9 +165,6 @@ impl HostCallbackDispatcher {
                         }
                         if let Some(ev) = inner.queue.pop_front() {
                             break Some(ev);
-                        }
-                        if let Some((x, y)) = inner.latest_mouse_abs.take() {
-                            break Some(HostCallbackItem::InputMouseAbs { x, y });
                         }
                         inner = thread_state
                             .cvar
@@ -222,7 +227,15 @@ impl HostCallbackDispatcher {
         }
         match item {
             HostCallbackItem::InputMouseAbs { x, y } => {
-                inner.latest_mouse_abs = Some((x, y));
+                // Coalesce consecutive moves in-place to preserve strict FIFO move-before-click order.
+                if let Some(HostCallbackItem::InputMouseAbs { x: px, y: py }) =
+                    inner.queue.back_mut()
+                {
+                    *px = x;
+                    *py = y;
+                } else {
+                    inner.queue.push_back(HostCallbackItem::InputMouseAbs { x, y });
+                }
             }
             HostCallbackItem::PreviewWatchChanged {
                 active,
@@ -231,18 +244,11 @@ impl HostCallbackDispatcher {
             } => {
                 inner.latest_preview_watch = Some((active, max_bytes, quality));
             }
-            HostCallbackItem::InputTouch(_) | HostCallbackItem::InputMouseWheel { .. }
-                if inner.queue.len() >= MAX_COALESCIBLE_HOST_CB =>
-            {
-                if let Some(pos) = inner.queue.iter().position(|it| {
-                    matches!(
-                        it,
-                        HostCallbackItem::InputTouch(_) | HostCallbackItem::InputMouseWheel { .. }
-                    )
-                }) {
+            other if is_evictable_host_cb(&other) && inner.queue.len() >= MAX_COALESCIBLE_HOST_CB => {
+                if let Some(pos) = inner.queue.iter().position(is_evictable_host_cb) {
                     inner.queue.remove(pos);
                 }
-                inner.queue.push_back(item);
+                inner.queue.push_back(other);
             }
             other => {
                 inner.queue.push_back(other);
@@ -255,7 +261,6 @@ impl HostCallbackDispatcher {
         let mut inner = self.state.mutex.lock().unwrap_or_else(|e| e.into_inner());
         inner.closed = true;
         inner.queue.clear();
-        inner.latest_mouse_abs = None;
         inner.latest_preview_watch = None;
         self.state.cvar.notify_all();
     }
@@ -314,7 +319,7 @@ pub struct AndroidHostController {
 }
 
 impl AndroidHostController {
-    fn shutdown_active_locked(&self) {
+    fn shutdown_active_locked(&self) -> Option<Arc<HostCallbackDispatcher>> {
         let taken = self.active.lock().unwrap_or_else(|e| e.into_inner()).take();
         self.running.store(false, Ordering::Release);
         if let Some(mut host) = taken {
@@ -333,17 +338,20 @@ impl AndroidHostController {
                     }
                 }
             });
-            drop(host.cb_dispatcher);
+            // Return dispatcher so caller drops (joins) it outside `lifecycle_mu` to avoid AB-BA deadlock.
+            Some(host.cb_dispatcher)
+        } else {
+            None
         }
     }
 
     fn shutdown_active(&self) {
-        let had_active = {
+        let prev_cb = {
             let _lifecycle = self.lifecycle_mu.lock().unwrap_or_else(|e| e.into_inner());
-            let had = self.active.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-            self.shutdown_active_locked();
-            had
+            self.shutdown_active_locked()
         };
+        let had_active = prev_cb.is_some();
+        drop(prev_cb);
         if had_active {
             let listener = Arc::clone(&self.listener);
             guard_cb(|| listener.on_host_state_changed(false, None, "已停止".into()));
@@ -441,10 +449,29 @@ impl AndroidHostController {
         p2p_enabled: bool,
     ) -> Result<(), FfiError> {
         let endpoint = validate_ffi_relay_config(relay_config, false)?;
+        let prev_cb = {
+            let _lifecycle = self.lifecycle_mu.lock().unwrap_or_else(|e| e.into_inner());
+            self.shutdown_active_locked()
+        };
+        drop(prev_cb);
         let _lifecycle = self.lifecycle_mu.lock().unwrap_or_else(|e| e.into_inner());
-        self.shutdown_active_locked();
+        let stale_cb = self.shutdown_active_locked();
 
-        let cb_dispatcher = Arc::new(HostCallbackDispatcher::spawn(Arc::clone(&self.listener))?);
+        let cb_dispatcher = match HostCallbackDispatcher::spawn(Arc::clone(&self.listener)) {
+            Ok(d) => Arc::new(d),
+            Err(e) => {
+                drop(_lifecycle);
+                drop(stale_cb);
+                return Err(e);
+            }
+        };
+        // Enqueue initial standby state BEFORE spawning `ev_task` so it can never overwrite an
+        // early client's "已连接：..." callback.
+        cb_dispatcher.push(HostCallbackItem::StateChanged {
+            running: true,
+            connected_client: None,
+            status_text: "待机中".into(),
+        });
 
         let transport_mode = if endpoint.is_noise_udp() {
             TransportMode::NoiseUdp
@@ -674,7 +701,9 @@ impl AndroidHostController {
                                         });
                                     }
                                 } else {
-                                    active_peer_name = None;
+                                    if let Some(name) = active_peer_name.take() {
+                                        preview_peer_name = Some(name);
+                                    }
                                     ev_status_tx.send_modify(|s| {
                                         s.in_session = false;
                                         s.active_client_name = None;
@@ -697,11 +726,6 @@ impl AndroidHostController {
             }
         });
 
-        cb_dispatcher.push(HostCallbackItem::StateChanged {
-            running: true,
-            connected_client: None,
-            status_text: "待机中".into(),
-        });
         *self.active.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveAndroidHost {
             handle,
             announce_status_tx,
@@ -711,6 +735,8 @@ impl AndroidHostController {
             tasks: vec![manager_task, ann_task, prev_task, ev_task],
         });
         self.running.store(true, Ordering::Release);
+        drop(_lifecycle);
+        drop(stale_cb);
         Ok(())
     }
 
@@ -872,5 +898,142 @@ impl AndroidHostController {
                 },
             }));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct RecordingHostListener {
+        events: Mutex<Vec<String>>,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+        done: Arc<(Mutex<usize>, Condvar)>,
+    }
+
+    impl RecordingHostListener {
+        fn new(gate: Arc<(Mutex<bool>, Condvar)>, done: Arc<(Mutex<usize>, Condvar)>) -> Self {
+            Self {
+                events: Mutex::new(Vec::new()),
+                gate,
+                done,
+            }
+        }
+
+        fn record(&self, tag: String) {
+            self.events.lock().unwrap().push(tag);
+            let mut n = self.done.0.lock().unwrap();
+            *n += 1;
+            self.done.1.notify_all();
+        }
+    }
+
+    impl HostEventListener for RecordingHostListener {
+        fn on_host_state_changed(&self, _r: bool, _c: Option<String>, _s: String) {}
+        fn on_input_touch(&self, points: Vec<FfiTouchPoint>) {
+            let phase = points.first().map(|p| format!("{:?}", p.phase)).unwrap_or_default();
+            self.record(format!("touch:{phase}"));
+        }
+        fn on_input_mouse_abs(&self, x: u16, y: u16) {
+            self.record(format!("move:{x},{y}"));
+        }
+        fn on_input_mouse_button(&self, button: FfiMouseButton, pressed: bool) {
+            self.record(format!("btn:{button:?}:{pressed}"));
+        }
+        fn on_input_mouse_wheel(&self, dx: i16, dy: i16) {
+            self.record(format!("wheel:{dx},{dy}"));
+        }
+        fn on_input_key(&self, _s: u16, _v: u16, _p: bool, _m: u8) {}
+        fn on_input_unicode(&self, _t: String) {}
+        fn on_clipboard(&self, _h: u64, _t: String) {}
+        fn on_request_idr(&self, _r: FfiIdrReason) {
+            let (m, cv) = &*self.gate;
+            let mut opened = m.lock().unwrap();
+            while !*opened {
+                opened = cv.wait(opened).unwrap();
+            }
+        }
+        fn on_display_config(&self, _c: FfiDisplayConfig) {}
+        fn on_quality_config(&self, _c: FfiQualityConfig) {}
+        fn on_session_mode(&self, _c: FfiSessionModeConfig) {}
+        fn on_system_action(&self, _a: FfiSystemAction) {}
+        fn on_preview_watch_changed(&self, _a: bool, _m: u32, _q: String) {}
+    }
+
+    #[test]
+    fn host_callback_dispatcher_preserves_move_before_click_and_touch_up_cancel() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let done = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let listener = Arc::new(RecordingHostListener::new(Arc::clone(&gate), Arc::clone(&done)));
+        let disp = HostCallbackDispatcher::spawn(listener.clone()).unwrap();
+
+        // Pause callback thread so pushes queue and coalesce deterministically.
+        disp.push(HostCallbackItem::RequestIdr(FfiIdrReason::Initial));
+        std::thread::sleep(Duration::from_millis(20));
+
+        // 1. Consecutive MouseMoveAbs coalesce in-place and stay ahead of MouseButton.
+        disp.push(HostCallbackItem::InputMouseAbs { x: 10, y: 10 });
+        disp.push(HostCallbackItem::InputMouseAbs { x: 20, y: 20 });
+        disp.push(HostCallbackItem::InputMouseAbs { x: 30, y: 40 });
+        disp.push(HostCallbackItem::InputMouseButton {
+            button: FfiMouseButton::Left,
+            pressed: true,
+        });
+
+        // 2. Touch Down/Up/Cancel must never be evicted by Touch Move bursts past MAX_COALESCIBLE_HOST_CB.
+        disp.push(HostCallbackItem::InputTouch(vec![FfiTouchPoint {
+            id: 1,
+            phase: FfiTouchPhase::Down,
+            x: 1,
+            y: 1,
+        }]));
+        for i in 0..(MAX_COALESCIBLE_HOST_CB + 20) {
+            disp.push(HostCallbackItem::InputTouch(vec![FfiTouchPoint {
+                id: 1,
+                phase: FfiTouchPhase::Move,
+                x: (i % 500) as u16,
+                y: 2,
+            }]));
+        }
+        disp.push(HostCallbackItem::InputTouch(vec![FfiTouchPoint {
+            id: 1,
+            phase: FfiTouchPhase::Up,
+            x: 3,
+            y: 3,
+        }]));
+        disp.push(HostCallbackItem::InputTouch(vec![FfiTouchPoint {
+            id: 2,
+            phase: FfiTouchPhase::Cancel,
+            x: 4,
+            y: 4,
+        }]));
+
+        {
+            let mut open = gate.0.lock().unwrap();
+            *open = true;
+            gate.1.notify_all();
+        }
+        // Wait until the trailing Cancel arrives after Down, bounded Moves, and Up.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if listener
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e == "touch:Cancel")
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for touch:Cancel");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let events = listener.events.lock().unwrap();
+        assert_eq!(events[0], "move:30,40");
+        assert_eq!(events[1], "btn:Left:true");
+        assert!(events.iter().any(|e| e == "touch:Down"));
+        assert!(events.iter().any(|e| e == "touch:Up"));
+        assert!(events.iter().any(|e| e == "touch:Cancel"));
     }
 }

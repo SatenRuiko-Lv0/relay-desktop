@@ -583,34 +583,40 @@ impl SessionController {
         let cb_hosts = Arc::clone(&cb_dispatcher);
         let cb_prev = Arc::clone(&cb_dispatcher);
 
-        let mut watch_guard = self.directory_watch.lock().unwrap();
-        if let Some(prev) = watch_guard.take() {
-            let _ = prev.stop_tx.send(true);
-            prev.cb_dispatcher.close_and_clear();
-            prev.task.abort();
-        }
-        let task = rt.spawn(async move {
-            run_directory_watcher_with_quality(
-                endpoint,
-                quality_rx,
-                stop_rx,
-                move |hosts| {
-                    let mapped: Vec<FfiOnlineHost> =
-                        hosts.into_iter().map(FfiOnlineHost::from).collect();
-                    cb_hosts.push_hosts(mapped);
-                },
-                move |preview| {
-                    cb_prev.push_preview(preview.into());
-                },
-            )
-            .await;
-        });
-        *watch_guard = Some(ActiveDirectoryWatch {
-            stop_tx,
-            quality_tx,
-            cb_dispatcher,
-            task,
-        });
+        let prev = {
+            let mut watch_guard = self.directory_watch.lock().unwrap();
+            let prev = watch_guard.take();
+            if let Some(ref p) = prev {
+                let _ = p.stop_tx.send(true);
+                p.cb_dispatcher.close_and_clear();
+                p.task.abort();
+            }
+            let task = rt.spawn(async move {
+                run_directory_watcher_with_quality(
+                    endpoint,
+                    quality_rx,
+                    stop_rx,
+                    move |hosts| {
+                        let mapped: Vec<FfiOnlineHost> =
+                            hosts.into_iter().map(FfiOnlineHost::from).collect();
+                        cb_hosts.push_hosts(mapped);
+                    },
+                    move |preview| {
+                        cb_prev.push_preview(preview.into());
+                    },
+                )
+                .await;
+            });
+            *watch_guard = Some(ActiveDirectoryWatch {
+                stop_tx,
+                quality_tx,
+                cb_dispatcher,
+                task,
+            });
+            prev
+        };
+        // Drop (and join) the previous callback thread outside `directory_watch` to avoid AB-BA deadlock.
+        drop(prev);
         Ok(())
     }
 
@@ -633,10 +639,13 @@ impl SessionController {
 
     /// Stops any active `/v1/directory` live watcher immediately.
     pub fn stop_directory_watch(&self) {
-        if let Some(prev) = self.directory_watch.lock().unwrap().take() {
+        let prev = self.directory_watch.lock().unwrap().take();
+        if let Some(prev) = prev {
             let _ = prev.stop_tx.send(true);
             prev.cb_dispatcher.close_and_clear();
             prev.task.abort();
+            // Explicitly drop after `directory_watch` lock is released to prevent AB-BA deadlock.
+            drop(prev);
         }
     }
 
