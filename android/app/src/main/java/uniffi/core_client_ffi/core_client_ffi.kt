@@ -1601,7 +1601,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_set_transport_mode_raw() and 0xFFFF) != 15412) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_start_directory_watch() and 0xFFFF) != 43826) {
+    if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_start_directory_watch() and 0xFFFF) != 35515) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_core_client_ffi_checksum_method_sessioncontroller_state() and 0xFFFF) != 21891) {
@@ -2980,7 +2980,7 @@ public interface SessionControllerInterface {
     
     /**
      * Starts a live `/v1/directory` watcher streaming online host updates and decrypted preview
-     * thumbnails to `listener`. Stops any previously active watcher first.
+     * thumbnails to `listener` off Tokio worker threads. Stops any previously active watcher first.
      */
     fun `startDirectoryWatch`(`relayConfig`: FfiRelayConfig, `listener`: DirectoryWatcherListener)
     
@@ -3955,7 +3955,7 @@ open class SessionController: Disposable, AutoCloseable, SessionControllerInterf
     
     /**
      * Starts a live `/v1/directory` watcher streaming online host updates and decrypted preview
-     * thumbnails to `listener`. Stops any previously active watcher first.
+     * thumbnails to `listener` off Tokio worker threads. Stops any previously active watcher first.
      */
     @Throws(FfiException::class)override fun `startDirectoryWatch`(`relayConfig`: FfiRelayConfig, `listener`: DirectoryWatcherListener)
         = 
