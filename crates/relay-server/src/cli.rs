@@ -19,10 +19,11 @@ use crate::cert::{
 use crate::config::{
     generate_hex_token_256, generate_room_id, write_file_atomic, RelayConfig, DEFAULT_WSS_PATH,
 };
-use crate::geo::{GeoAccessGuard, GeoPolicyMode};
+use crate::geo::{detect_vps_region_async, GeoAccessGuard, GeoPolicyMode, VpsRegion};
 use crate::hub::RelayHub;
 use crate::noise_udp::{
-    bind_companion_ipv6_noise_udp_socket, bind_noise_udp_socket, run_noise_udp_listener,
+    bind_companion_ipv6_noise_udp_socket, bind_noise_udp_socket,
+    run_noise_udp_listener_with_shared, NoiseSharedState,
 };
 use crate::quic::{
     bind_companion_ipv6_quic_endpoint_with_stun, bind_quic_endpoint_with_stun, run_quic_listener,
@@ -320,17 +321,82 @@ pub async fn start_relay_server(
     cfg.validate()?;
 
     let shared_cfg = std::sync::Arc::new(std::sync::Mutex::new(cfg.clone()));
+    let cn_table = GeoAccessGuard::load_table_for_config(&cfg, config_path.as_deref())?;
+    let (initial_region, dns_failed_auto) = if cfg.geo_policy == GeoPolicyMode::Auto {
+        let mut resolved = None;
+        for attempt in 0..3 {
+            if let Some(region) = detect_vps_region_async(&cfg.public_host, &cn_table).await {
+                resolved = Some(region);
+                break;
+            }
+            if attempt < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        }
+        match resolved {
+            Some(r) => (r, false),
+            None => {
+                tracing::warn!(
+                    public_host = %cfg.public_host,
+                    "GeoIP auto mode failed to resolve public_host via DNS on startup; temporarily failing open (allow_all) and retrying every 30s in the background"
+                );
+                (VpsRegion::Local, true)
+            }
+        }
+    } else {
+        let region = detect_vps_region_async(&cfg.public_host, &cn_table)
+            .await
+            .unwrap_or(VpsRegion::Local);
+        (region, false)
+    };
     let geo_guard = std::sync::Arc::new(
-        GeoAccessGuard::from_config(&cfg, config_path.as_deref())?
+        GeoAccessGuard::new(cfg.geo_policy, initial_region, cn_table, &cfg.geo_allow_cidrs)?
             .with_persister(std::sync::Arc::clone(&shared_cfg), config_path.clone()),
     );
     let geo_status = geo_guard.status();
+
+    let spawn_geo_refresh = |guard: std::sync::Arc<GeoAccessGuard>,
+                             public_host: String,
+                             mut rx: watch::Receiver<bool>| {
+        if dns_failed_auto {
+            Some(tokio::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+                interval.tick().await;
+                loop {
+                    tokio::select! {
+                        biased;
+                        res = rx.changed() => {
+                            if res.is_err() || *rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = interval.tick() => {
+                            if let Some(region) = detect_vps_region_async(&public_host, guard.table()).await {
+                                guard.set_vps_region(region);
+                                info!(
+                                    public_host = %public_host,
+                                    vps_region = %region,
+                                    effective = %guard.effective_mode(),
+                                    "GeoIP auto mode resolved public_host via background retry"
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+            }))
+        } else {
+            None
+        }
+    };
 
     if cfg.noise_only {
         if cfg.ensure_noise_keys()? {
             if let Some(ref p) = config_path {
                 cfg.write_atomic(p)?;
             }
+            shared_cfg.lock().unwrap().noise_priv_hex = cfg.noise_priv_hex.clone();
+            shared_cfg.lock().unwrap().noise_pub_hex = cfg.noise_pub_hex.clone();
         }
         let (server_priv, server_pub) = cfg.noise_keypair()?;
         let udp_sock = bind_noise_udp_socket(cfg.quic_listen)?;
@@ -354,28 +420,23 @@ pub async fn start_relay_server(
             .with_context(|| format!("failed to bind admin_listen {}", cfg.admin_listen))?;
         let admin_addr = admin_listener.local_addr()?;
 
-        cfg.quic_listen = udp_addr;
-        cfg.admin_listen = admin_addr;
-        {
-            let mut locked = shared_cfg.lock().unwrap();
-            let persisted_policy = locked.geo_policy;
-            *locked = cfg.clone();
-            locked.geo_policy = persisted_policy;
-        }
-
-        let hub = RelayHub::with_geo_guard(cfg.relay_token.clone(), geo_guard);
+        // Keep CLI-overridden / ephemeral bound listen addresses out of persisted `shared_cfg`
+        // so later `rotate-token` / `set_geo_policy` writes never overwrite `relay.toml` ports.
+        let hub = RelayHub::with_geo_guard(cfg.relay_token.clone(), std::sync::Arc::clone(&geo_guard));
         let admin_state = std::sync::Arc::new(AdminState {
             hub: std::sync::Arc::clone(&hub),
             config: shared_cfg,
             config_path,
         });
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let noise_shared = std::sync::Arc::new(NoiseSharedState::default());
 
         let hub_v4 = std::sync::Arc::clone(&hub);
         let rx_v4 = shutdown_rx.clone();
+        let ns_v4 = std::sync::Arc::clone(&noise_shared);
         let v4_task = tokio::spawn(async move {
             if let Err(err) =
-                run_noise_udp_listener(udp_sock, server_priv, server_pub, hub_v4, rx_v4).await
+                run_noise_udp_listener_with_shared(udp_sock, server_priv, server_pub, hub_v4, ns_v4, rx_v4).await
             {
                 tracing::error!(error = %err, "noise_udp listener exited with error");
             }
@@ -383,14 +444,16 @@ pub async fn start_relay_server(
         let v6_task = udp_v6_sock.map(|s| {
             let hub_v6 = std::sync::Arc::clone(&hub);
             let rx_v6 = shutdown_rx.clone();
+            let ns_v6 = std::sync::Arc::clone(&noise_shared);
             tokio::spawn(async move {
                 if let Err(err) =
-                    run_noise_udp_listener(s, server_priv, server_pub, hub_v6, rx_v6).await
+                    run_noise_udp_listener_with_shared(s, server_priv, server_pub, hub_v6, ns_v6, rx_v6).await
                 {
                     tracing::error!(error = %err, "ipv6 noise_udp listener exited with error");
                 }
             })
         });
+        let geo_task = spawn_geo_refresh(geo_guard, cfg.public_host.clone(), shutdown_rx.clone());
         let admin_rx = shutdown_rx;
         let admin_task = tokio::spawn(async move {
             if let Err(err) = run_admin_server(admin_listener, admin_state, admin_rx).await {
@@ -403,7 +466,12 @@ pub async fn start_relay_server(
                     let _ = t.await;
                 }
             };
-            let _ = tokio::join!(v4_task, v6_fut, admin_task);
+            let geo_fut = async {
+                if let Some(t) = geo_task {
+                    let _ = t.await;
+                }
+            };
+            let _ = tokio::join!(v4_task, v6_fut, geo_fut, admin_task);
         });
 
         info!(
@@ -485,17 +553,7 @@ pub async fn start_relay_server(
         .with_context(|| format!("failed to bind admin_listen {}", cfg.admin_listen))?;
     let admin_addr = admin_listener.local_addr()?;
 
-    cfg.wss_listen = wss_addr;
-    cfg.quic_listen = quic_addr;
-    cfg.admin_listen = admin_addr;
-    {
-        let mut locked = shared_cfg.lock().unwrap();
-        let persisted_policy = locked.geo_policy;
-        *locked = cfg.clone();
-        locked.geo_policy = persisted_policy;
-    }
-
-    let hub = RelayHub::with_geo_guard(cfg.relay_token.clone(), geo_guard);
+    let hub = RelayHub::with_geo_guard(cfg.relay_token.clone(), std::sync::Arc::clone(&geo_guard));
     let admin_state = std::sync::Arc::new(AdminState {
         hub: std::sync::Arc::clone(&hub),
         config: shared_cfg,
@@ -503,6 +561,7 @@ pub async fn start_relay_server(
     });
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let geo_task = spawn_geo_refresh(geo_guard, cfg.public_host.clone(), shutdown_rx.clone());
 
     let wss_hub = std::sync::Arc::clone(&hub);
     let wss_path = cfg.wss_path.clone();
@@ -568,7 +627,12 @@ pub async fn start_relay_server(
                 let _ = t.await;
             }
         };
-        let _ = tokio::join!(wss_task, wss_v6_fut, quic_task, quic_v6_fut, admin_task);
+        let geo_fut = async {
+            if let Some(t) = geo_task {
+                let _ = t.await;
+            }
+        };
+        let _ = tokio::join!(wss_task, wss_v6_fut, quic_task, quic_v6_fut, geo_fut, admin_task);
     });
 
     info!(
@@ -636,10 +700,19 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
         }
         Command::RotateToken(args) => {
             let (cfg, uri, kicked) = run_rotate_token(&args).await?;
-            let qr = render_qr_unicode(&uri)?;
+            let key_uri = cfg.to_key_uri().ok();
+            let display_uri = if cfg.noise_only {
+                key_uri.as_deref().unwrap_or(uri.as_str())
+            } else {
+                uri.as_str()
+            };
+            let qr = render_qr_unicode(display_uri)?;
             println!("Rotated relay_token in {}", args.config.display());
             println!("relay_token:     {}", cfg.relay_token);
             println!("kicked_sessions: {kicked}");
+            if let Some(ref ku) = key_uri {
+                println!("key_uri:         {ku}");
+            }
             println!("cfg_uri:         {uri}");
             println!("\nQR Code:\n{qr}");
         }
@@ -666,19 +739,41 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 ),
                 (None, Some(qv6)) => println!(
                     "relay-server ready wss={} quic={} quic_v6={} admin={}",
-                    running.wss_addr, running.quic_addr, qv6, running.admin_addr
+                    running.wss_addr, qv6, running.quic_addr, running.admin_addr
                 ),
                 (None, None) => println!(
                     "relay-server ready wss={} quic={} admin={}",
                     running.wss_addr, running.quic_addr, running.admin_addr
                 ),
             }
-            tokio::signal::ctrl_c()
-                .await
-                .context("failed to listen for Ctrl+C")?;
+            wait_for_shutdown_signal().await?;
             let _ = running.shutdown_tx.send(true);
             let _ = running.join_handle.await;
         }
     }
     Ok(())
+}
+
+async fn wait_for_shutdown_signal() -> Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm =
+            signal(SignalKind::terminate()).context("failed to install SIGTERM handler")?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => {
+                res.context("failed to listen for Ctrl+C")?;
+            }
+            _ = sigterm.recv() => {
+                info!("received SIGTERM, shutting down gracefully");
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c()
+            .await
+            .context("failed to listen for Ctrl+C")
+    }
 }

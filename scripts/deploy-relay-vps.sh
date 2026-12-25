@@ -9,6 +9,8 @@ ADMIN_PORT="9445"
 WSS_PORT_SET=0
 QUIC_PORT_SET=0
 ADMIN_PORT_SET=0
+GEO_POLICY="auto"
+GEO_POLICY_SET=0
 CONFIG_DIR="/etc/relay-server"
 RELAY_USER="relay"
 UPDATE_ONLY=0
@@ -23,19 +25,23 @@ usage() {
 Usage: deploy-relay-vps.sh [OPTIONS]
 
 Idempotent Linux VPS setup & update for relay-server from a local binary or
-cargo build (systemd, no Docker, atomic binary swap).
+fresh cargo release build (single-port Noise-UDP --udp-only mode, hardened
+systemd, 16 MiB UDP sysctls, atomic swap, and automatic .prev rollback on
+failed /health).
 
 Options:
   --bin <PATH>          Path to prebuilt relay-server binary (default: build via cargo)
-  --update              Upgrade binary in place, preserving relay.toml & certs
-  --public-host <HOST>  Public IP or DNS domain for rp-cfg:// URI & TLS SAN
-  --wss-port <PORT>     TCP listen port for Raw TCP + WSS (default: 9443)
-  --quic-port <PORT>    QUIC UDP listen port (default: 9444)
+  --update              Upgrade binary in place, preserving relay.toml & keys
+  --public-host <HOST>  Public IP or DNS domain for rp-key:// URI
+  --wss-port <PORT>     Legacy TCP listen port (default: 9443; unused in udp-only)
+  --quic-port <PORT>    Noise-UDP listen port (default: 9444)
   --admin-port <PORT>   Localhost Admin HTTP port (default: 9445)
-  --config-dir <DIR>    Config & cert directory (default: /etc/relay-server)
+  --config-dir <DIR>    Config directory (default: /etc/relay-server)
   --user <USER>         Dedicated system user (default: relay)
-  --san <HOST_OR_IP>    Additional TLS SAN (repeatable)
-  --force-init          Re-generate relay.toml and TLS certificate even if present
+  --san <HOST_OR_IP>    Additional TLS SAN (repeatable; legacy mode)
+  --geo-policy <MODE>   GeoIP access guard: auto, block_cn, block_non_cn, or
+                        allow_all (default: auto; live editable via clients)
+  --force-init          Re-generate relay.toml even if present
   --root <DIR>          Optional installation root prefix (default: /)
   -h, --help            Show this help message
 EOF
@@ -48,17 +54,45 @@ require_arg() {
   fi
 }
 
+validate_geo_policy() {
+  case "$1" in
+    auto|block_cn|block_non_cn|allow_all) return 0 ;;
+    *)
+      echo "Error: invalid --geo-policy '$1' (expected: auto, block_cn, block_non_cn, or allow_all)." >&2
+      exit 2
+      ;;
+  esac
+}
+
+validate_port() {
+  local flag="$1"
+  local val="$2"
+  if [[ ! "$val" =~ ^[0-9]+$ ]] || (( 10#$val < 1 || 10#$val > 65535 )); then
+    echo "Error: invalid ${flag} '${val}' (expected integer 1..65535)." >&2
+    exit 2
+  fi
+}
+
+validate_user() {
+  local val="$1"
+  if [[ ! "$val" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+    echo "Error: invalid --user '${val}' (expected POSIX system username)." >&2
+    exit 2
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --bin)         require_arg "$@"; RELAY_BIN="$2"; shift 2 ;;
     --update)      UPDATE_ONLY=1; shift ;;
     --public-host) require_arg "$@"; PUBLIC_HOST="$2"; shift 2 ;;
-    --wss-port)    require_arg "$@"; WSS_PORT="$2"; WSS_PORT_SET=1; shift 2 ;;
-    --quic-port)   require_arg "$@"; QUIC_PORT="$2"; QUIC_PORT_SET=1; shift 2 ;;
-    --admin-port)  require_arg "$@"; ADMIN_PORT="$2"; ADMIN_PORT_SET=1; shift 2 ;;
+    --wss-port)    require_arg "$@"; validate_port "--wss-port" "$2"; WSS_PORT="$2"; WSS_PORT_SET=1; shift 2 ;;
+    --quic-port)   require_arg "$@"; validate_port "--quic-port" "$2"; QUIC_PORT="$2"; QUIC_PORT_SET=1; shift 2 ;;
+    --admin-port)  require_arg "$@"; validate_port "--admin-port" "$2"; ADMIN_PORT="$2"; ADMIN_PORT_SET=1; shift 2 ;;
     --config-dir)  require_arg "$@"; CONFIG_DIR="$2"; shift 2 ;;
-    --user)        require_arg "$@"; RELAY_USER="$2"; shift 2 ;;
+    --user)        require_arg "$@"; validate_user "$2"; RELAY_USER="$2"; shift 2 ;;
     --san)         require_arg "$@"; EXTRA_SANS+=("$2"); shift 2 ;;
+    --geo-policy)  require_arg "$@"; validate_geo_policy "$2"; GEO_POLICY="$2"; GEO_POLICY_SET=1; shift 2 ;;
     --force-init)  FORCE_INIT=1; shift ;;
     --root)        require_arg "$@"; ROOT_PREFIX="${2%/}"; shift 2 ;;
     -h|--help)     usage; exit 0 ;;
@@ -87,8 +121,10 @@ else
   TARGET_CONFIG_FILE="${TARGET_CONFIG_DIR}/relay.toml"
 fi
 INSTALL_BIN="${ROOT_PREFIX}${TARGET_BIN}"
+BIN_BACKUP="${INSTALL_BIN}.prev"
 EFFECTIVE_CONFIG_DIR="${ROOT_PREFIX}${TARGET_CONFIG_DIR}"
 CONFIG_FILE="${ROOT_PREFIX}${TARGET_CONFIG_FILE}"
+CFG_BACKUP="${CONFIG_FILE}.prev"
 UNIT_FILE="${ROOT_PREFIX}/etc/systemd/system/relay-server.service"
 
 RUN_HOST_HOOKS=0
@@ -102,16 +138,36 @@ if [[ "$UPDATE_ONLY" -eq 1 && ! -f "$CONFIG_FILE" ]]; then
 fi
 
 STAGE_BIN=""
+STAGE_CFG=""
+STAGE_UNIT=""
+STAGE_BAK=""
 cleanup() {
-  if [[ -n "$STAGE_BIN" && -e "$STAGE_BIN" ]]; then
-    rm -f "$STAGE_BIN"
-  fi
+  [[ -n "$STAGE_BIN" && -e "$STAGE_BIN" ]] && rm -f "$STAGE_BIN"
+  [[ -n "$STAGE_CFG" && -e "$STAGE_CFG" ]] && rm -f "$STAGE_CFG"
+  [[ -n "$STAGE_UNIT" && -e "$STAGE_UNIT" ]] && rm -f "$STAGE_UNIT"
+  [[ -n "$STAGE_BAK" && -e "$STAGE_BAK" ]] && rm -f "$STAGE_BAK"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
+backup_file_atomic() {
+  local src="$1"
+  local dst="$2"
+  local mode="$3"
+  STAGE_BAK="${dst}.tmp.$$"
+  (umask 077 && cp -p "$src" "$STAGE_BAK")
+  chmod "$mode" "$STAGE_BAK"
+  mv -f "$STAGE_BAK" "$dst"
+  STAGE_BAK=""
+}
+
+HAVE_BIN_BACKUP=0
 atomic_install_bin() {
   local src="$1"
   install -d -m 0755 "$(dirname "$INSTALL_BIN")"
+  if [[ -f "$INSTALL_BIN" ]]; then
+    backup_file_atomic "$INSTALL_BIN" "$BIN_BACKUP" 0755
+    HAVE_BIN_BACKUP=1
+  fi
   STAGE_BIN="${INSTALL_BIN}.new.$$"
   install -m 0755 "$src" "$STAGE_BIN"
   mv -f "$STAGE_BIN" "$INSTALL_BIN"
@@ -124,11 +180,12 @@ if [[ -n "$RELAY_BIN" ]]; then
     exit 1
   fi
   atomic_install_bin "$RELAY_BIN"
-elif [[ -x "./target/release/relay-server" ]]; then
-  atomic_install_bin "./target/release/relay-server"
 elif command -v cargo >/dev/null 2>&1 && [[ -f "./Cargo.toml" ]]; then
   echo "Building relay-server in release mode..."
   cargo build --release -p relay-server
+  atomic_install_bin "./target/release/relay-server"
+elif [[ -x "./target/release/relay-server" ]]; then
+  echo "Warning: cargo unavailable; using existing ./target/release/relay-server." >&2
   atomic_install_bin "./target/release/relay-server"
 elif [[ ! -x "$INSTALL_BIN" ]]; then
   echo "Error: relay-server binary not found; pass --bin <path> or run from repo root with cargo." >&2
@@ -240,6 +297,83 @@ ensure_relay_user_and_group() {
   fi
 }
 
+set_toml_geo_policy() {
+  local file="$1"
+  local policy="$2"
+  local add_comment="${3:-0}"
+  STAGE_CFG="${file}.tmp.$$"
+  if ! (
+    umask 077
+    awk -v pol="$policy" -v add_comment="$add_comment" '
+      BEGIN {
+        done = 0
+        in_table = 0
+        comment = "# GeoIP access guard: auto = overseas VPS blocks Mainland CN; CN VPS blocks overseas (HK/MO/TW treated as overseas); live editable from Windows & Android clients."
+      }
+      /^[[:space:]]*\[/ {
+        if (!in_table && !done) {
+          if (add_comment == "1") print comment
+          print "geo_policy = \"" pol "\""
+          done = 1
+        }
+        in_table = 1
+      }
+      !in_table && $0 ~ /^[[:space:]]*geo_policy[[:space:]]*=/ {
+        if (!done) {
+          if (add_comment == "1") print comment
+          print "geo_policy = \"" pol "\""
+          done = 1
+        }
+        next
+      }
+      { print }
+      END {
+        if (!done) {
+          if (add_comment == "1") print comment
+          print "geo_policy = \"" pol "\""
+        }
+      }
+    ' "$file" > "$STAGE_CFG"
+  ); then
+    rm -f "$STAGE_CFG"
+    STAGE_CFG=""
+    return 1
+  fi
+  chmod 0600 "$STAGE_CFG"
+  if [[ "$RUN_HOST_HOOKS" -eq 1 ]]; then
+    chown "${RELAY_USER}:${RELAY_USER}" "$STAGE_CFG"
+  fi
+  mv -f "$STAGE_CFG" "$file"
+  STAGE_CFG=""
+}
+
+rollback_and_exit() {
+  local reason="$1"
+  echo "Error: ${reason}" >&2
+  journalctl -u relay-server.service -n 30 --no-pager >&2 || true
+  if [[ "$HAVE_BIN_BACKUP" -eq 1 && -f "$BIN_BACKUP" ]]; then
+    echo "[rollback] Restoring previous binary from ${BIN_BACKUP}..." >&2
+    STAGE_BIN="${INSTALL_BIN}.rb.$$"
+    if install -m 0755 "$BIN_BACKUP" "$STAGE_BIN" && mv -f "$STAGE_BIN" "$INSTALL_BIN"; then
+      STAGE_BIN=""
+      if [[ "$HAVE_CFG_BACKUP" -eq 1 && -f "$CFG_BACKUP" ]]; then
+        echo "[rollback] Restoring previous config from ${CFG_BACKUP}..." >&2
+        STAGE_CFG="${CONFIG_FILE}.rb.$$"
+        if (umask 077 && cp -p "$CFG_BACKUP" "$STAGE_CFG") && chmod 0600 "$STAGE_CFG"; then
+          if [[ "$RUN_HOST_HOOKS" -eq 1 ]]; then
+            chown "${RELAY_USER}:${RELAY_USER}" "$STAGE_CFG" || true
+          fi
+          if mv -f "$STAGE_CFG" "$CONFIG_FILE"; then
+            STAGE_CFG=""
+          fi
+        fi
+      fi
+      systemctl restart relay-server.service || true
+    fi
+  fi
+  exit 1
+}
+
 if [[ "$RUN_HOST_HOOKS" -eq 1 ]]; then
   ensure_relay_user_and_group
   install -d -m 0700 -o "$RELAY_USER" -g "$RELAY_USER" "$EFFECTIVE_CONFIG_DIR"
@@ -247,10 +381,17 @@ else
   install -d -m 0700 "$EFFECTIVE_CONFIG_DIR"
 fi
 
+HAVE_CFG_BACKUP=0
+if [[ -f "$CONFIG_FILE" ]]; then
+  backup_file_atomic "$CONFIG_FILE" "$CFG_BACKUP" 0600
+  HAVE_CFG_BACKUP=1
+fi
+
 ADMIN_LISTEN_RAW=""
 if [[ ! -f "$CONFIG_FILE" || "$FORCE_INIT" -eq 1 ]]; then
   INIT_ARGS=(
     init
+    --udp-only
     --out "$CONFIG_FILE"
     --listen "0.0.0.0:${WSS_PORT}"
     --quic-listen "0.0.0.0:${QUIC_PORT}"
@@ -268,12 +409,24 @@ if [[ ! -f "$CONFIG_FILE" || "$FORCE_INIT" -eq 1 ]]; then
     INIT_ARGS+=(--force)
   fi
   "$INSTALL_BIN" "${INIT_ARGS[@]}"
+  set_toml_geo_policy "$CONFIG_FILE" "$GEO_POLICY" 1
 else
-  echo "Preserving existing config at $CONFIG_FILE (use --force-init to regenerate)."
+  echo "Preserving existing config at $CONFIG_FILE (single-port Noise-UDP 0-RTT; use --force-init to regenerate)."
+  if "$INSTALL_BIN" show-key --config "$CONFIG_FILE" --migrate-udp-only; then
+    true
+  else
+    echo "Warning: show-key migration returned non-zero; continuing." >&2
+  fi
+  if [[ "$GEO_POLICY_SET" -eq 1 ]]; then
+    set_toml_geo_policy "$CONFIG_FILE" "$GEO_POLICY" 0
+  fi
   [[ "$WSS_PORT_SET" -eq 0 ]] && WSS_PORT="$(read_toml_port "$CONFIG_FILE" "wss_listen" "$WSS_PORT")"
   [[ "$QUIC_PORT_SET" -eq 0 ]] && QUIC_PORT="$(read_toml_port "$CONFIG_FILE" "quic_listen" "$QUIC_PORT")"
   ADMIN_LISTEN_RAW="$(read_toml_value "$CONFIG_FILE" "admin_listen")"
-  [[ "$ADMIN_PORT_SET" -eq 0 ]] && ADMIN_PORT="$(read_toml_port "$CONFIG_FILE" "admin_listen" "$ADMIN_PORT")"
+  if [[ "$ADMIN_PORT_SET" -eq 1 ]]; then
+    echo "Warning: --admin-port does not rewrite existing ${CONFIG_FILE}; /health check will use configured admin_listen." >&2
+  fi
+  ADMIN_PORT="$(read_toml_port "$CONFIG_FILE" "admin_listen" "$ADMIN_PORT")"
 fi
 
 if [[ "$RUN_HOST_HOOKS" -eq 1 ]]; then
@@ -285,11 +438,14 @@ chmod 0700 "$EFFECTIVE_CONFIG_DIR"
 [[ -f "$EFFECTIVE_CONFIG_DIR/relay.crt" ]] && chmod 0644 "$EFFECTIVE_CONFIG_DIR/relay.crt"
 
 install -d -m 0755 "$(dirname "$UNIT_FILE")"
-cat >"$UNIT_FILE" <<EOF
+STAGE_UNIT="${UNIT_FILE}.tmp.$$"
+cat >"$STAGE_UNIT" <<EOF
 [Unit]
-Description=Zero-Trust Dual-Channel Remote Desktop Relay Server
+Description=Zero-Trust Remote Desktop Relay Server
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -298,31 +454,57 @@ Group=${RELAY_USER}
 ExecStart=${TARGET_BIN} run --config ${TARGET_CONFIG_FILE}
 Restart=always
 RestartSec=3
+TimeoutStopSec=10
 LimitNOFILE=65536
+UMask=0077
 NoNewPrivileges=yes
+CapabilityBoundingSet=
 PrivateTmp=yes
+PrivateDevices=yes
 ProtectSystem=strict
 ProtectHome=yes
 ReadWritePaths=${TARGET_CONFIG_DIR}
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
+ProtectKernelLogs=yes
 ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
 
 [Install]
 WantedBy=multi-user.target
 EOF
-
-chmod 0644 "$UNIT_FILE"
+chmod 0644 "$STAGE_UNIT"
+mv -f "$STAGE_UNIT" "$UNIT_FILE"
+STAGE_UNIT=""
 
 if [[ "$RUN_HOST_HOOKS" -eq 1 ]]; then
+  if [[ -d /etc/sysctl.d ]]; then
+    cat >/etc/sysctl.d/99-relay-desktop.conf <<'SYSCTL'
+# relay-desktop low-latency UDP transport tuning
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.core.rmem_default = 262144
+net.core.wmem_default = 262144
+net.core.netdev_max_backlog = 16384
+SYSCTL
+    if ! sysctl -p /etc/sysctl.d/99-relay-desktop.conf >/dev/null; then
+      echo "Warning: some sysctl parameters in /etc/sysctl.d/99-relay-desktop.conf could not be applied (continuing)." >&2
+    fi
+  fi
   systemctl daemon-reload
   systemctl enable relay-server.service
   systemctl restart relay-server.service
 
   if ! systemctl is-active relay-server.service; then
-    echo "Error: relay-server.service failed to enter active state." >&2
-    journalctl -u relay-server.service -n 30 --no-pager >&2 || true
-    exit 1
+    rollback_and_exit "relay-server.service failed to enter active state."
   fi
 
   if command -v curl >/dev/null 2>&1; then
@@ -332,16 +514,14 @@ if [[ "$RUN_HOST_HOOKS" -eq 1 ]]; then
     HEALTH_URL="$(build_health_url "$ADMIN_LISTEN_RAW" "$ADMIN_PORT")"
     HEALTH_OK=0
     for ((i = 1; i <= HEALTH_RETRIES; i++)); do
-      if curl -g -fsS --max-time 2 "$HEALTH_URL" >/dev/null 2>&1; then
+      if curl -g -fsS --connect-timeout 2 --max-time 2 "$HEALTH_URL" >/dev/null 2>&1; then
         HEALTH_OK=1
         break
       fi
       sleep "$HEALTH_INTERVAL"
     done
     if [[ "$HEALTH_OK" -ne 1 ]]; then
-      echo "Error: relay-server did not pass health check at ${HEALTH_URL}." >&2
-      journalctl -u relay-server.service -n 30 --no-pager >&2 || true
-      exit 1
+      rollback_and_exit "relay-server did not pass health check at ${HEALTH_URL}."
     fi
   fi
 
@@ -351,5 +531,5 @@ else
   echo ""
   echo "relay-server staged under --root ${ROOT_PREFIX} (skipped host user/group creation, systemd activation, and /health check)."
 fi
-echo "Firewall reminder: allow TCP ${WSS_PORT} (Raw TCP + WSS) and UDP ${QUIC_PORT} (QUIC); keep TCP ${ADMIN_PORT} localhost-only."
+echo "Firewall reminder (single-port UDP, IPv4 & IPv6 dual-stack): open UDP ${QUIC_PORT} (TCP ${WSS_PORT} is NO longer needed); keep TCP ${ADMIN_PORT} localhost-only."
 echo "To rotate relay_token live: sudo -u ${RELAY_USER} ${TARGET_BIN} rotate-token --config ${TARGET_CONFIG_FILE} --kick-existing"

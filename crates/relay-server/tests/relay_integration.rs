@@ -4135,3 +4135,298 @@ async fn noise_only_single_port_0rtt_silent_drop_dir_preview_migration_and_dgram
     let _ = running.shutdown_tx.send(true);
     let _ = running.join_handle.await;
 }
+
+#[tokio::test]
+async fn noise_udp_empty_token_and_psk_hex_register_control_and_media() {
+    use std::time::Instant;
+    use core_proto::{
+        derive_psk_bytes, initiate_0rtt, random_session_id, NoiseDataCipher, RelDataFrame,
+        RelayRegisterPayload, ReliableStreamEndpoint, NOISE_INNER_REL_DATA,
+        NOISE_STREAM_RELIABLE_MEDIA,
+    };
+
+    fn now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("noise-auth.toml");
+    let mut cfg = run_init(&InitArgs {
+        out: cfg_path.clone(),
+        listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        quic_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+        admin_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+        public_host: Some("127.0.0.1".into()),
+        san: vec![],
+        allow_insecure_local: false,
+        force: true,
+        udp_only: true,
+    })
+    .unwrap();
+    // Use a non-64-hex token so derived psk_hex strictly differs from raw relay_token.
+    cfg.relay_token = "custom-noise-passphrase-v1".into();
+    cfg.geo_policy = relay_server::geo::GeoPolicyMode::AllowAll;
+    cfg.write_atomic(&cfg_path).unwrap();
+    let running = start_relay_server(cfg.clone(), Some(cfg_path.clone()))
+        .await
+        .expect("start_relay_server noise_only");
+    let (_, server_pub) = cfg.noise_keypair().unwrap();
+    let psk = derive_psk_bytes(&cfg.relay_token);
+    let psk_hex = hex::encode(psk);
+    assert_ne!(psk_hex, cfg.relay_token);
+    let srv_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), running.quic_addr.port());
+    let mut buf = [0u8; 2048];
+
+    // Host registers Control with empty relay_token (rp-key:// client mode).
+    let h_ctrl_pkt = RelayRegisterPacket {
+        role: Role::Host,
+        channel: Channel::Control,
+        payload: RelayRegisterPayload {
+            room_id: "room-psk-auth".into(),
+            relay_token: String::new(),
+            conn_id: 0,
+        },
+    }
+    .encode()
+    .unwrap();
+    let h_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (h_pending, h_init) =
+        initiate_0rtt(&server_pub, &psk, random_session_id(), now_ms(), &h_ctrl_pkt).unwrap();
+    h_sock.send_to(&h_init, srv_v4).await.unwrap();
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), h_sock.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let (h_keys, _, h_resp) = h_pending.complete_handshake(&buf[..n]).unwrap();
+    let h_reply = RelayReply::decode(&h_resp).unwrap();
+    assert_eq!(h_reply.status, RelayStatus::RegisteredWaiting);
+
+    // Client registers Control with derived psk_hex (RelayConfig::to_endpoint_config format).
+    let c_ctrl_pkt = RelayRegisterPacket {
+        role: Role::Client,
+        channel: Channel::Control,
+        payload: RelayRegisterPayload {
+            room_id: "room-psk-auth".into(),
+            relay_token: psk_hex.clone(),
+            conn_id: 7,
+        },
+    }
+    .encode()
+    .unwrap();
+    let c_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (c_pending, c_init) =
+        initiate_0rtt(&server_pub, &psk, random_session_id(), now_ms(), &c_ctrl_pkt).unwrap();
+    c_sock.send_to(&c_init, srv_v4).await.unwrap();
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), c_sock.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let (c_keys, _, c_resp) = c_pending.complete_handshake(&buf[..n]).unwrap();
+    let c_reply = RelayReply::decode(&c_resp).unwrap();
+    assert_eq!(c_reply.status, RelayStatus::PeerPaired);
+
+    // Both Host (empty token) and Client (psk_hex) bind Media over stream1 -> MediaBound.
+    let mut h_cipher = NoiseDataCipher::new(h_keys);
+    let mut c_cipher = NoiseDataCipher::new(c_keys);
+    let mut h_m = ReliableStreamEndpoint::new(NOISE_STREAM_RELIABLE_MEDIA);
+    let mut c_m = ReliableStreamEndpoint::new(NOISE_STREAM_RELIABLE_MEDIA);
+    h_m.queue_message(
+        &RelayRegisterPacket {
+            role: Role::Host,
+            channel: Channel::Media,
+            payload: RelayRegisterPayload {
+                room_id: "room-psk-auth".into(),
+                relay_token: String::new(),
+                conn_id: 0,
+            },
+        }
+        .encode()
+        .unwrap(),
+    )
+    .unwrap();
+    c_m.queue_message(
+        &RelayRegisterPacket {
+            role: Role::Client,
+            channel: Channel::Media,
+            payload: RelayRegisterPayload {
+                room_id: "room-psk-auth".into(),
+                relay_token: psk_hex,
+                conn_id: 7,
+            },
+        }
+        .encode()
+        .unwrap(),
+    )
+    .unwrap();
+    for raw in h_m.drain_send_packets(Instant::now(), 8) {
+        let p = h_cipher.encrypt_packet(NOISE_INNER_REL_DATA, &raw).unwrap();
+        h_sock.send_to(&p, srv_v4).await.unwrap();
+    }
+    let mut h_media_ok = false;
+    let dl = Instant::now() + Duration::from_secs(2);
+    while !h_media_ok && Instant::now() < dl {
+        if let Ok(Ok((len, _))) =
+            tokio::time::timeout(Duration::from_millis(100), h_sock.recv_from(&mut buf)).await
+        {
+            if let Ok((NOISE_INNER_REL_DATA, body)) =
+                h_cipher.decrypt_packet(&buf[..len], Instant::now())
+            {
+                if let Some(frame) = RelDataFrame::decode(&body) {
+                    if frame.stream_id == NOISE_STREAM_RELIABLE_MEDIA && h_m.on_data(frame).is_ok()
+                    {
+                        while let Some(msg) = h_m.pop_message() {
+                            let rep = RelayReply::decode(&msg).unwrap();
+                            assert_eq!(rep.status, RelayStatus::RegisteredWaiting);
+                            h_media_ok = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(h_media_ok, "empty-token Host Media registration must succeed");
+
+    for raw in c_m.drain_send_packets(Instant::now(), 8) {
+        let p = c_cipher.encrypt_packet(NOISE_INNER_REL_DATA, &raw).unwrap();
+        c_sock.send_to(&p, srv_v4).await.unwrap();
+    }
+    let mut c_media_bound = false;
+    let dl = Instant::now() + Duration::from_secs(2);
+    while !c_media_bound && Instant::now() < dl {
+        if let Ok(Ok((len, _))) =
+            tokio::time::timeout(Duration::from_millis(100), c_sock.recv_from(&mut buf)).await
+        {
+            if let Ok((NOISE_INNER_REL_DATA, body)) =
+                c_cipher.decrypt_packet(&buf[..len], Instant::now())
+            {
+                if let Some(frame) = RelDataFrame::decode(&body) {
+                    if frame.stream_id == NOISE_STREAM_RELIABLE_MEDIA && c_m.on_data(frame).is_ok()
+                    {
+                        while let Some(msg) = c_m.pop_message() {
+                            let rep = RelayReply::decode(&msg).unwrap();
+                            assert_eq!(rep.status, RelayStatus::MediaBound);
+                            c_media_bound = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(c_media_bound, "psk_hex Client Media registration must bind");
+
+    // Non-kicking rotate-token refreshes Noise-UDP active_psk immediately and returns key_uri!
+    let old_psk = psk;
+    let orig_disk = RelayConfig::load(&cfg_path).unwrap();
+    let rotate_req = format!(
+        "POST /admin/rotate-token HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: 23\r\nConnection: close\r\n\r\n{{\"kick_existing\":false}}",
+        cfg.admin_secret
+    );
+    let (status, body) = raw_http_request(running.admin_addr, &rotate_req).await;
+    assert_eq!(status, 200, "rotate-token response: {body}");
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["kicked_sessions"], 0);
+    assert!(parsed["key_uri"].as_str().unwrap().starts_with("rp-key://v1/"));
+    let new_token = parsed["relay_token"].as_str().unwrap();
+    let new_psk = derive_psk_bytes(new_token);
+    assert_ne!(new_psk, old_psk);
+
+    // Ephemeral listen override port (0) must NOT have been persisted into relay.toml.
+    let after_disk = RelayConfig::load(&cfg_path).unwrap();
+    assert_eq!(after_disk.quic_listen, orig_disk.quic_listen);
+    assert_eq!(after_disk.admin_listen, orig_disk.admin_listen);
+    assert_eq!(after_disk.relay_token, new_token);
+
+    // Wait briefly for watch channel wake, then confirm old PSK is silently dropped and new PSK works.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let probe = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (_, old_pkt) = initiate_0rtt(
+        &server_pub,
+        &old_psk,
+        random_session_id(),
+        now_ms(),
+        b"DIR:{\"action\":\"list_hosts\"}",
+    )
+    .unwrap();
+    probe.send_to(&old_pkt, srv_v4).await.unwrap();
+    let old_res = tokio::time::timeout(Duration::from_millis(120), probe.recv_from(&mut buf)).await;
+    assert!(
+        old_res.is_err(),
+        "revoked PSK must be silently dropped after non-kicking rotate-token"
+    );
+
+    let (new_pend, new_pkt) = initiate_0rtt(
+        &server_pub,
+        &new_psk,
+        random_session_id(),
+        now_ms(),
+        b"DIR:{\"action\":\"list_hosts\"}",
+    )
+    .unwrap();
+    probe.send_to(&new_pkt, srv_v4).await.unwrap();
+    let (rn, _) = tokio::time::timeout(Duration::from_secs(2), probe.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, _, resp_bytes) = new_pend.complete_handshake(&buf[..rn]).unwrap();
+    let resp_json: serde_json::Value = serde_json::from_slice(&resp_bytes).unwrap();
+    assert_eq!(resp_json["ok"], true);
+
+    // Verify kick_existing=true kicks existing sessions and duplicate Content-Length is rejected.
+    let kick_req = format!(
+        "POST /admin/rotate-token HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: 22\r\nConnection: close\r\n\r\n{{\"kick_existing\":true}}",
+        cfg.admin_secret
+    );
+    let (k_status, k_body) = raw_http_request(running.admin_addr, &kick_req).await;
+    assert_eq!(k_status, 200, "kick rotate response: {k_body}");
+    let k_parsed: serde_json::Value = serde_json::from_str(&k_body).unwrap();
+    assert!(k_parsed["kicked_sessions"].as_u64().unwrap() >= 2);
+
+    let dup_cl = "POST /admin/rotate-token HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+    let (dup_status, _) = raw_http_request(running.admin_addr, dup_cl).await;
+    assert_eq!(dup_status, 400);
+
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+}
+
+#[tokio::test]
+async fn admin_rotate_token_returns_500_without_mutating_hub_on_persist_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, running, _) = spawn_test_relay(dir.path()).await;
+    let _ = running.shutdown_tx.send(true);
+    let _ = running.join_handle.await;
+
+    // Point config_path at an existing directory so write_atomic fails deterministically.
+    let bad_path = dir.path().join("is-a-directory");
+    std::fs::create_dir_all(&bad_path).unwrap();
+    let orig_token = cfg.relay_token.clone();
+    let admin_secret = cfg.admin_secret.clone();
+    let hub = relay_server::hub::RelayHub::new(orig_token.clone());
+    let shared_cfg = Arc::new(std::sync::Mutex::new(cfg));
+    let state = Arc::new(relay_server::admin::AdminState {
+        hub: Arc::clone(&hub),
+        config: shared_cfg,
+        config_path: Some(bad_path),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stx, srx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(relay_server::admin::run_admin_server(listener, state, srx));
+
+    let req = format!(
+        "POST /admin/rotate-token HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {admin_secret}\r\nContent-Type: application/json\r\nContent-Length: 22\r\nConnection: close\r\n\r\n{{\"kick_existing\":true}}"
+    );
+    let (code, body) = raw_http_request(addr, &req).await;
+    assert_eq!(code, 500, "expected HTTP 500 JSON on persist error, got {body}");
+    assert_eq!(
+        hub.current_token(),
+        orig_token,
+        "hub token MUST stay unchanged on persist failure"
+    );
+
+    let _ = stx.send(true);
+    let _ = task.await;
+}

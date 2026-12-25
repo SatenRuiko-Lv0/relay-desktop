@@ -1,14 +1,15 @@
 //! Single-port zero-certificate `Noise-IKpsk2` true 0-RTT pure-UDP relay server.
 //!
 //! Multiplexes on one UDP port (IPv4 + companion `[::]` IPv6):
-//! - `[0x00, b'R', b'P', b'S']` (12B): GeoIP-gated private STUN reflection (zero extra ports)
-//! - `0x10` (`PKT_INIT_0RTT`): constant-time `mac1` gate BEFORE DH, ±30s timestamp, 65s anti-replay,
-//!   0-byte silent drop on any unauthorized/malformed/replayed packet; supports early `DIR:` JSON
-//!   directory RPC/streams AND early `"RP"` session registration right inside `0x10`/`0x11`
-//! - `0x12` (`PKT_DATA`): per-session encrypted frames with seamless NAT roaming on valid AEAD tag
+//! - `[0x00, b'R', b'P', b'S']` (12B): GeoIP-gated rate-limited private STUN reflection
+//! - `0x10` (`PKT_INIT_0RTT`): constant-time `mac1` gate BEFORE DH, ±30s timestamp, shared IPv4+IPv6
+//!   65s anti-replay, 0-byte silent drop on any unauthorized/malformed/replayed packet
+//! - `0x12` (`PKT_DATA`): per-session encrypted frames with monotonic-nonce NAT roaming
 
 use std::collections::{HashMap, VecDeque};
+use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -17,8 +18,8 @@ use bytes::Bytes;
 use core_proto::{
     accept_0rtt, derive_psk_bytes, NoiseDataCipher, NoiseInitReplayCache, NoiseSessionKeys,
     RelAckFrame, RelDataFrame, RelayRegisterPacket, RelayReply, RelayStatus,
-    ReliableStreamEndpoint, NOISE_DIR_EARLY_PREFIX, NOISE_INNER_CLOSE, NOISE_INNER_KEEPALIVE,
-    NOISE_INNER_MEDIA_DGRAM, NOISE_INNER_REL_ACK, NOISE_INNER_REL_DATA,
+    ReliableStreamEndpoint, MAX_ROOM_ID_LEN, NOISE_DIR_EARLY_PREFIX, NOISE_INNER_CLOSE,
+    NOISE_INNER_KEEPALIVE, NOISE_INNER_MEDIA_DGRAM, NOISE_INNER_REL_ACK, NOISE_INNER_REL_DATA,
     NOISE_STREAM_CONTROL_OR_DIR, NOISE_STREAM_RELIABLE_MEDIA, NOISE_UDP_PKT_DATA,
     NOISE_UDP_PKT_INIT_0RTT,
 };
@@ -31,72 +32,264 @@ use tracing::{debug, warn};
 
 use crate::geo::GeoPolicyMode;
 use crate::hub::{
-    preview_tier_to_str, sanitize_host_platform, sanitize_screen_state, DirectoryBroadcastEvent,
-    HostPreviewSnapshot, OnlineHostInfo, PeerRegistrationGuard, RelayHub, RelayOutbound,
-    MAX_PREVIEW_B64_LEN, MAX_PREVIEW_BYTES,
+    pack_loss_pm, preview_tier_to_str, sanitize_host_platform, sanitize_screen_state,
+    unpack_fresh_loss_pm, AuthFailLimiter, DirectoryBroadcastEvent, HostPreviewSnapshot,
+    NoisePeerLink, OnlineHostInfo, PeerRegistrationGuard, RelayHub, RelayOutbound,
+    DEFAULT_MAX_AUTH_FAILURES_PER_IP, MAX_PREVIEW_B64_LEN, MAX_PREVIEW_BYTES,
 };
 use crate::quic::STUN_REQ_MAGIC;
 
 const STUN_RESP_MAGIC: [u8; 4] = [0x01, b'R', b'P', b'S'];
 const STUN_REQ_LEN: usize = 12;
+const STUN_BUCKET_BURST: f64 = 64.0;
+const STUN_BUCKET_PER_SEC: f64 = 128.0;
 const NOISE_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(70);
+const NOISE_PRE_REG_TIMEOUT: Duration = Duration::from_secs(5);
 const NOISE_ACTOR_TICK: Duration = Duration::from_millis(15);
 const PREVIEW_WATCH_INTERVAL_MS: u64 = 1_500;
 const MAX_DIRECTORY_NAME_CHARS: usize = 64;
 const MAX_DIR_PREAUTH_BYTES: usize = 8 * 1024;
 const MAX_NOISE_SESSIONS: usize = 2048;
-const RELAY_TX_BURST_PKTS: usize = 8;
-const RELAY_TX_PACE_INTERVAL: Duration = Duration::from_millis(1);
-const MAX_RELAY_PACED_PKTS: usize = 1024;
+const MAX_RELAY_RELIABLE_PKTS: usize = 512;
+const MAX_RELAY_DGRAM_PKTS: usize = 256;
+const RELAY_TX_BURST_PKTS: f64 = 16.0;
+const RELAY_TX_PKTS_PER_MS: f64 = 8.0;
 
-fn push_relay_paced(queue: &mut VecDeque<(bool, Vec<u8>)>, is_reliable: bool, pkt: Vec<u8>) {
-    if queue.len() >= MAX_RELAY_PACED_PKTS {
-        if let Some(pos) = queue.iter().position(|(rel, _)| !*rel) {
-            queue.remove(pos);
-        } else if !is_reliable {
-            return;
+struct TokenBucket {
+    tokens: f64,
+    burst: f64,
+    per_ms: f64,
+    last_refill: Instant,
+}
+
+impl TokenBucket {
+    fn new(burst: f64, per_sec: f64, now: Instant) -> Self {
+        Self {
+            tokens: burst,
+            burst,
+            per_ms: per_sec / 1000.0,
+            last_refill: now,
         }
     }
-    queue.push_back((is_reliable, pkt));
+
+    fn take(&mut self, now: Instant) -> bool {
+        let elapsed_ms = now.saturating_duration_since(self.last_refill).as_secs_f64() * 1000.0;
+        if elapsed_ms > 0.0 {
+            self.tokens = (self.tokens + elapsed_ms * self.per_ms).min(self.burst);
+            self.last_refill = now;
+        }
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
 }
 
-async fn flush_relay_paced(
-    socket: &UdpSocket,
-    peer: SocketAddr,
-    queue: &mut VecDeque<(bool, Vec<u8>)>,
-    next_pace_at: &mut Option<tokio::time::Instant>,
-) {
-    let mut sent = 0usize;
-    while sent < RELAY_TX_BURST_PKTS {
-        let Some((_, pkt)) = queue.pop_front() else {
-            break;
+/// Priority-separated strictly bounded TX pacer (`reliable_tx` always drains before `dgram_tx`)
+/// paced by an elapsed-time token bucket.
+pub(crate) struct RelayTxPacer {
+    reliable_tx: VecDeque<Vec<u8>>,
+    dgram_tx: VecDeque<Vec<u8>>,
+    reliable_cap: usize,
+    dgram_cap: usize,
+    tokens: f64,
+    burst: f64,
+    per_ms: f64,
+    last_refill: Instant,
+    next_pace_at: Option<tokio::time::Instant>,
+}
+
+impl RelayTxPacer {
+    pub(crate) fn new(now: Instant) -> Self {
+        Self::with_caps(MAX_RELAY_RELIABLE_PKTS, MAX_RELAY_DGRAM_PKTS, now)
+    }
+
+    pub(crate) fn with_caps(reliable_cap: usize, dgram_cap: usize, now: Instant) -> Self {
+        Self {
+            reliable_tx: VecDeque::new(),
+            dgram_tx: VecDeque::new(),
+            reliable_cap: reliable_cap.max(1),
+            dgram_cap: dgram_cap.max(1),
+            tokens: RELAY_TX_BURST_PKTS,
+            burst: RELAY_TX_BURST_PKTS,
+            per_ms: RELAY_TX_PKTS_PER_MS,
+            last_refill: now,
+            next_pace_at: None,
+        }
+    }
+
+    /// Returns `false` when the bounded reliable queue is saturated (caller must disconnect
+    /// cleanly instead of growing unboundedly or silently dropping reliable records).
+    pub(crate) fn push_reliable(&mut self, pkt: Vec<u8>) -> bool {
+        if self.reliable_tx.len() >= self.reliable_cap {
+            return false;
+        }
+        self.reliable_tx.push_back(pkt);
+        true
+    }
+
+    /// O(1) drop-oldest push into the strictly bounded unreliable media datagram queue.
+    pub(crate) fn push_dgram(&mut self, pkt: Vec<u8>) {
+        if self.dgram_tx.len() >= self.dgram_cap {
+            let _ = self.dgram_tx.pop_front();
+        }
+        self.dgram_tx.push_back(pkt);
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.reliable_tx.is_empty() && self.dgram_tx.is_empty()
+    }
+
+    pub(crate) fn next_deadline(&self) -> Option<tokio::time::Instant> {
+        self.next_pace_at
+    }
+
+    fn refill(&mut self, now: Instant) {
+        let elapsed_ms = now.saturating_duration_since(self.last_refill).as_secs_f64() * 1000.0;
+        if elapsed_ms > 0.0 {
+            self.tokens = (self.tokens + elapsed_ms * self.per_ms).min(self.burst);
+            self.last_refill = now;
+        }
+    }
+
+    /// Pops the next packet to transmit if tokens allow, always prioritizing `reliable_tx` over `dgram_tx`.
+    pub(crate) fn pop_next(&mut self, now: Instant) -> Option<(bool, Vec<u8>)> {
+        self.refill(now);
+        if self.tokens < 1.0 {
+            self.update_deadline(now);
+            return None;
+        }
+        let next = if let Some(pkt) = self.reliable_tx.pop_front() {
+            Some((true, pkt))
+        } else {
+            self.dgram_tx.pop_front().map(|pkt| (false, pkt))
         };
-        let _ = socket.send_to(&pkt, peer).await;
-        sent += 1;
+        if next.is_some() {
+            self.tokens -= 1.0;
+        }
+        self.update_deadline(now);
+        next
     }
-    *next_pace_at = if queue.is_empty() {
-        None
-    } else {
-        Some(tokio::time::Instant::now() + RELAY_TX_PACE_INTERVAL)
-    };
+
+    fn requeue_reliable_front(&mut self, pkt: Vec<u8>, now: Instant) {
+        self.reliable_tx.push_front(pkt);
+        self.tokens = (self.tokens + 1.0).min(self.burst);
+        self.next_pace_at = Some(tokio::time::Instant::from_std(now) + Duration::from_millis(1));
+    }
+
+    fn update_deadline(&mut self, now: Instant) {
+        if self.is_empty() {
+            self.next_pace_at = None;
+        } else if self.tokens >= 1.0 {
+            self.next_pace_at = Some(tokio::time::Instant::from_std(now));
+        } else {
+            let deficit = (1.0 - self.tokens).max(0.0);
+            let wait_ms = (deficit / self.per_ms).ceil().max(1.0) as u64;
+            self.next_pace_at =
+                Some(tokio::time::Instant::from_std(now) + Duration::from_millis(wait_ms));
+        }
+    }
+
+    pub(crate) fn flush(&mut self, socket: &UdpSocket, peer: SocketAddr, now: Instant) {
+        while let Some((is_reliable, pkt)) = self.pop_next(now) {
+            match socket.try_send_to(&pkt, peer) {
+                Ok(_) => {}
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    if is_reliable {
+                        self.requeue_reliable_front(pkt, now);
+                    } else {
+                        self.next_pace_at =
+                            Some(tokio::time::Instant::from_std(now) + Duration::from_millis(1));
+                    }
+                    return;
+                }
+                Err(_) => {}
+            }
+        }
+        self.update_deadline(now);
+    }
+
+    pub(crate) fn flush_if_due(&mut self, socket: &UdpSocket, peer: SocketAddr, now: Instant) {
+        if self.is_empty() {
+            self.next_pace_at = None;
+            return;
+        }
+        let due = match self.next_pace_at {
+            None => true,
+            Some(dl) => tokio::time::Instant::from_std(now) >= dl,
+        };
+        if due {
+            self.flush(socket, peer, now);
+        }
+    }
 }
 
-async fn flush_relay_paced_if_due(
-    socket: &UdpSocket,
-    peer: SocketAddr,
-    queue: &mut VecDeque<(bool, Vec<u8>)>,
-    next_pace_at: &mut Option<tokio::time::Instant>,
-) {
-    if queue.is_empty() {
-        *next_pace_at = None;
-        return;
+/// Shared state across companion IPv4 and IPv6 Noise-UDP listeners preventing cross-family
+/// 0-RTT replay, enforcing global session caps atomically before DH, and isolating spoofable
+/// pre-`mac1` UDP drops from TCP/QUIC auth rate-limit tables.
+pub struct NoiseSharedState {
+    replay_cache: StdMutex<NoiseInitReplayCache>,
+    active_sessions: AtomicUsize,
+    init_fail_limiter: StdMutex<AuthFailLimiter>,
+    max_sessions: usize,
+}
+
+impl Default for NoiseSharedState {
+    fn default() -> Self {
+        Self::new(MAX_NOISE_SESSIONS, DEFAULT_MAX_AUTH_FAILURES_PER_IP)
     }
-    let due = match *next_pace_at {
-        None => true,
-        Some(dl) => tokio::time::Instant::now() >= dl,
-    };
-    if due {
-        flush_relay_paced(socket, peer, queue, next_pace_at).await;
+}
+
+impl NoiseSharedState {
+    pub fn new(max_sessions: usize, max_init_failures_per_ip: usize) -> Self {
+        Self {
+            replay_cache: StdMutex::new(NoiseInitReplayCache::new()),
+            active_sessions: AtomicUsize::new(0),
+            init_fail_limiter: StdMutex::new(AuthFailLimiter::new(max_init_failures_per_ip)),
+            max_sessions: max_sessions.max(1),
+        }
+    }
+
+    fn is_init_rate_limited(&self, ip: IpAddr, now: Instant) -> bool {
+        self.init_fail_limiter.lock().unwrap().is_limited(ip, now)
+    }
+
+    fn record_init_failure(&self, ip: IpAddr, now: Instant) {
+        self.init_fail_limiter
+            .lock()
+            .unwrap()
+            .record_failure(ip, now);
+    }
+
+    fn try_reserve_session(&self) -> bool {
+        self.active_sessions
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                if cur < self.max_sessions {
+                    Some(cur + 1)
+                } else {
+                    None
+                }
+            })
+            .is_ok()
+    }
+
+    fn release_session(&self) {
+        self.active_sessions.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct SessionSlotGuard {
+    shared: Arc<NoiseSharedState>,
+    reap_tx: mpsc::Sender<u32>,
+    server_sid: u32,
+}
+
+impl Drop for SessionSlotGuard {
+    fn drop(&mut self) {
+        self.shared.release_session();
+        let _ = self.reap_tx.try_send(self.server_sid);
     }
 }
 
@@ -132,12 +325,12 @@ fn encode_stun_reply(txid: &[u8], peer: SocketAddr) -> Vec<u8> {
 
 fn tune_server_udp_buffers(sock: &std::net::UdpSocket) {
     let sock_ref = socket2::SockRef::from(sock);
-    for size in [4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024] {
+    for size in [16 * 1024 * 1024, 8 * 1024 * 1024, 4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024] {
         if sock_ref.set_recv_buffer_size(size).is_ok() {
             break;
         }
     }
-    for size in [4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024] {
+    for size in [16 * 1024 * 1024, 8 * 1024 * 1024, 4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024] {
         if sock_ref.set_send_buffer_size(size).is_ok() {
             break;
         }
@@ -239,18 +432,6 @@ fn token_matches_noise_psk(hub: &RelayHub, provided: &str) -> bool {
     p.len() == e.len() && bool::from(p.ct_eq(e))
 }
 
-type NoiseSessionMap = Arc<StdMutex<HashMap<u32, mpsc::Sender<(SocketAddr, Vec<u8>)>>>>;
-
-struct SessionTableGuard {
-    sessions: NoiseSessionMap,
-    server_sid: u32,
-}
-impl Drop for SessionTableGuard {
-    fn drop(&mut self) {
-        self.sessions.lock().unwrap().remove(&self.server_sid);
-    }
-}
-
 struct NoiseDgramGuard {
     hub: Arc<RelayHub>,
     conn_id: u64,
@@ -282,18 +463,69 @@ impl Drop for DirectoryWatcherGuard {
     }
 }
 
+fn send_noise_close(socket: &UdpSocket, peer: SocketAddr, cipher: &mut NoiseDataCipher) {
+    // Emit two NOISE_INNER_CLOSE packets back-to-back to reduce idle-timeout hang on single drop.
+    for _ in 0..2 {
+        if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_CLOSE, &[]) {
+            let _ = socket.try_send_to(&pkt, peer);
+        }
+    }
+}
+
+fn stream_has_pending_work(s: &ReliableStreamEndpoint) -> bool {
+    s.inflight_count() > 0 || s.queued_chunks() > 0
+}
+
+fn maybe_update_peer_on_nonce(
+    raw_pkt: &[u8],
+    src_addr: SocketAddr,
+    highest_rx_nonce: &mut u64,
+    peer: &mut SocketAddr,
+) {
+    if raw_pkt.len() >= 13 {
+        let pkt_nonce = u64::from_be_bytes(raw_pkt[5..13].try_into().unwrap());
+        if pkt_nonce > *highest_rx_nonce {
+            *highest_rx_nonce = pkt_nonce;
+            *peer = src_addr;
+        }
+    }
+}
+
 /// Runs the single-port `Noise-IKpsk2` UDP server listener loop.
 pub async fn run_noise_udp_listener(
     socket: Arc<UdpSocket>,
     server_priv: [u8; 32],
     server_pub: [u8; 32],
     hub: Arc<RelayHub>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    run_noise_udp_listener_with_shared(
+        socket,
+        server_priv,
+        server_pub,
+        hub,
+        Arc::new(NoiseSharedState::default()),
+        shutdown,
+    )
+    .await
+}
+
+/// Runs the single-port `Noise-IKpsk2` UDP server listener loop sharing replay cache,
+/// session capacity, and pre-`mac1` rate limiter across IPv4 and IPv6 listeners.
+pub async fn run_noise_udp_listener_with_shared(
+    socket: Arc<UdpSocket>,
+    server_priv: [u8; 32],
+    server_pub: [u8; 32],
+    hub: Arc<RelayHub>,
+    shared: Arc<NoiseSharedState>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
-    let sessions: NoiseSessionMap = Arc::new(StdMutex::new(HashMap::new()));
-    let mut replay_cache = NoiseInitReplayCache::new();
-    let mut token_epoch_rx = hub.subscribe_token_epoch();
+    // Owned exclusively inside the recv task: zero global mutex on PKT_DATA hot path.
+    let mut sessions: HashMap<u32, mpsc::Sender<(SocketAddr, Vec<u8>)>> = HashMap::new();
+    let (reap_tx, mut reap_rx) = mpsc::channel::<u32>(MAX_NOISE_SESSIONS);
+    let mut token_ver_rx = hub.subscribe_token_version();
     let mut active_psk = derive_psk_bytes(&hub.current_token());
+    let mut stun_bucket = TokenBucket::new(STUN_BUCKET_BURST, STUN_BUCKET_PER_SEC, Instant::now());
     let mut rx_buf = vec![0u8; 2048];
 
     loop {
@@ -304,10 +536,13 @@ pub async fn run_noise_udp_listener(
                     break;
                 }
             }
-            ep = token_epoch_rx.changed() => {
+            ep = token_ver_rx.changed() => {
                 if ep.is_ok() {
                     active_psk = derive_psk_bytes(&hub.current_token());
                 }
+            }
+            Some(dead_sid) = reap_rx.recv() => {
+                sessions.remove(&dead_sid);
             }
             recv_res = socket.recv_from(&mut rx_buf) => {
                 let (n, peer) = match recv_res {
@@ -315,9 +550,9 @@ pub async fn run_noise_udp_listener(
                     Err(err) => {
                         if matches!(
                             err.kind(),
-                            std::io::ErrorKind::ConnectionReset
-                                | std::io::ErrorKind::WouldBlock
-                                | std::io::ErrorKind::Interrupted
+                            ErrorKind::ConnectionReset
+                                | ErrorKind::WouldBlock
+                                | ErrorKind::Interrupted
                         ) {
                             continue;
                         }
@@ -337,47 +572,78 @@ pub async fn run_noise_udp_listener(
                     continue;
                 }
 
-                // 2. Private self-hosted STUN reflection on the exact same UDP port.
+                // 2. Private self-hosted STUN reflection on the exact same UDP port (rate-limited, non-blocking).
                 if n == STUN_REQ_LEN && pkt[0..4] == STUN_REQ_MAGIC {
-                    let reply = encode_stun_reply(&pkt[4..12], peer);
-                    let _ = socket.send_to(&reply, peer).await;
+                    if stun_bucket.take(Instant::now()) {
+                        let reply = encode_stun_reply(&pkt[4..12], peer);
+                        let _ = socket.try_send_to(&reply, peer);
+                    }
                     continue;
                 }
 
-                // 3. `PKT_DATA` (`0x12`) fast dispatch by `server_sid`.
+                // 3. `PKT_DATA` (`0x12`) lock-free dispatch by `server_sid`.
                 if pkt[0] == NOISE_UDP_PKT_DATA && n >= 13 {
                     let sid = u32::from_be_bytes([pkt[1], pkt[2], pkt[3], pkt[4]]);
-                    let tx_opt = sessions.lock().unwrap().get(&sid).cloned();
-                    if let Some(tx) = tx_opt {
+                    if let Some(tx) = sessions.get(&sid) {
                         let _ = tx.try_send((peer, pkt.to_vec()));
                     }
                     continue;
                 }
 
-                // 4. `PKT_INIT_0RTT` (`0x10`) — constant-time mac1 gate, anti-replay, 0-byte drop on reject!
+                // 4. `PKT_INIT_0RTT` (`0x10`) — rate-limited & slot-reserved BEFORE DH!
                 if pkt[0] == NOISE_UDP_PKT_INIT_0RTT {
-                    if sessions.lock().unwrap().len() >= MAX_NOISE_SESSIONS {
+                    let now_inst = Instant::now();
+                    if shared.is_init_rate_limited(peer_ip, now_inst) {
                         continue;
                     }
-                    let Some(accepted) = accept_0rtt(
-                        &server_priv,
-                        &server_pub,
-                        &active_psk,
-                        &mut replay_cache,
-                        pkt,
-                        unix_now_ms(),
-                        Instant::now(),
-                    ) else {
-                        hub.record_rejected_auth_for_ip(peer_ip);
+                    if sessions.len() >= MAX_NOISE_SESSIONS {
+                        sessions.retain(|_, tx| !tx.is_closed());
+                    }
+                    if !shared.try_reserve_session() {
                         continue;
+                    }
+                    let accepted_opt = {
+                        let mut replay_cache = shared.replay_cache.lock().unwrap();
+                        accept_0rtt(
+                            &server_priv,
+                            &server_pub,
+                            &active_psk,
+                            &mut replay_cache,
+                            pkt,
+                            unix_now_ms(),
+                            now_inst,
+                        )
+                    };
+                    let Some(accepted) = accepted_opt else {
+                        shared.release_session();
+                        shared.record_init_failure(peer_ip, now_inst);
+                        continue;
+                    };
+                    let server_sid = accepted.server_sid;
+                    if sessions.contains_key(&server_sid) {
+                        shared.release_session();
+                        continue;
+                    }
+                    let early = accepted.early_payload.clone();
+                    let chan_cap = if early.starts_with(NOISE_DIR_EARLY_PREFIX) {
+                        128
+                    } else {
+                        2048
+                    };
+                    let (pkt_tx, pkt_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(chan_cap);
+                    sessions.insert(server_sid, pkt_tx);
+                    let slot_guard = SessionSlotGuard {
+                        shared: Arc::clone(&shared),
+                        reap_tx: reap_tx.clone(),
+                        server_sid,
                     };
 
                     let sock = Arc::clone(&socket);
                     let hub_c = Arc::clone(&hub);
-                    let sessions_c = Arc::clone(&sessions);
-                    let early = accepted.early_payload.clone();
                     tokio::spawn(async move {
-                        handle_accepted_session(sock, peer, peer_ip, accepted, early, hub_c, sessions_c).await;
+                        let _slot = slot_guard;
+                        handle_accepted_session(sock, peer, peer_ip, accepted, early, pkt_rx, hub_c)
+                            .await;
                     });
                 }
             }
@@ -425,15 +691,17 @@ async fn handle_accepted_session(
     peer_ip: IpAddr,
     accepted: core_proto::NoiseServerAccepted,
     early_payload: Vec<u8>,
+    mut pkt_rx: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
     hub: Arc<RelayHub>,
-    sessions: NoiseSessionMap,
 ) {
+    // Subscribe BEFORE auth/registration so concurrent kick_all() can never be missed.
+    let mut kick_epoch_rx = hub.subscribe_kick_epoch();
+    let initial_kick_epoch = *kick_epoch_rx.borrow();
+
     let Some(conn_permit) = hub.try_acquire_connection(peer_ip) else {
         return;
     };
     let _permit = conn_permit;
-
-    let server_sid = accepted.server_sid;
 
     // Fast 0-RTT path for single-shot directory RPC (`list_hosts`, `get_geo_policy`, `set_geo_policy`).
     if let Some(json_bytes) = early_payload.strip_prefix(NOISE_DIR_EARLY_PREFIX) {
@@ -441,8 +709,11 @@ async fn handle_accepted_session(
             if let Ok(text) = std::str::from_utf8(json_bytes) {
                 if let Ok(req) = serde_json::from_str::<DirectoryRequest>(text) {
                     if !token_matches_noise_psk(&hub, &req.relay_token) {
-                        let resp_json = json!({ "ok": false, "error": "invalid relay_token" }).to_string();
-                        if let Ok(pkt) = accepted.encode_init_resp(unix_now_ms(), resp_json.as_bytes()) {
+                        hub.record_rejected_auth_for_ip(peer_ip);
+                        let resp_json =
+                            json!({ "ok": false, "error": "invalid relay_token" }).to_string();
+                        if let Ok(pkt) = accepted.encode_init_resp(unix_now_ms(), resp_json.as_bytes())
+                        {
                             let _ = socket.send_to(&pkt, peer).await;
                         }
                         return;
@@ -452,18 +723,13 @@ async fn handle_accepted_session(
                         "list_hosts" | "get_geo_policy" | "set_geo_policy"
                     ) {
                         let resp_json = execute_oneshot_dir_action(req, &hub).await.to_string();
-                        if let Ok(pkt) = accepted.encode_init_resp(unix_now_ms(), resp_json.as_bytes()) {
+                        if let Ok(pkt) = accepted.encode_init_resp(unix_now_ms(), resp_json.as_bytes())
+                        {
                             let _ = socket.send_to(&pkt, peer).await;
                         }
                         return;
                     }
                     // Persistent directory stream (`watch_directory` or `announce_host`) with 0-RTT reply!
-                    let (pkt_tx, pkt_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(128);
-                    sessions.lock().unwrap().insert(server_sid, pkt_tx);
-                    let _sess_guard = SessionTableGuard {
-                        sessions: Arc::clone(&sessions),
-                        server_sid,
-                    };
                     let (init_resp_json, mode) = begin_persistent_dir_stream(req, &hub);
                     let Ok(resp_pkt) =
                         accepted.encode_init_resp(unix_now_ms(), init_resp_json.as_bytes())
@@ -473,7 +739,17 @@ async fn handle_accepted_session(
                     let _ = socket.send_to(&resp_pkt, peer).await;
                     let mut cipher = NoiseDataCipher::new(accepted.into_session_keys());
                     if let Some(m) = mode {
-                        run_persistent_dir_loop(socket, &mut peer, &mut cipher, pkt_rx, hub, m).await;
+                        run_persistent_dir_loop(
+                            socket,
+                            &mut peer,
+                            &mut cipher,
+                            pkt_rx,
+                            hub,
+                            m,
+                            kick_epoch_rx,
+                            initial_kick_epoch,
+                        )
+                        .await;
                     }
                     return;
                 }
@@ -481,20 +757,14 @@ async fn handle_accepted_session(
         }
     }
 
-    // Register session in dispatch table for subsequent `0x12` packets.
-    let (pkt_tx, mut pkt_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(2048);
-    sessions.lock().unwrap().insert(server_sid, pkt_tx);
-    let _sess_guard = SessionTableGuard {
-        sessions: Arc::clone(&sessions),
-        server_sid,
-    };
-
     // Fast 0-RTT path for `"RP"` Control registration inside `0x10`!
     let mut initial_ctrl_peer = None;
     let mut early_resp_bytes = Vec::new();
-    let dgram_conn_id_opt;
     let (dgram_out_tx, mut dgram_out_rx) = mpsc::channel::<Bytes>(1024);
-    let _dgram_guard;
+    let mut ctrl_conn_id: Option<u64> = None;
+    let mut peer_link_rx: Option<watch::Receiver<Option<NoisePeerLink>>> = None;
+    let mut local_rx_loss: Option<Arc<AtomicU64>> = None;
+    let mut _lazy_dgram_guard: Option<NoiseDgramGuard> = None;
 
     if early_payload.len() >= 7 && &early_payload[..2] == b"RP" {
         if let Ok(pkt) = RelayRegisterPacket::decode(&early_payload) {
@@ -512,35 +782,30 @@ async fn handle_accepted_session(
                     }
                     return;
                 }
-                let conn_id = hub.register_noise_dgram_conn(dgram_out_tx.clone());
-                dgram_conn_id_opt = Some(conn_id);
-                _dgram_guard = Some(NoiseDgramGuard {
+                let (conn_id, pl_rx, loss_atom) =
+                    hub.register_noise_dgram_conn(dgram_out_tx.clone());
+                ctrl_conn_id = Some(conn_id);
+                peer_link_rx = Some(pl_rx);
+                local_rx_loss = Some(loss_atom);
+                _lazy_dgram_guard = Some(NoiseDgramGuard {
                     hub: Arc::clone(&hub),
                     conn_id,
                 });
-                let reg = hub.register_with_transport(&pkt, Some(conn_id));
+                let reg = hub.register_noise_udp(&pkt, Some(conn_id));
                 if let Ok(enc) = reg.initial_reply.encode() {
                     early_resp_bytes = enc;
                 }
                 if reg.accepted {
-                    initial_ctrl_peer = Some((pkt.role, pkt.payload.room_id, pkt.payload.conn_id, reg));
+                    initial_ctrl_peer = Some(reg);
                 } else {
-                    if let Ok(resp_pkt) = accepted.encode_init_resp(unix_now_ms(), &early_resp_bytes) {
+                    if let Ok(resp_pkt) = accepted.encode_init_resp(unix_now_ms(), &early_resp_bytes)
+                    {
                         let _ = socket.send_to(&resp_pkt, peer).await;
                     }
                     return;
                 }
-            } else {
-                dgram_conn_id_opt = None;
-                _dgram_guard = None;
             }
-        } else {
-            dgram_conn_id_opt = None;
-            _dgram_guard = None;
         }
-    } else {
-        dgram_conn_id_opt = None;
-        _dgram_guard = None;
     }
 
     let Ok(resp_pkt) = accepted.encode_init_resp(unix_now_ms(), &early_resp_bytes) else {
@@ -556,10 +821,8 @@ async fn handle_accepted_session(
     let mut ctrl_rx: Option<mpsc::Receiver<RelayOutbound>> = None;
     let mut ctrl_target: Option<Arc<StdMutex<crate::hub::RouteTarget>>> = None;
     let mut _ctrl_guard: Option<PeerRegistrationGuard> = None;
-    let mut ctrl_conn_id = dgram_conn_id_opt;
-    let mut _lazy_dgram_guard = _dgram_guard;
 
-    if let Some((_role, _room_id, _logical_conn_id, reg)) = initial_ctrl_peer {
+    if let Some(reg) = initial_ctrl_peer {
         _ctrl_guard = Some(PeerRegistrationGuard::new(Arc::clone(&hub), reg.peer_id));
         ctrl_rx = Some(reg.rx);
         ctrl_target = Some(reg.target_slot);
@@ -569,29 +832,58 @@ async fn handle_accepted_session(
     let mut media_target: Option<Arc<StdMutex<crate::hub::RouteTarget>>> = None;
     let mut _media_guard: Option<PeerRegistrationGuard> = None;
 
+    let mut peer_link: Option<NoisePeerLink> = peer_link_rx
+        .as_ref()
+        .and_then(|rx| rx.borrow().clone());
     let mut last_rx = Instant::now();
-    let mut paced_tx: VecDeque<(bool, Vec<u8>)> = VecDeque::new();
-    let mut next_pace_at: Option<tokio::time::Instant> = None;
-    let mut tick = tokio::time::interval(NOISE_ACTOR_TICK);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut token_epoch_rx = hub.subscribe_token_epoch();
-    let initial_epoch = *token_epoch_rx.borrow();
-    let mut closing = false;
+    let mut highest_rx_nonce = 0u64;
+    let reg_deadline = tokio::time::Instant::from_std(last_rx) + NOISE_PRE_REG_TIMEOUT;
+    let mut pacer = RelayTxPacer::new(last_rx);
+    let mut send_close_on_exit = false;
 
-    loop {
+    'actor: loop {
+        let now_loop = Instant::now();
+        let needs_tick = stream_has_pending_work(&stream0) || stream_has_pending_work(&stream1);
+        let idle_deadline = tokio::time::Instant::from_std(last_rx) + NOISE_SESSION_IDLE_TIMEOUT;
+        let next_timer = if needs_tick {
+            (tokio::time::Instant::from_std(now_loop) + NOISE_ACTOR_TICK).min(idle_deadline)
+        } else {
+            idle_deadline
+        };
+        let is_registered = ctrl_rx.is_some();
+        let pace_deadline = pacer.next_deadline();
+
         tokio::select! {
             biased;
-            _ = token_epoch_rx.changed(), if *token_epoch_rx.borrow() != initial_epoch => {
-                break;
+            res = kick_epoch_rx.changed() => {
+                if res.is_err() || *kick_epoch_rx.borrow() != initial_kick_epoch {
+                    send_close_on_exit = true;
+                    break 'actor;
+                }
             }
             _ = async {
-                if let Some(dl) = next_pace_at {
+                match peer_link_rx.as_mut() {
+                    Some(rx) => {
+                        let _ = rx.changed().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            }, if peer_link_rx.is_some() => {
+                if let Some(ref rx) = peer_link_rx {
+                    peer_link = rx.borrow().clone();
+                }
+            }
+            _ = async {
+                if let Some(dl) = pace_deadline {
                     tokio::time::sleep_until(dl).await;
                 } else {
                     std::future::pending::<()>().await;
                 }
-            }, if next_pace_at.is_some() => {
-                flush_relay_paced(&socket, peer, &mut paced_tx, &mut next_pace_at).await;
+            }, if pace_deadline.is_some() => {
+                pacer.flush(&socket, peer, Instant::now());
+            }
+            _ = tokio::time::sleep_until(reg_deadline), if !is_registered => {
+                break 'actor;
             }
             out_opt = async {
                 match ctrl_rx.as_mut() {
@@ -602,25 +894,37 @@ async fn handle_accepted_session(
                 match out_opt {
                     Some(RelayOutbound::InitialReply(r)) | Some(RelayOutbound::NoticeReply(r)) => {
                         if let Ok(enc) = r.encode() {
-                            let _ = stream0.queue_message(&enc);
+                            if stream0.queue_message(&enc).is_err() {
+                                warn!("closing Noise-UDP control session: stream0 queue full");
+                                send_close_on_exit = true;
+                                break 'actor;
+                            }
                             flush_reliable_stream(&socket, peer, &mut cipher, &mut stream0, 32).await;
                         }
                     }
                     Some(RelayOutbound::Data(bytes)) => {
-                        let _ = stream0.queue_message(&bytes);
+                        if stream0.queue_message(&bytes).is_err() {
+                            warn!("closing Noise-UDP control session: stream0 queue full");
+                            send_close_on_exit = true;
+                            break 'actor;
+                        }
                         flush_reliable_stream(&socket, peer, &mut cipher, &mut stream0, 32).await;
                     }
                     Some(RelayOutbound::Close(opt_r)) => {
                         if let Some(r) = opt_r {
                             if let Ok(enc) = r.encode() {
-                                let _ = stream0.queue_message(&enc);
-                                flush_reliable_stream(&socket, peer, &mut cipher, &mut stream0, 16).await;
+                                if stream0.queue_message(&enc).is_ok() {
+                                    flush_reliable_stream(&socket, peer, &mut cipher, &mut stream0, 16).await;
+                                }
                             }
                         }
-                        closing = true;
-                        break;
+                        send_close_on_exit = true;
+                        break 'actor;
                     }
-                    None => break,
+                    None => {
+                        send_close_on_exit = true;
+                        break 'actor;
+                    }
                 }
             }
             mout_opt = async {
@@ -632,23 +936,59 @@ async fn handle_accepted_session(
                 match mout_opt {
                     Some(RelayOutbound::InitialReply(r)) | Some(RelayOutbound::NoticeReply(r)) => {
                         if let Ok(enc) = r.encode() {
-                            let _ = stream1.queue_message(&enc);
-                            for raw in stream1.drain_send_packets(Instant::now(), 48) {
+                            if stream1.queue_message(&enc).is_err() {
+                                warn!("dropping saturated Noise-UDP media channel: stream1 queue full");
+                                media_rx = None;
+                                media_target = None;
+                                _media_guard = None;
+                                continue;
+                            }
+                            let now = Instant::now();
+                            let mut overflow = false;
+                            for raw in stream1.drain_send_packets(now, 48) {
                                 if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_DATA, &raw) {
-                                    push_relay_paced(&mut paced_tx, true, pkt);
+                                    if !pacer.push_reliable(pkt) {
+                                        overflow = true;
+                                        break;
+                                    }
                                 }
                             }
-                            flush_relay_paced_if_due(&socket, peer, &mut paced_tx, &mut next_pace_at).await;
+                            if overflow {
+                                warn!("dropping saturated Noise-UDP media channel: reliable TX pacer full");
+                                media_rx = None;
+                                media_target = None;
+                                _media_guard = None;
+                            } else {
+                                pacer.flush_if_due(&socket, peer, now);
+                            }
                         }
                     }
                     Some(RelayOutbound::Data(bytes)) => {
-                        let _ = stream1.queue_message(&bytes);
-                        for raw in stream1.drain_send_packets(Instant::now(), 48) {
+                        if stream1.queue_message(&bytes).is_err() {
+                            warn!("dropping saturated Noise-UDP media channel: stream1 queue full");
+                            media_rx = None;
+                            media_target = None;
+                            _media_guard = None;
+                            continue;
+                        }
+                        let now = Instant::now();
+                        let mut overflow = false;
+                        for raw in stream1.drain_send_packets(now, 48) {
                             if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_DATA, &raw) {
-                                push_relay_paced(&mut paced_tx, true, pkt);
+                                if !pacer.push_reliable(pkt) {
+                                    overflow = true;
+                                    break;
+                                }
                             }
                         }
-                        flush_relay_paced_if_due(&socket, peer, &mut paced_tx, &mut next_pace_at).await;
+                        if overflow {
+                            warn!("dropping saturated Noise-UDP media channel: reliable TX pacer full");
+                            media_rx = None;
+                            media_target = None;
+                            _media_guard = None;
+                        } else {
+                            pacer.flush_if_due(&socket, peer, now);
+                        }
                     }
                     Some(RelayOutbound::Close(_)) | None => {
                         media_rx = None;
@@ -659,22 +999,23 @@ async fn handle_accepted_session(
             }
             dgram_opt = dgram_out_rx.recv() => {
                 if let Some(dgram) = dgram_opt {
+                    let now = Instant::now();
                     if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_MEDIA_DGRAM, &dgram) {
-                        push_relay_paced(&mut paced_tx, false, pkt);
+                        pacer.push_dgram(pkt);
                     }
-                    flush_relay_paced_if_due(&socket, peer, &mut paced_tx, &mut next_pace_at).await;
+                    pacer.flush_if_due(&socket, peer, now);
                 }
             }
             in_opt = pkt_rx.recv() => {
                 let Some((src_addr, raw_pkt)) = in_opt else {
-                    break;
+                    break 'actor;
                 };
                 let now = Instant::now();
                 let Ok((inner_type, body)) = cipher.decrypt_packet(&raw_pkt, now) else {
                     continue;
                 };
-                // Seamless NAT roaming: only updates after AEAD verification passes.
-                peer = src_addr;
+                // Monotonic-nonce NAT roaming: delayed packets from an old address never revert `peer`.
+                maybe_update_peer_on_nonce(&raw_pkt, src_addr, &mut highest_rx_nonce, &mut peer);
                 last_rx = now;
                 match inner_type {
                     NOISE_INNER_REL_DATA => {
@@ -686,24 +1027,41 @@ async fn handle_accepted_session(
                                     if let Some(target) = ctrl_target.as_ref() {
                                         let payload = Bytes::from(msg);
                                         if payload.len() >= 2 && payload[0..2] == core_proto::RELAY_REPLY_MAGIC {
+                                            hub.record_rejected_auth_for_ip(peer_ip);
                                             warn!("disconnecting peer attempting to forward forged RelayReply over Noise-UDP");
-                                            closing = true;
-                                            break;
+                                            send_close_on_exit = true;
+                                            break 'actor;
                                         }
                                         if let Some(peer_tx) = hub.take_forward_target(target, &payload) {
-                                            let _ = peer_tx.try_send(RelayOutbound::Data(payload));
+                                            let len = payload.len();
+                                            match peer_tx.try_send(RelayOutbound::Data(payload)) {
+                                                Ok(()) => hub.record_bytes_relayed(len),
+                                                Err(_) => {
+                                                    warn!("disconnecting peer on saturated Control channel instead of ACK-and-drop");
+                                                    send_close_on_exit = true;
+                                                    break 'actor;
+                                                }
+                                            }
                                         }
                                         continue;
                                     }
                                     // Deferred registration after empty Dual-Stack probe.
                                     if let Some(json_bytes) = msg.strip_prefix(NOISE_DIR_EARLY_PREFIX) {
+                                        if json_bytes.len() > MAX_DIR_PREAUTH_BYTES {
+                                            let err = json!({ "ok": false, "error": "directory payload too large" }).to_string();
+                                            let _ = stream0.queue_message(err.as_bytes());
+                                            flush_reliable_stream(&socket, peer, &mut cipher, &mut stream0, 16).await;
+                                            break 'actor;
+                                        }
                                         if let Ok(text) = std::str::from_utf8(json_bytes) {
                                             if let Ok(req) = serde_json::from_str::<DirectoryRequest>(text) {
                                                 if !token_matches_noise_psk(&hub, &req.relay_token) {
+                                                    hub.record_rejected_auth_for_ip(peer_ip);
                                                     let err = json!({ "ok": false, "error": "invalid relay_token" }).to_string();
                                                     let _ = stream0.queue_message(err.as_bytes());
                                                     flush_reliable_stream(&socket, peer, &mut cipher, &mut stream0, 32).await;
-                                                    continue;
+                                                    send_close_on_exit = true;
+                                                    break 'actor;
                                                 }
                                                 if matches!(req.action.as_str(), "list_hosts" | "get_geo_policy" | "set_geo_policy") {
                                                     let resp = execute_oneshot_dir_action(req, &hub).await.to_string();
@@ -715,8 +1073,18 @@ async fn handle_accepted_session(
                                                     flush_reliable_stream(&socket, peer, &mut cipher, &mut stream0, 16).await;
                                                     if let Some(m) = mode {
                                                         run_persistent_dir_loop_with_stream(
-                                                            socket, &mut peer, &mut cipher, &mut stream0, pkt_rx, hub, m,
-                                                        ).await;
+                                                            socket,
+                                                            &mut peer,
+                                                            &mut cipher,
+                                                            &mut stream0,
+                                                            pkt_rx,
+                                                            hub,
+                                                            m,
+                                                            kick_epoch_rx,
+                                                            initial_kick_epoch,
+                                                            highest_rx_nonce,
+                                                        )
+                                                        .await;
                                                         return;
                                                     }
                                                 }
@@ -736,16 +1104,20 @@ async fn handle_accepted_session(
                                                     let _ = stream0.queue_message(&enc);
                                                     flush_reliable_stream(&socket, peer, &mut cipher, &mut stream0, 32).await;
                                                 }
-                                                closing = true;
-                                                continue;
+                                                send_close_on_exit = true;
+                                                break 'actor;
                                             }
-                                            let cid = hub.register_noise_dgram_conn(dgram_out_tx.clone());
+                                            let (cid, pl_rx, loss_atom) =
+                                                hub.register_noise_dgram_conn(dgram_out_tx.clone());
                                             ctrl_conn_id = Some(cid);
+                                            peer_link = pl_rx.borrow().clone();
+                                            peer_link_rx = Some(pl_rx);
+                                            local_rx_loss = Some(loss_atom);
                                             _lazy_dgram_guard = Some(NoiseDgramGuard {
                                                 hub: Arc::clone(&hub),
                                                 conn_id: cid,
                                             });
-                                            let reg = hub.register_with_transport(&reg_pkt, Some(cid));
+                                            let reg = hub.register_noise_udp(&reg_pkt, Some(cid));
                                             if let Ok(enc) = reg.initial_reply.encode() {
                                                 let _ = stream0.queue_message(&enc);
                                                 flush_reliable_stream(&socket, peer, &mut cipher, &mut stream0, 32).await;
@@ -758,7 +1130,8 @@ async fn handle_accepted_session(
                                                 ctrl_rx = Some(reg.rx);
                                                 ctrl_target = Some(reg.target_slot);
                                             } else {
-                                                closing = true;
+                                                send_close_on_exit = true;
+                                                break 'actor;
                                             }
                                         }
                                     }
@@ -767,28 +1140,33 @@ async fn handle_accepted_session(
                             let loss_pm = cipher.rx_loss_permille(now);
                             if let Some(ack) = stream0.take_ack_if_dirty(loss_pm) {
                                 if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_ACK, &ack.encode()) {
-                                    let _ = socket.send_to(&pkt, peer).await;
+                                    let _ = socket.try_send_to(&pkt, peer);
                                 }
                             }
                         } else if sid == NOISE_STREAM_RELIABLE_MEDIA {
+                            let mut media_dropped = false;
                             if stream1.on_data(frame).is_ok() {
                                 while let Some(msg) = stream1.pop_message() {
                                     if let Some(target) = media_target.as_ref() {
                                         let payload = Bytes::from(msg);
                                         if payload.len() >= 2 && payload[0..2] == core_proto::RELAY_REPLY_MAGIC {
+                                            hub.record_rejected_auth_for_ip(peer_ip);
                                             warn!("disconnecting peer attempting to forward forged RelayReply over Noise-UDP media");
-                                            closing = true;
-                                            break;
+                                            send_close_on_exit = true;
+                                            break 'actor;
                                         }
                                         if let Some(peer_tx) = hub.take_forward_target(target, &payload) {
-                                            if let Err(mpsc::error::TrySendError::Full(m)) =
-                                                peer_tx.try_send(RelayOutbound::Data(payload))
-                                            {
-                                                let _ = tokio::time::timeout(
-                                                    Duration::from_millis(50),
-                                                    peer_tx.send(m),
-                                                )
-                                                .await;
+                                            let len = payload.len();
+                                            match peer_tx.try_send(RelayOutbound::Data(payload)) {
+                                                Ok(()) => hub.record_bytes_relayed(len),
+                                                Err(_) => {
+                                                    warn!("dropping Noise-UDP media channel on saturated peer instead of blocking actor or ACK-and-drop");
+                                                    media_rx = None;
+                                                    media_target = None;
+                                                    _media_guard = None;
+                                                    media_dropped = true;
+                                                    break;
+                                                }
                                             }
                                         }
                                         continue;
@@ -796,6 +1174,7 @@ async fn handle_accepted_session(
                                     if let Ok(reg_pkt) = RelayRegisterPacket::decode(&msg) {
                                         if reg_pkt.channel == core_proto::Channel::Media {
                                             if !token_matches_noise_psk(&hub, &reg_pkt.payload.relay_token) {
+                                                hub.record_rejected_auth_for_ip(peer_ip);
                                                 let rej = RelayReply {
                                                     status: RelayStatus::AuthRejected,
                                                     reason: "invalid relay_token".into(),
@@ -806,7 +1185,7 @@ async fn handle_accepted_session(
                                                 }
                                                 continue;
                                             }
-                                            let reg = hub.register_with_transport(&reg_pkt, ctrl_conn_id);
+                                            let reg = hub.register_noise_udp(&reg_pkt, ctrl_conn_id);
                                             if let Ok(enc) = reg.initial_reply.encode() {
                                                 let _ = stream1.queue_message(&enc);
                                                 flush_reliable_stream(&socket, peer, &mut cipher, &mut stream1, 48).await;
@@ -823,10 +1202,12 @@ async fn handle_accepted_session(
                                     }
                                 }
                             }
-                            let loss_pm = cipher.rx_loss_permille(now);
-                            if let Some(ack) = stream1.take_ack_if_dirty(loss_pm) {
-                                if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_ACK, &ack.encode()) {
-                                    let _ = socket.send_to(&pkt, peer).await;
+                            if !media_dropped {
+                                let loss_pm = cipher.rx_loss_permille(now);
+                                if let Some(ack) = stream1.take_ack_if_dirty(loss_pm) {
+                                    if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_ACK, &ack.encode()) {
+                                        let _ = socket.try_send_to(&pkt, peer);
+                                    }
                                 }
                             }
                         }
@@ -836,97 +1217,128 @@ async fn handle_accepted_session(
                             if ack.stream_id == NOISE_STREAM_CONTROL_OR_DIR {
                                 for raw in stream0.on_ack(ack, now) {
                                     if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_DATA, &raw) {
-                                        let _ = socket.send_to(&pkt, peer).await;
+                                        let _ = socket.try_send_to(&pkt, peer);
                                     }
                                 }
                             } else if ack.stream_id == NOISE_STREAM_RELIABLE_MEDIA {
                                 let fast = stream1.on_ack(ack, now);
                                 if !fast.is_empty() {
+                                    let mut overflow = false;
                                     for raw in fast {
                                         if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_DATA, &raw) {
-                                            push_relay_paced(&mut paced_tx, true, pkt);
+                                            if !pacer.push_reliable(pkt) {
+                                                overflow = true;
+                                                break;
+                                            }
                                         }
                                     }
-                                    flush_relay_paced_if_due(&socket, peer, &mut paced_tx, &mut next_pace_at).await;
+                                    if overflow {
+                                        media_rx = None;
+                                        media_target = None;
+                                        _media_guard = None;
+                                    } else {
+                                        pacer.flush_if_due(&socket, peer, now);
+                                    }
                                 }
                             }
                         }
                     }
                     NOISE_INNER_MEDIA_DGRAM => {
-                        // Zero-copy unreliable datagram media forward between paired Noise-UDP sessions.
-                        if let Some(cid) = ctrl_conn_id {
-                            if let Some(peer_tx) = hub.lookup_noise_media_peer(cid) {
-                                let _ = peer_tx.try_send(Bytes::from(body));
+                        // Lock-free zero-copy unreliable datagram media forward between paired sessions.
+                        if let Some(ref link) = peer_link {
+                            let len = body.len();
+                            if link.tx.try_send(Bytes::from(body)).is_ok() {
+                                hub.record_bytes_relayed(len);
                             }
                         }
                     }
                     NOISE_INNER_KEEPALIVE => {
                         let reply_body = if body.len() >= 2 {
                             let peer_loss = u16::from_be_bytes([body[0], body[1]]);
-                            let combined = if let Some(cid) = ctrl_conn_id {
-                                hub.update_noise_rx_loss(cid, peer_loss);
+                            let now_ms = unix_now_ms();
+                            if let Some(ref atom) = local_rx_loss {
+                                atom.store(pack_loss_pm(peer_loss, now_ms), Ordering::Release);
+                            }
+                            let combined = if let Some(ref link) = peer_link {
                                 cipher
                                     .rx_loss_permille(now)
-                                    .max(hub.lookup_noise_peer_rx_loss(cid))
+                                    .max(unpack_fresh_loss_pm(link.rx_loss.load(Ordering::Acquire), now_ms))
                             } else {
-                                cipher.rx_loss_permille(now).max(peer_loss)
+                                // Unpaired: never echo sender's own reported loss back to itself.
+                                cipher.rx_loss_permille(now)
                             };
                             combined.to_be_bytes().to_vec()
                         } else {
                             Vec::new()
                         };
                         if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_KEEPALIVE, &reply_body) {
-                            let _ = socket.send_to(&pkt, peer).await;
+                            let _ = socket.try_send_to(&pkt, peer);
                         }
                     }
                     NOISE_INNER_CLOSE => {
-                        closing = true;
-                        break;
+                        break 'actor;
                     }
                     _ => {}
                 }
             }
-            _ = tick.tick() => {
+            _ = tokio::time::sleep_until(next_timer) => {
                 let now = Instant::now();
-                if closing || now.saturating_duration_since(last_rx) >= NOISE_SESSION_IDLE_TIMEOUT {
-                    break;
+                if now.saturating_duration_since(last_rx) >= NOISE_SESSION_IDLE_TIMEOUT {
+                    send_close_on_exit = true;
+                    break 'actor;
                 }
                 let mut c_out = stream0.drain_send_packets(now, 32);
                 c_out.extend(stream0.collect_retransmits(now, 32));
                 for raw in c_out {
                     if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_DATA, &raw) {
-                        let _ = socket.send_to(&pkt, peer).await;
+                        let _ = socket.try_send_to(&pkt, peer);
                     }
                 }
                 let mut m_out = stream1.drain_send_packets(now, 48);
                 m_out.extend(stream1.collect_retransmits(now, 48));
                 if !m_out.is_empty() {
+                    let mut overflow = false;
                     for raw in m_out {
                         if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_DATA, &raw) {
-                            push_relay_paced(&mut paced_tx, true, pkt);
+                            if !pacer.push_reliable(pkt) {
+                                overflow = true;
+                                break;
+                            }
                         }
                     }
-                    flush_relay_paced_if_due(&socket, peer, &mut paced_tx, &mut next_pace_at).await;
+                    if overflow {
+                        media_rx = None;
+                        media_target = None;
+                        _media_guard = None;
+                    } else {
+                        pacer.flush_if_due(&socket, peer, now);
+                    }
                 }
                 let loss_pm = cipher.rx_loss_permille(now);
                 if let Some(ack) = stream0.take_ack_if_dirty(loss_pm) {
                     if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_ACK, &ack.encode()) {
-                        let _ = socket.send_to(&pkt, peer).await;
+                        let _ = socket.try_send_to(&pkt, peer);
                     }
                 }
                 if let Some(ack) = stream1.take_ack_if_dirty(loss_pm) {
                     if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_ACK, &ack.encode()) {
-                        let _ = socket.send_to(&pkt, peer).await;
+                        let _ = socket.try_send_to(&pkt, peer);
                     }
                 }
             }
         }
     }
-    let _ = closing;
+
+    if send_close_on_exit {
+        send_noise_close(&socket, peer, &mut cipher);
+    }
 }
 
 enum PersistentDirMode {
-    Watch { _guard: DirectoryWatcherGuard },
+    Watch {
+        watcher_id: u64,
+        _guard: DirectoryWatcherGuard,
+    },
     Announce {
         dir_id: u64,
         room_id: String,
@@ -950,11 +1362,20 @@ fn begin_persistent_dir_stream(
             };
             let hosts = hub.list_online_hosts();
             let resp = json!({ "ok": true, "event": "hosts", "hosts": hosts }).to_string();
-            (resp, Some(PersistentDirMode::Watch { _guard: guard }))
+            (
+                resp,
+                Some(PersistentDirMode::Watch {
+                    watcher_id,
+                    _guard: guard,
+                }),
+            )
         }
         "announce_host" => {
             let room_id = req.room_id.trim().to_string();
-            if room_id.is_empty() || req.host_id_pub_hex.trim().len() != 64 {
+            let pub_hex = req.host_id_pub_hex.trim();
+            let valid_pub_hex =
+                pub_hex.len() == 64 && pub_hex.bytes().all(|b| b.is_ascii_hexdigit());
+            if room_id.is_empty() || room_id.len() > MAX_ROOM_ID_LEN || !valid_pub_hex {
                 return (
                     json!({ "ok": false, "error": "invalid announce_host fields" }).to_string(),
                     None,
@@ -972,7 +1393,7 @@ fn begin_persistent_dir_stream(
                         .take(MAX_DIRECTORY_NAME_CHARS)
                         .collect()
                 },
-                host_id_pub_hex: req.host_id_pub_hex.clone(),
+                host_id_pub_hex: pub_hex.to_string(),
                 width: req.width,
                 height: req.height,
                 fps: req.fps,
@@ -1042,6 +1463,7 @@ async fn flush_reliable_stream(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_persistent_dir_loop(
     socket: Arc<UdpSocket>,
     peer: &mut SocketAddr,
@@ -1049,11 +1471,26 @@ async fn run_persistent_dir_loop(
     pkt_rx: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
     hub: Arc<RelayHub>,
     mode: PersistentDirMode,
+    kick_epoch_rx: watch::Receiver<u64>,
+    initial_kick_epoch: u64,
 ) {
     let mut stream0 = ReliableStreamEndpoint::new(NOISE_STREAM_CONTROL_OR_DIR);
-    run_persistent_dir_loop_with_stream(socket, peer, cipher, &mut stream0, pkt_rx, hub, mode).await;
+    run_persistent_dir_loop_with_stream(
+        socket,
+        peer,
+        cipher,
+        &mut stream0,
+        pkt_rx,
+        hub,
+        mode,
+        kick_epoch_rx,
+        initial_kick_epoch,
+        0,
+    )
+    .await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_persistent_dir_loop_with_stream(
     socket: Arc<UdpSocket>,
     peer: &mut SocketAddr,
@@ -1062,28 +1499,41 @@ async fn run_persistent_dir_loop_with_stream(
     mut pkt_rx: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
     hub: Arc<RelayHub>,
     mut mode: PersistentDirMode,
+    mut kick_epoch_rx: watch::Receiver<u64>,
+    initial_kick_epoch: u64,
+    mut highest_rx_nonce: u64,
 ) {
     let mut dir_events_rx = hub.subscribe_directory_events();
     let mut watch_state_rx = hub.subscribe_preview_watch_state();
-    let mut epoch_rx = hub.subscribe_token_epoch();
-    let initial_epoch = *epoch_rx.borrow();
     let mut last_rx = Instant::now();
-    let mut tick = tokio::time::interval(NOISE_ACTOR_TICK);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut send_close_on_exit = false;
 
     // Send cached previews immediately to new watchers.
     if matches!(mode, PersistentDirMode::Watch { .. }) {
         for snap in hub.list_host_previews() {
-            let msg = json!({ "ok": true, "event": "preview", "preview": snap }).to_string();
+            let msg = json!({ "ok": true, "event": "preview", "preview": snap.as_ref() }).to_string();
             let _ = stream0.queue_message(msg.as_bytes());
         }
         flush_reliable_stream(&socket, *peer, cipher, stream0, 32).await;
     }
 
-    loop {
+    'dir: loop {
+        let now_loop = Instant::now();
+        let idle_deadline = tokio::time::Instant::from_std(last_rx) + NOISE_SESSION_IDLE_TIMEOUT;
+        let next_timer = if stream_has_pending_work(stream0) {
+            (tokio::time::Instant::from_std(now_loop) + NOISE_ACTOR_TICK).min(idle_deadline)
+        } else {
+            idle_deadline
+        };
+
         tokio::select! {
             biased;
-            _ = epoch_rx.changed(), if *epoch_rx.borrow() != initial_epoch => break,
+            res = kick_epoch_rx.changed() => {
+                if res.is_err() || *kick_epoch_rx.borrow() != initial_kick_epoch {
+                    send_close_on_exit = true;
+                    break 'dir;
+                }
+            }
             ev = dir_events_rx.recv(), if matches!(mode, PersistentDirMode::Watch { .. }) => {
                 match ev {
                     Ok(DirectoryBroadcastEvent::HostsUpdated) => {
@@ -1092,20 +1542,24 @@ async fn run_persistent_dir_loop_with_stream(
                         flush_reliable_stream(&socket, *peer, cipher, stream0, 32).await;
                     }
                     Ok(DirectoryBroadcastEvent::PreviewUpdated(snap)) => {
-                        let msg = json!({ "ok": true, "event": "preview", "preview": snap }).to_string();
+                        let msg = json!({ "ok": true, "event": "preview", "preview": snap.as_ref() }).to_string();
                         let _ = stream0.queue_message(msg.as_bytes());
                         flush_reliable_stream(&socket, *peer, cipher, stream0, 48).await;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         let msg = json!({ "ok": true, "event": "hosts", "hosts": hub.list_online_hosts() }).to_string();
                         let _ = stream0.queue_message(msg.as_bytes());
-                        flush_reliable_stream(&socket, *peer, cipher, stream0, 32).await;
+                        for snap in hub.list_host_previews() {
+                            let pmsg = json!({ "ok": true, "event": "preview", "preview": snap.as_ref() }).to_string();
+                            let _ = stream0.queue_message(pmsg.as_bytes());
+                        }
+                        flush_reliable_stream(&socket, *peer, cipher, stream0, 48).await;
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break 'dir,
                 }
             }
             ws_ch = watch_state_rx.changed(), if matches!(mode, PersistentDirMode::Announce { .. }) => {
-                if ws_ch.is_err() { break; }
+                if ws_ch.is_err() { break 'dir; }
                 let (active, tier) = *watch_state_rx.borrow();
                 let max_bytes = if tier >= 2 { MAX_PREVIEW_BYTES } else { 64 * 1024 };
                 let msg = json!({
@@ -1120,10 +1574,10 @@ async fn run_persistent_dir_loop_with_stream(
                 flush_reliable_stream(&socket, *peer, cipher, stream0, 32).await;
             }
             in_opt = pkt_rx.recv() => {
-                let Some((src_addr, raw_pkt)) = in_opt else { break; };
+                let Some((src_addr, raw_pkt)) = in_opt else { break 'dir; };
                 let now = Instant::now();
                 let Ok((inner_type, body)) = cipher.decrypt_packet(&raw_pkt, now) else { continue; };
-                *peer = src_addr;
+                maybe_update_peer_on_nonce(&raw_pkt, src_addr, &mut highest_rx_nonce, peer);
                 last_rx = now;
                 match inner_type {
                     NOISE_INNER_REL_DATA => {
@@ -1134,64 +1588,110 @@ async fn run_persistent_dir_loop_with_stream(
                                     let Ok(text) = std::str::from_utf8(json_bytes) else { continue; };
                                     let Ok(req) = serde_json::from_str::<DirectoryRequest>(text) else { continue; };
                                     if !token_matches_noise_psk(&hub, &req.relay_token) {
-                                        return;
+                                        send_close_on_exit = true;
+                                        break 'dir;
                                     }
-                                    if let PersistentDirMode::Announce { dir_id, room_id, current, .. } = &mut mode {
-                                        match req.action.as_str() {
-                                            "announce_host" => {
-                                                if !req.host_name.trim().is_empty() {
-                                                    current.host_name = req.host_name.trim().chars().take(MAX_DIRECTORY_NAME_CHARS).collect();
+                                    match &mut mode {
+                                        PersistentDirMode::Announce { dir_id, room_id, current, .. } => {
+                                            match req.action.as_str() {
+                                                "announce_host" => {
+                                                    if !req.host_name.trim().is_empty() {
+                                                        current.host_name = req.host_name.trim().chars().take(MAX_DIRECTORY_NAME_CHARS).collect();
+                                                    }
+                                                    if req.width > 0 { current.width = req.width; }
+                                                    if req.height > 0 { current.height = req.height; }
+                                                    if req.fps > 0 { current.fps = req.fps; }
+                                                    current.in_session = req.in_session;
+                                                    current.active_client_name = sanitize_opt_client_name(req.active_client_name);
+                                                    current.locked = req.locked;
+                                                    if let Some(ref ss) = req.screen_state {
+                                                        current.screen_state = sanitize_screen_state(ss);
+                                                    }
+                                                    if req.platform.is_some() {
+                                                        current.platform = sanitize_host_platform(req.platform.as_deref());
+                                                    }
+                                                    let _ = hub.announce_host(*dir_id, current.as_ref().clone());
+                                                    let ack = json!({ "ok": true }).to_string();
+                                                    let _ = stream0.queue_message(ack.as_bytes());
+                                                    flush_reliable_stream(&socket, *peer, cipher, stream0, 32).await;
                                                 }
-                                                current.width = req.width;
-                                                current.height = req.height;
-                                                current.fps = req.fps;
-                                                current.in_session = req.in_session;
-                                                current.active_client_name = sanitize_opt_client_name(req.active_client_name);
-                                                current.locked = req.locked;
-                                                current.screen_state = sanitize_screen_state(req.screen_state.as_deref().unwrap_or("unknown"));
-                                                if req.platform.is_some() {
-                                                    current.platform = sanitize_host_platform(req.platform.as_deref());
+                                                "preview_frame" => {
+                                                    if req
+                                                        .preview_b64
+                                                        .as_ref()
+                                                        .is_some_and(|b| b.len() > MAX_PREVIEW_B64_LEN)
+                                                    {
+                                                        let err = json!({ "ok": false, "error": "preview payload too large" }).to_string();
+                                                        let _ = stream0.queue_message(err.as_bytes());
+                                                        flush_reliable_stream(&socket, *peer, cipher, stream0, 16).await;
+                                                        continue;
+                                                    }
+                                                    let screen_state = sanitize_screen_state(
+                                                        req.screen_state.as_deref().unwrap_or("unknown"),
+                                                    );
+                                                    let snap = HostPreviewSnapshot {
+                                                        room_id: room_id.clone(),
+                                                        host_id_pub_hex: current.host_id_pub_hex.clone(),
+                                                        screen_state: screen_state.clone(),
+                                                        locked: req.locked,
+                                                        width: req.width,
+                                                        height: req.height,
+                                                        captured_at_ms: if req.captured_at_ms == 0 {
+                                                            unix_now_ms()
+                                                        } else {
+                                                            req.captured_at_ms
+                                                        },
+                                                        preview_b64: req
+                                                            .preview_b64
+                                                            .filter(|s| !s.is_empty())
+                                                            .map(Arc::from),
+                                                    };
+                                                    current.locked = req.locked;
+                                                    current.screen_state = screen_state;
+                                                    let _ = hub.update_host_preview(*dir_id, snap);
+                                                    let ack = json!({ "ok": true }).to_string();
+                                                    let _ = stream0.queue_message(ack.as_bytes());
+                                                    flush_reliable_stream(&socket, *peer, cipher, stream0, 32).await;
                                                 }
-                                                let _ = hub.announce_host(*dir_id, current.as_ref().clone());
-                                                let ack = json!({ "ok": true }).to_string();
-                                                let _ = stream0.queue_message(ack.as_bytes());
-                                                flush_reliable_stream(&socket, *peer, cipher, stream0, 32).await;
+                                                "keepalive" => {
+                                                    let ack = json!({ "ok": true }).to_string();
+                                                    let _ = stream0.queue_message(ack.as_bytes());
+                                                    flush_reliable_stream(&socket, *peer, cipher, stream0, 32).await;
+                                                }
+                                                _ => {}
                                             }
-                                            "preview_frame" => {
-                                                let preview_b64 = req.preview_b64.filter(|s| s.len() <= MAX_PREVIEW_B64_LEN);
-                                                let snap = HostPreviewSnapshot {
-                                                    room_id: room_id.clone(),
-                                                    host_id_pub_hex: current.host_id_pub_hex.clone(),
-                                                    screen_state: sanitize_screen_state(req.screen_state.as_deref().unwrap_or("unknown")),
-                                                    locked: req.locked,
-                                                    width: req.width,
-                                                    height: req.height,
-                                                    captured_at_ms: if req.captured_at_ms == 0 { unix_now_ms() } else { req.captured_at_ms },
-                                                    preview_b64,
-                                                };
-                                                let _ = hub.update_host_preview(*dir_id, snap);
-                                                let ack = json!({ "ok": true }).to_string();
-                                                let _ = stream0.queue_message(ack.as_bytes());
-                                                flush_reliable_stream(&socket, *peer, cipher, stream0, 32).await;
-                                            }
-                                            "keepalive" => {
-                                                let ack = json!({ "ok": true }).to_string();
-                                                let _ = stream0.queue_message(ack.as_bytes());
-                                                flush_reliable_stream(&socket, *peer, cipher, stream0, 32).await;
-                                            }
-                                            _ => {}
                                         }
-                                    } else if req.action == "keepalive" {
-                                        let ack = json!({ "ok": true }).to_string();
-                                        let _ = stream0.queue_message(ack.as_bytes());
-                                        flush_reliable_stream(&socket, *peer, cipher, stream0, 32).await;
+                                        PersistentDirMode::Watch { watcher_id, .. } => {
+                                            match req.action.as_str() {
+                                                "ping" => {
+                                                    let ack = json!({ "ok": true, "event": "pong" }).to_string();
+                                                    let _ = stream0.queue_message(ack.as_bytes());
+                                                    flush_reliable_stream(&socket, *peer, cipher, stream0, 16).await;
+                                                }
+                                                "set_preview_quality" => {
+                                                    hub.update_preview_watcher_quality(
+                                                        *watcher_id,
+                                                        req.preview_quality.as_deref().unwrap_or("hd"),
+                                                    );
+                                                    let ack = json!({ "ok": true }).to_string();
+                                                    let _ = stream0.queue_message(ack.as_bytes());
+                                                    flush_reliable_stream(&socket, *peer, cipher, stream0, 16).await;
+                                                }
+                                                "keepalive" => {
+                                                    let ack = json!({ "ok": true }).to_string();
+                                                    let _ = stream0.queue_message(ack.as_bytes());
+                                                    flush_reliable_stream(&socket, *peer, cipher, stream0, 16).await;
+                                                }
+                                                _ => {}
+                                            }
+                                        }
                                     }
                                 }
                             }
                             let loss_pm = cipher.rx_loss_permille(now);
                             if let Some(ack) = stream0.take_ack_if_dirty(loss_pm) {
                                 if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_ACK, &ack.encode()) {
-                                    let _ = socket.send_to(&pkt, *peer).await;
+                                    let _ = socket.try_send_to(&pkt, *peer);
                                 }
                             }
                         }
@@ -1200,39 +1700,98 @@ async fn run_persistent_dir_loop_with_stream(
                         if let Some(ack) = RelAckFrame::decode(&body) {
                             for raw in stream0.on_ack(ack, now) {
                                 if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_DATA, &raw) {
-                                    let _ = socket.send_to(&pkt, *peer).await;
+                                    let _ = socket.try_send_to(&pkt, *peer);
                                 }
                             }
                         }
                     }
                     NOISE_INNER_KEEPALIVE => {
                         if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_KEEPALIVE, &[]) {
-                            let _ = socket.send_to(&pkt, *peer).await;
+                            let _ = socket.try_send_to(&pkt, *peer);
                         }
                     }
-                    NOISE_INNER_CLOSE => break,
+                    NOISE_INNER_CLOSE => break 'dir,
                     _ => {}
                 }
             }
-            _ = tick.tick() => {
+            _ = tokio::time::sleep_until(next_timer) => {
                 let now = Instant::now();
                 if now.saturating_duration_since(last_rx) >= NOISE_SESSION_IDLE_TIMEOUT {
-                    break;
+                    send_close_on_exit = true;
+                    break 'dir;
                 }
                 let mut out = stream0.drain_send_packets(now, 32);
                 out.extend(stream0.collect_retransmits(now, 32));
                 for raw in out {
                     if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_DATA, &raw) {
-                        let _ = socket.send_to(&pkt, *peer).await;
+                        let _ = socket.try_send_to(&pkt, *peer);
                     }
                 }
                 let loss_pm = cipher.rx_loss_permille(now);
                 if let Some(ack) = stream0.take_ack_if_dirty(loss_pm) {
                     if let Ok(pkt) = cipher.encrypt_packet(NOISE_INNER_REL_ACK, &ack.encode()) {
-                        let _ = socket.send_to(&pkt, *peer).await;
+                        let _ = socket.try_send_to(&pkt, *peer);
                     }
                 }
             }
         }
+    }
+
+    if send_close_on_exit {
+        send_noise_close(&socket, *peer, cipher);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_tx_pacer_bounds_reliable_and_dgram_with_priority_drain() {
+        let now = Instant::now();
+        let mut pacer = RelayTxPacer::with_caps(3, 2, now);
+
+        // Reliable queue is strictly bounded (returns false instead of growing unboundedly).
+        assert!(pacer.push_reliable(vec![1]));
+        assert!(pacer.push_reliable(vec![2]));
+        assert!(pacer.push_reliable(vec![3]));
+        assert!(!pacer.push_reliable(vec![4]));
+
+        // Dgram queue drops oldest in O(1) when full.
+        pacer.push_dgram(vec![10]);
+        pacer.push_dgram(vec![20]);
+        pacer.push_dgram(vec![30]); // evicts 10
+
+        // Reliable packets always drain before datagrams (zero HOL blocking).
+        assert_eq!(pacer.pop_next(now), Some((true, vec![1])));
+        assert_eq!(pacer.pop_next(now), Some((true, vec![2])));
+        assert_eq!(pacer.pop_next(now), Some((true, vec![3])));
+        assert_eq!(pacer.pop_next(now), Some((false, vec![20])));
+        assert_eq!(pacer.pop_next(now), Some((false, vec![30])));
+        assert_eq!(pacer.pop_next(now), None);
+    }
+
+    #[test]
+    fn monotonic_nonce_nat_roaming_ignores_stale_address() {
+        let mut highest = 0u64;
+        let mut peer: SocketAddr = "198.51.100.1:1000".parse().unwrap();
+        let addr_new: SocketAddr = "198.51.100.2:2000".parse().unwrap();
+        let addr_old: SocketAddr = "198.51.100.1:1000".parse().unwrap();
+
+        let mk_hdr = |nonce: u64| {
+            let mut b = [0u8; 16];
+            b[0] = NOISE_UDP_PKT_DATA;
+            b[5..13].copy_from_slice(&nonce.to_be_bytes());
+            b
+        };
+
+        maybe_update_peer_on_nonce(&mk_hdr(10), addr_new, &mut highest, &mut peer);
+        assert_eq!(peer, addr_new);
+        assert_eq!(highest, 10);
+
+        // Out-of-order delayed packet from old address must NOT revert peer.
+        maybe_update_peer_on_nonce(&mk_hdr(9), addr_old, &mut highest, &mut peer);
+        assert_eq!(peer, addr_new);
+        assert_eq!(highest, 10);
     }
 }

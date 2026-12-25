@@ -29,26 +29,26 @@ Usage: install-relay-vps.sh [OPTIONS]
 
 One-command Linux x86_64 VPS installer & updater for relay-server (downloads
 prebuilt static binary from GitHub Releases, verifies SHA-256 checksum & ELF
-header, installs atomically without ETXTBSY, generates fresh relay_token +
-ECDSA TLS cert on first install, configures hardened systemd service, and
-verifies /health).
+header, installs atomically without ETXTBSY, backs up previous binary/config
+with automatic rollback on failed /health, configures hardened systemd service,
+and tunes UDP socket buffers).
 
 Options:
   --repo <OWNER/REPO>   GitHub repo (default: SatenRuiko-Lv0/relay-desktop)
   --version <TAG>       Release tag or 'latest' (default: latest)
-  --update              Upgrade binary in place, preserving relay.toml & certs
+  --update              Upgrade binary in place, preserving relay.toml & keys
                         (fails if config does not exist yet)
   --bin <PATH>          Install or upgrade from a local relay-server binary
   --public-host <HOST>  Public IP or DNS domain (auto-detected on fresh install)
-  --wss-port <PORT>     TCP listen port for Raw TCP + WSS (default: 9443)
-  --quic-port <PORT>    QUIC UDP listen port (default: 9444)
+  --wss-port <PORT>     Legacy TCP listen port (default: 9443; unused in udp-only)
+  --quic-port <PORT>    Noise-UDP listen port (default: 9444)
   --admin-port <PORT>   Localhost Admin HTTP port (default: 9445)
-  --config-dir <DIR>    Config & cert directory (default: /etc/relay-server)
+  --config-dir <DIR>    Config directory (default: /etc/relay-server)
   --user <USER>         Dedicated system user (default: relay)
-  --san <HOST_OR_IP>    Additional TLS SAN (repeatable)
+  --san <HOST_OR_IP>    Additional TLS SAN (repeatable; legacy mode)
   --geo-policy <MODE>   GeoIP access guard: auto, block_cn, block_non_cn, or
                         allow_all (default: auto; live editable via clients)
-  --force-init          Regenerate relay.toml and TLS certificate even if present
+  --force-init          Regenerate relay.toml even if present
   --no-verify-sha256    Skip SHA256SUMS.txt verification when downloading
   --root <DIR>          Optional installation root prefix (default: /)
   -h, --help            Show this help message
@@ -76,6 +76,40 @@ validate_geo_policy() {
   esac
 }
 
+validate_port() {
+  local flag="$1"
+  local val="$2"
+  if [[ ! "$val" =~ ^[0-9]+$ ]] || (( 10#$val < 1 || 10#$val > 65535 )); then
+    echo "Error: invalid ${flag} '${val}' (expected integer 1..65535)." >&2
+    exit 2
+  fi
+}
+
+validate_user() {
+  local val="$1"
+  if [[ ! "$val" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+    echo "Error: invalid --user '${val}' (expected POSIX system username)." >&2
+    exit 2
+  fi
+}
+
+validate_ipv4() {
+  local ip="$1"
+  local IFS='.'
+  local -a octets=()
+  read -r -a octets <<<"$ip"
+  if [[ ${#octets[@]} -ne 4 ]]; then
+    return 1
+  fi
+  local o
+  for o in "${octets[@]}"; do
+    if [[ ! "$o" =~ ^[0-9]{1,3}$ ]] || (( 10#$o > 255 )); then
+      return 1
+    fi
+  done
+  return 0
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --repo)             require_arg "$@"; REPO="$2"; shift 2 ;;
@@ -83,11 +117,11 @@ while [[ $# -gt 0 ]]; do
     --update)           UPDATE_ONLY=1; shift ;;
     --bin)              require_arg "$@"; LOCAL_BIN="$2"; shift 2 ;;
     --public-host)      require_arg "$@"; PUBLIC_HOST="$2"; shift 2 ;;
-    --wss-port)         require_arg "$@"; WSS_PORT="$2"; WSS_PORT_SET=1; shift 2 ;;
-    --quic-port)        require_arg "$@"; QUIC_PORT="$2"; QUIC_PORT_SET=1; shift 2 ;;
-    --admin-port)       require_arg "$@"; ADMIN_PORT="$2"; ADMIN_PORT_SET=1; shift 2 ;;
+    --wss-port)         require_arg "$@"; validate_port "--wss-port" "$2"; WSS_PORT="$2"; WSS_PORT_SET=1; shift 2 ;;
+    --quic-port)        require_arg "$@"; validate_port "--quic-port" "$2"; QUIC_PORT="$2"; QUIC_PORT_SET=1; shift 2 ;;
+    --admin-port)       require_arg "$@"; validate_port "--admin-port" "$2"; ADMIN_PORT="$2"; ADMIN_PORT_SET=1; shift 2 ;;
     --config-dir)       require_arg "$@"; CONFIG_DIR="$2"; shift 2 ;;
-    --user)             require_arg "$@"; RELAY_USER="$2"; shift 2 ;;
+    --user)             require_arg "$@"; validate_user "$2"; RELAY_USER="$2"; shift 2 ;;
     --san)              require_arg "$@"; EXTRA_SANS+=("$2"); shift 2 ;;
     --geo-policy)       require_arg "$@"; validate_geo_policy "$2"; GEO_POLICY="$2"; GEO_POLICY_SET=1; shift 2 ;;
     --force-init)       FORCE_INIT=1; shift ;;
@@ -131,8 +165,10 @@ else
   TARGET_CONFIG_FILE="${TARGET_CONFIG_DIR}/relay.toml"
 fi
 INSTALL_BIN="${ROOT_PREFIX}${TARGET_BIN}"
+BIN_BACKUP="${INSTALL_BIN}.prev"
 EFFECTIVE_CONFIG_DIR="${ROOT_PREFIX}${TARGET_CONFIG_DIR}"
 CONFIG_FILE="${ROOT_PREFIX}${TARGET_CONFIG_FILE}"
+CFG_BACKUP="${CONFIG_FILE}.prev"
 UNIT_FILE="${ROOT_PREFIX}/etc/systemd/system/relay-server.service"
 
 RUN_HOST_HOOKS=0
@@ -216,12 +252,15 @@ if [[ "$NEEDS_INIT" -eq 0 ]]; then
   [[ "$WSS_PORT_SET" -eq 0 ]] && WSS_PORT="$(read_toml_port "$CONFIG_FILE" "wss_listen" "$WSS_PORT")"
   [[ "$QUIC_PORT_SET" -eq 0 ]] && QUIC_PORT="$(read_toml_port "$CONFIG_FILE" "quic_listen" "$QUIC_PORT")"
   ADMIN_LISTEN_RAW="$(read_toml_value "$CONFIG_FILE" "admin_listen")"
-  [[ "$ADMIN_PORT_SET" -eq 0 ]] && ADMIN_PORT="$(read_toml_port "$CONFIG_FILE" "admin_listen" "$ADMIN_PORT")"
+  if [[ "$ADMIN_PORT_SET" -eq 1 ]]; then
+    echo "Warning: --admin-port does not rewrite existing ${CONFIG_FILE}; /health check will use configured admin_listen." >&2
+  fi
+  ADMIN_PORT="$(read_toml_port "$CONFIG_FILE" "admin_listen" "$ADMIN_PORT")"
 elif [[ -z "$PUBLIC_HOST" ]]; then
-  PUBLIC_HOST="$(curl -4fsSL --max-time 5 https://api.ipify.org 2>/dev/null || curl -4fsSL --max-time 5 https://ifconfig.me/ip 2>/dev/null || true)"
+  PUBLIC_HOST="$(curl -4fsSL --proto '=https' --tlsv1.2 --connect-timeout 5 --max-time 10 https://api.ipify.org 2>/dev/null || curl -4fsSL --proto '=https' --tlsv1.2 --connect-timeout 5 --max-time 10 https://ifconfig.me/ip 2>/dev/null || true)"
   PUBLIC_HOST="${PUBLIC_HOST//[[:space:]]/}"
-  if [[ -z "$PUBLIC_HOST" ]]; then
-    echo "Error: failed to auto-detect public IPv4; please pass --public-host <IP_OR_DOMAIN>." >&2
+  if ! validate_ipv4 "$PUBLIC_HOST"; then
+    echo "Error: failed to auto-detect a valid public IPv4 (got '${PUBLIC_HOST}'); please pass --public-host <IP_OR_DOMAIN>." >&2
     exit 1
   fi
   echo "[install] Auto-detected public IPv4: ${PUBLIC_HOST}"
@@ -231,17 +270,22 @@ ASSET_NAME="relay-server-linux-x86_64"
 SUMS_NAME="SHA256SUMS.txt"
 TMP_DIR="$(umask 077 && mktemp -d)"
 STAGE_BIN=""
+STAGE_CFG=""
+STAGE_UNIT=""
+STAGE_BAK=""
 cleanup() {
-  if [[ -n "$STAGE_BIN" && -e "$STAGE_BIN" ]]; then
-    rm -f "$STAGE_BIN"
-  fi
+  [[ -n "$STAGE_BIN" && -e "$STAGE_BIN" ]] && rm -f "$STAGE_BIN"
+  [[ -n "$STAGE_CFG" && -e "$STAGE_CFG" ]] && rm -f "$STAGE_CFG"
+  [[ -n "$STAGE_UNIT" && -e "$STAGE_UNIT" ]] && rm -f "$STAGE_UNIT"
+  [[ -n "$STAGE_BAK" && -e "$STAGE_BAK" ]] && rm -f "$STAGE_BAK"
   rm -rf "$TMP_DIR"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 BIN_TMP="${TMP_DIR}/${ASSET_NAME}"
 SUMS_TMP="${TMP_DIR}/${SUMS_NAME}"
 SUMS_READY=0
+CURL_DL_OPTS=(--proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 120)
 
 resolve_github_asset_id() {
   local json_file="$1"
@@ -268,9 +312,6 @@ PY
     return 0
   fi
 
-  # POSIX awk state machine (compatible with gawk, mawk on Debian/Ubuntu, and BusyBox awk):
-  # slice top-level objects inside the "assets" array so multi-asset releases and nested
-  # "uploader":{"id":...} blocks never collide.
   awk -v target="$target_name" '
     { buf = buf $0 "\n" }
     END {
@@ -424,7 +465,7 @@ download_release_files() {
     release_json="${TMP_DIR}/release.json"
     curl_auth_cfg="${TMP_DIR}/curl-auth.cfg"
     write_curl_auth_config "$curl_auth_cfg" "$GITHUB_TOKEN"
-    curl -fsSL \
+    curl -fsSL "${CURL_DL_OPTS[@]}" \
       -K "$curl_auth_cfg" \
       -H "Accept: application/vnd.github+json" \
       -o "$release_json" \
@@ -434,7 +475,7 @@ download_release_files() {
       echo "Error: could not locate asset '${ASSET_NAME}' in release ${REPO}@${VERSION}." >&2
       exit 1
     fi
-    curl -fsSL \
+    curl -fsSL "${CURL_DL_OPTS[@]}" \
       -K "$curl_auth_cfg" \
       -H "Accept: application/octet-stream" \
       -o "$BIN_TMP" \
@@ -442,7 +483,7 @@ download_release_files() {
     if [[ "$VERIFY_SHA256" -eq 1 ]]; then
       sums_id="$(resolve_github_asset_id "$release_json" "$SUMS_NAME")"
       if [[ -n "$sums_id" ]]; then
-        curl -fsSL \
+        curl -fsSL "${CURL_DL_OPTS[@]}" \
           -K "$curl_auth_cfg" \
           -H "Accept: application/octet-stream" \
           -o "$SUMS_TMP" \
@@ -455,9 +496,9 @@ download_release_files() {
     fi
   else
     echo "[install] Downloading ${base_url}/${ASSET_NAME}..."
-    curl -fsSL -o "$BIN_TMP" "${base_url}/${ASSET_NAME}"
+    curl -fsSL "${CURL_DL_OPTS[@]}" -o "$BIN_TMP" "${base_url}/${ASSET_NAME}"
     if [[ "$VERIFY_SHA256" -eq 1 ]]; then
-      http_code="$(curl -sSL -w '%{http_code}' -o "$SUMS_TMP" "${base_url}/${SUMS_NAME}" || true)"
+      http_code="$(curl -sSL "${CURL_DL_OPTS[@]}" -w '%{http_code}' -o "$SUMS_TMP" "${base_url}/${SUMS_NAME}" || true)"
       if [[ "$http_code" == "200" ]]; then
         SUMS_READY=1
       elif [[ "$http_code" == "404" ]]; then
@@ -469,6 +510,44 @@ download_release_files() {
       fi
     fi
   fi
+}
+
+backup_file_atomic() {
+  local src="$1"
+  local dst="$2"
+  local mode="$3"
+  STAGE_BAK="${dst}.tmp.$$"
+  (umask 077 && cp -p "$src" "$STAGE_BAK")
+  chmod "$mode" "$STAGE_BAK"
+  mv -f "$STAGE_BAK" "$dst"
+  STAGE_BAK=""
+}
+
+rollback_and_exit() {
+  local reason="$1"
+  echo "Error: ${reason}" >&2
+  journalctl -u relay-server.service -n 30 --no-pager >&2 || true
+  if [[ "$HAVE_BIN_BACKUP" -eq 1 && -f "$BIN_BACKUP" ]]; then
+    echo "[rollback] Restoring previous binary from ${BIN_BACKUP}..." >&2
+    STAGE_BIN="${INSTALL_BIN}.rb.$$"
+    if install -m 0755 "$BIN_BACKUP" "$STAGE_BIN" && mv -f "$STAGE_BIN" "$INSTALL_BIN"; then
+      STAGE_BIN=""
+      if [[ "$HAVE_CFG_BACKUP" -eq 1 && -f "$CFG_BACKUP" ]]; then
+        echo "[rollback] Restoring previous config from ${CFG_BACKUP}..." >&2
+        STAGE_CFG="${CONFIG_FILE}.rb.$$"
+        if (umask 077 && cp -p "$CFG_BACKUP" "$STAGE_CFG") && chmod 0600 "$STAGE_CFG"; then
+          if [[ "$RUN_HOST_HOOKS" -eq 1 ]]; then
+            chown "${RELAY_USER}:${RELAY_USER}" "$STAGE_CFG" || true
+          fi
+          if mv -f "$STAGE_CFG" "$CONFIG_FILE"; then
+            STAGE_CFG=""
+          fi
+        fi
+      fi
+      systemctl restart relay-server.service || true
+    fi
+  fi
+  exit 1
 }
 
 if [[ -n "$LOCAL_BIN" ]]; then
@@ -492,6 +571,12 @@ fi
 verify_elf_binary "$BIN_TMP"
 
 install -d -m 0755 "$(dirname "$INSTALL_BIN")"
+HAVE_BIN_BACKUP=0
+if [[ -f "$INSTALL_BIN" ]]; then
+  backup_file_atomic "$INSTALL_BIN" "$BIN_BACKUP" 0755
+  HAVE_BIN_BACKUP=1
+fi
+
 STAGE_BIN="${INSTALL_BIN}.new.$$"
 install -m 0755 "$BIN_TMP" "$STAGE_BIN"
 mv -f "$STAGE_BIN" "$INSTALL_BIN"
@@ -548,11 +633,17 @@ else
   install -d -m 0700 "$EFFECTIVE_CONFIG_DIR"
 fi
 
+HAVE_CFG_BACKUP=0
+if [[ -f "$CONFIG_FILE" ]]; then
+  backup_file_atomic "$CONFIG_FILE" "$CFG_BACKUP" 0600
+  HAVE_CFG_BACKUP=1
+fi
+
 set_toml_geo_policy() {
   local file="$1"
   local policy="$2"
   local add_comment="${3:-0}"
-  local tmp_cfg="${file}.tmp.$$"
+  STAGE_CFG="${file}.tmp.$$"
   if ! (
     umask 077
     awk -v pol="$policy" -v add_comment="$add_comment" '
@@ -584,13 +675,18 @@ set_toml_geo_policy() {
           print "geo_policy = \"" pol "\""
         }
       }
-    ' "$file" > "$tmp_cfg"
+    ' "$file" > "$STAGE_CFG"
   ); then
-    rm -f "$tmp_cfg"
+    rm -f "$STAGE_CFG"
+    STAGE_CFG=""
     return 1
   fi
-  chmod 0600 "$tmp_cfg"
-  mv -f "$tmp_cfg" "$file"
+  chmod 0600 "$STAGE_CFG"
+  if [[ "$RUN_HOST_HOOKS" -eq 1 ]]; then
+    chown "${RELAY_USER}:${RELAY_USER}" "$STAGE_CFG"
+  fi
+  mv -f "$STAGE_CFG" "$file"
+  STAGE_CFG=""
 }
 
 if [[ "$NEEDS_INIT" -eq 1 ]]; then
@@ -614,15 +710,16 @@ if [[ "$NEEDS_INIT" -eq 1 ]]; then
   "$INSTALL_BIN" "${INIT_ARGS[@]}"
   set_toml_geo_policy "$CONFIG_FILE" "$GEO_POLICY" 1
   echo "[install] Configured geo_policy = \"${GEO_POLICY}\" in ${CONFIG_FILE}."
-elif [[ "$GEO_POLICY_SET" -eq 1 ]]; then
-  set_toml_geo_policy "$CONFIG_FILE" "$GEO_POLICY" 0
-  echo "[install] Updated geo_policy = \"${GEO_POLICY}\" in ${CONFIG_FILE} (other settings & certs preserved)."
 else
   echo "[install] Migrating/preserving existing config at ${CONFIG_FILE} (single-port Noise-UDP 0-RTT)..."
   if "$INSTALL_BIN" show-key --config "$CONFIG_FILE" --migrate-udp-only; then
     echo "[install] Ready: paste your domain + key_uri above into PC & Android clients."
   else
     echo "Warning: show-key migration returned non-zero; continuing." >&2
+  fi
+  if [[ "$GEO_POLICY_SET" -eq 1 ]]; then
+    set_toml_geo_policy "$CONFIG_FILE" "$GEO_POLICY" 0
+    echo "[install] Updated geo_policy = \"${GEO_POLICY}\" in ${CONFIG_FILE} (other settings preserved)."
   fi
 fi
 
@@ -635,11 +732,14 @@ chmod 0700 "$EFFECTIVE_CONFIG_DIR"
 [[ -f "${EFFECTIVE_CONFIG_DIR}/relay.crt" ]] && chmod 0644 "${EFFECTIVE_CONFIG_DIR}/relay.crt"
 
 install -d -m 0755 "$(dirname "$UNIT_FILE")"
-cat >"$UNIT_FILE" <<EOF
+STAGE_UNIT="${UNIT_FILE}.tmp.$$"
+cat >"$STAGE_UNIT" <<EOF
 [Unit]
-Description=Zero-Trust Dual-Channel Remote Desktop Relay Server
+Description=Zero-Trust Remote Desktop Relay Server
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -648,34 +748,50 @@ Group=${RELAY_USER}
 ExecStart=${TARGET_BIN} run --config ${TARGET_CONFIG_FILE}
 Restart=always
 RestartSec=3
+TimeoutStopSec=10
 LimitNOFILE=65536
+UMask=0077
 NoNewPrivileges=yes
+CapabilityBoundingSet=
 PrivateTmp=yes
+PrivateDevices=yes
 ProtectSystem=strict
 ProtectHome=yes
 ReadWritePaths=${TARGET_CONFIG_DIR}
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
+ProtectKernelLogs=yes
 ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
 
 [Install]
 WantedBy=multi-user.target
 EOF
-
-chmod 0644 "$UNIT_FILE"
+chmod 0644 "$STAGE_UNIT"
+mv -f "$STAGE_UNIT" "$UNIT_FILE"
+STAGE_UNIT=""
 
 if [[ "$RUN_HOST_HOOKS" -eq 1 ]]; then
   if [[ -d /etc/sysctl.d ]]; then
     cat >/etc/sysctl.d/99-relay-desktop.conf <<'SYSCTL'
-# relay-desktop low-latency transport tuning (best-effort)
+# relay-desktop low-latency UDP transport tuning
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
-net.core.rmem_max = 8388608
-net.core.wmem_max = 8388608
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
 net.core.rmem_default = 262144
 net.core.wmem_default = 262144
+net.core.netdev_max_backlog = 16384
 SYSCTL
-    sysctl -p /etc/sysctl.d/99-relay-desktop.conf >/dev/null 2>&1 || true
+    if ! sysctl -p /etc/sysctl.d/99-relay-desktop.conf >/dev/null; then
+      echo "Warning: some sysctl parameters in /etc/sysctl.d/99-relay-desktop.conf could not be applied (continuing)." >&2
+    fi
   fi
   systemctl daemon-reload
   systemctl enable relay-server.service
@@ -684,9 +800,7 @@ SYSCTL
   echo ""
   echo "=== relay-server status ==="
   if ! systemctl is-active relay-server.service; then
-    echo "Error: relay-server.service failed to enter active state." >&2
-    journalctl -u relay-server.service -n 30 --no-pager >&2 || true
-    exit 1
+    rollback_and_exit "relay-server.service failed to enter active state."
   fi
 
   if [[ -z "$ADMIN_LISTEN_RAW" && -f "$CONFIG_FILE" ]]; then
@@ -696,7 +810,7 @@ SYSCTL
   HEALTH_BODY=""
   HEALTH_OK=0
   for ((i = 1; i <= HEALTH_RETRIES; i++)); do
-    if HEALTH_BODY="$(curl -g -fsS --max-time 2 "$HEALTH_URL" 2>/dev/null)"; then
+    if HEALTH_BODY="$(curl -g -fsS --connect-timeout 2 --max-time 2 "$HEALTH_URL" 2>/dev/null)"; then
       HEALTH_OK=1
       break
     fi
@@ -704,9 +818,7 @@ SYSCTL
   done
 
   if [[ "$HEALTH_OK" -ne 1 ]]; then
-    echo "Error: relay-server did not pass health check at ${HEALTH_URL}." >&2
-    journalctl -u relay-server.service -n 30 --no-pager >&2 || true
-    exit 1
+    rollback_and_exit "relay-server did not pass health check at ${HEALTH_URL}."
   fi
 
   echo "${HEALTH_BODY}"
@@ -717,7 +829,7 @@ else
 fi
 
 if [[ "$NEEDS_INIT" -eq 0 ]]; then
-  echo "Update complete (existing relay.toml, TLS certificate, and rp-cfg://v1/... URI preserved)."
+  echo "Update complete (existing relay.toml preserved; previous binary/config backed up as .prev)."
 fi
 echo "Firewall reminder (single-port UDP, IPv4 & IPv6 dual-stack): open UDP ${QUIC_PORT} (TCP ${WSS_PORT} is NO longer needed); keep TCP ${ADMIN_PORT} localhost-only."
 echo "Rotate token anytime: sudo -u ${RELAY_USER} ${TARGET_BIN} rotate-token --config ${TARGET_CONFIG_FILE} --kick-existing"

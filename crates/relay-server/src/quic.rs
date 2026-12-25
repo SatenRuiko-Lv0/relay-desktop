@@ -1,7 +1,7 @@
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
@@ -137,16 +137,20 @@ impl AsyncUdpSocket for StunMuxUdpSocket {
             let mut write_idx = 0usize;
             for i in 0..count {
                 let pkt_len = meta[i].len.min(bufs[i].len());
-                let is_stun = {
+                let drop_pkt = {
+                    let peer = meta[i].addr;
                     let slice = &bufs[i][..pkt_len];
-                    if slice.len() == STUN_REQ_LEN && slice[0..4] == STUN_REQ_MAGIC {
-                        self.handle_stun_request(slice, meta[i].addr, meta[i].dst_ip);
+                    if !self.geo_guard.is_allowed(peer.ip()) {
+                        debug!(%peer, "silently dropping UDP packet blocked by GeoIP policy");
+                        true
+                    } else if slice.len() == STUN_REQ_LEN && slice[0..4] == STUN_REQ_MAGIC {
+                        self.handle_stun_request(slice, peer, meta[i].dst_ip);
                         true
                     } else {
                         false
                     }
                 };
-                if !is_stun {
+                if !drop_pkt {
                     if write_idx != i {
                         let (left, right) = bufs.split_at_mut(i);
                         let copy_len = pkt_len.min(left[write_idx].len());
@@ -316,12 +320,12 @@ pub async fn run_quic_listener(
                             }
                         }
                     };
-                    let conn_id = hub.register_quic_connection(conn.clone());
+                    let (conn_id, dgram_peer_rx) = hub.register_quic_connection(conn.clone());
                     let _quic_guard = QuicConnGuard {
                         hub: Arc::clone(&hub),
                         quic_conn_id: conn_id,
                     };
-                    handle_quic_connection(conn, peer_ip, Arc::clone(&hub), conn_id, hs_done_rx).await;
+                    handle_quic_connection(conn, peer_ip, Arc::clone(&hub), conn_id, dgram_peer_rx, hs_done_rx).await;
                 });
             }
         }
@@ -353,35 +357,56 @@ impl QuicAuthSignal {
     }
 }
 
+struct ActiveStreamGuard(Arc<AtomicUsize>);
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 async fn handle_quic_connection(
     conn: quinn::Connection,
     peer_ip: IpAddr,
     hub: Arc<RelayHub>,
     quic_conn_id: u64,
+    mut dgram_peer_rx: watch::Receiver<Option<quinn::Connection>>,
     hs_done_rx: watch::Receiver<bool>,
 ) {
     let remote = conn.remote_address();
     let auth = QuicAuthSignal::new();
     let auth_deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
-    let mut accepted_streams = 0usize;
+    let active_streams = Arc::new(AtomicUsize::new(0));
 
-    // Zero-copy RFC 9221 unreliable UDP datagram relay forwarder (active strictly post-auth).
+    // Zero-copy RFC 9221 unreliable UDP datagram relay forwarder (active strictly post-auth,
+    // zero global peer map lock via per-connection watch channel).
     let dgram_conn = conn.clone();
     let dgram_hub = Arc::clone(&hub);
     let dgram_auth = auth.clone();
     let _dgram_forwarder = AbortOnDrop::new(tokio::spawn(async move {
+        let mut peer_conn: Option<quinn::Connection> = dgram_peer_rx.borrow().clone();
         loop {
-            let dgram = match dgram_conn.read_datagram().await {
-                Ok(b) => b,
-                Err(_) => break,
-            };
-            if !dgram_auth.is_authenticated() {
-                continue;
-            }
-            if let Some(peer_conn) = dgram_hub.lookup_quic_media_peer(quic_conn_id) {
-                let len = dgram.len();
-                if peer_conn.send_datagram(dgram).is_ok() {
-                    dgram_hub.record_bytes_relayed(len);
+            tokio::select! {
+                biased;
+                ch = dgram_peer_rx.changed() => {
+                    if ch.is_err() {
+                        break;
+                    }
+                    peer_conn = dgram_peer_rx.borrow().clone();
+                }
+                res = dgram_conn.read_datagram() => {
+                    let dgram = match res {
+                        Ok(b) => b,
+                        Err(_) => break,
+                    };
+                    if !dgram_auth.is_authenticated() {
+                        continue;
+                    }
+                    if let Some(ref pc) = peer_conn {
+                        let len = dgram.len();
+                        if pc.send_datagram(dgram).is_ok() {
+                            dgram_hub.record_bytes_relayed(len);
+                        }
+                    }
                 }
             }
         }
@@ -418,10 +443,12 @@ async fn handle_quic_connection(
 
         match accepted {
             Ok((send, recv)) => {
-                accepted_streams += 1;
-                if (!auth.is_authenticated() && accepted_streams > 2)
-                    || accepted_streams > MAX_BI_STREAMS_PER_QUIC_CONN
+                let next_active = active_streams.fetch_add(1, Ordering::AcqRel) + 1;
+                let stream_guard = ActiveStreamGuard(Arc::clone(&active_streams));
+                if (!auth.is_authenticated() && next_active > 2)
+                    || next_active > MAX_BI_STREAMS_PER_QUIC_CONN
                 {
+                    drop(stream_guard);
                     hub.record_rejected_auth_for_ip(peer_ip);
                     conn.close(0u32.into(), b"too_many_streams");
                     break;
@@ -431,6 +458,7 @@ async fn handle_quic_connection(
                 let auth_clone = auth.clone();
                 let hs_done_clone = hs_done_rx.clone();
                 tokio::spawn(async move {
+                    let _stream_guard = stream_guard;
                     if let Err(err) = handle_quic_stream(
                         conn_clone,
                         peer_ip,

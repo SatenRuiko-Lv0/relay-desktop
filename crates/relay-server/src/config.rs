@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use core_proto::{
-    derive_psk_bytes, generate_noise_static_keypair, RelayAccessKey, RelayEndpointConfig,
-    MAX_RELAY_TOKEN_LEN,
+    derive_psk_bytes, generate_noise_static_keypair, noise_pub_from_priv, RelayAccessKey,
+    RelayEndpointConfig, MAX_RELAY_TOKEN_LEN,
 };
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -75,6 +75,29 @@ fn format_host_for_url(host: &str) -> String {
     }
 }
 
+fn zeroize_string(s: &mut String) {
+    // SAFETY: Writing zero bytes across an owned String's initialized bytes yields valid UTF-8
+    // (all NUL bytes) before clearing length.
+    unsafe {
+        let bytes = s.as_bytes_mut();
+        for b in bytes {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    s.clear();
+}
+
+impl Drop for RelayConfig {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.relay_token);
+        zeroize_string(&mut self.admin_secret);
+        if let Some(ref mut priv_hex) = self.noise_priv_hex {
+            zeroize_string(priv_hex);
+        }
+    }
+}
+
 impl RelayConfig {
     pub fn load(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path)
@@ -114,17 +137,22 @@ impl RelayConfig {
                 anyhow::bail!("tls_sha256_hex must decode to 32 bytes");
             }
         }
-        if self.noise_only {
-            if let Some(ref p) = self.noise_priv_hex {
-                let raw = hex::decode(p.trim()).context("noise_priv_hex must be valid hex")?;
-                if raw.len() != 32 {
-                    anyhow::bail!("noise_priv_hex must decode to 32 bytes");
-                }
-            }
-            if let Some(ref p) = self.noise_pub_hex {
-                let raw = hex::decode(p.trim()).context("noise_pub_hex must be valid hex")?;
-                if raw.len() != 32 {
-                    anyhow::bail!("noise_pub_hex must decode to 32 bytes");
+        let mut parsed_noise_priv: Option<[u8; 32]> = None;
+        if let Some(ref p) = self.noise_priv_hex {
+            let raw = hex::decode(p.trim()).context("noise_priv_hex must be valid hex")?;
+            let arr: [u8; 32] = raw
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("noise_priv_hex must decode to 32 bytes"))?;
+            parsed_noise_priv = Some(arr);
+        }
+        if let Some(ref p) = self.noise_pub_hex {
+            let raw = hex::decode(p.trim()).context("noise_pub_hex must be valid hex")?;
+            let pub_arr: [u8; 32] = raw
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("noise_pub_hex must decode to 32 bytes"))?;
+            if let Some(priv_arr) = parsed_noise_priv {
+                if noise_pub_from_priv(&priv_arr) != pub_arr {
+                    anyhow::bail!("noise_pub_hex does not match noise_priv_hex");
                 }
             }
         }
@@ -163,15 +191,27 @@ impl RelayConfig {
         Ok(arr)
     }
 
-    /// Generates an X25519 static keypair if not already present. Returns `true` if generated.
+    /// Generates an X25519 static keypair if missing, or derives `noise_pub_hex` if only
+    /// `noise_priv_hex` is present. Returns `true` if the config was modified.
     pub fn ensure_noise_keys(&mut self) -> Result<bool> {
-        if self.noise_priv_hex.is_some() && self.noise_pub_hex.is_some() {
-            return Ok(false);
+        match (&self.noise_priv_hex, &self.noise_pub_hex) {
+            (Some(_), Some(_)) => Ok(false),
+            (Some(priv_hex), None) => {
+                let priv_vec =
+                    hex::decode(priv_hex.trim()).context("invalid noise_priv_hex")?;
+                let priv_b: [u8; 32] = priv_vec
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("noise_priv_hex must be 32 bytes"))?;
+                self.noise_pub_hex = Some(hex::encode(noise_pub_from_priv(&priv_b)));
+                Ok(true)
+            }
+            (None, _) => {
+                let (priv_b, pub_b) = generate_noise_static_keypair();
+                self.noise_priv_hex = Some(hex::encode(priv_b));
+                self.noise_pub_hex = Some(hex::encode(pub_b));
+                Ok(true)
+            }
         }
-        let (priv_b, pub_b) = generate_noise_static_keypair();
-        self.noise_priv_hex = Some(hex::encode(priv_b));
-        self.noise_pub_hex = Some(hex::encode(pub_b));
-        Ok(true)
     }
 
     pub fn noise_keypair(&self) -> Result<([u8; 32], [u8; 32])> {
@@ -206,7 +246,7 @@ impl RelayConfig {
 
     pub fn to_endpoint_config(&self) -> Result<RelayEndpointConfig> {
         let host = format_host_for_url(self.public_host.trim());
-        if self.noise_only || self.noise_pub_hex.is_some() {
+        if self.noise_only {
             let (_priv_b, pub_b) = self.noise_keypair()?;
             let addr = format!("{host}:{}", self.quic_listen.port());
             let psk_hex = hex::encode(derive_psk_bytes(&self.relay_token));
@@ -243,21 +283,19 @@ impl RelayConfig {
 
     pub fn write_atomic(&self, path: &Path) -> Result<()> {
         self.validate()?;
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).with_context(|| {
-                    format!("failed to create config directory {}", parent.display())
-                })?;
-            }
-        }
         let body = toml::to_string_pretty(self).context("failed to serialize relay config")?;
         write_file_atomic(path, body.as_bytes(), true)
     }
 }
 
 pub fn write_file_atomic(path: &Path, bytes: &[u8], restrict_perms: bool) -> Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    if !parent.as_os_str().is_empty() && !parent.exists() {
+    let raw_parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = if raw_parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        raw_parent
+    };
+    if !parent.exists() {
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
@@ -349,5 +387,63 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8], restrict_perms: bool) -> Res
             )
         });
     }
+    #[cfg(unix)]
+    {
+        let dir = fs::File::open(parent).with_context(|| {
+            format!(
+                "failed to open parent directory {} for fsync",
+                parent.display()
+            )
+        })?;
+        if let Err(err) = dir.sync_all() {
+            if !matches!(
+                err.raw_os_error(),
+                Some(libc::EINVAL | libc::EROFS | libc::ESPIPE)
+            ) {
+                return Err(err).with_context(|| {
+                    format!("failed to fsync parent directory {}", parent.display())
+                });
+            }
+        }
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_show_key_does_not_switch_endpoint_uri_to_udp() {
+        let (priv_b, pub_b) = generate_noise_static_keypair();
+        let mut cfg = RelayConfig {
+            wss_listen: "0.0.0.0:9443".parse().unwrap(),
+            quic_listen: "0.0.0.0:9444".parse().unwrap(),
+            admin_listen: "127.0.0.1:9445".parse().unwrap(),
+            public_host: "203.0.113.10".into(),
+            wss_path: DEFAULT_WSS_PATH.into(),
+            relay_token: "tok-123".into(),
+            admin_secret: "adm-123".into(),
+            cert_path: "relay.crt".into(),
+            key_path: "relay.key".into(),
+            tls_sha256_hex: "11".repeat(32),
+            allow_insecure_local: false,
+            allow_non_loopback_admin: false,
+            default_room_id: "room1".into(),
+            geo_policy: GeoPolicyMode::Auto,
+            geo_allow_cidrs: vec![],
+            cn_cidr_path: None,
+            noise_only: false,
+            noise_priv_hex: Some(hex::encode(priv_b)),
+            noise_pub_hex: None,
+        };
+        assert!(cfg.ensure_noise_keys().unwrap());
+        assert_eq!(cfg.noise_pub_hex.as_deref(), Some(hex::encode(pub_b).as_str()));
+        let ep = cfg.to_endpoint_config().unwrap();
+        assert!(ep.wss_url.starts_with("wss://"));
+        assert!(ep.noise_pub.is_none());
+
+        cfg.noise_pub_hex = Some("22".repeat(32));
+        assert!(cfg.validate().is_err(), "mismatched noise keypair must fail validate()");
+    }
 }

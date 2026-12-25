@@ -84,6 +84,22 @@ pub enum VpsRegion {
 }
 
 impl VpsRegion {
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Cn => 0,
+            Self::Overseas => 1,
+            Self::Local => 2,
+        }
+    }
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Cn,
+            1 => Self::Overseas,
+            _ => Self::Local,
+        }
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Cn => "cn",
@@ -427,69 +443,83 @@ fn is_public_routable_ip(ip: IpAddr) -> bool {
     !is_unspec && !is_exempt_ip(canon)
 }
 
-/// Detects whether the relay server's `public_host` resides in Mainland China, Overseas, or Local/LAN.
-pub fn detect_vps_region(public_host: &str, table: &CnIpTable) -> VpsRegion {
-    let trimmed = public_host.trim();
-    if trimmed.is_empty() {
-        return VpsRegion::Local;
-    }
-
+fn parse_public_host_literal(trimmed: &str) -> (Option<IpAddr>, &str) {
     let unbracketed = trimmed
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(trimmed);
 
     if let Ok(ip) = unbracketed.parse::<IpAddr>() {
-        if !is_public_routable_ip(ip) {
-            return VpsRegion::Local;
-        }
-        return if table.is_cn_ip(ip) {
-            VpsRegion::Cn
-        } else {
-            VpsRegion::Overseas
-        };
+        return (Some(ip), unbracketed);
     }
-
     if let Ok(sa) = trimmed.parse::<SocketAddr>() {
-        let ip = sa.ip();
-        if !is_public_routable_ip(ip) {
-            return VpsRegion::Local;
-        }
-        return if table.is_cn_ip(ip) {
-            VpsRegion::Cn
-        } else {
-            VpsRegion::Overseas
-        };
+        return (Some(sa.ip()), unbracketed);
     }
-
-    let resolve_target = if trimmed.starts_with('[') || !trimmed.contains(':') {
-        (unbracketed, 0u16)
-    } else if let Some((host_only, _port)) = trimmed.rsplit_once(':') {
-        (
-            host_only
-                .strip_prefix('[')
-                .and_then(|s| s.strip_suffix(']'))
-                .unwrap_or(host_only),
-            0u16,
-        )
+    let host_only = if trimmed.starts_with('[') || !trimmed.contains(':') {
+        unbracketed
+    } else if let Some((h, _port)) = trimmed.rsplit_once(':') {
+        h.strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(h)
     } else {
-        (unbracketed, 0u16)
+        unbracketed
     };
+    (None, host_only)
+}
 
-    let Ok(addrs) = resolve_target.to_socket_addrs() else {
-        return VpsRegion::Local;
-    };
+fn classify_ip_region(ip: IpAddr, table: &CnIpTable) -> VpsRegion {
+    if !is_public_routable_ip(ip) {
+        VpsRegion::Local
+    } else if table.is_cn_ip(ip) {
+        VpsRegion::Cn
+    } else {
+        VpsRegion::Overseas
+    }
+}
+
+/// Resolves whether `public_host` resides in Mainland China, Overseas, or Local/LAN.
+/// Returns `None` if DNS resolution fails (distinguishing DNS outages from local IPs).
+pub fn resolve_vps_region(public_host: &str, table: &CnIpTable) -> Option<VpsRegion> {
+    let trimmed = public_host.trim();
+    if trimmed.is_empty() {
+        return Some(VpsRegion::Local);
+    }
+    let (literal, host_only) = parse_public_host_literal(trimmed);
+    if let Some(ip) = literal {
+        return Some(classify_ip_region(ip, table));
+    }
+    let addrs = (host_only, 0u16).to_socket_addrs().ok()?;
     for sa in addrs {
-        let ip = sa.ip();
-        if is_public_routable_ip(ip) {
-            return if table.is_cn_ip(ip) {
-                VpsRegion::Cn
-            } else {
-                VpsRegion::Overseas
-            };
+        if is_public_routable_ip(sa.ip()) {
+            return Some(classify_ip_region(sa.ip(), table));
         }
     }
-    VpsRegion::Local
+    Some(VpsRegion::Local)
+}
+
+/// Async non-blocking DNS region detection for server startup/background refresh.
+/// Returns `None` on DNS lookup failure so callers can retry loudly instead of failing open silently.
+pub async fn detect_vps_region_async(public_host: &str, table: &CnIpTable) -> Option<VpsRegion> {
+    let trimmed = public_host.trim();
+    if trimmed.is_empty() {
+        return Some(VpsRegion::Local);
+    }
+    let (literal, host_only) = parse_public_host_literal(trimmed);
+    if let Some(ip) = literal {
+        return Some(classify_ip_region(ip, table));
+    }
+    let addrs = tokio::net::lookup_host((host_only, 0u16)).await.ok()?;
+    for sa in addrs {
+        if is_public_routable_ip(sa.ip()) {
+            return Some(classify_ip_region(sa.ip(), table));
+        }
+    }
+    Some(VpsRegion::Local)
+}
+
+/// Detects whether the relay server's `public_host` resides in Mainland China, Overseas, or Local/LAN.
+pub fn detect_vps_region(public_host: &str, table: &CnIpTable) -> VpsRegion {
+    resolve_vps_region(public_host, table).unwrap_or(VpsRegion::Local)
 }
 
 struct GeoConfigPersister {
@@ -501,10 +531,13 @@ impl GeoConfigPersister {
     fn persist_mode(&self, mode: GeoPolicyMode, configured_mode: &AtomicU8) -> Result<()> {
         let mut guard = self.config.lock().unwrap();
         if let Some(ref path) = self.config_path {
-            let mut next = guard.clone();
+            let mut next = match RelayConfig::load(path) {
+                Ok(disk) => disk,
+                Err(_) => guard.clone(),
+            };
             next.geo_policy = mode;
             next.write_atomic(path)?;
-            *guard = next;
+            guard.geo_policy = mode;
         } else {
             guard.geo_policy = mode;
         }
@@ -519,7 +552,7 @@ impl GeoConfigPersister {
 pub struct GeoAccessGuard {
     configured_mode: AtomicU8,
     blocked_count: AtomicU64,
-    vps_region: VpsRegion,
+    vps_region: AtomicU8,
     table: Arc<CnIpTable>,
     allow_v4: Vec<(u32, u32)>,
     allow_v6: Vec<(u128, u128)>,
@@ -537,7 +570,7 @@ impl GeoAccessGuard {
         Ok(Self {
             configured_mode: AtomicU8::new(configured.as_u8()),
             blocked_count: AtomicU64::new(0),
-            vps_region,
+            vps_region: AtomicU8::new(vps_region.as_u8()),
             table,
             allow_v4,
             allow_v6,
@@ -549,7 +582,7 @@ impl GeoAccessGuard {
         Self {
             configured_mode: AtomicU8::new(GeoPolicyMode::Auto.as_u8()),
             blocked_count: AtomicU64::new(0),
-            vps_region: VpsRegion::Local,
+            vps_region: AtomicU8::new(VpsRegion::Local.as_u8()),
             table: CnIpTable::embedded(),
             allow_v4: Vec::new(),
             allow_v6: Vec::new(),
@@ -557,7 +590,7 @@ impl GeoAccessGuard {
         }
     }
 
-    pub fn from_config(cfg: &RelayConfig, config_path: Option<&Path>) -> Result<Self> {
+    pub fn load_table_for_config(cfg: &RelayConfig, config_path: Option<&Path>) -> Result<Arc<CnIpTable>> {
         let resolved_cidr_path = cfg.cn_cidr_path.as_deref().map(|raw| {
             let p = Path::new(raw);
             if p.is_absolute() {
@@ -572,7 +605,11 @@ impl GeoAccessGuard {
                 p.to_path_buf()
             }
         });
-        let table = CnIpTable::load_with_override(resolved_cidr_path.as_deref())?;
+        CnIpTable::load_with_override(resolved_cidr_path.as_deref())
+    }
+
+    pub fn from_config(cfg: &RelayConfig, config_path: Option<&Path>) -> Result<Self> {
+        let table = Self::load_table_for_config(cfg, config_path)?;
         let region = detect_vps_region(&cfg.public_host, &table);
         Self::new(cfg.geo_policy, region, table, &cfg.geo_allow_cidrs)
     }
@@ -589,12 +626,20 @@ impl GeoAccessGuard {
         self
     }
 
+    pub fn table(&self) -> &Arc<CnIpTable> {
+        &self.table
+    }
+
     pub fn configured_mode(&self) -> GeoPolicyMode {
         GeoPolicyMode::from_u8(self.configured_mode.load(Ordering::Acquire))
     }
 
     pub fn vps_region(&self) -> VpsRegion {
-        self.vps_region
+        VpsRegion::from_u8(self.vps_region.load(Ordering::Acquire))
+    }
+
+    pub fn set_vps_region(&self, region: VpsRegion) {
+        self.vps_region.store(region.as_u8(), Ordering::Release);
     }
 
     pub fn blocked_count(&self) -> u64 {
@@ -602,7 +647,7 @@ impl GeoAccessGuard {
     }
 
     pub fn effective_mode(&self) -> GeoPolicyMode {
-        match (self.configured_mode(), self.vps_region) {
+        match (self.configured_mode(), self.vps_region()) {
             (GeoPolicyMode::Auto, VpsRegion::Overseas) => GeoPolicyMode::BlockCn,
             (GeoPolicyMode::Auto, VpsRegion::Cn) => GeoPolicyMode::BlockNonCn,
             (GeoPolicyMode::Auto, VpsRegion::Local) => GeoPolicyMode::AllowAll,
@@ -620,13 +665,17 @@ impl GeoAccessGuard {
     /// Evaluates whether a peer `ip` is permitted to initiate a TCP/TLS/QUIC connection.
     /// Increments `blocked_count` on rejection.
     pub fn is_allowed(&self, ip: IpAddr) -> bool {
+        let effective = self.effective_mode();
+        if matches!(effective, GeoPolicyMode::AllowAll | GeoPolicyMode::Auto) {
+            return true;
+        }
         if is_exempt_ip(ip) || self.is_in_allowlist(ip) {
             return true;
         }
-        let allowed = match self.effective_mode() {
-            GeoPolicyMode::AllowAll | GeoPolicyMode::Auto => true,
+        let allowed = match effective {
             GeoPolicyMode::BlockCn => !self.table.is_cn_ip(ip),
             GeoPolicyMode::BlockNonCn => self.table.is_cn_ip(ip),
+            GeoPolicyMode::AllowAll | GeoPolicyMode::Auto => true,
         };
         if !allowed {
             self.blocked_count.fetch_add(1, Ordering::Relaxed);
@@ -653,7 +702,7 @@ impl GeoAccessGuard {
         GeoPolicyStatus {
             configured: self.configured_mode(),
             effective: self.effective_mode(),
-            vps_region: self.vps_region,
+            vps_region: self.vps_region(),
             blocked_count: self.blocked_count(),
             cn_v4_ranges: self.table.v4_count(),
             cn_v6_ranges: self.table.v6_count(),

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -56,8 +56,134 @@ pub const DIRECTORY_EVENT_BROADCAST_CAP: usize = 64;
 pub const DEFAULT_MAX_CONCURRENT_CONNS: usize = 1024;
 pub const DEFAULT_MAX_CONNS_PER_IP: usize = 64;
 const AUTH_FAIL_WINDOW: Duration = Duration::from_secs(10);
+const AUTH_FAIL_PRUNE_INTERVAL: Duration = Duration::from_secs(1);
 pub const DEFAULT_MAX_AUTH_FAILURES_PER_IP: usize = 40;
 const MAX_TRACKED_AUTH_IPS: usize = 4096;
+const PREVIEW_CACHE_IDLE_TTL: Duration = Duration::from_secs(30);
+pub const NOISE_LOSS_MAX_PM: u16 = 1000;
+pub const NOISE_LOSS_STALE_MS: u64 = 10_000;
+
+/// Packs clamped `(loss_pm, updated_at_ms)` into a single lock-free `u64`.
+#[inline]
+pub fn pack_loss_pm(loss_pm: u16, now_ms: u64) -> u64 {
+    let clamped = loss_pm.min(NOISE_LOSS_MAX_PM) as u64;
+    let ts48 = now_ms & 0x0000_FFFF_FFFF_FFFF;
+    (clamped << 48) | ts48
+}
+
+/// Unpacks `loss_pm` from a packed `AtomicU64`, returning `0` if empty or older than 10s.
+#[inline]
+pub fn unpack_fresh_loss_pm(packed: u64, now_ms: u64) -> u16 {
+    if packed == 0 {
+        return 0;
+    }
+    let loss = ((packed >> 48) as u16).min(NOISE_LOSS_MAX_PM);
+    let ts48 = packed & 0x0000_FFFF_FFFF_FFFF;
+    let now48 = now_ms & 0x0000_FFFF_FFFF_FFFF;
+    if now48.saturating_sub(ts48) > NOISE_LOSS_STALE_MS {
+        return 0;
+    }
+    loss
+}
+
+/// Cached peer datagram link published per-connection via `watch` to eliminate global locks
+/// on the Noise-UDP datagram forwarding hot path.
+#[derive(Clone)]
+pub struct NoisePeerLink {
+    pub tx: mpsc::Sender<Bytes>,
+    pub rx_loss: Arc<AtomicU64>,
+}
+
+/// Bounded per-IP auth failure window with throttled pruning and oldest-entry eviction.
+pub struct AuthFailLimiter {
+    map: HashMap<IpAddr, VecDeque<Instant>>,
+    last_prune: Instant,
+    max_failures_per_ip: usize,
+    window: Duration,
+    max_tracked_ips: usize,
+}
+
+impl AuthFailLimiter {
+    pub fn new(max_failures_per_ip: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            last_prune: Instant::now(),
+            max_failures_per_ip: max_failures_per_ip.max(1),
+            window: AUTH_FAIL_WINDOW,
+            max_tracked_ips: MAX_TRACKED_AUTH_IPS,
+        }
+    }
+
+    pub fn is_limited(&mut self, ip: IpAddr, now: Instant) -> bool {
+        let Some(entries) = self.map.get_mut(&ip) else {
+            return false;
+        };
+        while entries
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) > self.window)
+        {
+            entries.pop_front();
+        }
+        let limited = entries.len() >= self.max_failures_per_ip;
+        if entries.is_empty() {
+            self.map.remove(&ip);
+        }
+        limited
+    }
+
+    pub fn record_failure(&mut self, ip: IpAddr, now: Instant) {
+        if self.map.len() >= self.max_tracked_ips && !self.map.contains_key(&ip) {
+            if now.saturating_duration_since(self.last_prune) >= AUTH_FAIL_PRUNE_INTERVAL {
+                let win = self.window;
+                self.map
+                    .retain(|_, q| q.back().is_some_and(|t| now.saturating_duration_since(*t) <= win));
+                self.last_prune = now;
+            }
+            if self.map.len() >= self.max_tracked_ips {
+                if let Some(oldest_ip) = self
+                    .map
+                    .iter()
+                    .min_by_key(|(_, q)| q.back().copied().unwrap_or(now))
+                    .map(|(k, _)| *k)
+                {
+                    self.map.remove(&oldest_ip);
+                }
+            }
+        }
+        let entries = self.map.entry(ip).or_default();
+        while entries
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) > self.window)
+        {
+            entries.pop_front();
+        }
+        entries.push_back(now);
+    }
+}
+
+mod serde_opt_arc_str {
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(val: &Option<Arc<str>>, ser: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match val {
+            Some(s) => ser.serialize_some(s.as_ref()),
+            None => ser.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D>(de: D) -> Result<Option<Arc<str>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let opt = Option::<String>::deserialize(de)?;
+        Ok(opt.map(Arc::from))
+    }
+}
 
 #[derive(Debug)]
 pub enum RouteTarget {
@@ -166,10 +292,11 @@ struct ControlPair {
 }
 
 /// Payload handed over on Raw TCP Media zero-copy pairing: the second peer's socket together with
-/// its pre-authenticated `MediaBound` `RelayReply` + `RawTcpServerProof` bytes.
+/// its pre-authenticated `MediaBound` `RelayReply` + `RawTcpServerProof` bytes and its held permit.
 pub struct RawTcpMediaHandoff {
     pub stream: TcpStream,
     pub bound_reply_wire: Vec<u8>,
+    pub permit: Option<ConnectionPermit>,
 }
 
 #[derive(Default)]
@@ -329,22 +456,18 @@ impl Drop for PeerRegistrationGuard {
 /// RAII guard holding global + per-IP connection permits on [`RelayHub`].
 pub struct ConnectionPermit {
     _global: OwnedSemaphorePermit,
-    per_ip: Option<OwnedSemaphorePermit>,
     ip: IpAddr,
     hub: Arc<RelayHub>,
 }
 
 impl Drop for ConnectionPermit {
     fn drop(&mut self) {
-        // Release per-IP semaphore permit and its Arc<Semaphore> handle BEFORE checking
-        // strong_count == 1 && available_permits >= max_conns_per_ip.
-        drop(self.per_ip.take());
-        let mut map = self.hub.per_ip_sems.lock().unwrap();
-        if let Some(sem) = map.get(&self.ip) {
-            if Arc::strong_count(sem) == 1
-                && sem.available_permits() >= self.hub.max_conns_per_ip
-            {
+        let mut map = self.hub.per_ip_counts.lock().unwrap();
+        if let Some(count) = map.get_mut(&self.ip) {
+            if *count <= 1 {
                 map.remove(&self.ip);
+            } else {
+                *count -= 1;
             }
         }
     }
@@ -419,14 +542,18 @@ pub struct HostPreviewSnapshot {
     pub width: u16,
     pub height: u16,
     pub captured_at_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preview_b64: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_opt_arc_str"
+    )]
+    pub preview_b64: Option<Arc<str>>,
 }
 
 #[derive(Debug, Clone)]
 pub enum DirectoryBroadcastEvent {
     HostsUpdated,
-    PreviewUpdated(HostPreviewSnapshot),
+    PreviewUpdated(Arc<HostPreviewSnapshot>),
 }
 
 #[derive(Default)]
@@ -435,28 +562,39 @@ struct HubInner {
     peer_room: HashMap<u64, String>,
     all_peers: HashMap<u64, PeerHandle>,
     online_hosts: HashMap<String, (u64, OnlineHostInfo)>,
-    host_previews: HashMap<String, (u64, HostPreviewSnapshot)>,
+    host_previews: HashMap<String, (u64, Instant, Arc<HostPreviewSnapshot>)>,
+}
+
+struct QuicConnEntry {
+    conn: quinn::Connection,
+    peer_tx: watch::Sender<Option<quinn::Connection>>,
+}
+
+struct NoiseConnEntry {
+    tx: mpsc::Sender<Bytes>,
+    rx_loss: Arc<AtomicU64>,
+    peer_tx: watch::Sender<Option<NoisePeerLink>>,
 }
 
 pub struct RelayHub {
     active_token: RwLock<String>,
-    token_epoch_tx: watch::Sender<u64>,
+    token_version_tx: watch::Sender<u64>,
+    kick_epoch_tx: watch::Sender<u64>,
     preview_watcher_count: AtomicUsize,
     preview_watchers: Mutex<HashMap<u64, u8>>,
+    legacy_watcher_ids: Mutex<VecDeque<u64>>,
     preview_watch_tx: watch::Sender<bool>,
     preview_watch_state_tx: watch::Sender<(bool, u8)>,
     directory_events_tx: broadcast::Sender<DirectoryBroadcastEvent>,
     inner: Mutex<HubInner>,
-    quic_conns: Mutex<HashMap<u64, quinn::Connection>>,
-    quic_media_peers: Mutex<HashMap<u64, (u64, quinn::Connection)>>,
-    noise_conns: Mutex<HashMap<u64, mpsc::Sender<Bytes>>>,
-    noise_media_peers: Mutex<HashMap<u64, (u64, mpsc::Sender<Bytes>)>>,
-    noise_rx_loss_pm: Mutex<HashMap<u64, Arc<AtomicU16>>>,
+    quic_conns: Mutex<HashMap<u64, QuicConnEntry>>,
+    quic_media_peers: Mutex<HashMap<u64, u64>>,
+    noise_conns: Mutex<HashMap<u64, NoiseConnEntry>>,
+    noise_media_peers: Mutex<HashMap<u64, u64>>,
     global_conn_sem: Arc<Semaphore>,
-    per_ip_sems: Mutex<HashMap<IpAddr, Arc<Semaphore>>>,
+    per_ip_counts: Mutex<HashMap<IpAddr, usize>>,
     max_conns_per_ip: usize,
-    auth_fail_windows: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
-    max_auth_failures_per_ip: usize,
+    auth_fail_limiter: Mutex<AuthFailLimiter>,
     next_peer_id: AtomicU64,
     next_quic_id: AtomicU64,
     next_dir_id: AtomicU64,
@@ -508,15 +646,18 @@ impl RelayHub {
         max_auth_failures_per_ip: usize,
         geo_guard: Arc<GeoAccessGuard>,
     ) -> Arc<Self> {
-        let (token_epoch_tx, _) = watch::channel(0u64);
+        let (token_version_tx, _) = watch::channel(0u64);
+        let (kick_epoch_tx, _) = watch::channel(0u64);
         let (preview_watch_tx, _) = watch::channel(false);
         let (preview_watch_state_tx, _) = watch::channel((false, PREVIEW_TIER_HD));
         let (directory_events_tx, _) = broadcast::channel(DIRECTORY_EVENT_BROADCAST_CAP);
         Arc::new(Self {
             active_token: RwLock::new(initial_token),
-            token_epoch_tx,
+            token_version_tx,
+            kick_epoch_tx,
             preview_watcher_count: AtomicUsize::new(0),
             preview_watchers: Mutex::new(HashMap::new()),
+            legacy_watcher_ids: Mutex::new(VecDeque::new()),
             preview_watch_tx,
             preview_watch_state_tx,
             directory_events_tx,
@@ -525,12 +666,10 @@ impl RelayHub {
             quic_media_peers: Mutex::new(HashMap::new()),
             noise_conns: Mutex::new(HashMap::new()),
             noise_media_peers: Mutex::new(HashMap::new()),
-            noise_rx_loss_pm: Mutex::new(HashMap::new()),
             global_conn_sem: Arc::new(Semaphore::new(max_global_conns.max(1))),
-            per_ip_sems: Mutex::new(HashMap::new()),
+            per_ip_counts: Mutex::new(HashMap::new()),
             max_conns_per_ip: max_conns_per_ip.max(1),
-            auth_fail_windows: Mutex::new(HashMap::new()),
-            max_auth_failures_per_ip: max_auth_failures_per_ip.max(1),
+            auth_fail_limiter: Mutex::new(AuthFailLimiter::new(max_auth_failures_per_ip)),
             next_peer_id: AtomicU64::new(1),
             next_quic_id: AtomicU64::new(1),
             next_dir_id: AtomicU64::new(1),
@@ -560,41 +699,29 @@ impl RelayHub {
             return None;
         }
         let global = Arc::clone(&self.global_conn_sem).try_acquire_owned().ok()?;
-        let ip_sem = {
-            let mut map = self.per_ip_sems.lock().unwrap();
-            Arc::clone(
-                map.entry(ip)
-                    .or_insert_with(|| Arc::new(Semaphore::new(self.max_conns_per_ip))),
-            )
-        };
-        let Ok(per_ip) = ip_sem.try_acquire_owned() else {
-            return None;
-        };
+        {
+            let mut map = self.per_ip_counts.lock().unwrap();
+            let count = map.entry(ip).or_insert(0);
+            if *count >= self.max_conns_per_ip {
+                if *count == 0 {
+                    map.remove(&ip);
+                }
+                return None;
+            }
+            *count += 1;
+        }
         Some(ConnectionPermit {
             _global: global,
-            per_ip: Some(per_ip),
             ip,
             hub: Arc::clone(self),
         })
     }
 
     pub fn is_ip_auth_rate_limited(&self, ip: IpAddr) -> bool {
-        let now = Instant::now();
-        let mut map = self.auth_fail_windows.lock().unwrap();
-        let Some(entries) = map.get_mut(&ip) else {
-            return false;
-        };
-        while entries
-            .front()
-            .is_some_and(|t| now.saturating_duration_since(*t) > AUTH_FAIL_WINDOW)
-        {
-            entries.pop_front();
-        }
-        let limited = entries.len() >= self.max_auth_failures_per_ip;
-        if entries.is_empty() {
-            map.remove(&ip);
-        }
-        limited
+        self.auth_fail_limiter
+            .lock()
+            .unwrap()
+            .is_limited(ip, Instant::now())
     }
 
     pub fn record_rejected_auth_for_ip(&self, ip: IpAddr) {
@@ -605,33 +732,29 @@ impl RelayHub {
     /// Records an auth failure against `ip`'s rate-limit window without double-incrementing
     /// `rejected_auth` (used after `hub.register*` already counted the rejection).
     pub fn record_ip_auth_failure(&self, ip: IpAddr) {
-        let now = Instant::now();
-        let mut map = self.auth_fail_windows.lock().unwrap();
-        if map.len() >= MAX_TRACKED_AUTH_IPS && !map.contains_key(&ip) {
-            map.retain(|_, q| {
-                q.back()
-                    .is_some_and(|t| now.saturating_duration_since(*t) <= AUTH_FAIL_WINDOW)
-            });
-            if map.len() >= MAX_TRACKED_AUTH_IPS {
-                return;
-            }
-        }
-        let entries = map.entry(ip).or_default();
-        while entries
-            .front()
-            .is_some_and(|t| now.saturating_duration_since(*t) > AUTH_FAIL_WINDOW)
-        {
-            entries.pop_front();
-        }
-        entries.push_back(now);
+        self.auth_fail_limiter
+            .lock()
+            .unwrap()
+            .record_failure(ip, Instant::now());
     }
 
     pub fn next_directory_id(&self) -> u64 {
         self.next_dir_id.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// Fires whenever `set_token()` updates the active relay token (even without kicking peers).
+    pub fn subscribe_token_version(&self) -> watch::Receiver<u64> {
+        self.token_version_tx.subscribe()
+    }
+
+    /// Fires whenever `kick_all()` revokes active sessions.
+    pub fn subscribe_kick_epoch(&self) -> watch::Receiver<u64> {
+        self.kick_epoch_tx.subscribe()
+    }
+
+    /// Backward-compatible alias for [`Self::subscribe_kick_epoch`].
     pub fn subscribe_token_epoch(&self) -> watch::Receiver<u64> {
-        self.token_epoch_tx.subscribe()
+        self.kick_epoch_tx.subscribe()
     }
 
     pub fn subscribe_preview_watch(&self) -> watch::Receiver<bool> {
@@ -648,7 +771,7 @@ impl RelayHub {
 
     fn publish_preview_watch_state(&self, watchers: &HashMap<u64, u8>) {
         let count = watchers.len();
-        self.preview_watcher_count.store(count, Ordering::Release);
+        let prev_count = self.preview_watcher_count.swap(count, Ordering::AcqRel);
         let active = count > 0;
         let max_tier = watchers
             .values()
@@ -672,6 +795,16 @@ impl RelayHub {
                 false
             }
         });
+        if prev_count > 0 && count == 0 {
+            let mut inner = self.inner.lock().unwrap();
+            for (_, _, snap) in inner.host_previews.values_mut() {
+                if snap.preview_b64.is_some() {
+                    let mut slim = (**snap).clone();
+                    slim.preview_b64 = None;
+                    *snap = Arc::new(slim);
+                }
+            }
+        }
     }
 
     pub fn register_preview_watcher_with_quality(&self, quality: &str) -> u64 {
@@ -715,23 +848,14 @@ impl RelayHub {
     }
 
     pub fn register_preview_watcher(&self) {
-        let prev = self.preview_watcher_count.fetch_add(1, Ordering::AcqRel);
-        if prev == 0 {
-            let _ = self.preview_watch_tx.send(true);
-            let _ = self.preview_watch_state_tx.send((true, PREVIEW_TIER_HD));
-        }
+        let id = self.register_preview_watcher_with_quality("hd");
+        self.legacy_watcher_ids.lock().unwrap().push_back(id);
     }
 
     pub fn unregister_preview_watcher(&self) {
-        let prev = self.preview_watcher_count.fetch_sub(1, Ordering::AcqRel);
-        if prev == 1 {
-            let _ = self.preview_watch_tx.send(false);
-            let _ = self.preview_watch_state_tx.send((false, PREVIEW_TIER_HD));
-        } else if prev == 0 {
-            // Defensive saturation guard against double-drop misuse.
-            self.preview_watcher_count.store(0, Ordering::Release);
-            let _ = self.preview_watch_tx.send(false);
-            let _ = self.preview_watch_state_tx.send((false, PREVIEW_TIER_HD));
+        let id = self.legacy_watcher_ids.lock().unwrap().pop_front();
+        if let Some(id) = id {
+            self.unregister_preview_watcher_by_id(id);
         }
     }
 
@@ -787,7 +911,7 @@ impl RelayHub {
                 if inner
                     .host_previews
                     .get(room_id)
-                    .is_some_and(|(owner, _)| *owner == dir_id)
+                    .is_some_and(|(owner, _, _)| *owner == dir_id)
                 {
                     inner.host_previews.remove(room_id);
                 }
@@ -804,14 +928,24 @@ impl RelayHub {
     }
 
     pub fn update_host_preview(&self, dir_id: u64, snap: HostPreviewSnapshot) -> bool {
+        if snap
+            .preview_b64
+            .as_ref()
+            .is_some_and(|b| b.len() > MAX_PREVIEW_B64_LEN)
+        {
+            return false;
+        }
+        let now = Instant::now();
+        let snap_arc = Arc::new(snap);
         let (updated_host, ok) = {
             let mut inner = self.inner.lock().unwrap();
             let mut host_changed = false;
-            match inner.online_hosts.get_mut(&snap.room_id) {
+            match inner.online_hosts.get_mut(&snap_arc.room_id) {
                 Some((owner, info)) if *owner == dir_id => {
-                    if info.locked != snap.locked || info.screen_state != snap.screen_state {
-                        info.locked = snap.locked;
-                        info.screen_state = snap.screen_state.clone();
+                    if info.locked != snap_arc.locked || info.screen_state != snap_arc.screen_state
+                    {
+                        info.locked = snap_arc.locked;
+                        info.screen_state = snap_arc.screen_state.clone();
                         host_changed = true;
                     }
                 }
@@ -819,13 +953,13 @@ impl RelayHub {
             }
             inner
                 .host_previews
-                .insert(snap.room_id.clone(), (dir_id, snap.clone()));
+                .insert(snap_arc.room_id.clone(), (dir_id, now, Arc::clone(&snap_arc)));
             (host_changed, true)
         };
         if ok {
             let _ = self
                 .directory_events_tx
-                .send(DirectoryBroadcastEvent::PreviewUpdated(snap));
+                .send(DirectoryBroadcastEvent::PreviewUpdated(snap_arc));
             if updated_host {
                 let _ = self
                     .directory_events_tx
@@ -835,19 +969,31 @@ impl RelayHub {
         ok
     }
 
-    pub fn list_host_previews(&self) -> Vec<HostPreviewSnapshot> {
-        let inner = self.inner.lock().unwrap();
-        inner
-            .host_previews
+    pub fn list_host_previews(&self) -> Vec<Arc<HostPreviewSnapshot>> {
+        let now = Instant::now();
+        let idle = !self.has_preview_watchers();
+        let mut inner = self.inner.lock().unwrap();
+        let mut out = Vec::with_capacity(inner.host_previews.len());
+        let valid_owners: HashMap<String, u64> = inner
+            .online_hosts
             .iter()
-            .filter(|(room_id, (owner, _))| {
-                inner
-                    .online_hosts
-                    .get(*room_id)
-                    .is_some_and(|(host_owner, _)| host_owner == owner)
-            })
-            .map(|(_, (_, snap))| snap.clone())
-            .collect()
+            .map(|(k, (owner, _))| (k.clone(), *owner))
+            .collect();
+        for (room_id, (owner, updated_at, snap)) in inner.host_previews.iter_mut() {
+            if valid_owners.get(room_id) != Some(owner) {
+                continue;
+            }
+            if idle
+                && snap.preview_b64.is_some()
+                && now.saturating_duration_since(*updated_at) > PREVIEW_CACHE_IDLE_TTL
+            {
+                let mut slim = (**snap).clone();
+                slim.preview_b64 = None;
+                *snap = Arc::new(slim);
+            }
+            out.push(Arc::clone(snap));
+        }
+        out
     }
 
     pub fn list_online_hosts(&self) -> Vec<OnlineHostInfo> {
@@ -882,7 +1028,9 @@ impl RelayHub {
     }
 
     pub fn set_token(&self, new_token: String) {
-        *self.active_token.write().unwrap() = new_token;
+        let mut guard = self.active_token.write().unwrap();
+        *guard = new_token;
+        self.token_version_tx.send_modify(|v| *v = v.wrapping_add(1));
     }
 
     pub fn record_bytes_relayed(&self, len: usize) {
@@ -921,75 +1069,81 @@ impl RelayHub {
         self.rejected_auth.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn register_quic_connection(&self, conn: quinn::Connection) -> u64 {
+    pub fn register_quic_connection(
+        &self,
+        conn: quinn::Connection,
+    ) -> (u64, watch::Receiver<Option<quinn::Connection>>) {
         let id = self.next_quic_id.fetch_add(1, Ordering::Relaxed);
-        self.quic_conns.lock().unwrap().insert(id, conn);
-        id
+        let (peer_tx, peer_rx) = watch::channel(None);
+        self.quic_conns
+            .lock()
+            .unwrap()
+            .insert(id, QuicConnEntry { conn, peer_tx });
+        (id, peer_rx)
     }
 
     pub fn unregister_quic_connection(&self, id: u64) {
-        self.quic_conns.lock().unwrap().remove(&id);
-        let peer_opt = self.quic_media_peers.lock().unwrap().remove(&id).map(|(p, _)| p);
+        if let Some(entry) = self.quic_conns.lock().unwrap().remove(&id) {
+            let _ = entry.peer_tx.send(None);
+        }
+        let peer_opt = self.quic_media_peers.lock().unwrap().remove(&id);
         if let Some(peer_id) = peer_opt {
-            let mut mp = self.quic_media_peers.lock().unwrap();
-            if mp.get(&peer_id).is_some_and(|(back, _)| *back == id) {
-                mp.remove(&peer_id);
+            let removed_back = {
+                let mut mp = self.quic_media_peers.lock().unwrap();
+                if mp.get(&peer_id) == Some(&id) {
+                    mp.remove(&peer_id);
+                    true
+                } else {
+                    false
+                }
+            };
+            if removed_back {
+                if let Some(peer_entry) = self.quic_conns.lock().unwrap().get(&peer_id) {
+                    let _ = peer_entry.peer_tx.send(None);
+                }
             }
         }
     }
 
-    pub fn register_noise_dgram_conn(&self, tx: mpsc::Sender<Bytes>) -> u64 {
+    pub fn register_noise_dgram_conn(
+        &self,
+        tx: mpsc::Sender<Bytes>,
+    ) -> (u64, watch::Receiver<Option<NoisePeerLink>>, Arc<AtomicU64>) {
         let id = self.next_quic_id.fetch_add(1, Ordering::Relaxed);
-        self.noise_conns.lock().unwrap().insert(id, tx);
-        self.noise_rx_loss_pm
-            .lock()
-            .unwrap()
-            .insert(id, Arc::new(AtomicU16::new(0)));
-        id
+        let rx_loss = Arc::new(AtomicU64::new(0));
+        let (peer_tx, peer_rx) = watch::channel(None);
+        self.noise_conns.lock().unwrap().insert(
+            id,
+            NoiseConnEntry {
+                tx,
+                rx_loss: Arc::clone(&rx_loss),
+                peer_tx,
+            },
+        );
+        (id, peer_rx, rx_loss)
     }
 
     pub fn unregister_noise_dgram_conn(&self, id: u64) {
-        self.noise_conns.lock().unwrap().remove(&id);
-        self.noise_rx_loss_pm.lock().unwrap().remove(&id);
-        let peer_opt = self.noise_media_peers.lock().unwrap().remove(&id).map(|(p, _)| p);
+        if let Some(entry) = self.noise_conns.lock().unwrap().remove(&id) {
+            let _ = entry.peer_tx.send(None);
+        }
+        let peer_opt = self.noise_media_peers.lock().unwrap().remove(&id);
         if let Some(peer_id) = peer_opt {
-            let mut mp = self.noise_media_peers.lock().unwrap();
-            if mp.get(&peer_id).is_some_and(|(back, _)| *back == id) {
-                mp.remove(&peer_id);
+            let removed_back = {
+                let mut mp = self.noise_media_peers.lock().unwrap();
+                if mp.get(&peer_id) == Some(&id) {
+                    mp.remove(&peer_id);
+                    true
+                } else {
+                    false
+                }
+            };
+            if removed_back {
+                if let Some(peer_entry) = self.noise_conns.lock().unwrap().get(&peer_id) {
+                    let _ = peer_entry.peer_tx.send(None);
+                }
             }
         }
-    }
-
-    pub fn update_noise_rx_loss(&self, conn_id: u64, loss_pm: u16) {
-        let slot = self.noise_rx_loss_pm.lock().unwrap().get(&conn_id).cloned();
-        if let Some(atom) = slot {
-            atom.store(loss_pm, Ordering::Release);
-        }
-    }
-
-    pub fn lookup_noise_peer_rx_loss(&self, conn_id: u64) -> u16 {
-        let peer_id = self
-            .noise_media_peers
-            .lock()
-            .unwrap()
-            .get(&conn_id)
-            .map(|(p, _)| *p);
-        let Some(pid) = peer_id else {
-            return 0;
-        };
-        self.noise_rx_loss_pm
-            .lock()
-            .unwrap()
-            .get(&pid)
-            .map_or(0, |a| a.load(Ordering::Acquire))
-    }
-
-    pub fn lookup_noise_media_peer(&self, conn_id: u64) -> Option<mpsc::Sender<Bytes>> {
-        self.noise_media_peers
-            .lock()
-            .unwrap()
-            .get(&conn_id)
-            .map(|(_, tx)| tx.clone())
     }
 
     fn link_quic_media_pair(&self, a: Option<u64>, b: Option<u64>) {
@@ -999,50 +1153,79 @@ impl RelayHub {
         if id_a == id_b {
             return;
         }
-        let (conn_a, conn_b) = {
+        {
             let conns = self.quic_conns.lock().unwrap();
-            (conns.get(&id_a).cloned(), conns.get(&id_b).cloned())
-        };
-        if let (Some(ca), Some(cb)) = (conn_a, conn_b) {
-            let mut mp = self.quic_media_peers.lock().unwrap();
-            mp.insert(id_a, (id_b, cb));
-            mp.insert(id_b, (id_a, ca));
+            if let (Some(ea), Some(eb)) = (conns.get(&id_a), conns.get(&id_b)) {
+                let _ = ea.peer_tx.send(Some(eb.conn.clone()));
+                let _ = eb.peer_tx.send(Some(ea.conn.clone()));
+                drop(conns);
+                let mut mp = self.quic_media_peers.lock().unwrap();
+                mp.insert(id_a, id_b);
+                mp.insert(id_b, id_a);
+            }
         }
-        let (na, nb) = {
+        {
             let conns = self.noise_conns.lock().unwrap();
-            (conns.get(&id_a).cloned(), conns.get(&id_b).cloned())
-        };
-        if let (Some(ta), Some(tb)) = (na, nb) {
-            let mut mp = self.noise_media_peers.lock().unwrap();
-            mp.insert(id_a, (id_b, tb));
-            mp.insert(id_b, (id_a, ta));
+            if let (Some(ea), Some(eb)) = (conns.get(&id_a), conns.get(&id_b)) {
+                let _ = ea.peer_tx.send(Some(NoisePeerLink {
+                    tx: eb.tx.clone(),
+                    rx_loss: Arc::clone(&eb.rx_loss),
+                }));
+                let _ = eb.peer_tx.send(Some(NoisePeerLink {
+                    tx: ea.tx.clone(),
+                    rx_loss: Arc::clone(&ea.rx_loss),
+                }));
+                drop(conns);
+                let mut mp = self.noise_media_peers.lock().unwrap();
+                mp.insert(id_a, id_b);
+                mp.insert(id_b, id_a);
+            }
         }
     }
 
     fn unlink_quic_media_pair(&self, a: Option<u64>, b: Option<u64>) {
-        let mut mp = self.quic_media_peers.lock().unwrap();
-        if let Some(id_a) = a {
-            mp.remove(&id_a);
+        let mut q_ids = Vec::new();
+        {
+            let mut mp = self.quic_media_peers.lock().unwrap();
+            for id in [a, b].into_iter().flatten() {
+                if let Some(peer) = mp.remove(&id) {
+                    q_ids.push(id);
+                    if mp.get(&peer) == Some(&id) {
+                        mp.remove(&peer);
+                        q_ids.push(peer);
+                    }
+                }
+            }
         }
-        if let Some(id_b) = b {
-            mp.remove(&id_b);
+        if !q_ids.is_empty() {
+            let conns = self.quic_conns.lock().unwrap();
+            for id in q_ids {
+                if let Some(e) = conns.get(&id) {
+                    let _ = e.peer_tx.send(None);
+                }
+            }
         }
-        drop(mp);
-        let mut nmp = self.noise_media_peers.lock().unwrap();
-        if let Some(id_a) = a {
-            nmp.remove(&id_a);
+        let mut n_ids = Vec::new();
+        {
+            let mut nmp = self.noise_media_peers.lock().unwrap();
+            for id in [a, b].into_iter().flatten() {
+                if let Some(peer) = nmp.remove(&id) {
+                    n_ids.push(id);
+                    if nmp.get(&peer) == Some(&id) {
+                        nmp.remove(&peer);
+                        n_ids.push(peer);
+                    }
+                }
+            }
         }
-        if let Some(id_b) = b {
-            nmp.remove(&id_b);
+        if !n_ids.is_empty() {
+            let conns = self.noise_conns.lock().unwrap();
+            for id in n_ids {
+                if let Some(e) = conns.get(&id) {
+                    let _ = e.peer_tx.send(None);
+                }
+            }
         }
-    }
-
-    pub fn lookup_quic_media_peer(&self, quic_conn_id: u64) -> Option<quinn::Connection> {
-        self.quic_media_peers
-            .lock()
-            .unwrap()
-            .get(&quic_conn_id)
-            .map(|(_, c)| c.clone())
     }
 
     pub fn room_has_active_pair(&self, room_id: &str) -> bool {
@@ -1090,8 +1273,7 @@ impl RelayHub {
         let _ = self
             .directory_events_tx
             .send(DirectoryBroadcastEvent::HostsUpdated);
-        let next_epoch = self.token_epoch_tx.borrow().wrapping_add(1);
-        let _ = self.token_epoch_tx.send(next_epoch);
+        self.kick_epoch_tx.send_modify(|v| *v = v.wrapping_add(1));
         let count = drained_peers.len();
         for peer in drained_peers {
             peer.send_close(Some((
@@ -1101,13 +1283,19 @@ impl RelayHub {
         }
         self.quic_media_peers.lock().unwrap().clear();
         self.noise_media_peers.lock().unwrap().clear();
-        self.noise_rx_loss_pm.lock().unwrap().clear();
-        let quic_list: Vec<quinn::Connection> = {
+        {
+            let mut n = self.noise_conns.lock().unwrap();
+            for (_, entry) in n.drain() {
+                let _ = entry.peer_tx.send(None);
+            }
+        }
+        let quic_list: Vec<QuicConnEntry> = {
             let mut q = self.quic_conns.lock().unwrap();
             q.drain().map(|(_, c)| c).collect()
         };
-        for conn in quic_list {
-            conn.close(0u32.into(), b"token_rotated");
+        for entry in quic_list {
+            let _ = entry.peer_tx.send(None);
+            entry.conn.close(0u32.into(), b"token_rotated");
         }
         count
     }
@@ -1144,6 +1332,23 @@ impl RelayHub {
             &pkt.payload.room_id,
             pkt.payload.conn_id,
             quic_conn_id,
+            false,
+        )
+    }
+
+    /// Registers a peer whose Noise-IKpsk2 PSK `mac1` and `token_matches_noise_psk()` check have
+    /// ALREADY passed (supports empty `relay_token` and derived `psk_hex` from `rp-key://v1/`).
+    pub fn register_noise_udp(
+        &self,
+        pkt: &RelayRegisterPacket,
+        noise_conn_id: Option<u64>,
+    ) -> RegisteredPeer {
+        self.register_authenticated(
+            pkt.role,
+            pkt.channel,
+            &pkt.payload.room_id,
+            pkt.payload.conn_id,
+            noise_conn_id,
             false,
         )
     }
@@ -1210,10 +1415,16 @@ impl RelayHub {
                 accepted: false,
             };
         }
+        let mut evicted_media_pairs: Vec<(Option<u64>, Option<u64>)> = Vec::new();
         let initial_reply = {
             let room = inner.rooms.entry(room_id.to_owned()).or_default();
             match channel {
-                Channel::Control => Self::register_control(room, handle.clone(), &self.bytes_relayed),
+                Channel::Control => Self::register_control(
+                    room,
+                    handle.clone(),
+                    &self.bytes_relayed,
+                    &mut evicted_media_pairs,
+                ),
                 Channel::Media => Self::register_media(room, handle.clone(), &self.bytes_relayed),
             }
         };
@@ -1252,6 +1463,9 @@ impl RelayHub {
             None
         };
         drop(inner);
+        for (a, b) in evicted_media_pairs {
+            self.unlink_quic_media_pair(a, b);
+        }
         if let Some((a, b)) = linked_quic_pair {
             self.link_quic_media_pair(a, b);
         }
@@ -1276,12 +1490,14 @@ impl RelayHub {
         conn_id: u64,
         stream: TcpStream,
         bound_reply_wire: Vec<u8>,
-    ) -> (Option<TcpStream>, RawTcpMediaBind) {
+        permit: Option<ConnectionPermit>,
+    ) -> (Option<TcpStream>, Option<ConnectionPermit>, RawTcpMediaBind) {
         let mut inner = self.inner.lock().unwrap();
         let Some(room) = inner.rooms.get_mut(room_id) else {
             self.rejected_auth.fetch_add(1, Ordering::Relaxed);
             return (
                 Some(stream),
+                permit,
                 RawTcpMediaBind::Rejected(RelayReply {
                     status: RelayStatus::AuthRejected,
                     reason: "unpaired conn_id for media channel".to_string(),
@@ -1292,6 +1508,7 @@ impl RelayHub {
             self.rejected_auth.fetch_add(1, Ordering::Relaxed);
             return (
                 Some(stream),
+                permit,
                 RawTcpMediaBind::Rejected(RelayReply {
                     status: RelayStatus::AuthRejected,
                     reason: "unpaired conn_id for media channel".to_string(),
@@ -1305,10 +1522,6 @@ impl RelayHub {
                 if conn_id != 0 {
                     conn_id
                 } else {
-                    // Legacy fallback when a Host still sends `conn_id = 0`: exclude pairs that
-                    // already had media bound previously (`media_ever_bound`) and prefer newer
-                    // pairs (descending `host.peer_id`) so a replacement session's media never
-                    // mis-binds onto a closing old `active_pair`.
                     let eligible = |room: &RoomState, p: &ControlPair| -> bool {
                         p.from_standby
                             && p.host.is_raw_tcp
@@ -1330,7 +1543,6 @@ impl RelayHub {
                     }
                     scored.sort_by_key(|b| std::cmp::Reverse(b.0));
                     let candidates: Vec<u64> = scored.into_iter().map(|(_, cid)| cid).collect();
-                    // Prefer a pair whose client is already waiting on Raw TCP Media.
                     let resolved = candidates
                         .iter()
                         .copied()
@@ -1338,7 +1550,7 @@ impl RelayHub {
                         .or_else(|| candidates.first().copied());
                     match resolved {
                         Some(cid) => cid,
-                        None => return (Some(stream), RawTcpMediaBind::FallbackFramed),
+                        None => return (Some(stream), permit, RawTcpMediaBind::FallbackFramed),
                     }
                 }
             }
@@ -1348,7 +1560,7 @@ impl RelayHub {
             .control_pair_for_conn(eff_conn_id)
             .is_some_and(|p| p.host.is_raw_tcp && p.client.is_raw_tcp);
         if !both_raw_tcp {
-            return (Some(stream), RawTcpMediaBind::FallbackFramed);
+            return (Some(stream), permit, RawTcpMediaBind::FallbackFramed);
         }
 
         let other_role = match role {
@@ -1362,10 +1574,10 @@ impl RelayHub {
             match waiter_tx.send(RawTcpMediaHandoff {
                 stream,
                 bound_reply_wire,
+                permit,
             }) {
-                Ok(()) => return (None, RawTcpMediaBind::HandedOff),
+                Ok(()) => return (None, None, RawTcpMediaBind::HandedOff),
                 Err(returned) => {
-                    // Waiter vanished concurrently; fall through and wait cleanly.
                     room.raw_media_cancels.remove(&eff_conn_id);
                     let (tx, peer_rx) = oneshot::channel();
                     let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -1373,6 +1585,7 @@ impl RelayHub {
                     room.raw_media_cancels.insert(eff_conn_id, cancel_tx);
                     return (
                         Some(returned.stream),
+                        returned.permit,
                         RawTcpMediaBind::Waiting {
                             eff_conn_id,
                             peer_rx,
@@ -1389,6 +1602,7 @@ impl RelayHub {
             self.rejected_auth.fetch_add(1, Ordering::Relaxed);
             return (
                 Some(stream),
+                permit,
                 RawTcpMediaBind::Rejected(RelayReply {
                     status: RelayStatus::AuthRejected,
                     reason: "media channel already bound for conn_id".to_string(),
@@ -1406,6 +1620,7 @@ impl RelayHub {
         room.raw_media_cancels.insert(eff_conn_id, cancel_tx);
         (
             Some(stream),
+            permit,
             RawTcpMediaBind::Waiting {
                 eff_conn_id,
                 peer_rx,
@@ -1431,6 +1646,7 @@ impl RelayHub {
         room: &mut RoomState,
         handle: PeerHandle,
         bytes_relayed: &AtomicU64,
+        evicted_media_pairs: &mut Vec<(Option<u64>, Option<u64>)>,
     ) -> RelayReply {
         match handle.role {
             Role::Host => {
@@ -1502,6 +1718,9 @@ impl RelayHub {
                                 room.active_pair = Some(pair);
                             } else {
                                 if let Some(old_pair) = room.extra_pairs.remove(&conn_id) {
+                                    if let Some(ids) = room.teardown_media_for_conn(conn_id) {
+                                        evicted_media_pairs.push(ids);
+                                    }
                                     old_pair.host.send_close(Some((
                                         RelayStatus::ReplacedByNewSession,
                                         "replaced by new session",
@@ -1568,6 +1787,9 @@ impl RelayHub {
                             room.active_pair = Some(pair);
                         } else {
                             if let Some(old_pair) = room.extra_pairs.remove(&conn_id) {
+                                if let Some(ids) = room.teardown_media_for_conn(conn_id) {
+                                    evicted_media_pairs.push(ids);
+                                }
                                 old_pair.host.send_close(Some((
                                     RelayStatus::ReplacedByNewSession,
                                     "replaced by new session",
@@ -1786,23 +2008,46 @@ impl RelayHub {
         pair.host.unlink();
         if pair.from_standby {
             if let Some(next_client) = room.pop_non_colliding_pending_client() {
-                pair.host
-                    .send_notice(RelayStatus::PeerDisconnected, "client disconnected");
                 let next_conn_id = next_client.conn_id;
-                pair.host.link_with(&next_client, bytes_relayed);
-                pair.host.send_peer_paired_notice(next_conn_id);
-                next_client.send_peer_paired_notice(next_conn_id);
-                let new_pair = ControlPair {
-                    host: pair.host,
-                    client: next_client,
-                    conn_id: next_conn_id,
-                    from_standby: true,
-                    media_ever_bound: false,
-                };
-                if room.active_pair.is_none() {
-                    room.active_pair = Some(new_pair);
+                if let Some(fresh_host) = room.host_standby.take() {
+                    // Prefer a fresh standby Host socket instead of reusing the closing pair.host.
+                    pair.host.send_close(Some((
+                        RelayStatus::PeerDisconnected,
+                        "client disconnected",
+                    )));
+                    fresh_host.link_with(&next_client, bytes_relayed);
+                    fresh_host.send_peer_paired_notice(next_conn_id);
+                    next_client.send_peer_paired_notice(next_conn_id);
+                    let new_pair = ControlPair {
+                        host: fresh_host,
+                        client: next_client,
+                        conn_id: next_conn_id,
+                        from_standby: true,
+                        media_ever_bound: false,
+                    };
+                    if room.active_pair.is_none() {
+                        room.active_pair = Some(new_pair);
+                    } else {
+                        room.extra_pairs.insert(next_conn_id, new_pair);
+                    }
                 } else {
-                    room.extra_pairs.insert(next_conn_id, new_pair);
+                    pair.host
+                        .send_notice(RelayStatus::PeerDisconnected, "client disconnected");
+                    pair.host.link_with(&next_client, bytes_relayed);
+                    pair.host.send_peer_paired_notice(next_conn_id);
+                    next_client.send_peer_paired_notice(next_conn_id);
+                    let new_pair = ControlPair {
+                        host: pair.host,
+                        client: next_client,
+                        conn_id: next_conn_id,
+                        from_standby: true,
+                        media_ever_bound: false,
+                    };
+                    if room.active_pair.is_none() {
+                        room.active_pair = Some(new_pair);
+                    } else {
+                        room.extra_pairs.insert(next_conn_id, new_pair);
+                    }
                 }
             } else {
                 // Never recycle a previously paired standby Host socket back into
@@ -1839,8 +2084,11 @@ impl RelayHub {
                 } else {
                     room.extra_pairs.insert(pair.conn_id, new_pair);
                 }
-            } else {
-                room.host_by_conn.insert(pair.conn_id, pair.host);
+            } else if let Some(old) = room.host_by_conn.insert(pair.conn_id, pair.host) {
+                old.send_close(Some((
+                    RelayStatus::ReplacedByNewSession,
+                    "replaced by newer host control",
+                )));
             }
         }
     }
@@ -1877,6 +2125,7 @@ impl RelayHub {
                     .is_some_and(|h| h.peer_id == peer_id)
                 {
                     room.host_by_conn.remove(&handle.conn_id);
+                    unlinked_quic_pair = room.teardown_media_for_conn(handle.conn_id);
                 } else if let Some(pos) = room
                     .pending_clients
                     .iter()
@@ -2164,7 +2413,7 @@ mod tests {
     }
 
     #[test]
-    fn connection_permit_drop_prunes_per_ip_sems_map() {
+    fn connection_permit_drop_prunes_per_ip_counts_map() {
         let hub = RelayHub::with_connection_limits("tok".to_string(), 64, 4, 10);
         let ip1: IpAddr = "198.51.100.1".parse().unwrap();
         let ip2: IpAddr = "198.51.100.2".parse().unwrap();
@@ -2172,21 +2421,21 @@ mod tests {
         let p1 = hub.try_acquire_connection(ip1).unwrap();
         let p2a = hub.try_acquire_connection(ip2).unwrap();
         let p2b = hub.try_acquire_connection(ip2).unwrap();
-        assert_eq!(hub.per_ip_sems.lock().unwrap().len(), 2);
+        assert_eq!(hub.per_ip_counts.lock().unwrap().len(), 2);
 
         drop(p1);
         {
-            let map = hub.per_ip_sems.lock().unwrap();
+            let map = hub.per_ip_counts.lock().unwrap();
             assert_eq!(map.len(), 1);
             assert!(!map.contains_key(&ip1));
             assert!(map.contains_key(&ip2));
         }
 
         drop(p2a);
-        assert_eq!(hub.per_ip_sems.lock().unwrap().len(), 1);
+        assert_eq!(hub.per_ip_counts.lock().unwrap().len(), 1);
 
         drop(p2b);
-        assert!(hub.per_ip_sems.lock().unwrap().is_empty());
+        assert!(hub.per_ip_counts.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -2246,5 +2495,96 @@ mod tests {
         hub.unregister_preview_watcher_by_id(w1);
         assert_eq!(*rx.borrow_and_update(), (false, PREVIEW_TIER_HD));
         assert!(!hub.has_preview_watchers());
+    }
+
+    #[test]
+    fn auth_fail_limiter_evicts_oldest_and_loss_packing_clamps_and_expires() {
+        let mut limiter = AuthFailLimiter::new(2);
+        let now = Instant::now();
+        for i in 0..MAX_TRACKED_AUTH_IPS {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::from((0x0a00_0000u32) + i as u32));
+            limiter.record_failure(ip, now);
+        }
+        let attacker: IpAddr = "203.0.113.99".parse().unwrap();
+        limiter.record_failure(attacker, now);
+        limiter.record_failure(attacker, now);
+        assert!(
+            limiter.is_limited(attacker, now),
+            "new attacker IP must be tracked via oldest-entry eviction"
+        );
+
+        let ts = 1_700_000_000_000u64;
+        let packed = pack_loss_pm(u16::MAX, ts);
+        assert_eq!(unpack_fresh_loss_pm(packed, ts + 100), NOISE_LOSS_MAX_PM);
+        assert_eq!(unpack_fresh_loss_pm(packed, ts + NOISE_LOSS_STALE_MS + 1), 0);
+    }
+
+    #[test]
+    fn preview_cache_enforces_max_len_and_clears_blob_when_watchers_drop_to_zero() {
+        let hub = RelayHub::new("tok".to_string());
+        let dir_id = hub.next_directory_id();
+        hub.announce_host(
+            dir_id,
+            OnlineHostInfo {
+                room_id: "r-prev".into(),
+                host_name: "Host".into(),
+                host_id_pub_hex: "aa".repeat(32),
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                in_session: false,
+                active_client_name: None,
+                online_since_ms: 1,
+                locked: false,
+                screen_state: "active".into(),
+                platform: "windows".into(),
+            },
+        );
+        let wid = hub.register_preview_watcher_with_quality("hd");
+        assert!(!hub.update_host_preview(
+            dir_id,
+            HostPreviewSnapshot {
+                room_id: "r-prev".into(),
+                host_id_pub_hex: "aa".repeat(32),
+                screen_state: "active".into(),
+                locked: false,
+                width: 640,
+                height: 360,
+                captured_at_ms: 2,
+                preview_b64: Some(Arc::from("X".repeat(MAX_PREVIEW_B64_LEN + 1))),
+            },
+        ));
+        assert!(hub.update_host_preview(
+            dir_id,
+            HostPreviewSnapshot {
+                room_id: "r-prev".into(),
+                host_id_pub_hex: "aa".repeat(32),
+                screen_state: "active".into(),
+                locked: false,
+                width: 640,
+                height: 360,
+                captured_at_ms: 3,
+                preview_b64: Some(Arc::from("data")),
+            },
+        ));
+        assert_eq!(
+            hub.list_host_previews()[0].preview_b64.as_deref(),
+            Some("data")
+        );
+        hub.unregister_preview_watcher_by_id(wid);
+        assert!(hub.list_host_previews()[0].preview_b64.is_none());
+    }
+
+    #[test]
+    fn register_noise_udp_accepts_preauthenticated_empty_and_psk_hex_tokens() {
+        let hub = RelayHub::new("raw-secret-token".to_string());
+        let h = hub.register_noise_udp(&reg_pkt(Role::Host, Channel::Control, "r-n", "", 0), Some(1));
+        assert!(h.accepted);
+        let c = hub.register_noise_udp(
+            &reg_pkt(Role::Client, Channel::Control, "r-n", "deadbeef", 9),
+            Some(2),
+        );
+        assert!(c.accepted);
+        assert_eq!(c.initial_reply.status, RelayStatus::PeerPaired);
     }
 }

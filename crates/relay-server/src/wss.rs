@@ -115,17 +115,22 @@ pub async fn run_wss_listener(
                 let hub = Arc::clone(&hub);
                 let expected_path = wss_path.clone();
                 tokio::spawn(async move {
-                    let _permit = conn_permit;
                     let mut first = [0u8; 1];
                     match tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.peek(&mut first)).await {
                         Ok(Ok(1)) if first[0] == core_proto::RAW_TCP_MAGIC[0] => {
                             if let Err(err) =
-                                crate::tcp_relay::handle_raw_tcp_connection(stream, hub).await
+                                crate::tcp_relay::handle_raw_tcp_connection_with_permit(
+                                    stream,
+                                    hub,
+                                    Some(conn_permit),
+                                )
+                                .await
                             {
                                 debug!(peer = %peer_addr, error = %err, "raw tcp relay connection closed");
                             }
                         }
                         Ok(Ok(1)) => {
+                            let _permit = conn_permit;
                             if let Err(err) = handle_wss_connection(
                                 stream,
                                 peer_ip,
@@ -604,7 +609,7 @@ async fn handle_directory_ws(
         "watch_directory" => {
             let mut ws = upgrade_directory_ws(ws, PRE_AUTH_MAX_WS_MSG_LEN).await;
             let mut dir_events_rx = hub.subscribe_directory_events();
-            let mut epoch_rx = hub.subscribe_token_epoch();
+            let mut epoch_rx = hub.subscribe_kick_epoch();
             let initial_epoch = *epoch_rx.borrow();
             let watcher_id = hub.register_preview_watcher_with_quality(
                 req.preview_quality.as_deref().unwrap_or("hd"),
@@ -625,12 +630,13 @@ async fn handle_directory_ws(
                 return Ok(());
             }
             for snap in hub.list_host_previews() {
-                if !send_dir_json(&mut ws, json!({ "event": "preview", "preview": snap })).await {
+                if !send_dir_json(&mut ws, json!({ "event": "preview", "preview": snap.as_ref() })).await {
                     let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.close(None)).await;
                     return Ok(());
                 }
             }
 
+            let mut idle_deadline = tokio::time::Instant::now() + DIRECTORY_IDLE_TIMEOUT;
             loop {
                 tokio::select! {
                     biased;
@@ -638,6 +644,9 @@ async fn handle_directory_ws(
                         if changed.is_err() || *epoch_rx.borrow() != initial_epoch {
                             break;
                         }
+                    }
+                    _ = tokio::time::sleep_until(idle_deadline) => {
+                        break;
                     }
                     evt = dir_events_rx.recv() => {
                         match evt {
@@ -648,7 +657,7 @@ async fn handle_directory_ws(
                                 }
                             }
                             Ok(DirectoryBroadcastEvent::PreviewUpdated(snap)) => {
-                                if !send_dir_json(&mut ws, json!({ "event": "preview", "preview": snap })).await {
+                                if !send_dir_json(&mut ws, json!({ "event": "preview", "preview": snap.as_ref() })).await {
                                     break;
                                 }
                             }
@@ -659,7 +668,7 @@ async fn handle_directory_ws(
                                 }
                                 let mut send_ok = true;
                                 for snap in hub.list_host_previews() {
-                                    if !send_dir_json(&mut ws, json!({ "event": "preview", "preview": snap })).await {
+                                    if !send_dir_json(&mut ws, json!({ "event": "preview", "preview": snap.as_ref() })).await {
                                         send_ok = false;
                                         break;
                                     }
@@ -671,9 +680,10 @@ async fn handle_directory_ws(
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
                     }
-                    next = tokio::time::timeout(DIRECTORY_IDLE_TIMEOUT, ws.next()) => {
+                    next = ws.next() => {
                         match next {
-                            Ok(Some(Ok(Message::Text(txt)))) => {
+                            Some(Ok(Message::Text(txt))) => {
+                                idle_deadline = tokio::time::Instant::now() + DIRECTORY_IDLE_TIMEOUT;
                                 if txt.len() > PRE_AUTH_MAX_WS_MSG_LEN {
                                     break;
                                 }
@@ -696,7 +706,8 @@ async fn handle_directory_ws(
                                     }
                                 }
                             }
-                            Ok(Some(Ok(Message::Ping(p)))) => {
+                            Some(Ok(Message::Ping(p))) => {
+                                idle_deadline = tokio::time::Instant::now() + DIRECTORY_IDLE_TIMEOUT;
                                 if !matches!(
                                     tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.send(Message::Pong(p))).await,
                                     Ok(Ok(()))
@@ -704,7 +715,9 @@ async fn handle_directory_ws(
                                     break;
                                 }
                             }
-                            Ok(Some(Ok(Message::Pong(_)))) => {}
+                            Some(Ok(Message::Pong(_))) => {
+                                idle_deadline = tokio::time::Instant::now() + DIRECTORY_IDLE_TIMEOUT;
+                            }
                             _ => break,
                         }
                     }
@@ -786,8 +799,9 @@ async fn handle_directory_ws(
                 return Ok(());
             }
 
-            let mut epoch_rx = hub.subscribe_token_epoch();
+            let mut epoch_rx = hub.subscribe_kick_epoch();
             let initial_epoch = *epoch_rx.borrow();
+            let mut idle_deadline = tokio::time::Instant::now() + DIRECTORY_IDLE_TIMEOUT;
             loop {
                 tokio::select! {
                     biased;
@@ -795,6 +809,9 @@ async fn handle_directory_ws(
                         if changed.is_err() || *epoch_rx.borrow() != initial_epoch {
                             break;
                         }
+                    }
+                    _ = tokio::time::sleep_until(idle_deadline) => {
+                        break;
                     }
                     watch_chg = preview_watch_rx.changed() => {
                         if watch_chg.is_err() {
@@ -816,9 +833,10 @@ async fn handle_directory_ws(
                             break;
                         }
                     }
-                    next = tokio::time::timeout(DIRECTORY_IDLE_TIMEOUT, ws.next()) => {
+                    next = ws.next() => {
                         match next {
-                            Ok(Some(Ok(Message::Text(txt)))) => {
+                            Some(Ok(Message::Text(txt))) => {
+                                idle_deadline = tokio::time::Instant::now() + DIRECTORY_IDLE_TIMEOUT;
                                 if txt.len() > POST_AUTH_DIRECTORY_MAX_WS_MSG_LEN {
                                     break;
                                 }
@@ -855,7 +873,10 @@ async fn handle_directory_ws(
                                             width: upd.width,
                                             height: upd.height,
                                             captured_at_ms,
-                                            preview_b64: upd.preview_b64.filter(|s| !s.is_empty()),
+                                            preview_b64: upd
+                                                .preview_b64
+                                                .filter(|s| !s.is_empty())
+                                                .map(Arc::from),
                                         };
                                         current.locked = upd.locked;
                                         current.screen_state = screen_state;
@@ -889,7 +910,8 @@ async fn handle_directory_ws(
                                     }
                                 }
                             }
-                            Ok(Some(Ok(Message::Ping(p)))) => {
+                            Some(Ok(Message::Ping(p))) => {
+                                idle_deadline = tokio::time::Instant::now() + DIRECTORY_IDLE_TIMEOUT;
                                 if !matches!(
                                     tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.send(Message::Pong(p))).await,
                                     Ok(Ok(()))
@@ -897,7 +919,9 @@ async fn handle_directory_ws(
                                     break;
                                 }
                             }
-                            Ok(Some(Ok(Message::Pong(_)))) => {}
+                            Some(Ok(Message::Pong(_))) => {
+                                idle_deadline = tokio::time::Instant::now() + DIRECTORY_IDLE_TIMEOUT;
+                            }
                             _ => break,
                         }
                     }

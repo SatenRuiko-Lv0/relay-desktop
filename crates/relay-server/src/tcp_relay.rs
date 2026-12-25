@@ -17,7 +17,7 @@ use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tracing::warn;
 
-use crate::hub::{PeerRegistrationGuard, RawTcpMediaBind, RelayHub, RelayOutbound};
+use crate::hub::{ConnectionPermit, PeerRegistrationGuard, RawTcpMediaBind, RelayHub, RelayOutbound};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 const MEDIA_PAIR_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -382,7 +382,18 @@ async fn read_raw_register_packet(stream: &mut TcpStream) -> Result<RawTcpRegist
 /// - Challenge-response HMAC-SHA256 authentication (`RPN1` -> `RPR1`) so `relay_token` never
 ///   traverses the wire in cleartext, plus 0-RTT NAT-reflected public TCP address delivery.
 /// - Zero-copy `tokio::io::copy_bidirectional` byte-pipe for Raw TCP Media pairs (`hbbr`-style).
-pub async fn handle_raw_tcp_connection(mut stream: TcpStream, hub: Arc<RelayHub>) -> Result<()> {
+pub async fn handle_raw_tcp_connection(
+    stream: TcpStream,
+    hub: Arc<RelayHub>,
+) -> Result<()> {
+    handle_raw_tcp_connection_with_permit(stream, hub, None).await
+}
+
+pub async fn handle_raw_tcp_connection_with_permit(
+    mut stream: TcpStream,
+    hub: Arc<RelayHub>,
+    mut conn_permit: Option<ConnectionPermit>,
+) -> Result<()> {
     configure_raw_tcp_socket(&stream);
 
     let mut magic = [0u8; 4];
@@ -469,17 +480,20 @@ pub async fn handle_raw_tcp_connection(mut stream: TcpStream, hub: Arc<RelayHub>
         };
         let bound_reply_wire =
             encode_reply_with_server_proof(&bound_reply, &verified_token, &nonce, &pkt)?;
-        let (stream_opt, bind) = hub.try_bind_raw_tcp_media(
+        let (stream_opt, permit_opt, bind) = hub.try_bind_raw_tcp_media(
             &pkt.room_id,
             pkt.role,
             pkt.conn_id,
             stream,
             bound_reply_wire,
+            conn_permit.take(),
         );
+        conn_permit = permit_opt;
         match bind {
             RawTcpMediaBind::HandedOff => {
-                // Waiting peer's task now owns both sockets, writes our authenticated `MediaBound`
-                // reply + `RPS1` server proof, and runs zero-copy `copy_bidirectional`.
+                // Waiting peer's task now owns both sockets AND both ConnectionPermits,
+                // writes our authenticated `MediaBound` reply + `RPS1` server proof, and runs
+                // zero-copy `copy_bidirectional`.
                 return Ok(());
             }
             RawTcpMediaBind::Waiting {
@@ -494,6 +508,7 @@ pub async fn handle_raw_tcp_connection(mut stream: TcpStream, hub: Arc<RelayHub>
                     role: pkt.role,
                 };
                 let mut my_stream = stream_opt.expect("waiting bind retains stream");
+                let _my_permit = conn_permit.take();
                 let waiting_reply = RelayReply {
                     status: RelayStatus::RegisteredWaiting,
                     reason: "media registered waiting".to_string(),
@@ -528,6 +543,7 @@ pub async fn handle_raw_tcp_connection(mut stream: TcpStream, hub: Arc<RelayHub>
                     let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, my_stream.shutdown()).await;
                     return Ok(());
                 };
+                let _peer_permit = peer_handoff.permit.take();
 
                 // Deliver the single initial authenticated `MediaBound` reply + `RPS1` proof
                 // to the second-arriving peer before entering zero-copy byte-pipe mode.
@@ -574,6 +590,7 @@ pub async fn handle_raw_tcp_connection(mut stream: TcpStream, hub: Arc<RelayHub>
         }
     }
 
+    let _held_permit = conn_permit;
     handle_framed_raw_tcp(stream, hub, pkt, &verified_token, &nonce, peer_ip).await
 }
 
