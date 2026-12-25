@@ -1092,18 +1092,19 @@ class MediaPipelineTest {
             pipeline.onVideoFrame(FfiVideoFrame(1u, 100uL, true, idrPayload))
             waitUntil { pipeline.firstFrameRenderedFlow.value }
 
-            // Queue P-frame whose output is delayed past 1500ms stall indicator threshold while still inside 2000ms drain window.
+            // Queue 1 P-frame (healthy 1-frame HW pipeline resting on static desktop) -> must NOT falsely flag stall.
             nowMs.set(1_050L)
             pipeline.onVideoFrame(FfiVideoFrame(2u, 200uL, false, pPayload))
             waitUntil { adapters[0].queuedFrames.size == 2 }
 
-            // Under 1500ms stall threshold -> not stalled yet.
-            nowMs.set(1_200L)
-            Thread.sleep(150)
+            nowMs.set(2_600L)
+            Thread.sleep(300)
             assertFalse(pipeline.renderStalledFlow.value)
 
-            // Past 1500ms since lastRenderedMs (1000ms) -> bounded idle poll MUST fire renderStalledFlow!
-            nowMs.set(2_600L)
+            // Queue 2 more P-frames (inputsSinceLastRender == 3) -> past 1500ms MUST flag renderStalledFlow!
+            pipeline.onVideoFrame(FfiVideoFrame(3u, 300uL, false, pPayload))
+            pipeline.onVideoFrame(FfiVideoFrame(4u, 400uL, false, pPayload))
+            waitUntil { adapters[0].queuedFrames.size == 4 }
             waitUntil { pipeline.renderStalledFlow.value }
 
             // When MediaCodec finally produces the delayed output inside drain window (without any new input frame),
@@ -1410,6 +1411,89 @@ class MediaPipelineTest {
             assertEquals(MediaCodec.BUFFER_FLAG_KEY_FRAME, trackedAdapters[0].queuedFrames[1].first)
         } finally {
             adaptivePipeline.stop()
+        }
+    }
+
+    @Test
+    fun `detachDirectPull cancels stale session permanently across rapid re-attach`() {
+        val feedback = RecordingFeedback()
+        val pipeline = MediaPipeline(
+            feedback = feedback,
+            codecFactory = VideoCodecFactory { cfg, _ -> FakeCodecAdapter(cfg) },
+            surfaceValidator = { true },
+            clockMs = { 1_000L },
+        )
+        val oldExited = CountDownLatch(1)
+        val oldEntered = CountDownLatch(1)
+        val releaseOld = CountDownLatch(1)
+        val oldPollCalls = AtomicInteger(0)
+        val newPollCalls = AtomicInteger(0)
+        try {
+            pipeline.attachDirectPull(
+                queueHandle = 1L,
+                pollFn = { _, _, _, _ ->
+                    oldPollCalls.incrementAndGet()
+                    oldEntered.countDown()
+                    releaseOld.await(2, TimeUnit.SECONDS)
+                    NativeVideoPull.STATUS_TIMEOUT
+                },
+            )
+            assertTrue(oldEntered.await(2, TimeUnit.SECONDS))
+
+            // Detach times out at 250ms while old thread is stuck; immediately attach handle 2.
+            pipeline.detachDirectPull()
+            pipeline.attachDirectPull(
+                queueHandle = 2L,
+                pollFn = { _, _, _, _ ->
+                    newPollCalls.incrementAndGet()
+                    Thread.sleep(20L)
+                    NativeVideoPull.STATUS_TIMEOUT
+                },
+            )
+            waitUntil { newPollCalls.get() >= 1 }
+
+            // Release old thread -> it MUST observe its own cancel token and exit without re-polling handle 1.
+            releaseOld.countDown()
+            Thread.sleep(100L)
+            oldExited.countDown()
+            assertEquals(1, oldPollCalls.get())
+        } finally {
+            releaseOld.countDown()
+            pipeline.stop()
+        }
+    }
+
+    @Test
+    fun `onSurfaceTextureDestroyed defers Surface release when a newer Surface is active`() {
+        val feedback = RecordingFeedback()
+        val releasedOnThread = java.util.concurrent.atomic.AtomicReference<Thread?>(null)
+        val releasedLatch = CountDownLatch(1)
+        val fakeTex = mockk<SurfaceTexture>(relaxed = true)
+        val texSurface = mockk<Surface>(relaxed = true)
+        every { texSurface.release() } answers {
+            releasedOnThread.set(Thread.currentThread())
+            releasedLatch.countDown()
+        }
+        val (newHolder, _) = mockHolderWithSurface()
+        val callerThread = Thread.currentThread()
+        val pipeline = MediaPipeline(
+            feedback = feedback,
+            codecFactory = VideoCodecFactory { cfg, _ -> FakeCodecAdapter(cfg) },
+            surfaceValidator = { true },
+            clockMs = { 1_000L },
+            surfaceFactory = { texSurface },
+        )
+        try {
+            pipeline.onSurfaceTextureAvailable(fakeTex, 640, 480)
+            // Switch active surface to a new SurfaceView before old TextureView destroys
+            pipeline.surfaceCreated(newHolder)
+            pipeline.onSurfaceTextureDestroyed(fakeTex)
+            assertTrue("Expected deferred Surface.release()", releasedLatch.await(2, TimeUnit.SECONDS))
+            val releaseThread = releasedOnThread.get()
+            assertTrue("Surface.release() must not run on caller thread", releaseThread !== callerThread)
+            assertEquals("MediaDecoderThread", releaseThread?.name)
+        } finally {
+            pipeline.stop()
         }
     }
 }

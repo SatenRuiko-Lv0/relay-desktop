@@ -91,6 +91,55 @@ object AnnexBParser {
         }
     }
 
+    private fun trimTrailingZeros(data: ByteArray, start: Int, end: Int): Int {
+        var e = end
+        while (e > start && data[e - 1] == 0.toByte()) {
+            e--
+        }
+        return e
+    }
+
+    private fun isVclNal(codec: FfiVideoCodec, firstByte: Byte): Boolean = when (codec) {
+        FfiVideoCodec.H264 -> (firstByte.toInt() and 0x1F) in 1..5
+        FfiVideoCodec.HEVC -> ((firstByte.toInt() ushr 1) and 0x3F) in 0..31
+        FfiVideoCodec.AV1 -> false
+    }
+
+    private fun isAudNal(codec: FfiVideoCodec, firstByte: Byte): Boolean = when (codec) {
+        FfiVideoCodec.H264 -> (firstByte.toInt() and 0x1F) == 9
+        FfiVideoCodec.HEVC -> ((firstByte.toInt() ushr 1) and 0x3F) == 35
+        FfiVideoCodec.AV1 -> false
+    }
+
+    /**
+     * Returns the byte offset immediately after a leading AUD NAL unit (H.264 type 9 / HEVC type 35)
+     * so missing parameter sets are inserted *after* the AUD per H.264 §7.4.1.2.3 / H.265 §7.4.2.4.4.
+     * Returns `0` when the frame does not start with an AUD.
+     */
+    private fun findAudInsertionOffset(data: ByteArray, codec: FfiVideoCodec): Int {
+        if (codec == FfiVideoCodec.AV1) return 0
+        var offset = 0
+        forEachNalRange(data) { bodyStart, bodyEnd ->
+            if (bodyEnd > bodyStart && isAudNal(codec, data[bodyStart])) {
+                offset = bodyEnd
+            }
+            false
+        }
+        return offset
+    }
+
+    private fun findAudInsertionOffset(buf: ByteBuffer, len: Int, codec: FfiVideoCodec): Int {
+        if (codec == FfiVideoCodec.AV1) return 0
+        var offset = 0
+        forEachNalRange(buf, len) { bodyStart, bodyEnd ->
+            if (bodyEnd > bodyStart && isAudNal(codec, buf.get(bodyStart))) {
+                offset = bodyEnd
+            }
+            false
+        }
+        return offset
+    }
+
     /**
      * Extracts all H.264 SPS (NAL type 7) and PPS (NAL type 8) parameter sets from [annexB],
      * preserving multiple SPS/PPS units in order with normalized 4-byte Annex-B start codes.
@@ -99,7 +148,8 @@ object AnnexBParser {
         var spsOut: ByteArrayOutputStream? = null
         var ppsOut: ByteArrayOutputStream? = null
         forEachNalRange(annexB) { bodyStart, bodyEnd ->
-            val bodyLen = bodyEnd - bodyStart
+            val trimmedEnd = trimTrailingZeros(annexB, bodyStart, bodyEnd)
+            val bodyLen = trimmedEnd - bodyStart
             if (bodyLen > 0) {
                 val nalType = annexB[bodyStart].toInt() and 0x1F
                 val target = when (nalType) {
@@ -125,7 +175,7 @@ object AnnexBParser {
 
     /**
      * Prepends missing Annex-B SPS/PPS parameter sets from [extradata] directly ahead of an H.264
-     * IDR frame payload using a zero-allocation NAL header scan.
+     * IDR frame payload (after any leading AUD) using a zero-allocation NAL header scan.
      */
     fun prependSpsPpsIfMissing(frameData: ByteArray, extradata: ByteArray): ByteArray {
         val configSets = if (extradata.isEmpty()) SpsPps(null, null) else extractSpsPps(extradata)
@@ -141,9 +191,20 @@ object AnnexBParser {
 
         var hasSps = false
         var hasPps = false
+        var audInsertOffset = 0
+        var firstNal = true
         forEachNalRange(frameData) { bodyStart, bodyEnd ->
             if (bodyEnd > bodyStart) {
-                when (frameData[bodyStart].toInt() and 0x1F) {
+                val nalByte = frameData[bodyStart]
+                val nalType = nalByte.toInt() and 0x1F
+                if (firstNal && nalType == 9) {
+                    audInsertOffset = bodyEnd
+                }
+                firstNal = false
+                if (isVclNal(FfiVideoCodec.H264, nalByte)) {
+                    return@forEachNalRange false
+                }
+                when (nalType) {
                     7 -> hasSps = true
                     8 -> hasPps = true
                 }
@@ -160,6 +221,10 @@ object AnnexBParser {
         val totalSize = (spsBytes?.size ?: 0) + (ppsBytes?.size ?: 0) + scExtra + frameData.size
         val combined = ByteArray(totalSize)
         var offset = 0
+        if (hasSc && audInsertOffset > 0) {
+            System.arraycopy(frameData, 0, combined, 0, audInsertOffset)
+            offset = audInsertOffset
+        }
         if (spsBytes != null) {
             System.arraycopy(spsBytes, 0, combined, offset, spsBytes.size)
             offset += spsBytes.size
@@ -171,8 +236,10 @@ object AnnexBParser {
         if (!hasSc) {
             combined[offset + 3] = 1
             offset += 4
+            System.arraycopy(frameData, 0, combined, offset, frameData.size)
+        } else {
+            System.arraycopy(frameData, audInsertOffset, combined, offset, frameData.size - audInsertOffset)
         }
-        System.arraycopy(frameData, 0, combined, offset, frameData.size)
         return combined
     }
 
@@ -187,7 +254,8 @@ object AnnexBParser {
         var spsOut: ByteArrayOutputStream? = null
         var ppsOut: ByteArrayOutputStream? = null
         forEachNalRange(annexB) { bodyStart, bodyEnd ->
-            val bodyLen = bodyEnd - bodyStart
+            val trimmedEnd = trimTrailingZeros(annexB, bodyStart, bodyEnd)
+            val bodyLen = trimmedEnd - bodyStart
             if (bodyLen > 1) {
                 val nalType = (annexB[bodyStart].toInt() ushr 1) and 0x3F
                 val target = when (nalType) {
@@ -256,9 +324,20 @@ object AnnexBParser {
         var hasVps = false
         var hasSps = false
         var hasPps = false
+        var audInsertOffset = 0
+        var firstNal = true
         forEachNalRange(frameData) { bodyStart, bodyEnd ->
             if (bodyEnd - bodyStart > 1) {
-                when ((frameData[bodyStart].toInt() ushr 1) and 0x3F) {
+                val nalByte = frameData[bodyStart]
+                val nalType = (nalByte.toInt() ushr 1) and 0x3F
+                if (firstNal && nalType == 35) {
+                    audInsertOffset = bodyEnd
+                }
+                firstNal = false
+                if (isVclNal(FfiVideoCodec.HEVC, nalByte)) {
+                    return@forEachNalRange false
+                }
+                when (nalType) {
                     32 -> hasVps = true
                     33 -> hasSps = true
                     34 -> hasPps = true
@@ -291,13 +370,20 @@ object AnnexBParser {
         }
         val scExtra = if (hasSc) 0 else 4
         val combined = ByteArray(prefixBytes.size + scExtra + frameData.size)
-        System.arraycopy(prefixBytes, 0, combined, 0, prefixBytes.size)
-        var offset = prefixBytes.size
+        var offset = 0
+        if (hasSc && audInsertOffset > 0) {
+            System.arraycopy(frameData, 0, combined, 0, audInsertOffset)
+            offset = audInsertOffset
+        }
+        System.arraycopy(prefixBytes, 0, combined, offset, prefixBytes.size)
+        offset += prefixBytes.size
         if (!hasSc) {
             combined[offset + 3] = 1
             offset += 4
+            System.arraycopy(frameData, 0, combined, offset, frameData.size)
+        } else {
+            System.arraycopy(frameData, audInsertOffset, combined, offset, frameData.size - audInsertOffset)
         }
-        System.arraycopy(frameData, 0, combined, offset, frameData.size)
         return combined
     }
 
@@ -325,6 +411,7 @@ object AnnexBParser {
         var vpsPrefix: ByteArray? = null
         var spsPrefix: ByteArray? = null
         var ppsPrefix: ByteArray? = null
+        var audInsertOffset = 0
 
         if (isIdr) {
             when (codec) {
@@ -332,9 +419,17 @@ object AnnexBParser {
                     if (cachedSps != null || cachedPps != null) {
                         var hasSps = false
                         var hasPps = false
+                        var firstNal = true
                         forEachNalRange(frameData) { bodyStart, bodyEnd ->
                             if (bodyEnd > bodyStart) {
-                                when (frameData[bodyStart].toInt() and 0x1F) {
+                                val nalByte = frameData[bodyStart]
+                                val nalType = nalByte.toInt() and 0x1F
+                                if (firstNal && nalType == 9) audInsertOffset = bodyEnd
+                                firstNal = false
+                                if (isVclNal(FfiVideoCodec.H264, nalByte)) {
+                                    return@forEachNalRange false
+                                }
+                                when (nalType) {
                                     7 -> hasSps = true
                                     8 -> hasPps = true
                                 }
@@ -351,9 +446,17 @@ object AnnexBParser {
                         var hasVps = false
                         var hasSps = false
                         var hasPps = false
+                        var firstNal = true
                         forEachNalRange(frameData) { bodyStart, bodyEnd ->
                             if (bodyEnd - bodyStart > 1) {
-                                when ((frameData[bodyStart].toInt() ushr 1) and 0x3F) {
+                                val nalByte = frameData[bodyStart]
+                                val nalType = (nalByte.toInt() ushr 1) and 0x3F
+                                if (firstNal && nalType == 35) audInsertOffset = bodyEnd
+                                firstNal = false
+                                if (isVclNal(FfiVideoCodec.HEVC, nalByte)) {
+                                    return@forEachNalRange false
+                                }
+                                when (nalType) {
                                     32 -> hasVps = true
                                     33 -> hasSps = true
                                     34 -> hasPps = true
@@ -377,13 +480,18 @@ object AnnexBParser {
         val totalLen = vpsLen + spsLen + ppsLen + scExtra + frameData.size
         if (totalLen > dst.remaining()) return -1
 
+        val hasInject = vpsPrefix != null || spsPrefix != null || ppsPrefix != null
+        val splitAt = if (hasSc && hasInject && audInsertOffset > 0) audInsertOffset else 0
+        if (splitAt > 0) {
+            dst.put(frameData, 0, splitAt)
+        }
         writePrefixedUnitIfPresent(dst, vpsPrefix)
         writePrefixedUnitIfPresent(dst, spsPrefix)
         writePrefixedUnitIfPresent(dst, ppsPrefix)
         if (!hasSc && codec != FfiVideoCodec.AV1) {
             writeStartCode4(dst)
         }
-        dst.put(frameData)
+        dst.put(frameData, splitAt, frameData.size - splitAt)
         return totalLen
     }
 
@@ -410,9 +518,10 @@ object AnnexBParser {
     }
 
     fun hasStartCode(data: ByteArray): Boolean {
-        if (data.size < 4) return false
-        return (data[0] == 0.toByte() && data[1] == 0.toByte() && data[2] == 1.toByte()) ||
-            (data[0] == 0.toByte() && data[1] == 0.toByte() && data[2] == 0.toByte() && data[3] == 1.toByte())
+        if (data.size < 3) return false
+        var i = 0
+        while (i < data.size && data[i] == 0.toByte()) i++
+        return i >= 2 && i < data.size && data[i] == 1.toByte()
     }
 
     private inline fun forEachNalRange(
@@ -451,9 +560,10 @@ object AnnexBParser {
     }
 
     fun hasStartCode(buf: ByteBuffer, len: Int): Boolean {
-        if (len < 4) return false
-        return (buf.get(0) == 0.toByte() && buf.get(1) == 0.toByte() && buf.get(2) == 1.toByte()) ||
-            (buf.get(0) == 0.toByte() && buf.get(1) == 0.toByte() && buf.get(2) == 0.toByte() && buf.get(3) == 1.toByte())
+        if (len < 3) return false
+        var i = 0
+        while (i < len && buf.get(i) == 0.toByte()) i++
+        return i >= 2 && i < len && buf.get(i) == 1.toByte()
     }
 
     /**
@@ -477,6 +587,7 @@ object AnnexBParser {
         var vpsPrefix: ByteArray? = null
         var spsPrefix: ByteArray? = null
         var ppsPrefix: ByteArray? = null
+        var audInsertOffset = 0
 
         if (isIdr) {
             when (codec) {
@@ -484,9 +595,17 @@ object AnnexBParser {
                     if (cachedSps != null || cachedPps != null) {
                         var hasSps = false
                         var hasPps = false
+                        var firstNal = true
                         forEachNalRange(frameBuf, frameLen) { bodyStart, bodyEnd ->
                             if (bodyEnd > bodyStart) {
-                                when (frameBuf.get(bodyStart).toInt() and 0x1F) {
+                                val nalByte = frameBuf.get(bodyStart)
+                                val nalType = nalByte.toInt() and 0x1F
+                                if (firstNal && nalType == 9) audInsertOffset = bodyEnd
+                                firstNal = false
+                                if (isVclNal(FfiVideoCodec.H264, nalByte)) {
+                                    return@forEachNalRange false
+                                }
+                                when (nalType) {
                                     7 -> hasSps = true
                                     8 -> hasPps = true
                                 }
@@ -503,9 +622,17 @@ object AnnexBParser {
                         var hasVps = false
                         var hasSps = false
                         var hasPps = false
+                        var firstNal = true
                         forEachNalRange(frameBuf, frameLen) { bodyStart, bodyEnd ->
                             if (bodyEnd - bodyStart > 1) {
-                                when ((frameBuf.get(bodyStart).toInt() ushr 1) and 0x3F) {
+                                val nalByte = frameBuf.get(bodyStart)
+                                val nalType = (nalByte.toInt() ushr 1) and 0x3F
+                                if (firstNal && nalType == 35) audInsertOffset = bodyEnd
+                                firstNal = false
+                                if (isVclNal(FfiVideoCodec.HEVC, nalByte)) {
+                                    return@forEachNalRange false
+                                }
+                                when (nalType) {
                                     32 -> hasVps = true
                                     33 -> hasSps = true
                                     34 -> hasPps = true
@@ -529,16 +656,24 @@ object AnnexBParser {
         val totalLen = vpsLen + spsLen + ppsLen + scExtra + frameLen
         if (totalLen > dst.remaining()) return -1
 
-        writePrefixedUnitIfPresent(dst, vpsPrefix)
-        writePrefixedUnitIfPresent(dst, spsPrefix)
-        writePrefixedUnitIfPresent(dst, ppsPrefix)
-        if (!hasSc && codec != FfiVideoCodec.AV1) {
-            writeStartCode4(dst)
-        }
+        val hasInject = vpsPrefix != null || spsPrefix != null || ppsPrefix != null
+        val splitAt = if (hasSc && hasInject && audInsertOffset > 0) audInsertOffset else 0
+
         val prevPos = frameBuf.position()
         val prevLimit = frameBuf.limit()
         try {
-            frameBuf.position(0)
+            if (splitAt > 0) {
+                frameBuf.position(0)
+                frameBuf.limit(splitAt)
+                dst.put(frameBuf)
+            }
+            writePrefixedUnitIfPresent(dst, vpsPrefix)
+            writePrefixedUnitIfPresent(dst, spsPrefix)
+            writePrefixedUnitIfPresent(dst, ppsPrefix)
+            if (!hasSc && codec != FfiVideoCodec.AV1) {
+                writeStartCode4(dst)
+            }
+            frameBuf.position(splitAt)
             frameBuf.limit(frameLen)
             dst.put(frameBuf)
         } finally {

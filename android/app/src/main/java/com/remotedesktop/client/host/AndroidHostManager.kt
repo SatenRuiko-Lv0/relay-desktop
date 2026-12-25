@@ -3,8 +3,10 @@ package com.remotedesktop.client.host
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.UserManager
 import androidx.core.content.ContextCompat
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -12,6 +14,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
 
 data class AndroidHostUiState(
@@ -52,12 +55,18 @@ object AndroidHostManager {
 
     @Volatile
     private var initialized = false
+    private val rootCheckInFlight = AtomicBoolean(false)
 
-    fun init(context: Context) {
-        if (initialized) return
+    /** Side-effect-free loader safe to invoke from [AndroidHostService.onCreate] on boot/restart. */
+    fun ensureLoaded(context: Context): AndroidHostUiState {
+        if (initialized) return _state.value
         synchronized(this) {
-            if (initialized) return
+            if (initialized) return _state.value
             val appCtx = context.applicationContext
+            val um = appCtx.getSystemService(UserManager::class.java)
+            if (um != null && !um.isUserUnlocked) {
+                return _state.value
+            }
             val p = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val defaultName = Build.MODEL.orEmpty().ifBlank { "Android-Host" }
             val loaded = AndroidHostUiState(
@@ -72,32 +81,71 @@ object AndroidHostManager {
             )
             _state.value = loaded
             initialized = true
-            if (loaded.enabled) {
-                startService(appCtx)
-            }
+            return loaded
+        }
+    }
+
+    fun init(context: Context) {
+        val appCtx = context.applicationContext
+        val loaded = ensureLoaded(appCtx)
+        if (loaded.enabled) {
+            startService(appCtx)
         }
     }
 
     fun isBootAutostartEnabled(context: Context): Boolean {
-        val p = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return p.getBoolean(KEY_ENABLED, false) && p.getBoolean(KEY_BOOT_AUTOSTART, false)
+        val appCtx = context.applicationContext
+        val um = appCtx.getSystemService(UserManager::class.java)
+        if (um != null && !um.isUserUnlocked) return false
+        return runCatching {
+            val p = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            p.getBoolean(KEY_ENABLED, false) && p.getBoolean(KEY_BOOT_AUTOSTART, false)
+        }.getOrDefault(false)
     }
 
     fun checkRootAccess(onResult: ((Boolean) -> Unit)? = null) {
-        if (_state.value.rootChecking) return
+        if (!rootCheckInFlight.compareAndSet(false, true)) return
         _state.update { it.copy(rootChecking = true) }
         scope.launch {
-            val ok = runCatching {
-                val proc = ProcessBuilder("su", "-c", "id").redirectErrorStream(true).start()
+            var proc: Process? = null
+            val ok = try {
+                proc = ProcessBuilder("su", "-c", "id").redirectErrorStream(true).start()
+                val outBuf = StringBuilder()
+                val drainThread = Thread({
+                    runCatching {
+                        proc.inputStream.bufferedReader().use { r ->
+                            val buf = CharArray(256)
+                            var total = 0
+                            while (total < 4096) {
+                                val n = r.read(buf)
+                                if (n <= 0) break
+                                synchronized(outBuf) { outBuf.append(buf, 0, n) }
+                                total += n
+                            }
+                        }
+                    }
+                }, "rp-root-check").apply {
+                    isDaemon = true
+                    start()
+                }
                 val finished = proc.waitFor(3, TimeUnit.SECONDS)
                 if (!finished) {
                     proc.destroyForcibly()
+                    runCatching { proc.waitFor(500, TimeUnit.MILLISECONDS) }
                     false
                 } else {
-                    val out = proc.inputStream.bufferedReader().readText()
+                    drainThread.join(300L)
+                    val out = synchronized(outBuf) { outBuf.toString() }
                     out.contains("uid=0")
                 }
-            }.getOrDefault(false)
+            } catch (_: Throwable) {
+                false
+            } finally {
+                runCatching { proc?.inputStream?.close() }
+                runCatching { proc?.outputStream?.close() }
+                runCatching { proc?.errorStream?.close() }
+                rootCheckInFlight.set(false)
+            }
             _state.update {
                 it.copy(
                     rootChecking = false,
@@ -111,18 +159,22 @@ object AndroidHostManager {
 
     fun updatePrefs(context: Context, transform: (AndroidHostUiState) -> AndroidHostUiState) {
         val appCtx = context.applicationContext
-        val next = transform(_state.value)
-        _state.value = next
-        appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
-            .putBoolean(KEY_ENABLED, next.enabled)
-            .putString(KEY_HOST_NAME, next.hostName)
-            .putString(KEY_ROOM_ID, next.roomId)
-            .putBoolean(KEY_BOOT_AUTOSTART, next.bootAutostart)
-            .putBoolean(KEY_SCREEN_OFF_ON_CONNECT, next.screenOffOnConnect)
-            .putInt(KEY_MAX_LONG_EDGE, next.maxLongEdge)
-            .putInt(KEY_TARGET_FPS, next.targetFps)
-            .putInt(KEY_BITRATE_KBPS, next.bitrateKbps)
-            .apply()
+        val next = synchronized(this) {
+            _state.updateAndGet(transform).also { updated ->
+                appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                    .putBoolean(KEY_ENABLED, updated.enabled)
+                    .putString(KEY_HOST_NAME, updated.hostName)
+                    .putString(KEY_ROOM_ID, updated.roomId)
+                    .putBoolean(KEY_BOOT_AUTOSTART, updated.bootAutostart)
+                    .putBoolean(KEY_SCREEN_OFF_ON_CONNECT, updated.screenOffOnConnect)
+                    .putInt(KEY_MAX_LONG_EDGE, updated.maxLongEdge)
+                    .putInt(KEY_TARGET_FPS, updated.targetFps)
+                    .putInt(KEY_BITRATE_KBPS, updated.bitrateKbps)
+                    .apply()
+            }
+        }
+        @Suppress("UNUSED_VARIABLE")
+        val unused = next
     }
 
     fun startHost(context: Context) {
@@ -150,10 +202,12 @@ object AndroidHostManager {
     internal fun onServiceRoomId(context: Context, roomId: String) {
         if (roomId.isBlank()) return
         val appCtx = context.applicationContext
-        _state.update { it.copy(roomId = roomId) }
-        appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
-            .putString(KEY_ROOM_ID, roomId)
-            .apply()
+        synchronized(this) {
+            _state.update { it.copy(roomId = roomId) }
+            appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                .putString(KEY_ROOM_ID, roomId)
+                .apply()
+        }
     }
 
     internal fun onServiceState(running: Boolean, connectedClient: String?, statusText: String) {

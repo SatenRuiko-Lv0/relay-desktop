@@ -28,6 +28,36 @@ class LocalCursorOverlayView(
     private val viewportTransformProvider: () -> ViewportTransform,
 ) : View(context) {
 
+    companion object {
+        const val MAX_BITMAP_CACHE_BYTES = 6 * 1024 * 1024
+
+        /**
+         * Computes cursor draw scale from [ViewportTransform] video-to-screen ratio and zoom,
+         * clamped within readable dp bounds across DPIs and custom cursor sizes.
+         */
+        internal fun computeCursorDrawScale(
+            vp: ViewportTransform,
+            cursorWidthPx: Int,
+            density: Float,
+        ): Float {
+            val safeDensity = if (density.isFinite() && density > 0f) density else 2f
+            val fit = vp.aspectFitRect()
+            val videoW = vp.videoWidth.takeIf { it.isFinite() && it > 0f } ?: fit.width
+            val zoom = vp.scale.takeIf { it.isFinite() && it > 0f } ?: 1f
+            val rawScale = (fit.width / videoW) * zoom
+            val fallbackBase = safeDensity / 2f
+            val bounded = if (rawScale.isFinite() && rawScale > 0f) {
+                rawScale.coerceIn(fallbackBase * 0.75f, fallbackBase * 2.5f)
+            } else {
+                fallbackBase.coerceIn(0.85f, 2.0f)
+            }
+            val safeW = cursorWidthPx.coerceAtLeast(1)
+            val minByDp = (12f * safeDensity) / safeW
+            val maxByDp = (56f * safeDensity) / safeW
+            return bounded.coerceIn(minOf(minByDp, maxByDp), maxOf(minByDp, maxByDp))
+        }
+    }
+
     init {
         contentDescription = "LocalCursorOverlay"
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
@@ -41,16 +71,11 @@ class LocalCursorOverlayView(
         val bitmap: Bitmap,
     )
 
-    private val bitmapCache = object : LruCache<ULong, CachedBitmapEntry>(CursorLruCache.MAX_CACHE_ENTRIES) {
-        override fun entryRemoved(
-            evicted: Boolean,
-            key: ULong,
-            oldValue: CachedBitmapEntry,
-            newValue: CachedBitmapEntry?,
-        ) {
-            if (oldValue.bitmap !== newValue?.bitmap && !oldValue.bitmap.isRecycled) {
-                oldValue.bitmap.recycle()
-            }
+    // Byte-capped LRU; never call bitmap.recycle() manually because RenderThread may still draw it.
+    private val bitmapCache = object : LruCache<ULong, CachedBitmapEntry>(MAX_BITMAP_CACHE_BYTES) {
+        override fun sizeOf(key: ULong, value: CachedBitmapEntry): Int {
+            val bytes = if (!value.bitmap.isRecycled) value.bitmap.allocationByteCount else 1
+            return bytes.coerceAtLeast(1)
         }
     }
 
@@ -70,6 +95,7 @@ class LocalCursorOverlayView(
         strokeJoin = Paint.Join.ROUND
     }
     private val fallbackPath = Path()
+    private var lastCursorHashSeen: ULong = 0uL
 
     @Volatile
     private var buttonPressedHighlight: Boolean = false
@@ -160,12 +186,17 @@ class LocalCursorOverlayView(
         super.onDraw(canvas)
         dirty.set(false)
         val snap = model.snapshot()
+        if (snap.cursorHash == 0uL && lastCursorHashSeen != 0uL) {
+            bitmapCache.evictAll()
+        }
+        lastCursorHashSeen = snap.cursorHash
         if (!snap.visible) return
 
         val vp = viewportTransformProvider()
         val (sx, sy) = vp.normalizedToScreen(snap.normX, snap.normY)
         if (!sx.isFinite() || !sy.isFinite()) return
 
+        val density = resources.displayMetrics.density
         val cached = snap.cachedCursor
         if (cached != null && !buttonPressedHighlight) {
             var entry = bitmapCache.get(cached.cursorHash)
@@ -181,7 +212,7 @@ class LocalCursorOverlayView(
                 )
                 bitmapCache.put(cached.cursorHash, CachedBitmapEntry(cached, bmp))
             }
-            val scale = (resources.displayMetrics.density / 2.0f).coerceIn(0.85f, 2.0f)
+            val scale = computeCursorDrawScale(vp, cached.width, density)
             canvas.save()
             canvas.translate(sx, sy)
             canvas.scale(scale, scale)
@@ -193,7 +224,9 @@ class LocalCursorOverlayView(
     }
 
     private fun drawFallbackCursor(canvas: Canvas, x: Float, y: Float, pressed: Boolean) {
-        val scale = resources.displayMetrics.density.coerceIn(1f, 3.5f) * 0.85f
+        val density = resources.displayMetrics.density.coerceIn(1f, 3.5f)
+        val scale = density * 0.85f
+        fallbackStrokePaint.strokeWidth = (1.15f * density).coerceIn(1.5f, 4.5f)
         fallbackPath.reset()
         fallbackPath.moveTo(x, y)
         fallbackPath.lineTo(x, y + 20f * scale)

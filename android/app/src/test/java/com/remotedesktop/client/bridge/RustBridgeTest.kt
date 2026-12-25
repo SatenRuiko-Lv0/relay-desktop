@@ -1662,4 +1662,91 @@ class RustBridgeTest {
             Dispatchers.resetMain()
         }
     }
+
+    @Test
+    fun `stale preview capturedAtMs does not overwrite newer preview state`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val controller = mockk<CloseableController>(relaxed = true)
+        every { controller.deviceId() } returns "dev"
+        every { controller.listPairedHosts() } returns emptyList()
+        every { controller.transportMode() } returns FfiTransportMode.FORCE_QUIC
+        every { controller.state() } returns FfiSessionState.Disconnected
+
+        val bridge = RustBridge(
+            controllerFactory = SessionControllerFactory { _, _ -> controller },
+            uriParser = mockk(relaxed = true),
+            ioDispatcher = dispatcher,
+        )
+        bridge.initialize("/tmp/test-dir")
+        advanceUntilIdle()
+
+        bridge.applyHostPreviewUpdate(
+            uniffi.core_client_ffi.FfiHostPreview(
+                roomId = "room-ts",
+                screenState = FfiHostScreenState.ACTIVE,
+                locked = false,
+                width = 1920u,
+                height = 1080u,
+                capturedAtMs = 2000uL,
+                jpegBytes = ByteArray(0),
+            ),
+        )
+        bridge.applyHostPreviewUpdate(
+            uniffi.core_client_ffi.FfiHostPreview(
+                roomId = "room-ts",
+                screenState = FfiHostScreenState.SCREEN_OFF,
+                locked = true,
+                width = 1280u,
+                height = 720u,
+                capturedAtMs = 1000uL,
+                jpegBytes = ByteArray(0),
+            ),
+        )
+        val snap = bridge.hostPreviews.value["room-ts"]!!
+        assertEquals(2000L, snap.capturedAtMs)
+        assertEquals(FfiHostScreenState.ACTIVE, snap.screenState)
+        assertFalse(snap.locked)
+        bridge.close()
+    }
+
+    @Test
+    fun `disconnect clears queued inputs and stopDirectoryWatch cancels pending start`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val controller = mockk<CloseableController>(relaxed = true)
+        val relayCfg = FfiRelayConfig("wss://relay.example/v1/connect", null, "tok", null, false, null)
+        every { controller.deviceId() } returns "dev"
+        every { controller.listPairedHosts() } returns emptyList()
+        every { controller.transportMode() } returns FfiTransportMode.FORCE_QUIC
+        every { controller.state() } returns FfiSessionState.Disconnected
+
+        val bridge = RustBridge(
+            controllerFactory = SessionControllerFactory { _, _ -> controller },
+            uriParser = object : UriParser {
+                override fun parseRelayConfig(uri: String): FfiRelayConfig = relayCfg
+                override fun parsePairingBundle(uri: String): FfiPairingBundle = error("unused")
+                override fun parseTransportMode(raw: Int): FfiTransportMode = FfiTransportMode.AUTO
+            },
+            ioDispatcher = dispatcher,
+        )
+        bridge.initialize("/tmp/test-dir")
+        advanceUntilIdle()
+        bridge.saveRelayConfigUri("rp-cfg://v1/relay")
+        advanceUntilIdle()
+
+        // Queue startDirectoryWatch and stop before ioDispatcher executes start
+        bridge.startDirectoryWatch()
+        bridge.stopDirectoryWatch()
+        advanceUntilIdle()
+        verify(exactly = 0) { controller.startDirectoryWatch(any(), any()) }
+
+        // Queue input + urgent control, then transition to Disconnected before drain executes
+        bridge.sendKeyEvent(30u, 65u, true, 0u)
+        bridge.sendDisplayConfig(FfiDisplayConfig(1920u, 1080u, 60u, false, false))
+        bridge.listener.onStateChanged(FfiSessionState.Disconnected)
+        advanceUntilIdle()
+        verify(exactly = 0) { controller.sendKeyEvent(any(), any(), any(), any()) }
+        verify(exactly = 0) { controller.sendDisplayConfig(any()) }
+
+        bridge.close()
+    }
 }

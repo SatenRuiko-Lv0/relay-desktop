@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -279,6 +280,7 @@ class RustBridge internal constructor(
         private const val DEEP_LINK_MAX_ATTEMPTS = 3
         private const val DEEP_LINK_RETRY_DELAY_MS = 400L
         private const val PREVIEW_FAILURE_BACKOFF_MS = 30_000L
+        private const val MAX_PREVIEW_CACHE_ENTRIES = 32
 
         private fun isActiveSessionState(state: FfiSessionState): Boolean = when (state) {
             is FfiSessionState.Connecting,
@@ -355,6 +357,7 @@ class RustBridge internal constructor(
 
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val lifecycleMutex = Mutex()
+    private val controllerLifecycleLock = Any()
     private val sessionOpMutex = Mutex()
     private val deepLinkMutex = Mutex()
     private val sessionOpGen = AtomicLong(0L)
@@ -379,6 +382,13 @@ class RustBridge internal constructor(
     private val directVideoPullEnabled = AtomicBoolean(false)
     private val _directVideoQueueHandle = MutableStateFlow(0L)
     val directVideoQueueHandle: StateFlow<Long> = _directVideoQueueHandle.asStateFlow()
+    @Volatile
+    private var directPullDetachHook: (() -> Unit)? = null
+
+    /** Registers a synchronous detach hook invoked before disabling or closing the native queue. */
+    fun setDirectPullDetachHook(hook: (() -> Unit)?) {
+        directPullDetachHook = hook
+    }
 
     private data class SequencedTask(
         val seq: Long,
@@ -394,6 +404,7 @@ class RustBridge internal constructor(
     // while button DOWN/UP, key events, unicode, and touch DOWN/UP/CANCEL sit in unbounded
     // `reliableInputQueue` and are NEVER evicted. Sequence tags preserve relative order.
     private val inputQueueLock = Any()
+    private val sessionTaskEpoch = AtomicLong(0L)
     private var nextInputSeq = 0L
     private var nextClickId = 0L
     private val pendingClickUps = EnumMap<FfiMouseButton, PendingClickUp>(FfiMouseButton::class.java)
@@ -532,7 +543,12 @@ class RustBridge internal constructor(
     val hostPreviews: StateFlow<Map<String, HostPreviewUiState>> = _hostPreviews.asStateFlow()
 
     private val directoryWatchLock = Any()
+    private val directoryWatchMutex = Mutex()
+    private val directoryWatchGen = AtomicLong(0L)
+    private var directoryWatchJob: Job? = null
     private var activeWatchRelayConfig: FfiRelayConfig? = null
+    private val pendingPreviews = ConcurrentHashMap<String, FfiHostPreview>()
+    private val previewDecodeActive = ConcurrentHashMap.newKeySet<String>()
     private var previewCacheDir: File? = null
     private val previewCacheLoaded = AtomicBoolean(false)
 
@@ -553,9 +569,8 @@ class RustBridge internal constructor(
     private fun recordKnownHostMonitors(roomId: String, sizes: List<Pair<Int, Int>>) {
         val valid = sizes.filter { (w, h) -> w > 0 && h > 0 }
         if (roomId.isBlank() || valid.isEmpty()) return
-        val current = _knownHostMonitors.value
-        if (current[roomId] != valid) {
-            _knownHostMonitors.value = current + (roomId to valid)
+        _knownHostMonitors.update { current ->
+            if (current[roomId] == valid) current else current + (roomId to valid)
         }
     }
 
@@ -657,6 +672,7 @@ class RustBridge internal constructor(
                         baselineRttMs = 0L
                         _excessRttMs.value = 0L
                         cancelPendingClickUps()
+                        clearQueuedInputsAndUrgentControls()
                     }
                     _sessionState.value = state
                     videoSink
@@ -919,21 +935,49 @@ class RustBridge internal constructor(
         }
     }
 
+    private fun clearQueuedInputsAndUrgentControls() {
+        sessionTaskEpoch.incrementAndGet()
+        synchronized(inputQueueLock) {
+            reliableInputQueue.clear()
+            droppableInputQueue.clear()
+        }
+    }
+
+    private fun enqueueSessionUrgentControl(action: () -> Unit) {
+        if (closed.get()) return
+        val epoch = sessionTaskEpoch.get()
+        urgentControlChannel.trySend {
+            if (sessionTaskEpoch.get() == epoch) {
+                action()
+            }
+        }
+    }
+
     private fun enqueueReliableInput(action: () -> Unit) {
         if (closed.get()) return
+        val epoch = sessionTaskEpoch.get()
         synchronized(inputQueueLock) {
-            reliableInputQueue.addLast(SequencedTask(nextInputSeq++, action))
+            reliableInputQueue.addLast(
+                SequencedTask(nextInputSeq++) {
+                    if (sessionTaskEpoch.get() == epoch) action()
+                },
+            )
         }
         inputWakeChannel.trySend(Unit)
     }
 
     private fun enqueueDroppableInput(action: () -> Unit) {
         if (closed.get()) return
+        val epoch = sessionTaskEpoch.get()
         synchronized(inputQueueLock) {
             while (droppableInputQueue.size >= DROPPABLE_INPUT_QUEUE_CAPACITY) {
                 droppableInputQueue.removeFirst()
             }
-            droppableInputQueue.addLast(SequencedTask(nextInputSeq++, action))
+            droppableInputQueue.addLast(
+                SequencedTask(nextInputSeq++) {
+                    if (sessionTaskEpoch.get() == epoch) action()
+                },
+            )
         }
         inputWakeChannel.trySend(Unit)
     }
@@ -979,6 +1023,9 @@ class RustBridge internal constructor(
     }
 
     fun enableDirectVideoPull(enabled: Boolean): Long {
+        if (!enabled) {
+            runCatching { directPullDetachHook?.invoke() }
+        }
         synchronized(directPullLock) {
             directVideoPullEnabled.set(enabled)
             if (closed.get()) {
@@ -1012,42 +1059,42 @@ class RustBridge internal constructor(
                 if (controllerRef.get() == null) {
                     try {
                         val created = controllerFactory.create(storageDir, listener)
-                        if (closed.get() || !controllerRef.compareAndSet(null, created)) {
+                        val initOk = synchronized(controllerLifecycleLock) {
+                            if (closed.get() || !controllerRef.compareAndSet(null, created)) {
+                                false
+                            } else {
+                                created.setCapabilities(capabilities)
+                                runCatching { created.setP2pEnabled(_p2pEnabled.value) }
+                                runCatching { created.setFecMode(_fecMode.value) }
+                                runCatching { created.setPreviewQuality(desiredPreviewQuality.get()) }
+                                synchronized(directPullLock) {
+                                    if (!closed.get() && directVideoPullEnabled.get()) {
+                                        val handle = runCatching { created.enableDirectVideoPull(true).toLong() }.getOrDefault(0L)
+                                        if (!closed.get() && directVideoPullEnabled.get()) {
+                                            _directVideoQueueHandle.value = handle
+                                        }
+                                    }
+                                }
+                                _deviceId.value = created.deviceId()
+                                _pairedHosts.value = created.listPairedHosts()
+                                if (created.transportMode() != FfiTransportMode.FORCE_QUIC) {
+                                    runCatching { created.setTransportMode(FfiTransportMode.FORCE_QUIC) }
+                                }
+                                _transportMode.value = FfiTransportMode.FORCE_QUIC
+                                _sessionState.value = created.state()
+                                val saved = runCatching { created.loadSavedRelayConfig() }.getOrNull()
+                                if (saved != null && (saved.uri.startsWith("rp-udp://") || saved.uri.startsWith("rp-cfg://"))) {
+                                    _savedRelayUri.value = saved.uri
+                                    _savedRelayAddr.value = saved.addr.takeIf { it.isNotBlank() }
+                                    _savedRelayKeyUri.value = saved.keyUri
+                                    _importedRelayConfig.value = saved.config
+                                }
+                                true
+                            }
+                        }
+                        if (!initOk) {
                             cleanupControllerAsync(created)
                             return@withLock null
-                        }
-                        if (closed.get()) {
-                            val detached = controllerRef.getAndSet(null)
-                            if (detached != null) {
-                                cleanupControllerAsync(detached)
-                            }
-                            return@withLock null
-                        }
-                        created.setCapabilities(capabilities)
-                        runCatching { created.setP2pEnabled(_p2pEnabled.value) }
-                        runCatching { created.setFecMode(_fecMode.value) }
-                        runCatching { created.setPreviewQuality(desiredPreviewQuality.get()) }
-                        synchronized(directPullLock) {
-                            if (!closed.get() && directVideoPullEnabled.get()) {
-                                val handle = runCatching { created.enableDirectVideoPull(true).toLong() }.getOrDefault(0L)
-                                if (!closed.get() && directVideoPullEnabled.get()) {
-                                    _directVideoQueueHandle.value = handle
-                                }
-                            }
-                        }
-                        _deviceId.value = created.deviceId()
-                        _pairedHosts.value = created.listPairedHosts()
-                        if (created.transportMode() != FfiTransportMode.FORCE_QUIC) {
-                            runCatching { created.setTransportMode(FfiTransportMode.FORCE_QUIC) }
-                        }
-                        _transportMode.value = FfiTransportMode.FORCE_QUIC
-                        _sessionState.value = created.state()
-                        val saved = runCatching { created.loadSavedRelayConfig() }.getOrNull()
-                        if (saved != null && (saved.uri.startsWith("rp-udp://") || saved.uri.startsWith("rp-cfg://"))) {
-                            _savedRelayUri.value = saved.uri
-                            _savedRelayAddr.value = saved.addr.takeIf { it.isNotBlank() }
-                            _savedRelayKeyUri.value = saved.keyUri
-                            _importedRelayConfig.value = saved.config
                         }
                     } catch (t: Throwable) {
                         if (!closed.get()) {
@@ -1468,11 +1515,10 @@ class RustBridge internal constructor(
             f.isFile && f.name.endsWith(".jpg") && f.length() in 1L..MAX_PREVIEW_PAYLOAD_BYTES.toLong()
         }
             ?: return
-        val current = _hostPreviews.value.toMutableMap()
-        var changed = false
+        val loaded = mutableMapOf<String, HostPreviewUiState>()
         for (file in files) {
             val roomId = file.name.removeSuffix(".jpg")
-            if (roomId in current) continue
+            if (roomId in _hostPreviews.value) continue
             val bytes = runCatching { file.readBytes() }.getOrNull() ?: continue
             val entries = parseHostPreviewContainer(bytes)
             val tiles = entries.mapNotNull { entry ->
@@ -1489,7 +1535,7 @@ class RustBridge internal constructor(
             }
             val firstTile = tiles.firstOrNull() ?: continue
             recordKnownHostMonitors(roomId, tiles.map { it.width to it.height })
-            current[roomId] = HostPreviewUiState(
+            loaded[roomId] = HostPreviewUiState(
                 roomId = roomId,
                 screenState = FfiHostScreenState.UNKNOWN,
                 locked = false,
@@ -1500,17 +1546,33 @@ class RustBridge internal constructor(
                 isCachedFallback = true,
                 monitorPreviews = tiles,
             )
-            changed = true
         }
-        if (changed) {
-            _hostPreviews.value = current
+        if (loaded.isNotEmpty()) {
+            _hostPreviews.update { current ->
+                val merged = current.toMutableMap()
+                for ((roomId, state) in loaded) {
+                    if (roomId !in merged) {
+                        merged[roomId] = state
+                    }
+                }
+                merged
+            }
         }
     }
 
     internal fun applyHostPreviewUpdate(preview: FfiHostPreview) {
         val clearsBitmap = preview.screenState == FfiHostScreenState.SCREEN_OFF ||
             preview.screenState == FfiHostScreenState.PRIVACY_BLACKOUT
-        val prev = _hostPreviews.value[preview.roomId]
+        val incomingCapturedAt = preview.capturedAtMs.toLong()
+        val prevSnapshot = _hostPreviews.value[preview.roomId]
+        if (prevSnapshot != null &&
+            !prevSnapshot.isCachedFallback &&
+            incomingCapturedAt > 0L &&
+            prevSnapshot.capturedAtMs > 0L &&
+            incomingCapturedAt < prevSnapshot.capturedAtMs
+        ) {
+            return
+        }
         val tiles: List<MonitorPreviewTile> = when {
             clearsBitmap -> emptyList()
             preview.jpegBytes.isNotEmpty() && preview.jpegBytes.size <= MAX_PREVIEW_PAYLOAD_BYTES -> {
@@ -1557,38 +1619,66 @@ class RustBridge internal constructor(
                         }
                     }
                 }
-                decodedTiles.ifEmpty { prev?.monitorPreviews.orEmpty() }
+                decodedTiles.ifEmpty { prevSnapshot?.monitorPreviews.orEmpty() }
             }
             preview.screenState == FfiHostScreenState.LOCKED ->
-                if (prev?.screenState == FfiHostScreenState.LOCKED && !prev.isCachedFallback) {
-                    prev.monitorPreviews.filter { it.isPrimary }.ifEmpty { prev.monitorPreviews.take(1) }
+                if (prevSnapshot?.screenState == FfiHostScreenState.LOCKED && !prevSnapshot.isCachedFallback) {
+                    prevSnapshot.monitorPreviews.filter { it.isPrimary }.ifEmpty { prevSnapshot.monitorPreviews.take(1) }
                 } else {
                     emptyList()
                 }
-            else -> prev?.monitorPreviews.orEmpty()
+            else -> prevSnapshot?.monitorPreviews.orEmpty()
         }
-        val decoded: ImageBitmap? = when {
-            clearsBitmap -> null
-            tiles.isNotEmpty() -> tiles.firstOrNull { it.isPrimary }?.bitmap ?: tiles.first().bitmap
-            preview.screenState == FfiHostScreenState.LOCKED ->
-                if (prev?.screenState == FfiHostScreenState.LOCKED && !prev.isCachedFallback) prev.bitmap else null
-            else -> prev?.bitmap
-        }
-        val next = HostPreviewUiState(
-            roomId = preview.roomId,
-            screenState = preview.screenState,
-            locked = preview.locked,
-            width = preview.width.toInt(),
-            height = preview.height.toInt(),
-            capturedAtMs = preview.capturedAtMs.toLong(),
-            bitmap = decoded,
-            isCachedFallback = false,
-            monitorPreviews = tiles,
-        )
         if (!preview.locked && preview.screenState != FfiHostScreenState.LOCKED && tiles.isNotEmpty()) {
             recordKnownHostMonitors(preview.roomId, tiles.map { it.width to it.height })
         }
-        _hostPreviews.value = _hostPreviews.value + (preview.roomId to next)
+        _hostPreviews.update { current ->
+            val prev = current[preview.roomId]
+            if (prev != null &&
+                !prev.isCachedFallback &&
+                incomingCapturedAt > 0L &&
+                prev.capturedAtMs > 0L &&
+                incomingCapturedAt < prev.capturedAtMs
+            ) {
+                return@update current
+            }
+            val effectiveTiles = if (tiles.isNotEmpty() || clearsBitmap || preview.screenState == FfiHostScreenState.LOCKED) {
+                tiles
+            } else {
+                prev?.monitorPreviews.orEmpty()
+            }
+            val decoded: ImageBitmap? = when {
+                clearsBitmap -> null
+                effectiveTiles.isNotEmpty() -> effectiveTiles.firstOrNull { it.isPrimary }?.bitmap ?: effectiveTiles.first().bitmap
+                preview.screenState == FfiHostScreenState.LOCKED ->
+                    if (prev?.screenState == FfiHostScreenState.LOCKED && !prev.isCachedFallback) prev.bitmap else null
+                else -> prev?.bitmap
+            }
+            val next = HostPreviewUiState(
+                roomId = preview.roomId,
+                screenState = preview.screenState,
+                locked = preview.locked,
+                width = preview.width.toInt(),
+                height = preview.height.toInt(),
+                capturedAtMs = incomingCapturedAt,
+                bitmap = decoded,
+                isCachedFallback = false,
+                monitorPreviews = effectiveTiles,
+            )
+            val updated = current + (preview.roomId to next)
+            if (updated.size <= MAX_PREVIEW_CACHE_ENTRIES) {
+                updated
+            } else {
+                val onlineIds = _onlineHosts.value.mapTo(HashSet()) { it.roomId }
+                val victim = updated.entries
+                    .filter { it.key != preview.roomId && it.key !in onlineIds }
+                    .minByOrNull { it.value.capturedAtMs }
+                    ?: updated.entries
+                        .filter { it.key != preview.roomId }
+                        .minByOrNull { it.value.capturedAtMs }
+                if (victim != null) updated - victim.key else updated
+            }
+        }
     }
 
     private val directoryWatchListener = object : DirectoryWatcherListener {
@@ -1601,8 +1691,31 @@ class RustBridge internal constructor(
 
         override fun onHostPreview(preview: FfiHostPreview) {
             safeCallback("onHostPreview") {
-                scope.launch {
-                    applyHostPreviewUpdate(preview)
+                pendingPreviews[preview.roomId] = preview
+                if (previewDecodeActive.add(preview.roomId)) {
+                    scope.launch {
+                        try {
+                            while (!closed.get()) {
+                                val next = pendingPreviews.remove(preview.roomId) ?: break
+                                applyHostPreviewUpdate(next)
+                            }
+                        } finally {
+                            previewDecodeActive.remove(preview.roomId)
+                            // Re-kick if a frame arrived right between remove() returning null and clearing active
+                            if (!closed.get() && pendingPreviews.containsKey(preview.roomId) && previewDecodeActive.add(preview.roomId)) {
+                                scope.launch {
+                                    try {
+                                        while (!closed.get()) {
+                                            val late = pendingPreviews.remove(preview.roomId) ?: break
+                                            applyHostPreviewUpdate(late)
+                                        }
+                                    } finally {
+                                        previewDecodeActive.remove(preview.roomId)
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1622,35 +1735,51 @@ class RustBridge internal constructor(
     }
 
     fun startDirectoryWatch() {
-        scope.launch {
-            if (closed.get()) return@launch
-            val ctrl = controller ?: return@launch
-            val cfg = _importedRelayConfig.value ?: return@launch
-            runCatching { ctrl.setPreviewQuality(desiredPreviewQuality.get()) }
-            loadCachedPreviewsIfNeeded()
-            val shouldStart = synchronized(directoryWatchLock) {
-                if (activeWatchRelayConfig == cfg) {
-                    false
-                } else {
-                    activeWatchRelayConfig = cfg
-                    true
-                }
-            }
-            if (!shouldStart) return@launch
-            try {
-                ctrl.startDirectoryWatch(cfg, directoryWatchListener)
-            } catch (t: Throwable) {
-                synchronized(directoryWatchLock) {
-                    if (activeWatchRelayConfig == cfg) {
-                        activeWatchRelayConfig = null
+        val gen = directoryWatchGen.incrementAndGet()
+        directoryWatchJob?.cancel()
+        directoryWatchJob = scope.launch {
+            directoryWatchMutex.withLock {
+                if (closed.get() || directoryWatchGen.get() != gen) return@withLock
+                val ctrl = controller ?: return@withLock
+                val cfg = _importedRelayConfig.value ?: return@withLock
+                runCatching { ctrl.setPreviewQuality(desiredPreviewQuality.get()) }
+                loadCachedPreviewsIfNeeded()
+                val shouldStart = synchronized(directoryWatchLock) {
+                    if (closed.get() || directoryWatchGen.get() != gen) {
+                        false
+                    } else if (activeWatchRelayConfig == cfg) {
+                        false
+                    } else {
+                        activeWatchRelayConfig = cfg
+                        true
                     }
                 }
-                Log.w(TAG, "startDirectoryWatch failed: ${t.message}")
+                if (!shouldStart) return@withLock
+                try {
+                    ctrl.startDirectoryWatch(cfg, directoryWatchListener)
+                    // If stopDirectoryWatch()/close() raced during the FFI call, undo immediately
+                    if (closed.get() || directoryWatchGen.get() != gen) {
+                        synchronized(directoryWatchLock) {
+                            if (activeWatchRelayConfig == cfg) activeWatchRelayConfig = null
+                        }
+                        runCatching { ctrl.stopDirectoryWatch() }
+                    }
+                } catch (t: Throwable) {
+                    synchronized(directoryWatchLock) {
+                        if (activeWatchRelayConfig == cfg) {
+                            activeWatchRelayConfig = null
+                        }
+                    }
+                    Log.w(TAG, "startDirectoryWatch failed: ${t.message}")
+                }
             }
         }
     }
 
     fun stopDirectoryWatch() {
+        directoryWatchGen.incrementAndGet()
+        directoryWatchJob?.cancel()
+        directoryWatchJob = null
         val hadActive = synchronized(directoryWatchLock) {
             val prev = activeWatchRelayConfig != null
             activeWatchRelayConfig = null
@@ -1751,19 +1880,22 @@ class RustBridge internal constructor(
     }
 
     private fun patchOnlineHostLockState(roomId: String, locked: Boolean) {
-        val current = _onlineHosts.value
-        val updated = current.map { h ->
-            if (h.roomId == roomId) {
-                h.copy(
-                    locked = locked,
-                    screenState = if (locked) FfiHostScreenState.LOCKED else FfiHostScreenState.ACTIVE,
-                )
-            } else {
-                h
+        _onlineHosts.update { current ->
+            var changed = false
+            val updated = current.map { h ->
+                if (h.roomId == roomId) {
+                    val targetState = if (locked) FfiHostScreenState.LOCKED else FfiHostScreenState.ACTIVE
+                    if (h.locked != locked || h.screenState != targetState) {
+                        changed = true
+                        h.copy(locked = locked, screenState = targetState)
+                    } else {
+                        h
+                    }
+                } else {
+                    h
+                }
             }
-        }
-        if (updated != current) {
-            _onlineHosts.value = updated
+            if (changed) updated else current
         }
     }
 
@@ -2491,8 +2623,7 @@ class RustBridge internal constructor(
     }
 
     fun requestIdr(reason: FfiIdrReason) {
-        if (closed.get()) return
-        urgentControlChannel.trySend {
+        enqueueSessionUrgentControl {
             controller?.requestIdr(reason)
         }
     }
@@ -2513,8 +2644,7 @@ class RustBridge internal constructor(
 
     /** Queries remote monitors on the urgent control lane. */
     fun requestMonitorList() {
-        if (closed.get()) return
-        urgentControlChannel.trySend {
+        enqueueSessionUrgentControl {
             controller?.requestMonitorList()
         }
     }
@@ -2524,22 +2654,21 @@ class RustBridge internal constructor(
         if (closed.get()) return
         val safeIndex = monitorIndex.coerceAtLeast(0)
         _activeMonitorIndex.value = safeIndex
-        urgentControlChannel.trySend {
+        enqueueSessionUrgentControl {
             controller?.switchMonitor(safeIndex.toUInt())
         }
     }
 
     /** Sends an authenticated E2EE Windows system action (`LockScreen`, `Restart`, `Shutdown`, `UnlockScreen`). */
     fun sendSystemAction(action: FfiSystemAction) {
-        if (closed.get()) return
-        urgentControlChannel.trySend {
+        enqueueSessionUrgentControl {
             try {
                 val activeController = controller
                 if (activeController == null) {
                     if (action is FfiSystemAction.UnlockScreen) {
                         emitHostLockStatusHint("发送解锁指令失败，请检查连接后重试")
                     }
-                    return@trySend
+                    return@enqueueSessionUrgentControl
                 }
                 activeController.sendSystemAction(action)
             } catch (t: Throwable) {
@@ -2728,15 +2857,13 @@ class RustBridge internal constructor(
     }
 
     fun sendDisplayConfig(config: FfiDisplayConfig) {
-        if (closed.get()) return
-        urgentControlChannel.trySend {
+        enqueueSessionUrgentControl {
             controller?.sendDisplayConfig(config)
         }
     }
 
     fun sendQualityConfig(config: FfiQualityConfig) {
-        if (closed.get()) return
-        urgentControlChannel.trySend {
+        enqueueSessionUrgentControl {
             controller?.sendQualityConfig(config)
         }
     }
@@ -2747,16 +2874,21 @@ class RustBridge internal constructor(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
+        // Detach DirectVideoPullThread before tearing down the native queue handle
+        runCatching { directPullDetachHook?.invoke() }
         synchronized(directPullLock) {
             directVideoPullEnabled.set(false)
             _directVideoQueueHandle.value = 0L
         }
         stopDirectoryWatch()
+        pendingPreviews.clear()
         synchronized(networkChangedLock) {
             networkChangedJob?.cancel()
             networkChangedJob = null
         }
-        val ctrl = controllerRef.getAndSet(null)
+        val ctrl = synchronized(controllerLifecycleLock) {
+            controllerRef.getAndSet(null)
+        }
         synchronized(inputQueueLock) {
             for (pending in pendingClickUps.values) {
                 pending.job.cancel()
@@ -2814,7 +2946,11 @@ class RustBridge internal constructor(
             if (!supportsHevc) return@any false
             if (Build.VERSION.SDK_INT < 29) {
                 val lower = info.name.lowercase()
-                if (lower.startsWith("omx.google.") || lower.startsWith("c2.android.")) {
+                if (lower.startsWith("omx.google.") ||
+                    lower.startsWith("c2.android.") ||
+                    lower.contains("swvdec") ||
+                    lower.contains("ffmpeg")
+                ) {
                     return@any false
                 }
             }

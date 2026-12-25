@@ -34,14 +34,19 @@ data class CachedCursorData(
 }
 
 /**
- * Bounded LRU-64 cursor RGBA cache with defensive dimension, byte-length, and hotspot validation.
+ * Bounded LRU cursor RGBA cache (entry count + byte budget) with defensive dimension,
+ * byte-length, and hotspot validation.
  */
 class CursorLruCache(
     val maxEntries: Int = MAX_CACHE_ENTRIES,
+    val maxBytes: Long = MAX_CACHE_BYTES,
 ) {
     companion object {
         const val MAX_CURSOR_DIM = 512
         const val MAX_CACHE_ENTRIES = 64
+        const val MAX_CACHE_BYTES = 6L * 1024L * 1024L
+
+        internal fun byteSizeOf(data: CachedCursorData): Long = data.argbPixels.size.toLong() * 4L
 
         fun validateAndConvert(image: FfiCursorImage): CachedCursorData? {
             val w = image.width.toInt()
@@ -77,16 +82,26 @@ class CursorLruCache(
         }
     }
 
-    private val map = object : LinkedHashMap<ULong, CachedCursorData>(maxEntries, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<ULong, CachedCursorData>?): Boolean {
-            return size > maxEntries
-        }
-    }
+    private val map = LinkedHashMap<ULong, CachedCursorData>(maxEntries.coerceAtLeast(1), 0.75f, true)
+    private var totalBytes: Long = 0L
 
     @Synchronized
     fun put(image: FfiCursorImage): Boolean {
         val converted = validateAndConvert(image) ?: return false
+        val newBytes = byteSizeOf(converted)
+        if (newBytes > maxBytes) return false
+        val prev = map.remove(image.cursorHash)
+        if (prev != null) {
+            totalBytes = (totalBytes - byteSizeOf(prev)).coerceAtLeast(0L)
+        }
         map[image.cursorHash] = converted
+        totalBytes += newBytes
+        val it = map.entries.iterator()
+        while (it.hasNext() && (map.size > maxEntries || totalBytes > maxBytes)) {
+            val eldest = it.next()
+            totalBytes = (totalBytes - byteSizeOf(eldest.value)).coerceAtLeast(0L)
+            it.remove()
+        }
         return true
     }
 
@@ -97,7 +112,13 @@ class CursorLruCache(
     fun size(): Int = map.size
 
     @Synchronized
-    fun clear() = map.clear()
+    fun totalBytes(): Long = totalBytes
+
+    @Synchronized
+    fun clear() {
+        map.clear()
+        totalBytes = 0L
+    }
 }
 
 data class CursorSnapshot(
@@ -173,61 +194,68 @@ class CursorStateModel(
             .coerceAtMost(MAX_OVERRIDE_WINDOW_MS)
     }
 
-    @Synchronized
     fun onCursorImage(image: FfiCursorImage): Boolean {
         val accepted = cache.put(image)
-        if (accepted && image.cursorHash == cursorHash) {
+        val shouldInvalidate = accepted && synchronized(this) { image.cursorHash == cursorHash }
+        if (shouldInvalidate) {
             onInvalidate?.invoke()
         }
         return accepted
     }
 
-    @Synchronized
     fun onCursorState(state: FfiCursorState) {
         val now = clockMs()
-        visible = state.visible
-        cursorHash = state.cursorHash
-        var jumpedTo: Pair<Float, Float>? = null
-        if (!localPositionLocked &&
-            (lastLocalMoveMs == 0L || (now - lastLocalMoveMs) >= currentOverrideWindowMs())
-        ) {
-            val nextX = (state.x.toFloat() / 65535f).coerceIn(0f, 1f)
-            val nextY = (state.y.toFloat() / 65535f).coerceIn(0f, 1f)
-            if (kotlin.math.abs(nextX - normX) > 0.002f || kotlin.math.abs(nextY - normY) > 0.002f) {
-                jumpedTo = nextX to nextY
+        val jumpedTo: Pair<Float, Float>? = synchronized(this) {
+            visible = state.visible
+            cursorHash = state.cursorHash
+            var jump: Pair<Float, Float>? = null
+            if (!localPositionLocked &&
+                (lastLocalMoveMs == 0L || (now - lastLocalMoveMs) >= currentOverrideWindowMs())
+            ) {
+                val nextX = (state.x.toFloat() / 65535f).coerceIn(0f, 1f)
+                val nextY = (state.y.toFloat() / 65535f).coerceIn(0f, 1f)
+                if (kotlin.math.abs(nextX - normX) > 0.002f || kotlin.math.abs(nextY - normY) > 0.002f) {
+                    jump = nextX to nextY
+                }
+                normX = nextX
+                normY = nextY
             }
-            normX = nextX
-            normY = nextY
+            jump
         }
+        // Invoke listeners outside lock to avoid contention with Render/UI onDraw -> snapshot()
         onInvalidate?.invoke()
         jumpedTo?.let { (jx, jy) -> onHostJump?.invoke(jx, jy) }
     }
 
-    @Synchronized
     fun applyLocalDelta(dxNorm: Float, dyNorm: Float) {
         if (!dxNorm.isFinite() || !dyNorm.isFinite()) return
-        normX = (normX + dxNorm).coerceIn(0f, 1f)
-        normY = (normY + dyNorm).coerceIn(0f, 1f)
-        lastLocalMoveMs = clockMs()
+        synchronized(this) {
+            normX = (normX + dxNorm).coerceIn(0f, 1f)
+            normY = (normY + dyNorm).coerceIn(0f, 1f)
+            lastLocalMoveMs = clockMs()
+        }
         onInvalidate?.invoke()
     }
 
-    @Synchronized
     fun applyLocalAbsolute(newNormX: Float, newNormY: Float) {
         if (!newNormX.isFinite() || !newNormY.isFinite()) return
-        normX = newNormX.coerceIn(0f, 1f)
-        normY = newNormY.coerceIn(0f, 1f)
-        lastLocalMoveMs = clockMs()
+        synchronized(this) {
+            normX = newNormX.coerceIn(0f, 1f)
+            normY = newNormY.coerceIn(0f, 1f)
+            lastLocalMoveMs = clockMs()
+        }
         onInvalidate?.invoke()
     }
 
-    @Synchronized
     fun resetForNewSession() {
-        visible = true
-        cursorHash = 0u
-        lastLocalMoveMs = 0L
-        localPositionLocked = false
-        ewmaRttMs = 0.0
+        cache.clear()
+        synchronized(this) {
+            visible = true
+            cursorHash = 0u
+            lastLocalMoveMs = 0L
+            localPositionLocked = false
+            ewmaRttMs = 0.0
+        }
         onInvalidate?.invoke()
     }
 

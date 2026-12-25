@@ -1,5 +1,6 @@
 package com.remotedesktop.client.host
 
+import android.content.ClipData
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -20,17 +21,21 @@ import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
+import dalvik.system.PathClassLoader
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
 import java.lang.reflect.Method
 import java.nio.ByteBuffer
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.max
-import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.system.exitProcess
 
 /**
  * Privileged Android Root daemon executed via `su` + `app_process` from the SAME unified APK.
@@ -53,6 +58,27 @@ object RootHostDaemon {
     private val encoderRebuildNeeded = AtomicBoolean(false)
     private val idrRequested = AtomicBoolean(false)
     private val screenOffRequested = AtomicBoolean(false)
+    private val stateMonitor = Any()
+    private val unlockExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "rp-root-unlock").apply { isDaemon = true }
+    }
+    private val unlocking = AtomicBoolean(false)
+
+    @Volatile
+    private var displayControlLoaded = false
+    @Volatile
+    private var displayControlGetIds: Method? = null
+    @Volatile
+    private var displayControlGetToken: Method? = null
+    @Volatile
+    private var surfaceControlSetPowerMode: Method? = null
+
+    private fun wakeWorkerLoops() {
+        synchronized(stateMonitor) {
+            @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
+            (stateMonitor as Object).notifyAll()
+        }
+    }
 
     private val maxLongEdge = AtomicInteger(1080)
     private val targetFps = AtomicInteger(60)
@@ -78,70 +104,96 @@ object RootHostDaemon {
 
     @JvmStatic
     fun main(args: Array<String>) {
-        if (args.isEmpty()) {
-            System.err.println("RootHostDaemon: missing socket name argument")
-            return
-        }
-        val socketName = args[0]
-        if (args.size >= 2) maxLongEdge.set(args[1].toIntOrNull()?.coerceIn(480, 2560) ?: 1080)
-        if (args.size >= 3) targetFps.set(args[2].toIntOrNull()?.coerceIn(15, 120) ?: 60)
-        if (args.size >= 4) bitrateKbps.set(args[3].toIntOrNull()?.coerceIn(1000, 25000) ?: 6000)
-
+        var exitCode = 0
         try {
-            @Suppress("DEPRECATION")
-            if (Looper.myLooper() == null) Looper.prepareMainLooper()
-        } catch (_: Throwable) {
-            // Best-effort on hidden app_process environment
-        }
-
-        initInputInjector()
-        refreshDisplayMetrics()
-
-        val socket = LocalSocket()
-        try {
-            socket.connect(LocalSocketAddress(socketName, LocalSocketAddress.Namespace.ABSTRACT))
-        } catch (t: Throwable) {
-            System.err.println("RootHostDaemon: socket connect failed: ${t.message}")
-            return
-        }
-
-        val input: InputStream = socket.inputStream
-        val output: OutputStream = socket.outputStream
-        outRef.set(output)
-
-        sendStatus()
-        sendLog("RootHostDaemon ready (${displayWidth.get()}x${displayHeight.get()}, rot=${displayRotation.get()})")
-
-        val encodeThread = Thread({ runEncodeLoop() }, "rp-root-encode").apply {
-            isDaemon = true
-            start()
-        }
-        val previewThread = Thread({ runPreviewLoop() }, "rp-root-preview").apply {
-            isDaemon = true
-            start()
-        }
-        val monitorThread = Thread({ runDisplayMonitorLoop() }, "rp-root-display").apply {
-            isDaemon = true
-            start()
-        }
-
-        try {
-            while (running.get()) {
-                val frame = HostProtocolCodec.readFrame(input) ?: break
-                handleCommand(frame.type, frame.payload)
+            if (args.isEmpty()) {
+                System.err.println("RootHostDaemon: missing socket name argument")
+                exitCode = 1
+                return
             }
-        } catch (t: Throwable) {
-            sendLog("IPC read loop ended: ${t.message}")
+            val socketName = args[0]
+            if (args.size >= 2) maxLongEdge.set(args[1].toIntOrNull()?.coerceIn(480, 2560) ?: 1080)
+            if (args.size >= 3) targetFps.set(args[2].toIntOrNull()?.coerceIn(15, 120) ?: 60)
+            if (args.size >= 4) bitrateKbps.set(args[3].toIntOrNull()?.coerceIn(1000, 25000) ?: 6000)
+            val noncePath = args.getOrNull(4)?.takeIf { it.isNotBlank() }
+
+            try {
+                @Suppress("DEPRECATION")
+                if (Looper.myLooper() == null) Looper.prepareMainLooper()
+            } catch (_: Throwable) {
+                // Best-effort on hidden app_process environment
+            }
+
+            initInputInjector()
+            refreshDisplayMetrics()
+
+            val socket = LocalSocket()
+            try {
+                socket.connect(LocalSocketAddress(socketName, LocalSocketAddress.Namespace.ABSTRACT))
+            } catch (t: Throwable) {
+                System.err.println("RootHostDaemon: socket connect failed: ${t.message}")
+                exitCode = 1
+                return
+            }
+
+            val input: InputStream = socket.inputStream
+            val output: OutputStream = socket.outputStream
+            outRef.set(output)
+
+            if (noncePath != null) {
+                val nonceFile = File(noncePath)
+                val nonce = runCatching { nonceFile.readBytes() }.getOrNull()
+                runCatching { nonceFile.delete() }
+                if (nonce == null || nonce.size != 32) {
+                    System.err.println("RootHostDaemon: invalid auth nonce file")
+                    runCatching { socket.close() }
+                    exitCode = 1
+                    return
+                }
+                sendFrame(HostProtocolCodec.MSG_AUTH_NONCE, nonce)
+            }
+
+            sendStatus()
+            sendLog("RootHostDaemon ready (${displayWidth.get()}x${displayHeight.get()}, rot=${displayRotation.get()})")
+
+            val encodeThread = Thread({ runEncodeLoop() }, "rp-root-encode").apply {
+                isDaemon = true
+                start()
+            }
+            val previewThread = Thread({ runPreviewLoop() }, "rp-root-preview").apply {
+                isDaemon = true
+                start()
+            }
+            val monitorThread = Thread({ runDisplayMonitorLoop() }, "rp-root-display").apply {
+                isDaemon = true
+                start()
+            }
+
+            try {
+                while (running.get()) {
+                    val frame = HostProtocolCodec.readFrame(input) ?: break
+                    handleCommand(frame.type, frame.payload)
+                }
+            } catch (t: Throwable) {
+                sendLog("IPC read loop ended: ${t.message}")
+            } finally {
+                running.set(false)
+                streamingActive.set(false)
+                previewActive.set(false)
+                wakeWorkerLoops()
+                if (screenOffRequested.getAndSet(false)) {
+                    setDisplayPowerMode(POWER_MODE_NORMAL)
+                }
+                encodeThread.interrupt()
+                previewThread.interrupt()
+                monitorThread.interrupt()
+                unlockExecutor.shutdownNow()
+                runCatching { encodeThread.join(500L) }
+                runCatching { socket.close() }
+            }
         } finally {
-            running.set(false)
-            streamingActive.set(false)
-            if (screenOffRequested.getAndSet(false)) {
-                setDisplayPowerMode(POWER_MODE_NORMAL)
-            }
-            encodeThread.interrupt()
-            previewThread.interrupt()
-            monitorThread.interrupt()
-            runCatching { socket.close() }
+            // Ensure Binder/MediaCodec/non-daemon threads can never keep a zombie UID 0 JVM alive
+            exitProcess(exitCode)
         }
     }
 
@@ -196,17 +248,9 @@ object RootHostDaemon {
             }
 
             HostProtocolCodec.CMD_MOUSE_WHEEL -> {
-                val (_, dy) = HostProtocolCodec.decodeMouseWheel(payload)
-                if (dy != 0) {
-                    val w = displayWidth.get().coerceAtLeast(1)
-                    val h = displayHeight.get().coerceAtLeast(1)
-                    val sx = ((mouseNormX.get() / 65535f) * w).roundToInt().coerceIn(40, max(40, w - 40))
-                    val sy = ((mouseNormY.get() / 65535f) * h).roundToInt().coerceIn(120, max(120, h - 120))
-                    val deltaPx = (dy.coerceIn(-480, 480) * (h / 1600f)).roundToInt()
-                    val ey = (sy + deltaPx).coerceIn(80, max(80, h - 80))
-                    if (ey != sy) {
-                        execShell(arrayOf("input", "swipe", "$sx", "$sy", "$sx", "$ey", "120"))
-                    }
+                val (dx, dy) = HostProtocolCodec.decodeMouseWheel(payload)
+                if (dx != 0 || dy != 0) {
+                    injectMouseWheel(dx, dy)
                 }
             }
 
@@ -284,10 +328,18 @@ object RootHostDaemon {
                 handleSystemAction(action, cred)
             }
 
+            HostProtocolCodec.CMD_CLIPBOARD -> {
+                val text = HostProtocolCodec.decodeUtf8(payload)
+                if (text.isNotEmpty()) {
+                    setClipboardText(text)
+                }
+            }
+
             HostProtocolCodec.CMD_PREVIEW_WATCH -> {
                 val pw = HostProtocolCodec.decodePreviewWatch(payload)
                 previewActive.set(pw.active)
                 if (pw.maxBytes > 16_000) previewMaxBytes.set(pw.maxBytes.coerceAtMost(240_000))
+                wakeWorkerLoops()
             }
 
             HostProtocolCodec.CMD_START_STREAM -> {
@@ -295,17 +347,21 @@ object RootHostDaemon {
                 streamingActive.set(true)
                 idrRequested.set(true)
                 encoderRebuildNeeded.set(true)
+                wakeWorkerLoops()
             }
 
             HostProtocolCodec.CMD_STOP_STREAM -> {
                 streamingActive.set(false)
                 touchTracker.clear()
                 mouseLeftDown.set(false)
+                wakeWorkerLoops()
             }
 
             HostProtocolCodec.CMD_SHUTDOWN -> {
                 running.set(false)
                 streamingActive.set(false)
+                previewActive.set(false)
+                wakeWorkerLoops()
             }
         }
     }
@@ -331,35 +387,61 @@ object RootHostDaemon {
             }
 
             HostProtocolCodec.ACTION_UNLOCK -> {
-                Thread {
-                    runCatching {
+                if (!unlocking.compareAndSet(false, true)) return
+                unlockExecutor.execute {
+                    try {
                         setDisplayPowerMode(POWER_MODE_NORMAL)
                         injectKeyTap(HostProtocolCodec.VkToAndroidKeyMapper.KEYCODE_WAKEUP)
                         Thread.sleep(300)
-                        val w = displayWidth.get().coerceAtLeast(1)
-                        val h = displayHeight.get().coerceAtLeast(1)
-                        execShell(arrayOf("input", "swipe", "${w / 2}", "${(h * 0.82f).toInt()}", "${w / 2}", "${(h * 0.25f).toInt()}", "220"))
+                        injectTouchSwipe(
+                            startNormX = 32768,
+                            startNormY = (0.82f * 65535f).toInt(),
+                            endNormX = 32768,
+                            endNormY = (0.25f * 65535f).toInt(),
+                            durationMs = 220L,
+                        )
                         Thread.sleep(350)
                         if (cred.isNotEmpty()) {
-                            injectUnicodeText(cred)
+                            // Never copy lockscreen credentials into the global clipboard
+                            injectAsciiKeysOnly(cred)
                             Thread.sleep(150)
                             injectKeyTap(HostProtocolCodec.VkToAndroidKeyMapper.KEYCODE_ENTER)
                         }
                         Thread.sleep(400)
                         sendStatus()
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                    } catch (t: Throwable) {
+                        sendLog("Unlock action failed: ${t.message}")
+                    } finally {
+                        unlocking.set(false)
                     }
-                }.start()
+                }
             }
         }
     }
 
     private fun runDisplayMonitorLoop() {
         while (running.get()) {
+            if (!streamingActive.get() && !previewActive.get()) {
+                synchronized(stateMonitor) {
+                    if (running.get() && !streamingActive.get() && !previewActive.get()) {
+                        try {
+                            @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
+                            (stateMonitor as Object).wait()
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                    }
+                }
+                continue
+            }
             try {
                 Thread.sleep(500)
             } catch (_: InterruptedException) {
                 break
             }
+            if (!streamingActive.get() && !previewActive.get()) continue
             val prevW = displayWidth.get()
             val prevH = displayHeight.get()
             val prevRot = displayRotation.get()
@@ -374,10 +456,15 @@ object RootHostDaemon {
     private fun runEncodeLoop() {
         while (running.get()) {
             if (!streamingActive.get()) {
-                try {
-                    Thread.sleep(80)
-                } catch (_: InterruptedException) {
-                    break
+                synchronized(stateMonitor) {
+                    if (running.get() && !streamingActive.get()) {
+                        try {
+                            @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
+                            (stateMonitor as Object).wait()
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                    }
                 }
                 continue
             }
@@ -400,11 +487,11 @@ object RootHostDaemon {
             val swRunning = AtomicBoolean(false)
 
             try {
-                val format = MediaFormat.createVideoFormat(mime, encW, encH).apply {
+                val baseFormat = MediaFormat.createVideoFormat(mime, encW, encH).apply {
                     setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                     setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
                     setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 5)
                     setInteger(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000)
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         setInteger(MediaFormat.KEY_PRIORITY, 0)
@@ -413,7 +500,42 @@ object RootHostDaemon {
                 }
 
                 codec = MediaCodec.createEncoderByType(mime)
-                codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                val encInfo = runCatching { codec.codecInfo }.getOrNull()
+                val encNameLower = encInfo?.name?.lowercase().orEmpty()
+                val supportsCbr = runCatching {
+                    encInfo?.getCapabilitiesForType(mime)?.encoderCapabilities
+                        ?.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR) == true
+                }.getOrDefault(false)
+
+                val tunedFormat = MediaFormat.createVideoFormat(mime, encW, encH).apply {
+                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                    setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 5)
+                    setInteger(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        setInteger(MediaFormat.KEY_PRIORITY, 0)
+                    }
+                    runCatching { setInteger(MediaFormat.KEY_LATENCY, 1) }
+                    runCatching { setInteger(MediaFormat.KEY_OPERATING_RATE, fps) }
+                    if (supportsCbr) {
+                        runCatching {
+                            setInteger(
+                                MediaFormat.KEY_BITRATE_MODE,
+                                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR,
+                            )
+                        }
+                    }
+                    if (encNameLower.contains("qti") || encNameLower.contains("qcom")) {
+                        runCatching { setInteger("vendor.qti-ext-enc-low-latency.enable", 1) }
+                    }
+                }
+                try {
+                    codec.configure(tunedFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                } catch (_: Throwable) {
+                    // Fallback without vendor/CBR/operating-rate hints on strict encoders
+                    codec.configure(baseFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                }
                 inputSurface = codec.createInputSurface()
                 codec.start()
 
@@ -514,6 +636,7 @@ object RootHostDaemon {
             } finally {
                 swRunning.set(false)
                 swThread?.interrupt()
+                runCatching { swThread?.join(500L) }
                 runCatching { vDisplay?.release() }
                 runCatching { codec?.stop() }
                 runCatching { codec?.release() }
@@ -524,6 +647,19 @@ object RootHostDaemon {
 
     private fun runPreviewLoop() {
         while (running.get()) {
+            if (!previewActive.get() || streamingActive.get()) {
+                synchronized(stateMonitor) {
+                    if (running.get() && (!previewActive.get() || streamingActive.get())) {
+                        try {
+                            @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
+                            (stateMonitor as Object).wait()
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                    }
+                }
+                continue
+            }
             try {
                 Thread.sleep(1500)
             } catch (_: InterruptedException) {
@@ -580,49 +716,11 @@ object RootHostDaemon {
     }
 
     /**
-     * 3-tier virtual display setup for Android 8-16 compatibility:
-     * 1. `SurfaceControl.createDisplay` + `Transaction`
-     * 2. `DisplayManager.createVirtualDisplay(String, int, int, int, Surface)` reflection (scrcpy v3 path)
-     * 3. Returns null -> caller uses `screencap -p` -> Surface software fallback
+     * SDK 36-compatible virtual display creation (removed `SurfaceControl.createDisplay` dropped):
+     * 1. `DisplayManager.createVirtualDisplay(String, int, int, int, Surface)` (verified on SDK 36)
+     * 2. Returns null -> caller uses `screencap -p` -> Surface software fallback
      */
     private fun createVirtualDisplay(width: Int, height: Int, surface: Surface): VirtualDisplayHandle? {
-        // Tier 1: SurfaceControl.createDisplay
-        runCatching {
-            val scCls = Class.forName("android.view.SurfaceControl")
-            val createDisplay = scCls.getMethod("createDisplay", String::class.java, Boolean::class.javaPrimitiveType)
-            val displayToken = createDisplay.invoke(null, "relay-android-host", false) as IBinder
-            val openTx = scCls.getMethod("openTransaction")
-            val closeTx = scCls.getMethod("closeTransaction")
-            val setSurface = scCls.getMethod("setDisplaySurface", IBinder::class.java, Surface::class.java)
-            val setProjection = scCls.getMethod(
-                "setDisplayProjection",
-                IBinder::class.java,
-                Int::class.javaPrimitiveType,
-                Rect::class.java,
-                Rect::class.java,
-            )
-            val setLayerStack = scCls.getMethod("setDisplayLayerStack", IBinder::class.java, Int::class.javaPrimitiveType)
-            val srcW = displayWidth.get()
-            val srcH = displayHeight.get()
-
-            openTx.invoke(null)
-            try {
-                setSurface.invoke(null, displayToken, surface)
-                setProjection.invoke(null, displayToken, 0, Rect(0, 0, srcW, srcH), Rect(0, 0, width, height))
-                setLayerStack.invoke(null, displayToken, 0)
-            } finally {
-                closeTx.invoke(null)
-            }
-
-            val destroyDisplay = scCls.getMethod("destroyDisplay", IBinder::class.java)
-            return object : VirtualDisplayHandle {
-                override fun release() {
-                    runCatching { destroyDisplay.invoke(null, displayToken) }
-                }
-            }
-        }
-
-        // Tier 2: DisplayManager.createVirtualDisplay (Android 14/15/16 scrcpy v3 path)
         runCatching {
             val dmCls = Class.forName("android.hardware.display.DisplayManager")
             val method = dmCls.getMethod(
@@ -642,7 +740,6 @@ object RootHostDaemon {
                 }
             }
         }
-
         return null
     }
 
@@ -731,64 +828,186 @@ object RootHostDaemon {
         }
     }
 
-    private fun injectUnicodeText(text: String) {
-        val asciiSafe = text.all { it.code in 0x20..0x7E }
-        if (asciiSafe) {
-            val kcm = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD)
-            val events = kcm.getEvents(text.toCharArray())
-            if (events != null) {
-                for (ev in events) {
-                    ev.source = InputDevice.SOURCE_KEYBOARD
-                    injectEvent(ev)
-                }
-                return
-            }
-        }
-        // Fallback for CJK / Unicode: set clipboard via `cmd clipboard` and paste
-        runCatching {
-            val ok = execShell(arrayOf("cmd", "clipboard", "set", "text", text))
-            if (ok) {
-                Thread.sleep(60)
-                injectKeyTap(HostProtocolCodec.VkToAndroidKeyMapper.KEYCODE_PASTE)
-            }
+    private fun injectMouseWheel(dx: Int, dy: Int) {
+        val w = displayWidth.get().coerceAtLeast(1)
+        val h = displayHeight.get().coerceAtLeast(1)
+        val px = (mouseNormX.get().coerceIn(0, 65535) / 65535f) * (w - 1).coerceAtLeast(0)
+        val py = (mouseNormY.get().coerceIn(0, 65535) / 65535f) * (h - 1).coerceAtLeast(0)
+        val now = SystemClock.uptimeMillis()
+        val props = arrayOf(
+            MotionEvent.PointerProperties().apply {
+                id = 0
+                toolType = MotionEvent.TOOL_TYPE_MOUSE
+            },
+        )
+        val coords = arrayOf(
+            MotionEvent.PointerCoords().apply {
+                x = px
+                y = py
+                setAxisValue(MotionEvent.AXIS_HSCROLL, (dx.coerceIn(-480, 480) / 120f))
+                setAxisValue(MotionEvent.AXIS_VSCROLL, (dy.coerceIn(-480, 480) / 120f))
+            },
+        )
+        val ev = MotionEvent.obtain(
+            now,
+            now,
+            MotionEvent.ACTION_SCROLL,
+            1,
+            props,
+            coords,
+            0,
+            0,
+            1.0f,
+            1.0f,
+            0,
+            0,
+            InputDevice.SOURCE_MOUSE,
+            0,
+        )
+        try {
+            injectEvent(ev)
+        } finally {
+            ev.recycle()
         }
     }
 
-    private fun setDisplayPowerMode(mode: Int) {
-        // Android 14+ DisplayControl
-        val ok14 = runCatching {
-            val dcCls = Class.forName("com.android.server.display.DisplayControl")
-            val getIds = dcCls.getMethod("getPhysicalDisplayIds")
-            val getToken = dcCls.getMethod("getPhysicalDisplayToken", Long::class.javaPrimitiveType)
-            val scCls = Class.forName("android.view.SurfaceControl")
-            val setMode = scCls.getMethod("setDisplayPowerMode", IBinder::class.java, Int::class.javaPrimitiveType)
-            val ids = getIds.invoke(null) as LongArray
-            for (id in ids) {
-                val token = getToken.invoke(null, id) as? IBinder ?: continue
-                setMode.invoke(null, token, mode)
-            }
-            true
-        }.getOrDefault(false)
-        if (ok14) return
+    private fun injectTouchSwipe(startNormX: Int, startNormY: Int, endNormX: Int, endNormY: Int, durationMs: Long) {
+        val downTime = SystemClock.uptimeMillis()
+        injectSingleTouch(MotionEvent.ACTION_DOWN, downTime, startNormX, startNormY)
+        val steps = 8
+        val stepSleep = (durationMs / steps).coerceAtLeast(10L)
+        for (i in 1..steps) {
+            Thread.sleep(stepSleep)
+            val t = i.toFloat() / steps.toFloat()
+            val nx = (startNormX + (endNormX - startNormX) * t).roundToInt().coerceIn(0, 65535)
+            val ny = (startNormY + (endNormY - startNormY) * t).roundToInt().coerceIn(0, 65535)
+            injectSingleTouch(MotionEvent.ACTION_MOVE, downTime, nx, ny)
+        }
+        injectSingleTouch(MotionEvent.ACTION_UP, downTime, endNormX, endNormY)
+    }
 
-        // Android 10-13 SurfaceControl
-        runCatching {
-            val scCls = Class.forName("android.view.SurfaceControl")
-            val setMode = scCls.getMethod("setDisplayPowerMode", IBinder::class.java, Int::class.javaPrimitiveType)
-            val getIds = scCls.getMethod("getPhysicalDisplayIds")
-            val getToken = scCls.getMethod("getPhysicalDisplayToken", Long::class.javaPrimitiveType)
-            val ids = getIds.invoke(null) as LongArray
-            for (id in ids) {
-                val token = getToken.invoke(null, id) as? IBinder ?: continue
-                setMode.invoke(null, token, mode)
+    private fun injectAsciiKeysOnly(text: String): Boolean {
+        if (!text.all { it.code in 0x20..0x7E }) return false
+        val kcm = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD)
+        val events = kcm.getEvents(text.toCharArray()) ?: return false
+        for (ev in events) {
+            ev.source = InputDevice.SOURCE_KEYBOARD
+            injectEvent(ev)
+        }
+        return true
+    }
+
+    private fun injectUnicodeText(text: String) {
+        if (injectAsciiKeysOnly(text)) return
+        // CJK / Unicode user text: set clipboard via IClipboard Binder (fallback to cmd clipboard on pre-34) and paste
+        if (setClipboardText(text)) {
+            Thread.sleep(60)
+            injectKeyTap(HostProtocolCodec.VkToAndroidKeyMapper.KEYCODE_PASTE)
+        }
+    }
+
+    private fun setClipboardText(text: String): Boolean {
+        val binderOk = runCatching {
+            val smCls = Class.forName("android.os.ServiceManager")
+            val getService = smCls.getMethod("getService", String::class.java)
+            val binder = getService.invoke(null, "clipboard") as? IBinder ?: return@runCatching false
+            val stubCls = Class.forName("android.content.IClipboard\$Stub")
+            val asInterface = stubCls.getMethod("asInterface", IBinder::class.java)
+            val iClipboard = asInterface.invoke(null, binder) ?: return@runCatching false
+            val clip = ClipData.newPlainText("relay", text)
+            val callingPkg = "com.android.shell"
+            val methods = iClipboard.javaClass.methods.filter { it.name == "setPrimaryClip" }
+            for (m in methods) {
+                val p = m.parameterTypes
+                val args: Array<Any?> = when {
+                    p.size == 2 && p[0] == ClipData::class.java && p[1] == String::class.java ->
+                        arrayOf(clip, callingPkg)
+                    p.size == 3 && p[0] == ClipData::class.java && p[1] == String::class.java && p[2] == Int::class.javaPrimitiveType ->
+                        arrayOf(clip, callingPkg, 0)
+                    p.size == 4 && p[0] == ClipData::class.java && p[1] == String::class.java && p[2] == String::class.java && p[3] == Int::class.javaPrimitiveType ->
+                        arrayOf(clip, callingPkg, null, 0)
+                    p.size == 5 && p[0] == ClipData::class.java && p[1] == String::class.java && p[2] == String::class.java && p[3] == Int::class.javaPrimitiveType && p[4] == Int::class.javaPrimitiveType ->
+                        arrayOf(clip, callingPkg, null, 0, 0)
+                    else -> continue
+                }
+                m.invoke(iClipboard, *args)
+                return@runCatching true
             }
-        }.onFailure {
+            false
+        }.getOrDefault(false)
+        if (binderOk) return true
+        // Fallback only on older Android where `cmd clipboard` exists
+        if (Build.VERSION.SDK_INT < 34) {
+            return execShell(arrayOf("cmd", "clipboard", "set", "text", text))
+        }
+        return false
+    }
+
+    private fun ensureDisplayControlLoaded(): Boolean {
+        if (displayControlLoaded) return displayControlGetIds != null && displayControlGetToken != null && surfaceControlSetPowerMode != null
+        synchronized(this) {
+            if (displayControlLoaded) return displayControlGetIds != null && displayControlGetToken != null && surfaceControlSetPowerMode != null
             runCatching {
                 val scCls = Class.forName("android.view.SurfaceControl")
-                val getBuiltIn = scCls.getMethod("getBuiltInDisplay", Int::class.javaPrimitiveType)
+                surfaceControlSetPowerMode = scCls.getMethod("setDisplayPowerMode", IBinder::class.java, Int::class.javaPrimitiveType)
+                val dcCls = runCatching {
+                    Class.forName("com.android.server.display.DisplayControl")
+                }.getOrElse {
+                    // Android 14–16 keeps DisplayControl inside services.jar (SYSTEMSERVERCLASSPATH)
+                    runCatching { System.loadLibrary("android_servers") }
+                    val loader = PathClassLoader(
+                        "/system/framework/services.jar",
+                        RootHostDaemon::class.java.classLoader,
+                    )
+                    Class.forName("com.android.server.display.DisplayControl", true, loader)
+                }
+                displayControlGetIds = dcCls.getMethod("getPhysicalDisplayIds")
+                displayControlGetToken = dcCls.getMethod("getPhysicalDisplayToken", Long::class.javaPrimitiveType)
+            }.onFailure { t ->
+                sendLog("DisplayControl unavailable: ${t.message}")
+            }
+            displayControlLoaded = true
+        }
+        return displayControlGetIds != null && displayControlGetToken != null && surfaceControlSetPowerMode != null
+    }
+
+    private fun setDisplayPowerMode(mode: Int) {
+        // Android 14–16 DisplayControl (loaded from /system/framework/services.jar)
+        if (ensureDisplayControlLoaded()) {
+            val ok14 = runCatching {
+                val getIds = displayControlGetIds ?: return@runCatching false
+                val getToken = displayControlGetToken ?: return@runCatching false
+                val setMode = surfaceControlSetPowerMode ?: return@runCatching false
+                val ids = getIds.invoke(null) as LongArray
+                for (id in ids) {
+                    val token = getToken.invoke(null, id) as? IBinder ?: continue
+                    setMode.invoke(null, token, mode)
+                }
+                ids.isNotEmpty()
+            }.getOrDefault(false)
+            if (ok14) return
+        }
+
+        // Legacy Android 10–13 SurfaceControl fallback (removed in SDK 36)
+        if (Build.VERSION.SDK_INT < 34) {
+            runCatching {
+                val scCls = Class.forName("android.view.SurfaceControl")
                 val setMode = scCls.getMethod("setDisplayPowerMode", IBinder::class.java, Int::class.javaPrimitiveType)
-                val token = getBuiltIn.invoke(null, 0) as? IBinder ?: return@onFailure
-                setMode.invoke(null, token, mode)
+                val getIds = scCls.getMethod("getPhysicalDisplayIds")
+                val getToken = scCls.getMethod("getPhysicalDisplayToken", Long::class.javaPrimitiveType)
+                val ids = getIds.invoke(null) as LongArray
+                for (id in ids) {
+                    val token = getToken.invoke(null, id) as? IBinder ?: continue
+                    setMode.invoke(null, token, mode)
+                }
+            }.onFailure {
+                runCatching {
+                    val scCls = Class.forName("android.view.SurfaceControl")
+                    val getBuiltIn = scCls.getMethod("getBuiltInDisplay", Int::class.javaPrimitiveType)
+                    val setMode = scCls.getMethod("setDisplayPowerMode", IBinder::class.java, Int::class.javaPrimitiveType)
+                    val token = getBuiltIn.invoke(null, 0) as? IBinder ?: return@onFailure
+                    setMode.invoke(null, token, mode)
+                }
             }
         }
     }
@@ -832,32 +1051,122 @@ object RootHostDaemon {
     }
 
     private fun captureScreencapBitmap(): Bitmap? {
-        return runCatching {
-            val proc = ProcessBuilder("screencap", "-p").start()
-            val bytes = proc.inputStream.readBytes()
-            proc.waitFor()
+        var proc: Process? = null
+        return try {
+            proc = ProcessBuilder("screencap", "-p").redirectErrorStream(false).start()
+            val out = ByteArrayOutputStream()
+            val drain = Thread({
+                runCatching {
+                    val buf = ByteArray(16 * 1024)
+                    val ins = proc.inputStream
+                    while (out.size() < 16 * 1024 * 1024) {
+                        val n = ins.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                    }
+                }
+            }, "rp-root-screencap-drain").apply {
+                isDaemon = true
+                start()
+            }
+            val finished = proc.waitFor(5, TimeUnit.SECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+                runCatching { proc.waitFor(500, TimeUnit.MILLISECONDS) }
+                return null
+            }
+            drain.join(300L)
+            val bytes = out.toByteArray()
             if (bytes.size > 16) BitmapFactory.decodeByteArray(bytes, 0, bytes.size) else null
-        }.getOrNull()
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { proc?.inputStream?.close() }
+            runCatching { proc?.outputStream?.close() }
+            runCatching { proc?.errorStream?.close() }
+        }
     }
 
-    private fun execShell(cmd: Array<String>): Boolean = runCatching {
-        val p = ProcessBuilder(*cmd).redirectErrorStream(true).start()
-        p.inputStream.close()
-        p.waitFor() == 0
-    }.getOrDefault(false)
+    private fun execShell(cmd: Array<String>, timeoutMs: Long = 5_000L): Boolean {
+        var p: Process? = null
+        return try {
+            p = ProcessBuilder(*cmd).redirectErrorStream(true).start()
+            // Drain instead of closing early to prevent SIGPIPE in child
+            val drain = Thread({
+                runCatching {
+                    val buf = ByteArray(1024)
+                    while (p.inputStream.read(buf) >= 0) {
+                        // discard
+                    }
+                }
+            }, "rp-root-sh-drain").apply {
+                isDaemon = true
+                start()
+            }
+            val finished = p.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+            if (!finished) {
+                p.destroyForcibly()
+                runCatching { p.waitFor(500, TimeUnit.MILLISECONDS) }
+                false
+            } else {
+                drain.join(200L)
+                p.exitValue() == 0
+            }
+        } catch (_: Throwable) {
+            false
+        } finally {
+            runCatching { p?.inputStream?.close() }
+            runCatching { p?.outputStream?.close() }
+            runCatching { p?.errorStream?.close() }
+        }
+    }
 
-    private fun execShellOutput(cmd: Array<String>): String = runCatching {
-        val p = ProcessBuilder(*cmd).redirectErrorStream(true).start()
-        val s = p.inputStream.bufferedReader().readText()
-        p.waitFor()
-        s
-    }.getOrDefault("")
+    private fun execShellOutput(cmd: Array<String>, timeoutMs: Long = 5_000L): String {
+        var p: Process? = null
+        return try {
+            p = ProcessBuilder(*cmd).redirectErrorStream(true).start()
+            val sb = StringBuilder()
+            val drain = Thread({
+                runCatching {
+                    p.inputStream.bufferedReader().use { r ->
+                        val buf = CharArray(1024)
+                        var total = 0
+                        while (total < 256 * 1024) {
+                            val n = r.read(buf)
+                            if (n <= 0) break
+                            synchronized(sb) { sb.append(buf, 0, n) }
+                            total += n
+                        }
+                    }
+                }
+            }, "rp-root-shout-drain").apply {
+                isDaemon = true
+                start()
+            }
+            val finished = p.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+            if (!finished) {
+                p.destroyForcibly()
+                runCatching { p.waitFor(500, TimeUnit.MILLISECONDS) }
+                ""
+            } else {
+                drain.join(200L)
+                synchronized(sb) { sb.toString() }
+            }
+        } catch (_: Throwable) {
+            ""
+        } finally {
+            runCatching { p?.inputStream?.close() }
+            runCatching { p?.outputStream?.close() }
+            runCatching { p?.errorStream?.close() }
+        }
+    }
 
     private fun computeEncodeDims(srcW: Int, srcH: Int, maxEdge: Int): Pair<Int, Int> {
         val longEdge = max(srcW, srcH)
         val scale = if (longEdge > maxEdge) maxEdge.toFloat() / longEdge else 1f
-        val ew = ((srcW * scale).roundToInt() and 1.inv()).coerceAtLeast(2)
-        val eh = ((srcH * scale).roundToInt() and 1.inv()).coerceAtLeast(2)
+        val minDim = if (maxEdge >= 128 && srcW >= 128 && srcH >= 128) 128 else 2
+        val ew = ((srcW * scale).roundToInt() and 1.inv()).coerceAtLeast(minDim)
+        val eh = ((srcH * scale).roundToInt() and 1.inv()).coerceAtLeast(minDim)
         return ew to eh
     }
 

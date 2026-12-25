@@ -13,12 +13,17 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.remotedesktop.client.MainActivity
 import java.io.File
 import java.io.OutputStream
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.UUID
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -27,6 +32,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -50,7 +56,8 @@ import uniffi.core_client_ffi.parseRelayConfig
  * Foreground service (`specialUse`) hosting the Android Root Host inside the same unified APK.
  *
  * Bridges Rust's [AndroidHostController] (Noise-IKpsk2 0-RTT directory + E2EE session host) with
- * the privileged `su` + `app_process` [RootHostDaemon] over an abstract [LocalServerSocket].
+ * the privileged `su` + `app_process` [RootHostDaemon] over a UID-0-verified, nonce-authenticated
+ * [LocalServerSocket].
  */
 class AndroidHostService : Service(), HostEventListener {
     companion object {
@@ -60,7 +67,17 @@ class AndroidHostService : Service(), HostEventListener {
         const val ACTION_STOP_HOST = "com.remotedesktop.client.host.STOP_HOST"
         const val ACTION_RESTART_CONTROLLER = "com.remotedesktop.client.host.RESTART_CONTROLLER"
         private const val MAX_DAEMON_RESTARTS = 5
+        private const val ACCEPT_TIMEOUT_MS = 15_000L
+        private const val MAX_ACCEPT_ATTEMPTS = 8
+        private const val AUTH_NONCE_BYTES = 32
+        private const val AUTH_HANDSHAKE_TIMEOUT_MS = 5_000
+        private const val MIN_HEALTHY_UPTIME_MS = 15_000L
+        private const val CMD_CHANNEL_CAPACITY = 512
+        private const val MAX_CLIPBOARD_BYTES = 64 * 1024
+        private const val SHUTDOWN_WRITE_TIMEOUT_MS = 500L
     }
+
+    private data class DaemonCmd(val type: Byte, val payload: ByteArray)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val destroying = AtomicBoolean(false)
@@ -70,18 +87,25 @@ class AndroidHostService : Service(), HostEventListener {
     private val serverSocketRef = AtomicReference<LocalServerSocket?>(null)
     private val daemonProcRef = AtomicReference<Process?>(null)
     private val activeClientRef = AtomicReference<String?>(null)
+    private val cmdChannel = Channel<DaemonCmd>(capacity = CMD_CHANNEL_CAPACITY)
+    private val shutdownExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "rp-host-shutdown").apply { isDaemon = true }
+    }
+    private val secureRandom = SecureRandom()
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var daemonJob: Job? = null
+    private var cmdWriterJob: Job? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
+        AndroidHostManager.ensureLoaded(applicationContext)
         ensureNotificationChannel()
         startForeground(NOTIF_ID, buildNotification("正在启动被控端..."))
-        acquireLocks()
+        cmdWriterJob = scope.launch { drainDaemonCommands() }
         daemonJob = scope.launch { startAll() }
     }
 
@@ -102,14 +126,32 @@ class AndroidHostService : Service(), HostEventListener {
     override fun onDestroy() {
         destroying.set(true)
         daemonJob?.cancel()
-        sendDaemonCmd(HostProtocolCodec.CMD_SHUTDOWN, ByteArray(0))
+        cmdWriterJob?.cancel()
+        cmdChannel.close()
+
+        // Synchronously flush CMD_SHUTDOWN before closing socket / killing daemon
+        val outForShutdown = daemonOutRef.get()
+        if (outForShutdown != null) {
+            val f = shutdownExecutor.submit {
+                runCatching { HostProtocolCodec.writeFrame(outForShutdown, HostProtocolCodec.CMD_SHUTDOWN, ByteArray(0)) }
+            }
+            runCatching { f.get(SHUTDOWN_WRITE_TIMEOUT_MS, TimeUnit.MILLISECONDS) }
+        }
+        shutdownExecutor.shutdownNow()
+
         controllerRef.getAndSet(null)?.let { ctrl ->
             runCatching { ctrl.stop() }
             runCatching { ctrl.close() }
         }
         runCatching { daemonOutRef.getAndSet(null)?.close() }
         runCatching { serverSocketRef.getAndSet(null)?.close() }
-        runCatching { daemonProcRef.getAndSet(null)?.destroyForcibly() }
+        daemonProcRef.getAndSet(null)?.let { proc ->
+            runCatching { proc.destroyForcibly() }
+            runCatching { proc.waitFor(1, TimeUnit.SECONDS) }
+            runCatching { proc.inputStream.close() }
+            runCatching { proc.outputStream.close() }
+            runCatching { proc.errorStream.close() }
+        }
         releaseLocks()
         scope.cancel()
         AndroidHostManager.onServiceState(false, null, "已停止")
@@ -179,12 +221,14 @@ class AndroidHostService : Service(), HostEventListener {
         return runCatching { parseRelayConfig(raw) }.getOrNull()
     }
 
+    private data class DaemonSessionResult(val connected: Boolean, val uptimeMs: Long)
+
     private suspend fun runDaemonSupervisorLoop() {
         var backoffMs = 1_000L
         while (!destroying.get() && scope.isActive) {
-            val started = runSingleDaemonSession()
+            val result = runSingleDaemonSession()
             if (destroying.get()) break
-            if (started) {
+            if (result.connected && result.uptimeMs >= MIN_HEALTHY_UPTIME_MS) {
                 daemonRestarts.set(0)
                 backoffMs = 1_000L
             }
@@ -198,25 +242,61 @@ class AndroidHostService : Service(), HostEventListener {
                 updateNotification("Root 采集异常，请检查授权")
                 break
             }
-            Log.w(TAG, "RootHostDaemon exited; restart $attempt/$MAX_DAEMON_RESTARTS in ${backoffMs}ms")
+            Log.w(TAG, "RootHostDaemon exited (connected=${result.connected}, uptime=${result.uptimeMs}ms); restart $attempt/$MAX_DAEMON_RESTARTS in ${backoffMs}ms")
             delay(backoffMs)
             backoffMs = (backoffMs * 2L).coerceAtMost(10_000L)
         }
     }
 
-    private fun runSingleDaemonSession(): Boolean {
-        val socketName = "rp_host_${UUID.randomUUID().toString().replace("-", "").take(16)}"
-        val server = runCatching { LocalServerSocket(socketName) }.getOrNull() ?: return false
+    private fun preparePrivateIpcDir(): File {
+        val dir = File(filesDir, "host_ipc")
+        if (!dir.exists()) dir.mkdirs()
+        // Enforce 0700 so only this app UID and root (uid=0) can traverse or read nonce files
+        dir.setReadable(false, false)
+        dir.setReadable(true, true)
+        dir.setWritable(false, false)
+        dir.setWritable(true, true)
+        dir.setExecutable(false, false)
+        dir.setExecutable(true, true)
+        return dir
+    }
+
+    private fun writePrivateNonceFile(ipcDir: File, socketName: String, nonce: ByteArray): File {
+        val f = File(ipcDir, "$socketName.nonce")
+        f.writeBytes(nonce)
+        f.setReadable(false, false)
+        f.setReadable(true, true)
+        f.setWritable(false, false)
+        f.setWritable(true, true)
+        return f
+    }
+
+    private fun escapeShellSingleQuoted(value: String): String =
+        value.replace("'", "'\\''")
+
+    private fun runSingleDaemonSession(): DaemonSessionResult {
+        val socketName = "rp_host_${UUID.randomUUID().toString().replace("-", "")}"
+        val expectedNonce = ByteArray(AUTH_NONCE_BYTES).also { secureRandom.nextBytes(it) }
+        val ipcDir = preparePrivateIpcDir()
+        val nonceFile = runCatching { writePrivateNonceFile(ipcDir, socketName, expectedNonce) }.getOrNull()
+            ?: return DaemonSessionResult(false, 0L)
+        val server = runCatching { LocalServerSocket(socketName) }.getOrNull() ?: run {
+            runCatching { nonceFile.delete() }
+            return DaemonSessionResult(false, 0L)
+        }
         serverSocketRef.set(server)
         var clientSocket: LocalSocket? = null
         var proc: Process? = null
         var connected = false
+        var connectedAtMs = 0L
+        val acceptDone = AtomicBoolean(false)
 
         try {
             val st = AndroidHostManager.state.value
-            val apkPath = applicationInfo.sourceDir
-            val cmd = "CLASSPATH='$apkPath' app_process /system/bin ${RootHostDaemon::class.java.name} " +
-                "$socketName ${st.maxLongEdge} ${st.targetFps} ${st.bitrateKbps}"
+            val escapedApk = escapeShellSingleQuoted(applicationInfo.sourceDir)
+            val escapedNoncePath = escapeShellSingleQuoted(nonceFile.absolutePath)
+            val cmd = "CLASSPATH='$escapedApk' exec app_process /system/bin ${RootHostDaemon::class.java.name} " +
+                "$socketName ${st.maxLongEdge} ${st.targetFps} ${st.bitrateKbps} '$escapedNoncePath'"
             proc = ProcessBuilder("su", "-c", cmd)
                 .redirectErrorStream(true)
                 .start()
@@ -224,19 +304,77 @@ class AndroidHostService : Service(), HostEventListener {
 
             // Drain daemon stdout/stderr on helper thread so pipe never stalls
             val procRef = proc
-            scope.launch {
+            val logThread = Thread({
                 runCatching {
-                    procRef.inputStream.bufferedReader().forEachLine { line ->
-                        Log.d(TAG, "[daemon] $line")
+                    procRef.inputStream.bufferedReader().useLines { lines ->
+                        lines.forEach { line -> Log.d(TAG, "[daemon] $line") }
                     }
                 }
+            }, "rp-host-log-drain").apply {
+                isDaemon = true
+                start()
             }
 
-            clientSocket = server.accept()
+            // Race server.accept() against early su/app_process exit and overall timeout
+            val deadlineMs = SystemClock.elapsedRealtime() + ACCEPT_TIMEOUT_MS
+            val acceptWatchdog = Thread({
+                while (!acceptDone.get() && !destroying.get()) {
+                    if (!procRef.isAlive || SystemClock.elapsedRealtime() >= deadlineMs) {
+                        Log.w(TAG, "RootHostDaemon accept aborted (alive=${procRef.isAlive}, destroying=${destroying.get()})")
+                        runCatching { server.close() }
+                        break
+                    }
+                    try {
+                        Thread.sleep(150L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
+            }, "rp-host-accept-watchdog").apply {
+                isDaemon = true
+                start()
+            }
+
+            // Accept loop enforcing peerCredentials.uid == 0 and closing server immediately after root connects
+            var acceptedSocket: LocalSocket? = null
+            var attempts = 0
+            while (!destroying.get() && attempts < MAX_ACCEPT_ATTEMPTS && SystemClock.elapsedRealtime() < deadlineMs) {
+                attempts++
+                val candidate = server.accept()
+                val peerUid = runCatching { candidate.peerCredentials?.uid }.getOrNull()
+                if (peerUid != 0) {
+                    Log.w(TAG, "Rejected unauthorized IPC connection from uid=$peerUid")
+                    runCatching { candidate.close() }
+                    continue
+                }
+                acceptedSocket = candidate
+                break
+            }
+            acceptDone.set(true)
+            acceptWatchdog.interrupt()
+            runCatching { server.close() }
+            serverSocketRef.compareAndSet(server, null)
+
+            clientSocket = acceptedSocket ?: return DaemonSessionResult(false, 0L)
+
+            // Verify 256-bit nonce read from private 0600 file inside 0700 filesDir/host_ipc
+            val input = clientSocket.inputStream
+            clientSocket.soTimeout = AUTH_HANDSHAKE_TIMEOUT_MS
+            val authFrame = HostProtocolCodec.readFrame(input)
+            if (authFrame == null ||
+                authFrame.type != HostProtocolCodec.MSG_AUTH_NONCE ||
+                !MessageDigest.isEqual(authFrame.payload, expectedNonce)
+            ) {
+                Log.w(TAG, "Rejected RootHostDaemon connection due to invalid auth nonce")
+                return DaemonSessionResult(false, 0L)
+            }
+            clientSocket.soTimeout = 0
+            runCatching { nonceFile.delete() }
+
             connected = true
+            connectedAtMs = SystemClock.elapsedRealtime()
             val out = clientSocket.outputStream
             daemonOutRef.set(out)
-            val input = clientSocket.inputStream
 
             if (activeClientRef.get() != null) {
                 sendDaemonCmd(HostProtocolCodec.CMD_START_STREAM, ByteArray(0))
@@ -249,19 +387,33 @@ class AndroidHostService : Service(), HostEventListener {
                 val frame = HostProtocolCodec.readFrame(input) ?: break
                 handleDaemonFrame(frame.type, frame.payload)
             }
+            logThread.interrupt()
         } catch (t: Throwable) {
             if (!destroying.get()) {
                 Log.w(TAG, "Daemon session error: ${t.message}")
             }
         } finally {
+            acceptDone.set(true)
             daemonOutRef.set(null)
             runCatching { clientSocket?.close() }
             runCatching { server.close() }
             serverSocketRef.compareAndSet(server, null)
-            runCatching { proc?.destroyForcibly() }
-            if (proc != null) daemonProcRef.compareAndSet(proc, null)
+            runCatching { nonceFile.delete() }
+            if (proc != null) {
+                runCatching { proc.destroyForcibly() }
+                runCatching { proc.waitFor(1, TimeUnit.SECONDS) }
+                runCatching { proc.inputStream.close() }
+                runCatching { proc.outputStream.close() }
+                runCatching { proc.errorStream.close() }
+                daemonProcRef.compareAndSet(proc, null)
+            }
         }
-        return connected
+        val uptimeMs = if (connected && connectedAtMs > 0L) {
+            (SystemClock.elapsedRealtime() - connectedAtMs).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        return DaemonSessionResult(connected, uptimeMs)
     }
 
     private fun handleDaemonFrame(type: Byte, payload: ByteArray) {
@@ -312,13 +464,15 @@ class AndroidHostService : Service(), HostEventListener {
             HostProtocolCodec.MSG_HOST_STATUS -> {
                 val hs = HostProtocolCodec.decodeHostStatus(payload)
                 val mapped = mapScreenState(hs.screenState)
-                ctrl.updateHostStatus(
-                    width = hs.width.coerceIn(2, 65535).toUShort(),
-                    height = hs.height.coerceIn(2, 65535).toUShort(),
-                    fps = hs.fps.coerceIn(1, 240).toUByte(),
-                    locked = hs.locked,
-                    screenState = mapped,
-                )
+                runCatching {
+                    ctrl.updateHostStatus(
+                        width = hs.width.coerceIn(2, 65535).toUShort(),
+                        height = hs.height.coerceIn(2, 65535).toUShort(),
+                        fps = hs.fps.coerceIn(1, 240).toUByte(),
+                        locked = hs.locked,
+                        screenState = mapped,
+                    )
+                }
                 runCatching {
                     ctrl.sendHostLockState(
                         locked = hs.locked,
@@ -340,10 +494,19 @@ class AndroidHostService : Service(), HostEventListener {
         else -> FfiHostScreenState.ACTIVE
     }
 
+    private suspend fun drainDaemonCommands() {
+        for (cmd in cmdChannel) {
+            if (destroying.get()) break
+            val out = daemonOutRef.get() ?: continue
+            runCatching { HostProtocolCodec.writeFrame(out, cmd.type, cmd.payload) }
+        }
+    }
+
     private fun sendDaemonCmd(type: Byte, payload: ByteArray) {
-        val out = daemonOutRef.get() ?: return
-        scope.launch {
-            runCatching { HostProtocolCodec.writeFrame(out, type, payload) }
+        if (destroying.get() || daemonOutRef.get() == null) return
+        val res = cmdChannel.trySend(DaemonCmd(type, payload))
+        if (res.isFailure) {
+            Log.w(TAG, "Dropped IPC command type=0x${(type.toInt() and 0xFF).toString(16)}: channel full or closed")
         }
     }
 
@@ -362,6 +525,7 @@ class AndroidHostService : Service(), HostEventListener {
             },
         )
         if (prev == null && connectedClient != null) {
+            acquireLocks()
             sendDaemonCmd(HostProtocolCodec.CMD_START_STREAM, ByteArray(0))
             if (AndroidHostManager.state.value.screenOffOnConnect) {
                 sendDaemonCmd(HostProtocolCodec.CMD_SCREEN_POWER, byteArrayOf(0))
@@ -371,6 +535,7 @@ class AndroidHostService : Service(), HostEventListener {
             if (AndroidHostManager.state.value.screenOffOnConnect) {
                 sendDaemonCmd(HostProtocolCodec.CMD_SCREEN_POWER, byteArrayOf(1))
             }
+            releaseLocks()
         }
     }
 
@@ -422,9 +587,12 @@ class AndroidHostService : Service(), HostEventListener {
     }
 
     override fun onClipboard(seqHash: ULong, text: String) {
-        // Best-effort forward to Root daemon clipboard if needed
-        if (text.isNotEmpty()) {
-            Log.d(TAG, "Received clipboard seq=$seqHash len=${text.length}")
+        if (text.isEmpty()) return
+        val bytes = HostProtocolCodec.encodeUtf8(text)
+        if (bytes.size <= MAX_CLIPBOARD_BYTES) {
+            sendDaemonCmd(HostProtocolCodec.CMD_CLIPBOARD, bytes)
+        } else {
+            Log.d(TAG, "Ignoring oversized clipboard seq=$seqHash bytes=${bytes.size}")
         }
     }
 

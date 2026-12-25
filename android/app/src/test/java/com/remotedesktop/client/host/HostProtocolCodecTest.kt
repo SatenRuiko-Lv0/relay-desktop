@@ -147,4 +147,64 @@ class HostProtocolCodecTest {
         assertEquals(HostProtocolCodec.TouchStateTracker.ACTION_UP, opUp2[0].action)
         assertEquals(0, tracker.activeCount())
     }
+
+    @Test
+    fun `duplicate touch down emits move instead of invalid pointer down`() {
+        val tracker = HostProtocolCodec.TouchStateTracker()
+        val firstDown = tracker.process(
+            listOf(HostProtocolCodec.TouchPointData(7, HostProtocolCodec.TOUCH_DOWN, 1000, 2000)),
+            1080,
+            2400,
+            100L,
+        )
+        assertEquals(1, firstDown.size)
+        assertEquals(HostProtocolCodec.TouchStateTracker.ACTION_DOWN, firstDown[0].action)
+
+        // Single-pointer duplicate DOWN must become ACTION_MOVE, never ACTION_POINTER_DOWN
+        val dupSingle = tracker.process(
+            listOf(HostProtocolCodec.TouchPointData(7, HostProtocolCodec.TOUCH_DOWN, 5000, 6000)),
+            1080,
+            2400,
+            110L,
+        )
+        assertEquals(1, dupSingle.size)
+        assertEquals(HostProtocolCodec.TouchStateTracker.ACTION_MOVE, dupSingle[0].action)
+        assertEquals(1, tracker.activeCount())
+
+        // Multi-pointer duplicate DOWN must also emit ACTION_MOVE
+        tracker.process(
+            listOf(HostProtocolCodec.TouchPointData(9, HostProtocolCodec.TOUCH_DOWN, 20000, 30000)),
+            1080,
+            2400,
+            120L,
+        )
+        val dupMulti = tracker.process(
+            listOf(HostProtocolCodec.TouchPointData(9, HostProtocolCodec.TOUCH_DOWN, 25000, 35000)),
+            1080,
+            2400,
+            130L,
+        )
+        assertEquals(1, dupMulti.size)
+        assertEquals(HostProtocolCodec.TouchStateTracker.ACTION_MOVE, dupMulti[0].action)
+        assertEquals(2, tracker.activeCount())
+    }
+
+    @Test
+    fun `clipboard and auth nonce frames roundtrip cleanly`() {
+        val baos = ByteArrayOutputStream()
+        val nonce = ByteArray(32) { it.toByte() }
+        HostProtocolCodec.writeFrame(baos, HostProtocolCodec.MSG_AUTH_NONCE, nonce)
+        HostProtocolCodec.writeFrame(
+            baos,
+            HostProtocolCodec.CMD_CLIPBOARD,
+            HostProtocolCodec.encodeUtf8("hello 你好"),
+        )
+        val bais = ByteArrayInputStream(baos.toByteArray())
+        val auth = HostProtocolCodec.readFrame(bais)!!
+        assertEquals(HostProtocolCodec.MSG_AUTH_NONCE, auth.type)
+        assertArrayEquals(nonce, auth.payload)
+        val clip = HostProtocolCodec.readFrame(bais)!!
+        assertEquals(HostProtocolCodec.CMD_CLIPBOARD, clip.type)
+        assertEquals("hello 你好", HostProtocolCodec.decodeUtf8(clip.payload))
+    }
 }

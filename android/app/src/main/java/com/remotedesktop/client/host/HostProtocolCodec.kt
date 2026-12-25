@@ -26,6 +26,7 @@ object HostProtocolCodec {
     const val MSG_HOST_STATUS: Byte = 0x04
     const val MSG_HEARTBEAT_ACK: Byte = 0x05
     const val MSG_LOG: Byte = 0x06
+    const val MSG_AUTH_NONCE: Byte = 0x07
 
     // Service -> Daemon
     const val CMD_TOUCH: Byte = 0x10
@@ -42,6 +43,7 @@ object HostProtocolCodec {
     const val CMD_PREVIEW_WATCH: Byte = 0x1B
     const val CMD_START_STREAM: Byte = 0x1C
     const val CMD_STOP_STREAM: Byte = 0x1D
+    const val CMD_CLIPBOARD: Byte = 0x1E
     const val CMD_SHUTDOWN: Byte = 0x1F
 
     // Codec tags
@@ -549,40 +551,49 @@ object HostProtocolCodec {
             val w = displayWidth.coerceAtLeast(1).toFloat()
             val h = displayHeight.coerceAtLeast(1).toFloat()
             val ops = ArrayList<TouchDispatchOp>()
+            var needsMove = false
 
             for (pt in points) {
                 val px = (pt.normX.coerceIn(0, 65535) / 65535f) * (w - 1f).coerceAtLeast(0f)
                 val py = (pt.normY.coerceIn(0, 65535) / 65535f) * (h - 1f).coerceAtLeast(0f)
                 when (pt.phase) {
                     TOUCH_DOWN -> {
-                        val wasEmpty = activePointers.isEmpty()
-                        activePointers[pt.id] = PointerSnapshot(pt.id, px, py)
-                        if (wasEmpty) {
-                            currentDownTimeMs = eventTimeMs
-                            ops.add(
-                                TouchDispatchOp(
-                                    action = ACTION_DOWN,
-                                    downTimeMs = currentDownTimeMs,
-                                    eventTimeMs = eventTimeMs,
-                                    pointers = activePointers.values.toList(),
-                                ),
-                            )
+                        if (activePointers.containsKey(pt.id)) {
+                            // Duplicate DOWN for an already-active pointer: treat as MOVE rather
+                            // than emitting an invalid ACTION_POINTER_DOWN (even with 1 pointer).
+                            activePointers[pt.id] = PointerSnapshot(pt.id, px, py)
+                            needsMove = true
                         } else {
-                            val idx = activePointers.keys.indexOf(pt.id)
-                            ops.add(
-                                TouchDispatchOp(
-                                    action = ACTION_POINTER_DOWN or (idx shl ACTION_POINTER_INDEX_SHIFT),
-                                    downTimeMs = currentDownTimeMs,
-                                    eventTimeMs = eventTimeMs,
-                                    pointers = activePointers.values.toList(),
-                                ),
-                            )
+                            val wasEmpty = activePointers.isEmpty()
+                            activePointers[pt.id] = PointerSnapshot(pt.id, px, py)
+                            if (wasEmpty) {
+                                currentDownTimeMs = eventTimeMs
+                                ops.add(
+                                    TouchDispatchOp(
+                                        action = ACTION_DOWN,
+                                        downTimeMs = currentDownTimeMs,
+                                        eventTimeMs = eventTimeMs,
+                                        pointers = activePointers.values.toList(),
+                                    ),
+                                )
+                            } else {
+                                val idx = activePointers.keys.indexOf(pt.id)
+                                ops.add(
+                                    TouchDispatchOp(
+                                        action = ACTION_POINTER_DOWN or (idx shl ACTION_POINTER_INDEX_SHIFT),
+                                        downTimeMs = currentDownTimeMs,
+                                        eventTimeMs = eventTimeMs,
+                                        pointers = activePointers.values.toList(),
+                                    ),
+                                )
+                            }
                         }
                     }
 
                     TOUCH_MOVE -> {
                         if (activePointers.containsKey(pt.id)) {
                             activePointers[pt.id] = PointerSnapshot(pt.id, px, py)
+                            needsMove = true
                         }
                     }
 
@@ -626,7 +637,7 @@ object HostProtocolCodec {
                 }
             }
 
-            if (points.any { it.phase == TOUCH_MOVE } && activePointers.isNotEmpty()) {
+            if (needsMove && activePointers.isNotEmpty()) {
                 ops.add(
                     TouchDispatchOp(
                         action = ACTION_MOVE,

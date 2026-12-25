@@ -39,12 +39,36 @@ internal fun buildOpusCsdLongNs(ns: Long): ByteArray =
 internal interface AudioDecoderAdapter {
     fun queueInput(data: ByteArray, ptsUs: Long): Boolean
     fun drainOutputPcm(): List<ByteArray>
+    /** Zero-copy output drain into [sink]; returns `false` if [sink] reported a fatal write error. */
+    fun drainOutputTo(
+        sink: AudioOutputSink,
+        firstWaitUs: Long,
+        shouldContinue: () -> Boolean,
+    ): Boolean {
+        for (pcm in drainOutputPcm()) {
+            if (!shouldContinue()) return true
+            sink.writePcm16(pcm, shouldContinue)
+        }
+        return true
+    }
     fun flush()
     fun stopAndRelease()
 }
 
 internal interface AudioOutputSink {
     fun writePcm16(data: ByteArray, shouldContinue: () -> Boolean)
+    /** Zero-copy direct `ByteBuffer` write; returns `false` on negative `AudioTrack.write` errors. */
+    fun writePcm16Buffer(
+        buffer: ByteBuffer,
+        size: Int,
+        shouldContinue: () -> Boolean,
+    ): Boolean {
+        val arr = ByteArray(size)
+        val dup = buffer.duplicate()
+        dup.get(arr, 0, size)
+        writePcm16(arr, shouldContinue)
+        return true
+    }
     fun flush()
     fun pause()
     fun play()
@@ -142,6 +166,37 @@ private object AndroidAudioFactory : AudioCodecFactory {
                     return out
                 }
 
+                override fun drainOutputTo(
+                    sink: AudioOutputSink,
+                    firstWaitUs: Long,
+                    shouldContinue: () -> Boolean,
+                ): Boolean {
+                    var waitUs = firstWaitUs
+                    while (shouldContinue()) {
+                        val outIdx = createdCodec.dequeueOutputBuffer(bufInfo, waitUs)
+                        waitUs = 0L
+                        when {
+                            outIdx >= 0 -> {
+                                var ok = true
+                                try {
+                                    val ob = createdCodec.getOutputBuffer(outIdx)
+                                    if (ob != null && bufInfo.size > 0) {
+                                        ob.position(bufInfo.offset)
+                                        ob.limit(bufInfo.offset + bufInfo.size)
+                                        ok = sink.writePcm16Buffer(ob, bufInfo.size, shouldContinue)
+                                    }
+                                } finally {
+                                    createdCodec.releaseOutputBuffer(outIdx, false)
+                                }
+                                if (!ok) return false
+                            }
+                            outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> continue
+                            else -> break
+                        }
+                    }
+                    return true
+                }
+
                 override fun flush() {
                     runCatching { createdCodec.flush() }
                 }
@@ -153,6 +208,38 @@ private object AndroidAudioFactory : AudioCodecFactory {
             }
 
             val sink = object : AudioOutputSink {
+                override fun writePcm16Buffer(
+                    buffer: ByteBuffer,
+                    size: Int,
+                    shouldContinue: () -> Boolean,
+                ): Boolean {
+                    var remaining = size
+                    var stalls = 0
+                    while (remaining > 0 && shouldContinue() && stalls < 15) {
+                        val written = createdTrack.write(
+                            buffer,
+                            remaining,
+                            AudioTrack.WRITE_NON_BLOCKING,
+                        )
+                        if (written > 0) {
+                            remaining -= written
+                            stalls = 0
+                        } else if (written == 0) {
+                            stalls++
+                            try {
+                                Thread.sleep(2L)
+                            } catch (_: InterruptedException) {
+                                Thread.currentThread().interrupt()
+                                break
+                            }
+                        } else {
+                            Log.w("AudioPipeline", "AudioTrack.write(ByteBuffer) failed: $written")
+                            return false
+                        }
+                    }
+                    return true
+                }
+
                 override fun writePcm16(data: ByteArray, shouldContinue: () -> Boolean) {
                     var offset = 0
                     var stalls = 0
@@ -175,6 +262,7 @@ private object AndroidAudioFactory : AudioCodecFactory {
                                 break
                             }
                         } else {
+                            Log.w("AudioPipeline", "AudioTrack.write(ByteArray) failed: $written")
                             break
                         }
                     }
@@ -221,6 +309,9 @@ class AudioPipeline internal constructor(
     companion object {
         private const val TAG = "AudioPipeline"
         internal const val MAX_QUEUED_AUDIO_PACKETS = 8
+        private const val FIRST_OUTPUT_WAIT_US = 2_000L
+        private const val RECREATE_BACKOFF_INITIAL_MS = 100L
+        private const val RECREATE_BACKOFF_MAX_MS = 2_000L
     }
 
     private sealed class AudioItem {
@@ -240,8 +331,6 @@ class AudioPipeline internal constructor(
     @Volatile
     private var activeConfig: FfiAudioConfig? = null
     @Volatile
-    private var activeSink: AudioOutputSink? = null
-    @Volatile
     private var workerThread: Thread? = null
 
     fun start() {
@@ -258,7 +347,7 @@ class AudioPipeline internal constructor(
         activeConfig = config
         if (!running.get()) start()
         synchronized(queueLock) {
-            queue.offerLast(AudioItem.Config(config.sampleRate.toInt(), config.channels.toInt()))
+            enqueueControlLocked(AudioItem.Config(config.sampleRate.toInt(), config.channels.toInt()))
         }
     }
 
@@ -285,10 +374,7 @@ class AudioPipeline internal constructor(
             if (isMuted) {
                 dropAllPacketsLocked()
             }
-            queue.offerLast(AudioItem.MuteChanged(isMuted))
-        }
-        if (isMuted) {
-            runCatching { activeSink?.pause() }
+            enqueueControlLocked(AudioItem.MuteChanged(isMuted))
         }
     }
 
@@ -296,24 +382,43 @@ class AudioPipeline internal constructor(
         activeConfig = null
         synchronized(queueLock) {
             dropAllPacketsLocked()
-            queue.offerLast(AudioItem.Reset)
+            enqueueControlLocked(AudioItem.Reset)
         }
     }
 
     fun stop() {
         stopped.set(true)
-        if (!running.compareAndSet(true, false)) return
+        val t = workerThread
+        if (!running.compareAndSet(true, false)) {
+            synchronized(queueLock) {
+                queue.clear()
+                queuedPackets = 0
+            }
+            return
+        }
         synchronized(queueLock) {
             dropAllPacketsLocked()
-            queue.offerFirst(AudioItem.Shutdown)
+            enqueueControlLocked(AudioItem.Shutdown, front = true)
         }
-        runCatching { activeSink?.pause() }
-        workerThread?.interrupt()
-        runCatching { workerThread?.join(500L) }
+        t?.interrupt()
+        if (t != null && Thread.currentThread() !== t) {
+            runCatching { t.join(500L) }
+        }
         workerThread = null
+        synchronized(queueLock) {
+            queue.clear()
+            queuedPackets = 0
+        }
     }
 
     internal fun queuedPacketCountForTest(): Int = synchronized(queueLock) { queuedPackets }
+
+    private fun enqueueControlLocked(item: AudioItem, front: Boolean = false) {
+        val offered = if (front) queue.offerFirst(item) else queue.offerLast(item)
+        if (offered) return
+        dropOldestPacketLocked()
+        if (front) queue.offerFirst(item) else queue.offerLast(item)
+    }
 
     private fun dropOldestPacketLocked(): Boolean {
         val it = queue.iterator()
@@ -344,17 +449,56 @@ class AudioPipeline internal constructor(
         var curRate = 0
         var curCh = 0
         var ptsUs = 0L
+        var recreateBackoffMs = 0L
+        var nextRecreateAtMs = 0L
 
         fun releaseAll() {
             val d = decoder
             val s = sink
             decoder = null
             sink = null
-            activeSink = null
             curRate = 0
             curCh = 0
             runCatching { d?.stopAndRelease() }
             runCatching { s?.release() }
+        }
+
+        fun ensureDecoderReady(rate: Int, ch: Int, force: Boolean): Boolean {
+            if (decoder != null && curRate == rate && curCh == ch) return true
+            val now = System.nanoTime() / 1_000_000L
+            if (!force && now < nextRecreateAtMs) return false
+            releaseAll()
+            val created = factory.create(rate, ch)
+            return if (created != null) {
+                decoder = created.first
+                sink = created.second
+                curRate = rate
+                curCh = ch
+                recreateBackoffMs = 0L
+                nextRecreateAtMs = 0L
+                if (muted.get()) sink?.pause()
+                true
+            } else {
+                recreateBackoffMs = if (recreateBackoffMs == 0L) {
+                    RECREATE_BACKOFF_INITIAL_MS
+                } else {
+                    (recreateBackoffMs * 2L).coerceAtMost(RECREATE_BACKOFF_MAX_MS)
+                }
+                nextRecreateAtMs = now + recreateBackoffMs
+                Log.w(TAG, "Audio decoder unavailable for ${rate}Hz ${ch}ch; retrying in ${recreateBackoffMs}ms")
+                false
+            }
+        }
+
+        fun scheduleRecreate() {
+            releaseAll()
+            val now = System.nanoTime() / 1_000_000L
+            recreateBackoffMs = if (recreateBackoffMs == 0L) {
+                RECREATE_BACKOFF_INITIAL_MS
+            } else {
+                (recreateBackoffMs * 2L).coerceAtMost(RECREATE_BACKOFF_MAX_MS)
+            }
+            nextRecreateAtMs = now + recreateBackoffMs
         }
 
         try {
@@ -371,6 +515,8 @@ class AudioPipeline internal constructor(
                     is AudioItem.Reset -> {
                         releaseAll()
                         ptsUs = 0L
+                        recreateBackoffMs = 0L
+                        nextRecreateAtMs = 0L
                     }
 
                     is AudioItem.MuteChanged -> {
@@ -386,20 +532,9 @@ class AudioPipeline internal constructor(
                     is AudioItem.Config -> {
                         val rate = item.sampleRate.coerceIn(8_000, 48_000)
                         val ch = item.channels.coerceIn(1, 2)
-                        if (decoder == null || curRate != rate || curCh != ch) {
-                            releaseAll()
-                            val created = factory.create(rate, ch)
-                            if (created != null) {
-                                decoder = created.first
-                                sink = created.second
-                                activeSink = created.second
-                                curRate = rate
-                                curCh = ch
-                                if (muted.get()) sink?.pause()
-                            } else {
-                                Log.w(TAG, "Audio decoder unavailable for ${rate}Hz ${ch}ch")
-                            }
-                        }
+                        recreateBackoffMs = 0L
+                        nextRecreateAtMs = 0L
+                        ensureDecoderReady(rate, ch, force = true)
                     }
 
                     is AudioItem.Packet -> {
@@ -407,26 +542,45 @@ class AudioPipeline internal constructor(
                             queuedPackets = (queuedPackets - 1).coerceAtLeast(0)
                         }
                         if (muted.get()) continue
-                        val d = decoder ?: continue
-                        val s = sink ?: continue
+                        var d = decoder
+                        var s = sink
+                        if (d == null || s == null) {
+                            val cfg = activeConfig ?: continue
+                            if (!ensureDecoderReady(
+                                    cfg.sampleRate.toInt().coerceIn(8_000, 48_000),
+                                    cfg.channels.toInt().coerceIn(1, 2),
+                                    force = false,
+                                )
+                            ) {
+                                continue
+                            }
+                            d = decoder ?: continue
+                            s = sink ?: continue
+                        }
                         runCatching {
                             if (d.queueInput(item.data, ptsUs)) {
                                 ptsUs += 20_000L
                             }
-                            for (pcm in d.drainOutputPcm()) {
-                                if (!muted.get() && running.get()) {
-                                    s.writePcm16(pcm) { !muted.get() && running.get() }
-                                }
+                            val ok = d.drainOutputTo(s, FIRST_OUTPUT_WAIT_US) {
+                                !muted.get() && running.get()
+                            }
+                            if (!ok) {
+                                Log.w(TAG, "AudioTrack write error (e.g. route change); recreating pipeline")
+                                scheduleRecreate()
                             }
                         }.onFailure { t ->
-                            Log.w(TAG, "Audio decode error; resetting pipeline", t)
-                            releaseAll()
+                            Log.w(TAG, "Audio decode error; recreating pipeline", t)
+                            scheduleRecreate()
                         }
                     }
                 }
             }
         } finally {
             releaseAll()
+            running.set(false)
+            if (workerThread === Thread.currentThread()) {
+                workerThread = null
+            }
         }
     }
 }

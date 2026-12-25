@@ -203,4 +203,89 @@ class AudioPipelineTest {
             pipeline.stop()
         }
     }
+
+    @Test
+    fun `restarts cleanly after stop and recovers from sink write errors and decode exceptions`() {
+        val createdCount = AtomicInteger(0)
+        val failFirstWrite = java.util.concurrent.atomic.AtomicBoolean(true)
+        val throwOnSecondDecode = java.util.concurrent.atomic.AtomicBoolean(true)
+        val writesOk = AtomicInteger(0)
+        val callerThreadPaused = java.util.concurrent.atomic.AtomicBoolean(false)
+        val mainTestThread = Thread.currentThread()
+
+        val pipeline = AudioPipeline { _, _ ->
+            val idx = createdCount.getAndIncrement()
+            val decoder = object : AudioDecoderAdapter {
+                override fun queueInput(data: ByteArray, ptsUs: Long): Boolean {
+                    if (idx == 1 && throwOnSecondDecode.compareAndSet(true, false)) {
+                        throw IllegalStateException("codec died")
+                    }
+                    return true
+                }
+
+                override fun drainOutputPcm(): List<ByteArray> = listOf(byteArrayOf(1, 2))
+
+                override fun drainOutputTo(
+                    sink: AudioOutputSink,
+                    firstWaitUs: Long,
+                    shouldContinue: () -> Boolean,
+                ): Boolean {
+                    if (idx == 0 && failFirstWrite.compareAndSet(true, false)) {
+                        return false // simulate ERROR_DEAD_OBJECT on BT route change
+                    }
+                    if (shouldContinue()) {
+                        writesOk.incrementAndGet()
+                    }
+                    return true
+                }
+
+                override fun flush() = Unit
+                override fun stopAndRelease() = Unit
+            }
+            val sink = object : AudioOutputSink {
+                override fun writePcm16(data: ByteArray, shouldContinue: () -> Boolean) = Unit
+                override fun flush() = Unit
+                override fun pause() {
+                    if (Thread.currentThread() === mainTestThread) {
+                        callerThreadPaused.set(true)
+                    }
+                }
+                override fun play() = Unit
+                override fun release() = Unit
+            }
+            decoder to sink
+        }
+
+        try {
+            pipeline.onAudioConfig(FfiAudioConfig(FfiAudioCodec.OPUS, 48_000u, 2u))
+            waitUntil { createdCount.get() == 1 }
+
+            // Write failure triggers recreation (no permanent silence)
+            pipeline.onAudioFrame(FfiAudioFrame(1u, 0uL, byteArrayOf(1)))
+            waitUntil { createdCount.get() == 1 }
+            Thread.sleep(150L)
+            pipeline.onAudioFrame(FfiAudioFrame(2u, 20_000uL, byteArrayOf(2)))
+            waitUntil { createdCount.get() == 2 }
+
+            // Decode exception triggers recreation too
+            Thread.sleep(150L)
+            pipeline.onAudioFrame(FfiAudioFrame(3u, 40_000uL, byteArrayOf(3)))
+            waitUntil { createdCount.get() == 3 && writesOk.get() >= 1 }
+
+            // setMuted() and stop() must never pause AudioTrack on caller thread
+            pipeline.setMuted(true)
+            pipeline.setMuted(false)
+            pipeline.stop()
+            assertTrue("AudioTrack.pause() must stay on AudioDecoderThread", !callerThreadPaused.get())
+
+            // Restart after stop() must NOT exit on stale Shutdown item
+            val prevWrites = writesOk.get()
+            pipeline.start()
+            pipeline.onAudioConfig(FfiAudioConfig(FfiAudioCodec.OPUS, 48_000u, 2u))
+            pipeline.onAudioFrame(FfiAudioFrame(4u, 60_000uL, byteArrayOf(4)))
+            waitUntil { createdCount.get() >= 4 && writesOk.get() > prevWrites }
+        } finally {
+            pipeline.stop()
+        }
+    }
 }

@@ -75,6 +75,7 @@ private object AndroidMediaCodecFactory : VideoCodecFactory {
     )
 
     private val decoderCache = ConcurrentHashMap<String, CachedDecoderInfo>()
+    private val winningTierCache = ConcurrentHashMap<String, FormatHints>()
 
     private fun isSoftwareDecoder(info: MediaCodecInfo): Boolean {
         if (Build.VERSION.SDK_INT >= 29 && info.isSoftwareOnly) return true
@@ -82,6 +83,8 @@ private object AndroidMediaCodecFactory : VideoCodecFactory {
         return lower.startsWith("omx.google.") ||
             lower.startsWith("c2.android.") ||
             lower.contains(".sw.") ||
+            lower.contains("swvdec") ||
+            lower.contains("ffmpeg") ||
             lower.contains("software")
     }
 
@@ -174,14 +177,20 @@ private object AndroidMediaCodecFactory : VideoCodecFactory {
         adaptiveW: Int,
         adaptiveH: Int,
     ): MediaFormat {
-        val width = max(16, config.width.toInt())
-        val height = max(16, config.height.toInt())
+        val rawW = config.width.toInt()
+        val rawH = config.height.toInt()
+        if (rawW < 128 || rawH < 128) {
+            Log.w("MediaPipeline", "Video size ${rawW}x${rawH} is below legacy OMX minSize (128x128); HW decode may fail")
+        }
+        val width = max(16, rawW)
+        val height = max(16, rawH)
+        val fps = max(1, config.fps.toInt())
         val format = MediaFormat.createVideoFormat(mime, width, height)
         if (hints.includePriority) {
             format.setInteger(MediaFormat.KEY_PRIORITY, 0)
         }
         if (hints.includeOperatingRate && Build.VERSION.SDK_INT >= 23) {
-            format.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+            format.setInteger(MediaFormat.KEY_OPERATING_RATE, max(fps * 2, 120))
         }
         if (hints.includeLowLatency) {
             if (Build.VERSION.SDK_INT >= 30) {
@@ -195,7 +204,7 @@ private object AndroidMediaCodecFactory : VideoCodecFactory {
             format.setInteger(MediaFormat.KEY_MAX_WIDTH, adaptiveW)
             format.setInteger(MediaFormat.KEY_MAX_HEIGHT, adaptiveH)
         }
-        format.setInteger(MediaFormat.KEY_FRAME_RATE, max(1, config.fps.toInt()))
+        format.setInteger(MediaFormat.KEY_FRAME_RATE, fps)
         if (hints.includeColor) {
             format.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
             format.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
@@ -213,7 +222,11 @@ private object AndroidMediaCodecFactory : VideoCodecFactory {
                     val csd0 = AnnexBParser.extractHevcParameterSets(config.extradata) ?: config.extradata
                     format.setByteBuffer("csd-0", ByteBuffer.wrap(csd0))
                 }
-                else -> {
+                FfiVideoCodec.AV1 -> {
+                    // AV1 codec-specific data is raw Sequence Header OBUs, not Annex-B SPS/PPS
+                    format.setByteBuffer("csd-0", ByteBuffer.wrap(config.extradata))
+                }
+                FfiVideoCodec.H264 -> {
                     val spsPps = AnnexBParser.extractSpsPps(config.extradata)
                     spsPps.sps?.let { format.setByteBuffer("csd-0", ByteBuffer.wrap(it)) }
                     spsPps.pps?.let { format.setByteBuffer("csd-1", ByteBuffer.wrap(it)) }
@@ -260,7 +273,9 @@ private object AndroidMediaCodecFactory : VideoCodecFactory {
         } else {
             0
         }
-        val attempts = buildList {
+        val tierKey = "${mime}|${preferredName ?: "default"}"
+        val cachedHints = winningTierCache[tierKey]
+        val baseAttempts = buildList {
             if (preferredName != null) {
                 add(preferredName to FormatHints(includeColor = true, includeLowLatency = true, includeOperatingRate = true, includeAdaptive = true, includePriority = true))
                 add(preferredName to FormatHints(includeColor = false, includeLowLatency = true, includeOperatingRate = true, includeAdaptive = true, includePriority = true))
@@ -272,6 +287,11 @@ private object AndroidMediaCodecFactory : VideoCodecFactory {
             add(null to FormatHints(includeColor = false, includeLowLatency = false, includeOperatingRate = false, includeAdaptive = false, includePriority = true))
             add(null to FormatHints(includeColor = false, includeLowLatency = false, includeOperatingRate = false, includeAdaptive = false, includePriority = false))
         }
+        val attempts = if (cachedHints != null) {
+            listOf(preferredName to cachedHints) + baseAttempts.filterNot { it.first == preferredName && it.second == cachedHints }
+        } else {
+            baseAttempts
+        }
         var created: MediaCodec? = null
         var adaptiveActive = false
         var lastError: Throwable? = null
@@ -281,6 +301,9 @@ private object AndroidMediaCodecFactory : VideoCodecFactory {
                 val fmt = buildFormat(config, mime, codecName, hints, adaptiveW, adaptiveH)
                 created = openAndConfigure(codecName, mime, fmt, surface)
                 adaptiveActive = hints.includeAdaptive && adaptiveW >= reqW && adaptiveH >= reqH
+                if (codecName == preferredName) {
+                    winningTierCache[tierKey] = hints
+                }
                 break
             } catch (t: Throwable) {
                 lastError = t
@@ -392,6 +415,7 @@ class MediaPipeline internal constructor(
     private val outputDrainWindowMs: Long = DEFAULT_OUTPUT_DRAIN_WINDOW_MS,
     private val surfaceDestroySyncTimeoutMs: Long = DEFAULT_SURFACE_DESTROY_SYNC_TIMEOUT_MS,
     private val handoffDummySurfaceProvider: (() -> Surface?)? = null,
+    private val surfaceFactory: (SurfaceTexture) -> Surface = { Surface(it) },
 ) : SurfaceHolder.Callback, TextureView.SurfaceTextureListener {
 
     constructor(feedback: MediaFeedbackListener) : this(
@@ -404,8 +428,10 @@ class MediaPipeline internal constructor(
     companion object {
         private const val TAG = "MediaPipeline"
         internal const val MAX_QUEUED_FRAMES = 180
-        internal const val DIRECT_POOL_SLOTS = 4
-        internal const val INITIAL_DIRECT_BUFFER_BYTES = 2 * 1024 * 1024
+        internal const val DIRECT_POOL_SLOTS = 20
+        internal const val INITIAL_DIRECT_BUFFER_BYTES = 512 * 1024
+        internal const val MAX_RETURNED_DIRECT_BUFFER_BYTES = 2 * 1024 * 1024
+        internal const val MAX_DIRECT_POOL_BYTES = 16 * 1024 * 1024
         internal const val MAX_DIRECT_BUFFER_BYTES = 16 * 1024 * 1024
         private const val QUEUE_CAPACITY = MAX_QUEUED_FRAMES * 2 + 32
         private const val VIDEO_DISCONTINUITY_SENTINEL_TS = ULong.MAX_VALUE
@@ -414,7 +440,9 @@ class MediaPipeline internal constructor(
         private const val INPUT_RETRY_BUDGET_MS = 100L
         private const val MAX_INPUT_RETRY_ATTEMPTS = 12
         private const val OUTPUT_TIMEOUT_IDLE_US = 3_000L
-        private const val OUTPUT_RETRY_POLL_MS = 2L
+        private const val OUTPUT_RETRY_POLL_FAST_MS = 2L
+        private const val OUTPUT_RETRY_POLL_MED_MS = 8L
+        private const val OUTPUT_RETRY_POLL_SLOW_MS = 25L
         private const val DEFAULT_OUTPUT_DRAIN_WINDOW_MS = 500L
         private const val DEFAULT_SURFACE_DESTROY_SYNC_TIMEOUT_MS = 200L
         private const val IDR_REQUEST_MIN_COOLDOWN_MS = 5_000L
@@ -425,7 +453,10 @@ class MediaPipeline internal constructor(
         private const val NO_TIMESTAMP_YET = Long.MIN_VALUE
         private const val WATCHDOG_MAX_POLL_MS = 250L
         private const val IDLE_FPS_POLL_MS = 250L
-        private const val IDLE_STALL_POLL_MS = 100L
+        private const val IDLE_STALL_POLL_MS = 250L
+        private const val IDLE_STATIC_POLL_MS = 500L
+        private const val CONFIG_BACKOFF_INITIAL_MS = 100L
+        private const val CONFIG_BACKOFF_MAX_MS = 1_500L
         private val DEFAULT_WATCHDOG_DELAYS_MS = longArrayOf(1_500L, 3_500L, 7_000L)
 
         private fun sameVideoConfig(a: FfiVideoConfig?, b: FfiVideoConfig?): Boolean {
@@ -457,25 +488,28 @@ class MediaPipeline internal constructor(
             val surfaceToRelease: Surface? = null,
             val releaseLatch: CountDownLatch? = null,
         ) : DecodeItem()
+        data class ReleaseSurface(val surface: Surface) : DecodeItem()
         object Reset : DecodeItem()
         object MarkAwaitingIdr : DecodeItem()
         object WakeWatchdog : DecodeItem()
         object Shutdown : DecodeItem()
     }
 
+    private class DirectPullSession(
+        val handle: Long,
+        val cancelled: AtomicBoolean = AtomicBoolean(false),
+        @Volatile var thread: Thread? = null,
+    )
+
     private val stateLock = Any()
     private val queue = LinkedBlockingDeque<DecodeItem>(QUEUE_CAPACITY)
     private val queuedFrameCount = AtomicInteger(0)
-    private val directBufferPool = ArrayBlockingQueue<ByteBuffer>(DIRECT_POOL_SLOTS).apply {
-        repeat(DIRECT_POOL_SLOTS) {
-            offer(ByteBuffer.allocateDirect(INITIAL_DIRECT_BUFFER_BYTES))
-        }
-    }
-    private val directPullRunning = AtomicBoolean(false)
+    // Lazy-allocated direct buffer pool bounded by slot count and total pooled byte budget
+    private val directBufferPool = ArrayBlockingQueue<ByteBuffer>(DIRECT_POOL_SLOTS)
+    private val directPooledBytes = AtomicLong(0L)
+    private val directLiveSlots = AtomicInteger(0)
     @Volatile
-    private var directPullThread: Thread? = null
-    @Volatile
-    private var directPullHandle: Long = 0L
+    private var directPullSession: DirectPullSession? = null
     private val running = AtomicBoolean(false)
     private val sessionConnected = AtomicBoolean(false)
     private val hasSurfaceEverBeenDestroyed = AtomicBoolean(false)
@@ -651,41 +685,61 @@ class MediaPipeline internal constructor(
             detachDirectPull()
             return
         }
-        if (directPullRunning.get() && directPullHandle == queueHandle) return
+        val existing = directPullSession
+        if (existing != null && !existing.cancelled.get() && existing.handle == queueHandle) return
         detachDirectPull()
         if (!running.get()) start()
-        directPullHandle = queueHandle
-        directPullRunning.set(true)
-        val thread = Thread({ directPullLoop(queueHandle, pollFn, onFatalError) }, "DirectVideoPullThread").apply {
+        val session = DirectPullSession(queueHandle)
+        val thread = Thread({ directPullLoop(session, pollFn, onFatalError) }, "DirectVideoPullThread").apply {
             isDaemon = true
             priority = Thread.MAX_PRIORITY - 1
-            start()
         }
-        directPullThread = thread
+        session.thread = thread
+        directPullSession = session
+        thread.start()
     }
 
-    /** Stops the zero-copy pull thread cleanly and frees its queue handle binding. */
+    /** Stops the zero-copy pull thread cleanly using a per-session cancel token. */
     fun detachDirectPull() {
-        directPullRunning.set(false)
-        directPullHandle = 0L
-        val t = directPullThread
-        directPullThread = null
+        val session = directPullSession
+        directPullSession = null
+        if (session == null) return
+        session.cancelled.set(true)
+        val t = session.thread
         t?.interrupt()
         if (t != null && Thread.currentThread() !== t) {
             runCatching { t.join(250L) }
         }
     }
 
+    private fun acquireDirectBuffer(): ByteBuffer? {
+        directBufferPool.poll()?.let { buf ->
+            directPooledBytes.addAndGet(-buf.capacity().toLong())
+            return buf
+        }
+        if (directLiveSlots.get() < DIRECT_POOL_SLOTS) {
+            val allocated = runCatching { ByteBuffer.allocateDirect(INITIAL_DIRECT_BUFFER_BYTES) }.getOrNull()
+            if (allocated != null) {
+                directLiveSlots.incrementAndGet()
+                return allocated
+            }
+        }
+        return directBufferPool.poll(50L, TimeUnit.MILLISECONDS)?.also { buf ->
+            directPooledBytes.addAndGet(-buf.capacity().toLong())
+        }
+    }
+
     private fun directPullLoop(
-        queueHandle: Long,
+        session: DirectPullSession,
         pollFn: DirectPollFn,
         onFatalError: (() -> Unit)?,
     ) {
+        val queueHandle = session.handle
         val metaOut = LongArray(4)
         var heldBuf: ByteBuffer? = null
         try {
-            while (directPullRunning.get()) {
-                val buf = heldBuf ?: directBufferPool.poll(50L, TimeUnit.MILLISECONDS) ?: continue
+            while (!session.cancelled.get() && !Thread.currentThread().isInterrupted) {
+                val buf = heldBuf ?: acquireDirectBuffer() ?: continue
                 heldBuf = buf
                 buf.clear()
                 val status = try {
@@ -697,6 +751,11 @@ class MediaPipeline internal constructor(
                         break
                     }
                     continue
+                }
+                if (session.cancelled.get()) {
+                    returnDirectBuffer(buf)
+                    heldBuf = null
+                    break
                 }
                 when (status) {
                     NativeVideoPull.STATUS_TIMEOUT -> {
@@ -723,6 +782,9 @@ class MediaPipeline internal constructor(
                             )
                             val allocated = runCatching { ByteBuffer.allocateDirect(grownCap) }.getOrNull()
                             if (allocated != null) {
+                                // Return the undersized buffer without leaking a live slot
+                                returnDirectBuffer(buf)
+                                directLiveSlots.incrementAndGet()
                                 heldBuf = allocated
                             } else {
                                 returnDirectBuffer(buf)
@@ -761,10 +823,9 @@ class MediaPipeline internal constructor(
             Thread.currentThread().interrupt()
         } finally {
             heldBuf?.let { returnDirectBuffer(it) }
-            if (directPullThread === Thread.currentThread()) {
-                directPullRunning.set(false)
-                directPullHandle = 0L
-                directPullThread = null
+            session.cancelled.set(true)
+            if (directPullSession === session) {
+                directPullSession = null
             }
         }
     }
@@ -878,8 +939,9 @@ class MediaPipeline internal constructor(
                 pendingPreSurfaceIdrConfig = null
                 droppedPFramesSincePreSurfaceIdr = false
                 // Prune obsolete pre-switch P-frames ahead of the new VideoConfig (keeping any
-                // queued IDR intact) so resolution/FPS/bitrate switches cut cleanly without backlog.
+                // queued IDR intact) and require a fresh IDR so resolution/codec switches cut cleanly.
                 pruneAllNonIdrFramesLocked()
+                awaitingRecoveryIdrOnEnqueue = true
             }
             enqueuePriorityLocked(DecodeItem.Config(config))
         }
@@ -1074,7 +1136,7 @@ class MediaPipeline internal constructor(
     }
 
     override fun onSurfaceTextureAvailable(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
-        val surface = Surface(surfaceTexture)
+        val surface = surfaceFactory(surfaceTexture)
         if (!running.get()) start()
         val idrReason: FfiIdrReason?
         synchronized(stateLock) {
@@ -1109,7 +1171,15 @@ class MediaPipeline internal constructor(
             val prevOwned = ownedTextureSurface
             ownedTextureSurface = null
             if (currentSurface !== prevOwned) {
-                releaseImmediately = prevOwned
+                // Defer Surface.release() onto MediaDecoderThread so it runs strictly after any
+                // queued SurfaceChanged(newSurface) instead of abandoning an active MediaCodec surface.
+                if (prevOwned != null) {
+                    if (running.get()) {
+                        enqueuePriorityLocked(DecodeItem.ReleaseSurface(prevOwned))
+                    } else {
+                        releaseImmediately = prevOwned
+                    }
+                }
             } else {
                 if (!inHandoff) {
                     hasSurfaceEverBeenDestroyed.set(true)
@@ -1154,9 +1224,27 @@ class MediaPipeline internal constructor(
 
     override fun onSurfaceTextureUpdated(surfaceTexture: SurfaceTexture) = Unit
 
+    private fun decrementDirectLiveSlots() {
+        while (true) {
+            val cur = directLiveSlots.get()
+            if (cur <= 0 || directLiveSlots.compareAndSet(cur, cur - 1)) return
+        }
+    }
+
     private fun returnDirectBuffer(buf: ByteBuffer) {
+        val cap = buf.capacity()
+        if (cap > MAX_RETURNED_DIRECT_BUFFER_BYTES ||
+            directPooledBytes.get() + cap > MAX_DIRECT_POOL_BYTES
+        ) {
+            decrementDirectLiveSlots()
+            return
+        }
         buf.clear()
-        directBufferPool.offer(buf)
+        if (directBufferPool.offer(buf)) {
+            directPooledBytes.addAndGet(cap.toLong())
+        } else {
+            decrementDirectLiveSlots()
+        }
     }
 
     private fun isVideoFrameItem(item: DecodeItem): Boolean =
@@ -1286,6 +1374,10 @@ class MediaPipeline internal constructor(
                         runCatching { surf.release() }
                     }
                 }
+            } else if (evicted is DecodeItem.ReleaseSurface) {
+                if (evicted.surface !== currentSurface) {
+                    runCatching { evicted.surface.release() }
+                }
             }
         }
         queue.offerLast(item)
@@ -1311,6 +1403,10 @@ class MediaPipeline internal constructor(
                     if (surf !== currentSurface) {
                         runCatching { surf.release() }
                     }
+                }
+            } else if (item is DecodeItem.ReleaseSurface) {
+                if (item.surface !== currentSurface) {
+                    runCatching { item.surface.release() }
                 }
             }
         }
@@ -1374,6 +1470,8 @@ class MediaPipeline internal constructor(
         var dummyTexture: SurfaceTexture? = null
         var dummySurface: Surface? = null
         var dummyOwnedInternally = false
+        var configFailureBackoffMs = 0L
+        var nextConfigAttemptMs = NO_TIMESTAMP_YET
 
         fun getOrCreateDummySurface(): Surface? {
             dummySurface?.let { return it }
@@ -1386,7 +1484,11 @@ class MediaPipeline internal constructor(
                 }
             }
             return runCatching {
-                val tex = SurfaceTexture(0).apply { setDefaultBufferSize(1, 1) }
+                val tex = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    SurfaceTexture(false)
+                } else {
+                    SurfaceTexture(0)
+                }.apply { setDefaultBufferSize(1, 1) }
                 val surf = Surface(tex)
                 dummyTexture = tex
                 dummySurface = surf
@@ -1409,7 +1511,7 @@ class MediaPipeline internal constructor(
         }
 
         fun updateCachedParameterSets(cfg: FfiVideoConfig?) {
-            if (cfg == null || cfg.extradata.isEmpty()) {
+            if (cfg == null || cfg.extradata.isEmpty() || cfg.codec == FfiVideoCodec.AV1) {
                 cachedH264Sets = AnnexBParser.SpsPps(null, null)
                 cachedHevcSets = AnnexBParser.HevcSets(null, null, null, null)
             } else if (cfg.codec == FfiVideoCodec.HEVC) {
@@ -1486,7 +1588,8 @@ class MediaPipeline internal constructor(
             } else if (fpsWindowStartMs == NO_TIMESTAMP_YET && _renderedFps.value > 0.0) {
                 _renderedFps.value = 0.0
             }
-            val waitingForRecovery = awaitingIdrAfterReset || unrenderedInputs > 0
+            val waitingForRecovery = awaitingIdrAfterReset ||
+                inputsSinceLastRender >= POST_FIRST_FRAME_WEDGE_MIN_INPUTS
             _renderStalled.value = sessionConnected.get() &&
                 hasRenderedFrame &&
                 waitingForRecovery &&
@@ -1496,12 +1599,13 @@ class MediaPipeline internal constructor(
 
         fun applySurfaceFrameRateHint(surface: Surface?, fps: Float) {
             if (surface == null || !surfaceValidator(surface)) return
-            val safeFps = if (fps.isFinite() && fps > 0f) fps.coerceIn(1f, 240f) else 0f
+            // Skip low-fps live previews so 120 Hz LTPO panels stay responsive instead of clamping.
+            val safeFps = if (fps.isFinite() && fps > 20f) fps.coerceIn(24f, 240f) else 0f
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 runCatching {
                     surface.setFrameRate(
                         safeFps,
-                        Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                        Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
                         Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
                     )
                 }
@@ -1509,13 +1613,17 @@ class MediaPipeline internal constructor(
                 runCatching {
                     surface.setFrameRate(
                         safeFps,
-                        Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                        Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
                     )
                 }
             }
         }
 
-        fun ensureConfigured(config: FfiVideoConfig, surface: Surface): VideoCodecAdapter? {
+        fun ensureConfigured(config: FfiVideoConfig, surface: Surface, ignoreBackoff: Boolean = false): VideoCodecAdapter? {
+            val now = clockMs()
+            if (!ignoreBackoff && nextConfigAttemptMs != NO_TIMESTAMP_YET && now < nextConfigAttemptMs) {
+                return null
+            }
             awaitingIdrAfterReset = true
             hasRenderedFrame = false
             _firstFrameRendered.value = false
@@ -1528,12 +1636,20 @@ class MediaPipeline internal constructor(
                 val created = codecFactory.createAndStart(config, surface)
                 codec = created
                 codecConfig = config
+                configFailureBackoffMs = 0L
+                nextConfigAttemptMs = NO_TIMESTAMP_YET
                 applySurfaceFrameRateHint(surface, config.fps.toFloat())
                 Log.i(TAG, "MediaCodec configured: ${config.codec} ${config.width}x${config.height} @${config.fps}fps")
                 created
             } catch (t: Throwable) {
                 Log.e(TAG, "Failed to configure MediaCodec", t)
                 releaseCodec()
+                configFailureBackoffMs = if (configFailureBackoffMs == 0L) {
+                    CONFIG_BACKOFF_INITIAL_MS
+                } else {
+                    (configFailureBackoffMs * 2L).coerceAtMost(CONFIG_BACKOFF_MAX_MS)
+                }
+                nextConfigAttemptMs = now + configFailureBackoffMs
                 awaitingIdrAfterReset = true
                 requestIdrThrottled(FfiIdrReason.DECODE_ERROR)
                 null
@@ -1658,8 +1774,14 @@ class MediaPipeline internal constructor(
                 val remaining = (surfaceHandoffDeadlineMs.get() - now).coerceAtLeast(1L)
                 queue.poll(remaining, TimeUnit.MILLISECONDS)
             } else if (needOutputDrain) {
-                val remaining = (outputDrainWindowMs - (now - lastInputQueuedMs)).coerceAtLeast(1L)
-                queue.poll(min(OUTPUT_RETRY_POLL_MS, remaining), TimeUnit.MILLISECONDS)
+                val elapsed = (now - lastInputQueuedMs).coerceAtLeast(0L)
+                val remaining = (outputDrainWindowMs - elapsed).coerceAtLeast(1L)
+                val stepMs = when {
+                    elapsed < 32L -> OUTPUT_RETRY_POLL_FAST_MS
+                    elapsed < 120L -> OUTPUT_RETRY_POLL_MED_MS
+                    else -> OUTPUT_RETRY_POLL_SLOW_MS
+                }
+                queue.poll(min(stepMs, remaining), TimeUnit.MILLISECONDS)
             } else if (needsWatchdog()) {
                 if (watchdogStartMs == NO_TIMESTAMP_YET) {
                     watchdogStartMs = now
@@ -1668,8 +1790,12 @@ class MediaPipeline internal constructor(
                 val remaining = (targetDelay - (now - watchdogStartMs)).coerceAtLeast(1L)
                 queue.poll(min(WATCHDOG_MAX_POLL_MS, remaining), TimeUnit.MILLISECONDS)
             } else if (sessionActive && unrenderedInputs > 0) {
-                // MED-07: Continue polling for slow post-drain-window outputs and 1500ms stall detection.
-                queue.poll(IDLE_STALL_POLL_MS, TimeUnit.MILLISECONDS)
+                val pollMs = if (inputsSinceLastRender >= POST_FIRST_FRAME_WEDGE_MIN_INPUTS || !hasRenderedFrame) {
+                    IDLE_STALL_POLL_MS
+                } else {
+                    IDLE_STATIC_POLL_MS
+                }
+                queue.poll(pollMs, TimeUnit.MILLISECONDS)
             } else if (sessionActive && needsIdleFpsDecay) {
                 // MED-07: Allow static-screen FPS to decay smoothly to 0.0 instead of blocking in take().
                 val pollMs = if (fpsWindowStartMs != NO_TIMESTAMP_YET) {
@@ -1732,6 +1858,8 @@ class MediaPipeline internal constructor(
                         surfaceHandoffDeadlineMs.set(0L)
                         releaseCodec()
                         releaseDummySurface()
+                        configFailureBackoffMs = 0L
+                        nextConfigAttemptMs = NO_TIMESTAMP_YET
                         activeConfig = null
                         updateCachedParameterSets(null)
                         awaitingIdrAfterReset = true
@@ -1744,6 +1872,12 @@ class MediaPipeline internal constructor(
                         _renderedFps.value = 0.0
                         _renderStalled.value = false
                         resetWatchdog()
+                    }
+
+                    is DecodeItem.ReleaseSurface -> {
+                        if (item.surface !== activeSurface) {
+                            runCatching { item.surface.release() }
+                        }
                     }
 
                     is DecodeItem.SurfaceChanged -> {
@@ -1784,6 +1918,7 @@ class MediaPipeline internal constructor(
                                         liveCodec.setOutputSurface(nextSurface)
                                     ) {
                                         parkedOnDummy = false
+                                        releaseDummySurface()
                                         activeSurface = nextSurface
                                         hasRenderedFrame = false
                                         _firstFrameRendered.value = false
@@ -1793,6 +1928,7 @@ class MediaPipeline internal constructor(
                                         resetWatchdog()
                                     } else {
                                         parkedOnDummy = false
+                                        releaseDummySurface()
                                         activeSurface = nextSurface
                                         hasRenderedFrame = false
                                         _firstFrameRendered.value = false
@@ -1801,7 +1937,7 @@ class MediaPipeline internal constructor(
                                         val cfg = activeConfig ?: currentConfig
                                         if (cfg != null) {
                                             activeConfig = cfg
-                                            ensureConfigured(cfg, nextSurface)
+                                            ensureConfigured(cfg, nextSurface, ignoreBackoff = true)
                                         } else {
                                             releaseCodec()
                                             awaitingIdrAfterReset = true
@@ -1816,7 +1952,7 @@ class MediaPipeline internal constructor(
                                     val cfg = activeConfig ?: currentConfig
                                     if (cfg != null) {
                                         activeConfig = cfg
-                                        ensureConfigured(cfg, nextSurface)
+                                        ensureConfigured(cfg, nextSurface, ignoreBackoff = true)
                                     } else {
                                         releaseCodec()
                                         awaitingIdrAfterReset = true
@@ -1850,16 +1986,17 @@ class MediaPipeline internal constructor(
                             }
                         } else {
                             if (liveCodec == null) {
-                                ensureConfigured(item.config, surf)
+                                ensureConfigured(item.config, surf, ignoreBackoff = !sameConfig)
                             } else if (sameConfig) {
                                 if (prevConfig?.fps != item.config.fps) {
                                     applySurfaceFrameRateHint(surf, item.config.fps.toFloat())
                                 }
                             } else if (isCodecCompatible(liveCodec, codecConfig, item.config)) {
+                                codecConfig = item.config
                                 awaitingIdrAfterReset = true
                                 applySurfaceFrameRateHint(surf, item.config.fps.toFloat())
                             } else {
-                                ensureConfigured(item.config, surf)
+                                ensureConfigured(item.config, surf, ignoreBackoff = true)
                             }
                         }
                     }

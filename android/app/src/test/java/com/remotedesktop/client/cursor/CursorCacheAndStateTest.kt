@@ -1,5 +1,6 @@
 package com.remotedesktop.client.cursor
 
+import com.remotedesktop.client.input.ViewportTransform
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -189,5 +190,63 @@ class CursorCacheAndStateTest {
         assertEquals(32768f / 65535f, unlockedSnap.normX, 1e-4f)
         assertEquals(16384f / 65535f, unlockedSnap.normY, 1e-4f)
         assertEquals(1, hostJumps)
+    }
+
+    @Test
+    fun `cursor cache enforces byte cap and resetForNewSession clears cache`() {
+        val cache = CursorLruCache(maxEntries = 64, maxBytes = 1024L)
+        // Each 8x8 RGBA cursor = 256 bytes -> cap holds at most 4 cursors
+        for (i in 1..6) {
+            assertTrue(
+                cache.put(
+                    FfiCursorImage(
+                        cursorHash = i.toULong(),
+                        width = 8u,
+                        height = 8u,
+                        hotspotX = 0u,
+                        hotspotY = 0u,
+                        rgba = solidRgba(8, 8, i, 0, 0, 255),
+                    ),
+                ),
+            )
+        }
+        assertEquals(4, cache.size())
+        assertTrue(cache.totalBytes() <= 1024L)
+        assertNull(cache.get(1uL))
+        assertNull(cache.get(2uL))
+        assertNotNull(cache.get(6uL))
+
+        val model = CursorStateModel(cache = cache)
+        model.resetForNewSession()
+        assertEquals(0, cache.size())
+        assertEquals(0L, cache.totalBytes())
+    }
+
+    @Test
+    fun `cursor state model invokes listeners outside synchronized lock`() {
+        val model = CursorStateModel()
+        var heldInInvalidate = true
+        var heldInJump = true
+        model.setInvalidateListener { heldInInvalidate = Thread.holdsLock(model) }
+        model.setHostJumpListener { _, _ -> heldInJump = Thread.holdsLock(model) }
+
+        model.onCursorState(FfiCursorState(visible = true, x = 0u, y = 0u, cursorHash = 1uL))
+        assertFalse(heldInInvalidate)
+        assertFalse(heldInJump)
+
+        heldInInvalidate = true
+        model.applyLocalDelta(0.1f, 0.1f)
+        assertFalse(heldInInvalidate)
+    }
+
+    @Test
+    fun `cursor draw scale responds to viewport zoom and stays clamped to dp bounds`() {
+        val vp1x = ViewportTransform(viewWidth = 1080f, viewHeight = 2400f, videoWidth = 1920f, videoHeight = 1080f, scale = 1f)
+        val vp3x = vp1x.copy(scale = 3f)
+        val s1 = LocalCursorOverlayView.computeCursorDrawScale(vp1x, cursorWidthPx = 32, density = 3f)
+        val s3 = LocalCursorOverlayView.computeCursorDrawScale(vp3x, cursorWidthPx = 32, density = 3f)
+        assertTrue("Expected zoomed cursor ($s3) > 1x cursor ($s1)", s3 > s1)
+        val maxOversized = LocalCursorOverlayView.computeCursorDrawScale(vp3x, cursorWidthPx = 512, density = 3f)
+        assertTrue("Oversized cursor width must stay <= 56dp", maxOversized * 512f <= 56f * 3f + 0.5f)
     }
 }
