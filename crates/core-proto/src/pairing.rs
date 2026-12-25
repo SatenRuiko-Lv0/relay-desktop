@@ -100,7 +100,9 @@ impl RelayAccessKey {
         let mut raw = [0u8; 64];
         raw[..32].copy_from_slice(&self.server_noise_pub);
         raw[32..].copy_from_slice(&self.psk);
-        format!("{RELAY_KEY_URI_PREFIX}{}", URL_SAFE_NO_PAD.encode(raw))
+        let out = format!("{RELAY_KEY_URI_PREFIX}{}", URL_SAFE_NO_PAD.encode(raw));
+        raw.zeroize();
+        out
     }
 
     pub fn from_key_uri(uri: &str) -> Result<Self, ProtoError> {
@@ -114,20 +116,30 @@ impl RelayAccessKey {
     }
 
     fn from_b64_payload(encoded: &str) -> Result<Self, ProtoError> {
-        let raw = URL_SAFE_NO_PAD
-            .decode(encoded.trim())
+        let trimmed = encoded.trim();
+        if trimmed.len() > 128 {
+            return Err(ProtoError::OversizedPayload {
+                len: trimmed.len(),
+                max: 128,
+            });
+        }
+        let mut raw = URL_SAFE_NO_PAD
+            .decode(trimmed)
             .map_err(|e| ProtoError::InvalidUri(format!("invalid base64url relay key: {e}")))?;
         if raw.len() != 64 {
+            let actual = raw.len();
+            raw.zeroize();
             return Err(ProtoError::InvalidUri(format!(
-                "relay key payload must be 64 bytes, got {}",
-                raw.len()
+                "relay key payload must be 64 bytes, got {actual}"
             )));
         }
         let mut server_noise_pub = [0u8; 32];
         let mut psk = [0u8; 32];
         server_noise_pub.copy_from_slice(&raw[..32]);
         psk.copy_from_slice(&raw[32..]);
+        raw.zeroize();
         if bool::from(server_noise_pub.ct_eq(&[0u8; 32])) || bool::from(psk.ct_eq(&[0u8; 32])) {
+            psk.zeroize();
             return Err(ProtoError::InvalidUri(
                 "relay key public key and PSK must be non-zero".into(),
             ));
@@ -1312,6 +1324,11 @@ mod decoupled_key_tests {
         let huge_pair = format!("{PAIRING_BUNDLE_URI_PREFIX}{}", "A".repeat(MAX_PAIRING_URI_ENCODED_LEN + 1));
         assert!(matches!(
             PairingBundle::from_uri(&huge_pair),
+            Err(ProtoError::OversizedPayload { .. })
+        ));
+        let huge_key = format!("{RELAY_KEY_URI_PREFIX}{}", "A".repeat(129));
+        assert!(matches!(
+            RelayAccessKey::from_key_uri(&huge_key),
             Err(ProtoError::OversizedPayload { .. })
         ));
 

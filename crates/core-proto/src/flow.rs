@@ -739,12 +739,13 @@ impl ExcessDelayQos {
         self.network_fps = (ref_fps >> shift).max(Self::MIN_AUTO_FPS);
         if self.stall_ticks >= 2
             && self
-                .last_bitrate_adjust_ms
+                .last_bitrate_cut_ms
                 .is_none_or(|t| now_ms.saturating_sub(t) >= Self::ADJUST_BITRATE_INTERVAL_MS)
         {
             self.target_bitrate_kbps = ((self.target_bitrate_kbps as u64 * 80) / 100)
                 .max(self.min_bitrate_kbps as u64) as u32;
             self.cut_bitrate_this_episode = true;
+            self.last_bitrate_cut_ms = Some(now_ms);
             self.last_bitrate_adjust_ms = Some(now_ms);
             self.excess_sum_window = 0;
             self.excess_count_window = 0;
@@ -1208,5 +1209,27 @@ mod excess_delay_tests {
             br_after_ramp,
             dec.target_bitrate_kbps
         );
+
+        // Stall cut via `on_unacked_probe_age` also uses `last_bitrate_cut_ms` rather than
+        // upward ramp cooldown (and respects the cut cooldown right after a cut).
+        let mut qos2 = ExcessDelayQos::new(ExcessDelayQosConfig::wan_default(60));
+        let mut t2 = 0u64;
+        for _ in 0..5 {
+            for _ in 0..8 {
+                qos2.record_dynamic_frame();
+            }
+            qos2.on_rtt_sample(50, t2);
+            t2 += 1_100;
+        }
+        let ramped2 = qos2.target_bitrate_kbps();
+        assert!(ramped2 > 4_000);
+        qos2.on_unacked_probe_age(2_500, t2);
+        let stall_dec = qos2.on_unacked_probe_age(3_500, t2 + 1_050);
+        assert!(stall_dec.target_bitrate_kbps < ramped2);
+        let br_after_stall = stall_dec.target_bitrate_kbps;
+        // Resuming RTT congestion 1s later must NOT double-cut within ADJUST_BITRATE_INTERVAL_MS.
+        qos2.on_rtt_sample(1_200, t2 + 2_100);
+        let after_resume = qos2.on_rtt_sample(1_200, t2 + 3_200);
+        assert_eq!(after_resume.target_bitrate_kbps, br_after_stall);
     }
 }

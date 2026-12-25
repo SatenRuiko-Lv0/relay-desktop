@@ -600,7 +600,14 @@ fn spawn_noise_session_actor(
         let mut last_tx = Instant::now();
         let mut last_telemetry_tx = Instant::now();
         let mut reported_e2e_loss_pm: u16 = 0;
-        let mut reliable_barrier: Option<(u32, Instant)> = None;
+#[derive(Clone, Copy)]
+struct ReliableBarrier {
+    trigger_seq: u32,
+    last_seq: u32,
+    deadline: Instant,
+}
+
+        let mut reliable_barrier: Option<ReliableBarrier> = None;
         let mut paced_reliable_tx: VecDeque<PacedPlaintextPkt> = VecDeque::new();
         let mut paced_dgram_tx: VecDeque<PacedPlaintextPkt> = VecDeque::new();
         let mut tx_bucket = TxTokenBucket::new(NOISE_TX_PACE_PPS, NOISE_TX_BURST_CAP, last_tx);
@@ -611,12 +618,20 @@ fn spawn_noise_session_actor(
         let mut tick = tokio::time::interval(NOISE_ACTOR_TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-        let clear_barrier_if_done = |barrier: &mut Option<(u32, Instant)>,
+        let clear_barrier_if_done = |barrier: &mut Option<ReliableBarrier>,
                                      stream: &ReliableStreamEndpoint,
+                                     paced_rel_empty: bool,
                                      now: Instant| {
-            if let Some((seq, deadline)) = *barrier {
+            if let Some(b) = *barrier {
                 let acked = stream.cum_acked_seq();
-                if now >= deadline || (acked != 0 && wrapping_seq_ge(acked, seq)) {
+                if now >= b.deadline
+                    || (acked != 0 && wrapping_seq_ge(acked, b.last_seq))
+                    || (acked != 0
+                        && wrapping_seq_ge(acked, b.trigger_seq)
+                        && stream.queued_chunks() == 0
+                        && stream.inflight_count() == 0
+                        && paced_rel_empty)
+                {
                     *barrier = None;
                 }
             }
@@ -684,10 +699,12 @@ fn spawn_noise_session_actor(
                             } else {
                                 let res = media_stream.queue_message(&data).map_err(TransportError::from);
                                 if res.is_ok() {
-                                    reliable_barrier = Some((
-                                        media_stream.last_queued_seq(),
-                                        now + reliable_barrier_hold(&media_stream),
-                                    ));
+                                    let seq = media_stream.last_queued_seq();
+                                    reliable_barrier = Some(ReliableBarrier {
+                                        trigger_seq: seq,
+                                        last_seq: seq,
+                                        deadline: now + reliable_barrier_hold(&media_stream),
+                                    });
                                 }
                                 let room = MAX_PACED_RELIABLE_PKTS.saturating_sub(paced_reliable_tx.len());
                                 for raw in media_stream.drain_send_packets(now, room) {
@@ -720,7 +737,12 @@ fn spawn_noise_session_actor(
                         }
                         Some(NoiseCmd::SendMediaDgram { payload, high_redundancy, done }) => {
                             let now = Instant::now();
-                            clear_barrier_if_done(&mut reliable_barrier, &media_stream, now);
+                            clear_barrier_if_done(
+                                &mut reliable_barrier,
+                                &media_stream,
+                                paced_reliable_tx.is_empty(),
+                                now,
+                            );
                             let peer_loss = media_stream
                                 .peer_rx_loss_permille()
                                 .max(ctrl_stream.peer_rx_loss_permille())
@@ -778,14 +800,21 @@ fn spawn_noise_session_actor(
                                 }
                             }
                             // Oversized IDR (> 96 KiB) or behind an active reliable barrier: send ordered over stream 1.
-                            // Always advance `reliable_barrier` target seq on every redirected frame so
-                            // subsequent UDP datagram P-frames cannot overtake earlier queued Stream-1 P-frames.
+                            // Fresh barriers (oversized IDR) set `trigger_seq` and `deadline`; redirected
+                            // `<= 96 KiB` P-frames only advance `last_seq` so high-RTT streams never lock on Stream 1.
+                            let starts_new_barrier = payload.len() > UDP_FEC_MAX_MSG_BYTES;
                             let res = media_stream.queue_message(&payload).map_err(TransportError::from);
                             if res.is_ok() {
-                                reliable_barrier = Some((
-                                    media_stream.last_queued_seq(),
-                                    now + reliable_barrier_hold(&media_stream),
-                                ));
+                                let seq = media_stream.last_queued_seq();
+                                if starts_new_barrier {
+                                    reliable_barrier = Some(ReliableBarrier {
+                                        trigger_seq: seq,
+                                        last_seq: seq,
+                                        deadline: now + reliable_barrier_hold(&media_stream),
+                                    });
+                                } else if let Some(ref mut b) = reliable_barrier {
+                                    b.last_seq = seq;
+                                }
                             }
                             let room = MAX_PACED_RELIABLE_PKTS.saturating_sub(paced_reliable_tx.len());
                             for raw in media_stream.drain_send_packets(now, room) {
@@ -973,7 +1002,12 @@ fn spawn_noise_session_actor(
                                             }
                                         } else if ack.stream_id == NOISE_STREAM_RELIABLE_MEDIA {
                                             let fast = media_stream.on_ack(ack, now);
-                                            clear_barrier_if_done(&mut reliable_barrier, &media_stream, now);
+                                            clear_barrier_if_done(
+                                &mut reliable_barrier,
+                                &media_stream,
+                                paced_reliable_tx.is_empty(),
+                                now,
+                            );
                                             let room = MAX_PACED_RELIABLE_PKTS.saturating_sub(paced_reliable_tx.len());
                                             let mut more = fast;
                                             if room > more.len() {
@@ -1092,7 +1126,12 @@ fn spawn_noise_session_actor(
                             push_paced_reliable(&mut paced_reliable_tx, NOISE_INNER_REL_DATA, raw, now);
                         }
                     }
-                    clear_barrier_if_done(&mut reliable_barrier, &media_stream, now);
+                    clear_barrier_if_done(
+                        &mut reliable_barrier,
+                        &media_stream,
+                        paced_reliable_tx.is_empty(),
+                        now,
+                    );
                     if !(paced_reliable_tx.is_empty() && paced_dgram_tx.is_empty())
                         && flush_paced_tx(
                             &socket,
@@ -1956,6 +1995,115 @@ mod tests {
             .unwrap();
         assert!(nk > 0, "reply must roam to authenticated alt_addr");
 
+        shared.cmd_tx.send(NoiseCmd::Close).await.unwrap();
+        let _ = actor.await;
+    }
+
+    #[tokio::test]
+    async fn reliable_barrier_clears_under_30fps_pframes_and_100ms_rtt_acks() {
+        let (srv_priv, srv_pub) = generate_noise_static_keypair();
+        let psk = derive_psk_bytes("test-barrier-release-token");
+        let server_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server_sock.local_addr().unwrap();
+        let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_sock.local_addr().unwrap();
+
+        let (pending, init_pkt) =
+            initiate_0rtt(&srv_pub, &psk, 2002, unix_now_ms(), &[]).unwrap();
+        let mut replay = NoiseInitReplayCache::new();
+        let accepted = accept_0rtt(
+            &srv_priv,
+            &srv_pub,
+            &psk,
+            &mut replay,
+            &init_pkt,
+            unix_now_ms(),
+            Instant::now(),
+        )
+        .unwrap();
+        let resp_pkt = accepted.encode_init_resp(unix_now_ms(), &[]).unwrap();
+        let (client_keys, _, _) = pending.complete_handshake(&resp_pkt).unwrap();
+        let mut srv_cipher = NoiseDataCipher::new(accepted.into_session_keys());
+
+        let (ctrl_in_tx, _ctrl_in_rx) = mpsc::channel::<Vec<u8>>(16);
+        let (media_in_tx, _media_in_rx) = mpsc::channel::<Vec<u8>>(16);
+        let (shared, actor) = spawn_noise_session_actor(
+            HandshakeOutcome {
+                socket: client_sock,
+                remote: server_addr,
+                keys: client_keys,
+                early_resp: Vec::new(),
+            },
+            core_proto::FecMode::Off,
+            ctrl_in_tx,
+            Some(media_in_tx),
+            Arc::new(AtomicBool::new(true)),
+            None,
+        );
+
+        // Arm barrier with initial VideoConfig on Stream 1.
+        let (done_tx, done_rx) = oneshot::channel();
+        shared
+            .cmd_tx
+            .send(NoiseCmd::SendReliable {
+                stream_id: NOISE_STREAM_RELIABLE_MEDIA,
+                data: b"video-config".to_vec(),
+                done: Some(done_tx),
+            })
+            .await
+            .unwrap();
+        done_rx.await.unwrap().unwrap();
+
+        // Simulate 100ms RTT delayed ACKs while sending continuous 30fps small P-frames (~660ms).
+        let mut srv_media = ReliableStreamEndpoint::new(NOISE_STREAM_RELIABLE_MEDIA);
+        let mut pending_acks: VecDeque<(tokio::time::Instant, RelAckFrame)> = VecDeque::new();
+        let mut saw_dgram = false;
+        let mut buf = [0u8; 2048];
+        let mut frame_tick = tokio::time::interval(Duration::from_millis(33));
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(750);
+
+        while tokio::time::Instant::now() < deadline && !saw_dgram {
+            let next_ack_at = pending_acks.front().map(|(at, _)| *at);
+            tokio::select! {
+                _ = frame_tick.tick() => {
+                    let _ = shared.cmd_tx.send(NoiseCmd::SendMediaDgram {
+                        payload: Bytes::from(vec![0x5Au8; 600]),
+                        high_redundancy: false,
+                        done: None,
+                    }).await;
+                }
+                _ = async {
+                    if let Some(at) = next_ack_at {
+                        tokio::time::sleep_until(at).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }, if next_ack_at.is_some() => {
+                    if let Some((_, ack)) = pending_acks.pop_front() {
+                        let pkt = srv_cipher.encrypt_packet(NOISE_INNER_REL_ACK, &ack.encode()).unwrap();
+                        let _ = server_sock.send_to(&pkt, client_addr).await;
+                    }
+                }
+                recv = server_sock.recv_from(&mut buf) => {
+                    if let Ok((n, _)) = recv {
+                        if let Ok((inner, body)) = srv_cipher.decrypt_packet(&buf[..n], Instant::now()) {
+                            if inner == NOISE_INNER_MEDIA_DGRAM {
+                                saw_dgram = true;
+                            } else if inner == NOISE_INNER_REL_DATA {
+                                if let Some(frame) = RelDataFrame::decode(&body) {
+                                    let _ = srv_media.on_data(frame);
+                                    if let Some(ack) = srv_media.take_ack_if_dirty(0) {
+                                        pending_acks.push_back((tokio::time::Instant::now() + Duration::from_millis(100), ack));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        assert!(saw_dgram, "reliable_barrier must clear and return continuous 30fps P-frames to NOISE_INNER_MEDIA_DGRAM");
         shared.cmd_tx.send(NoiseCmd::Close).await.unwrap();
         let _ = actor.await;
     }
