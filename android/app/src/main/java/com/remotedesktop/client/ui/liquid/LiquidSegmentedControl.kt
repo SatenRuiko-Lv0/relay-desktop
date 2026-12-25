@@ -41,6 +41,7 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.shadow.Shadow
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -105,6 +106,7 @@ fun LiquidSegmentedControl(
     val inactiveColor = MaterialTheme.colorScheme.onSurfaceVariant
 
     val labelsBackdrop = if (activeGlass) rememberLayerBackdrop() else null
+    var unboundedTotalWidthPx by remember { mutableFloatStateOf(0f) }
     var slotWidthPx by remember { mutableFloatStateOf(0f) }
     var totalWidthPx by remember { mutableFloatStateOf(0f) }
     var isDragging by remember { mutableStateOf(false) }
@@ -277,7 +279,11 @@ fun LiquidSegmentedControl(
             .border(0.8.dp, trackRim, SegmentedTrackShape),
         contentAlignment = Alignment.CenterStart,
     ) {
-        val measuredTotalPx = constraints.maxWidth.toFloat().coerceAtLeast(0f)
+        val measuredTotalPx = if (constraints.hasBoundedWidth) {
+            constraints.maxWidth.toFloat().coerceAtLeast(0f)
+        } else {
+            unboundedTotalWidthPx
+        }
         val measuredInnerPx = (measuredTotalPx - with(density) { 7.dp.toPx() }).coerceAtLeast(0f)
         val measuredSlotPx = (measuredInnerPx / count).coerceAtLeast(0f)
         SideEffect {
@@ -416,6 +422,12 @@ fun LiquidSegmentedControl(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .onSizeChanged { size ->
+                    val w = size.width.toFloat().coerceAtLeast(0f)
+                    if (w != unboundedTotalWidthPx) {
+                        unboundedTotalWidthPx = w
+                    }
+                }
                 .selectableGroup()
                 .then(dampedDragAnimation.modifier)
                 .padding(3.5.dp),

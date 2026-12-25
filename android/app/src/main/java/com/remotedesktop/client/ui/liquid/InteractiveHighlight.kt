@@ -8,7 +8,9 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.VisibilityThreshold
 import androidx.compose.animation.core.spring
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
@@ -49,7 +51,7 @@ class InteractiveHighlight(
     private val livePosition = mutableStateOf(Offset.Zero)
 
     private var startPosition = Offset.Zero
-    private var isPositionAnimating = false
+    private var isPositionAnimating by mutableStateOf(false)
     private var pressJob: Job? = null
     private var positionJob: Job? = null
 
@@ -101,8 +103,12 @@ class InteractiveHighlight(
                 positionJob = animationScope.launch {
                     positionAnimation.snapTo(from)
                     positionAnimation.animateTo(to, positionAnimationSpec)
+                    livePosition.value = to
                     isPositionAnimating = false
                 }
+            } else {
+                livePosition.value = to
+                isPositionAnimating = false
             }
         }
     }

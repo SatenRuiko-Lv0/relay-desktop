@@ -1,7 +1,11 @@
 package com.remotedesktop.client.ui.liquid
 
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -13,7 +17,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.GraphicsLayerScope
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
@@ -21,12 +28,16 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.down
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.moveBy
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeRight
+import androidx.compose.ui.test.up
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -113,8 +124,8 @@ class LiquidFixesTest {
             override val blendMode: BlendMode = BlendMode.Plus
             override fun DrawScope.createShader(
                 shape: Shape,
-                blurRadius: Float,
-                width: Float,
+                strokeWidthPx: Float,
+                highlightAlpha: Float,
                 runtimeShaderCache: RuntimeShaderCache,
             ): android.graphics.Shader = android.graphics.LinearGradient(
                 0f, 0f, 1f, 1f, 0, 0, android.graphics.Shader.TileMode.CLAMP,
@@ -248,6 +259,78 @@ class LiquidFixesTest {
             )
         }
         composeRule.onNodeWithTag("press_box").performTouchInput { swipeRight() }
+        composeRule.waitForIdle()
+    }
+
+    @Test
+    fun `liquidPressScale cancels on Final pass when parent consumes drag move`() {
+        var restingWidth = 0f
+        var pressedWidth = 0f
+        var afterConsumeWidth = 0f
+
+        composeRule.setContent {
+            Box(
+                modifier = Modifier
+                    .width(120.dp)
+                    .height(120.dp)
+                    .pointerInput(Unit) {
+                        detectVerticalDragGestures { change, _ -> change.consume() }
+                    },
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(100.dp)
+                        .height(100.dp)
+                        .liquidPressScale(enabled = true, pressedScale = 0.80f)
+                        .onGloballyPositioned { coords ->
+                            val w = coords.boundsInWindow().width
+                            if (restingWidth == 0f) restingWidth = w
+                            afterConsumeWidth = w
+                        }
+                        .testTag("child_box"),
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.mainClock.autoAdvance = false
+        composeRule.onNodeWithTag("child_box").performTouchInput {
+            down(Offset(50f, 50f))
+        }
+        composeRule.mainClock.advanceTimeBy(300)
+        pressedWidth = afterConsumeWidth
+        assertTrue(
+            "Expected child to shrink while pressed ($pressedWidth < $restingWidth)",
+            pressedWidth < restingWidth * 0.92f,
+        )
+
+        composeRule.onNodeWithTag("child_box").performTouchInput {
+            moveBy(Offset(0f, 40f))
+        }
+        composeRule.mainClock.advanceTimeBy(600)
+        assertTrue(
+            "Expected child to cancel press and spring back after parent scroll consume ($afterConsumeWidth vs resting $restingWidth)",
+            afterConsumeWidth > restingWidth * 0.95f,
+        )
+        composeRule.onNodeWithTag("child_box").performTouchInput { up() }
+        composeRule.mainClock.autoAdvance = true
+        composeRule.waitForIdle()
+    }
+
+    @Test
+    fun `LiquidSegmentedControl inside unbounded horizontalScroll lays out safely`() {
+        composeRule.setContent {
+            AppTheme(themeMode = ThemeMode.DARK, useMonet = false, enableFloatingBottomBar = true) {
+                Box(modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                    LiquidSegmentedControl(
+                        options = listOf("One", "Two"),
+                        selectedIndex = 0,
+                        onSelect = {},
+                        backdrop = ColorBackdrop(Color.Black),
+                    )
+                }
+            }
+        }
         composeRule.waitForIdle()
     }
 }

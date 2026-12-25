@@ -147,7 +147,6 @@ private class LiquidPressScaleNode(
     private var scaleJob: Job? = null
     private var interactionJob: Job? = null
     private var trackedPointerId: PointerId? = null
-    private var nodeSize: IntSize = IntSize.Zero
     private var isPressed: Boolean = false
 
     fun updateParams(newPressedScale: Float, newInteractionSource: InteractionSource?) {
@@ -198,6 +197,12 @@ private class LiquidPressScaleNode(
 
     override fun onAttach() {
         restartInteractionCollector()
+        if (!isPressed && scaleAnim.value != 1f) {
+            scaleJob?.cancel()
+            scaleJob = coroutineScope.launch {
+                scaleAnim.snapTo(1f)
+            }
+        }
     }
 
     override fun onDetach() {
@@ -211,7 +216,6 @@ private class LiquidPressScaleNode(
 
     override fun MeasureScope.measure(measurable: Measurable, constraints: Constraints): MeasureResult {
         val placeable = measurable.measure(constraints)
-        nodeSize = IntSize(placeable.width, placeable.height)
         return layout(placeable.width, placeable.height) {
             placeable.placeWithLayer(0, 0) {
                 val s = scaleAnim.value
@@ -226,19 +230,24 @@ private class LiquidPressScaleNode(
         pass: PointerEventPass,
         bounds: IntSize,
     ) {
-        if (interactionSource != null || pass != PointerEventPass.Initial) return
-        val trackedId = trackedPointerId
-        if (trackedId == null) {
-            val down = pointerEvent.changes.firstOrNull { it.pressed && !it.isConsumed } ?: return
-            trackedPointerId = down.id
-            setPressed(true)
-        } else {
+        if (interactionSource != null) return
+        if (pass == PointerEventPass.Initial) {
+            if (trackedPointerId == null) {
+                val down = pointerEvent.changes.firstOrNull { it.pressed && !it.isConsumed } ?: return
+                trackedPointerId = down.id
+                setPressed(true)
+            }
+        } else if (pass == PointerEventPass.Final) {
+            val trackedId = trackedPointerId ?: return
             val tracked = pointerEvent.changes.firstOrNull { it.id == trackedId }
             val outOfBounds = tracked != null && (
                 tracked.position.x < 0f || tracked.position.x > bounds.width.toFloat() ||
                     tracked.position.y < 0f || tracked.position.y > bounds.height.toFloat()
                 )
-            if (tracked == null || !tracked.pressed || tracked.isConsumed || outOfBounds) {
+            val movedAndConsumed = tracked != null &&
+                tracked.position != tracked.previousPosition &&
+                tracked.isConsumed
+            if (tracked == null || !tracked.pressed || outOfBounds || movedAndConsumed) {
                 trackedPointerId = null
                 setPressed(false)
             }
