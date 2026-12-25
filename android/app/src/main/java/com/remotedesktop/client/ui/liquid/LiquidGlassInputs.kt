@@ -55,6 +55,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.PointerEvent
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerId
+import androidx.compose.ui.input.pointer.changedToDown
 import androidx.compose.ui.layout.Measurable
 import androidx.compose.ui.layout.MeasureResult
 import androidx.compose.ui.layout.MeasureScope
@@ -233,7 +234,7 @@ private class LiquidPressScaleNode(
         if (interactionSource != null) return
         if (pass == PointerEventPass.Initial) {
             if (trackedPointerId == null) {
-                val down = pointerEvent.changes.firstOrNull { it.pressed && !it.isConsumed } ?: return
+                val down = pointerEvent.changes.firstOrNull { it.changedToDown() } ?: return
                 trackedPointerId = down.id
                 setPressed(true)
             }

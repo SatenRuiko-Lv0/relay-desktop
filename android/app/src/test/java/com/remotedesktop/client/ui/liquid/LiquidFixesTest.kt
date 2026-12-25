@@ -305,11 +305,20 @@ class LiquidFixesTest {
         )
 
         composeRule.onNodeWithTag("child_box").performTouchInput {
-            moveBy(Offset(0f, 40f))
+            moveBy(Offset(0f, 25f))
         }
         composeRule.mainClock.advanceTimeBy(600)
         assertTrue(
             "Expected child to cancel press and spring back after parent scroll consume ($afterConsumeWidth vs resting $restingWidth)",
+            afterConsumeWidth > restingWidth * 0.95f,
+        )
+
+        composeRule.onNodeWithTag("child_box").performTouchInput {
+            moveBy(Offset(0f, 15f))
+        }
+        composeRule.mainClock.advanceTimeBy(120)
+        assertTrue(
+            "Expected continued drag move NOT to re-press child ($afterConsumeWidth vs resting $restingWidth)",
             afterConsumeWidth > restingWidth * 0.95f,
         )
         composeRule.onNodeWithTag("child_box").performTouchInput { up() }
