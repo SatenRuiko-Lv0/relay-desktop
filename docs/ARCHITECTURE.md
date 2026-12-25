@@ -1,179 +1,134 @@
-# 系统架构设计文档 (Architecture Design)
+# 系统架构设计文档 (Architecture Design — v1.1.2)
 
-> 本文档定义了本项目的核心系统架构、模块边界、跨平台单一核心策略、多节点中继拓扑，以及本地虚拟化仿真测试方案。设计目标：**长期可维护、零重复协议代码、跨代理/跨国弱网稳定、Android 触控体验对标商业顶级远控（网易UU远程 / 无界趣连）**。
+> 本文档对应 **`relay-desktop` v1.1.2** 实际代码架构，定义单一 Rust 核心策略、模块边界、单端口 `Noise-IKpsk2` 0-RTT 中继、双栈 P2P 直连、Windows/Android 双平台被控端，以及内置 PC WebCodecs 远程查看器。所有网络示例仅使用 RFC 5737 (`203.0.113.10`) 与 `relay.example` 占位符。
 
 ---
 
-## 1. 设计原则
+## 1. 核心设计原则
 
 1. **单一核心，多端薄壳（Single Core, Thin Shells）**
-   - 协议编解码、端到端加密（E2EE）、双通道传输（QUIC / WSS）、自动选路、断线重连、流控状态机，**全仓库只维护唯一一份 Rust 代码**。
-   - Android / 未来 iOS 客户端通过 Mozilla **`UniFFI`** 直接调用编译好的 Rust 核心库，移动端零手写网络与加密代码，只专注原生硬解与极致触控体验。
-2. **传输层可插拔（Transport Abstraction）**
-   - 上层业务完全不感知底层是 `QUIC`、`WSS` 还是 `LAN 直连`。
-   - **QUIC 模式**：直连/局域网/正常 UDP 网络下提供 0-RTT、切网迁移与无队头阻塞体验。
-   - **WSS 双通道模式**：在 `VLESS + REALITY`、`mihomo/Clash` 透明代理、跨国多节点或严苛防火墙下 100% 穿透，避免 UDP-over-TCP 嵌套拥塞控制冲突。
-3. **单向有界管线（Bounded Pipeline）**
-   - Windows 被控端内部模块全部通过 **Trait 接口 + 有界通道（容量 1~2 帧，满则丢旧帧）** 解耦，杜绝音视频延迟积压与代码耦合“屎山”。
-4. **先本地仿真，后平滑上云**
-   - 所有跨节点拓扑（同在日本短接、台湾→日本←美国跨节点、弱网丢包、断网重连）均先在本地沙盒（本机 Windows + 本地/WSL 虚拟中继 + 本地网络仿真代理 + Android 模拟器）验证达标，再部署到真实 VPS。
+   - 协议编解码、端到端加密（E2EE）、传输抽象（Noise-UDP / P2P / 兼容 WSS & RPT1 & QUIC）、会话状态机、流控与连续性保护，全部收敛于共享 Rust Workspace（`crates/core-proto`, `crates/core-transport`, `crates/core-client`）。
+   - Android 端通过 Mozilla **`UniFFI`**（`crates/core-client-ffi`）调用共享核心，提供主控端 `SessionController` 与被控端 `AndroidHostController`。
+2. **单端口零证书 `Noise-IKpsk2` 0-RTT 优先**
+   - 默认通过单端口 **`9444/UDP`（IPv4 + IPv6 双栈）** 复用私有 STUN 反射、目录服务（`DIR:`）与中继转发。
+   - **静默丢弃（Zero-Byte Silent Drop）**：未通过常量时间 `mac1` 校验或被 APNIC GeoIP 策略拦截的报文直接丢弃，0 字节回复，消除扫描面与放大攻击。
+   - 配置解耦：中继域名/端口与 `rp-key://v1/` 密钥完全分离，客户端可自由切换域名而无需重签密钥（同时保留 `rp-udp://v1/` 与历史 `rp-cfg://v1/` 兼容）。
+3. **抗高延迟抖动与防花屏管线**
+   - 传输层结合 **自适应 GF(256) RS-FEC**、**TX 突发平滑 Pacing**、**E2E 丢包率遥测（`rx_loss_permille`）**、客户端 **`VideoContinuityGuard`** 与被控端 **GOP 安全队列（`push_gop_safe`）**，杜绝丢包 P 帧进入硬解引发持续花屏。
+4. **统一双平台主控/被控生态**
+   - **被控端**：Windows（`host-windows`）与 Android Root 宿主（`RootHostDaemon` + `AndroidHostService`）。
+   - **主控端**：Android 原生 Compose + `MediaCodec` 硬解客户端，以及 Windows Host 内置浏览器 **WebCodecs 远程查看器**（`/host/remote/hosts` + `/ws/viewer`）。
 
 ---
 
 ## 2. 总体架构图
 
 ```text
-                 ┌──────────────────────────────────────────────────────────┐
-                 │           共用 Rust 核心层（全平台唯一核心代码）             │
-                 │  • core-proto      二进制帧头 / 控制消息 / E2EE 端到端加密  │
-                 │  • core-transport  Transport Trait / WSS / QUIC / LAN探测  │
-                 │  • core-session    双通道调度 / 心跳重连 / RTT与流控状态机  │
-                 └────────────┬──────────────────────┬──────────────────┬───┘
-                              │                      │                  │
-                         原生直接引用           原生直接引用        UniFFI 自动生成
-                              ▼                      ▼            Kotlin / Swift 绑定
-                    ┌──────────────────┐   ┌──────────────────┐  ┌───────────────────┐
-                    │   Relay Server   │   │  Windows Host    │  │  Android Client   │
-                    │  (Linux/WSL/VPS) │   │   (host-windows) │  │  (Kotlin Native)  │
-                    ├──────────────────┤   ├──────────────────┤  ├───────────────────┤
-                    │ • 仅转发加密密文  │   │ • 虚拟屏管理      │  │ • MediaCodec 硬解 │
-                    │ • WSS + QUIC     │   │ • DXGI 零拷贝抓屏 │  │ • 120Hz 本地光标  │
-                    │ • 房间配对/鉴权   │   │ • GPU 硬编适配    │  │ • 触控手势状态机   │
-                    │ • 单二进制 <15MB │   │ • 主动弃帧流控    │  │ • 悬浮球/快捷栏   │
-                    └──────────────────┘   │ • 键鼠/触控/中文  │  └───────────────────┘
-                                           └──────────────────┘
+          ┌─────────────────────────────────────────────────────────────────┐
+          │                共享 Rust 核心层 (Workspace 单一实现)              │
+          │  • core-proto      20B 帧头 / Noise-IKpsk2 0-RTT / E2EE / URI    │
+          │  • core-transport  Noise-UDP / RS-FEC / TX Pacing / P2P STUN    │
+          │                    + 兼容 RPT1 / WSS / QUIC                      │
+          │  • core-client     ClientSession / HostSession / Directory /    │
+          │                    VideoContinuityGuard / 自动重连与路由缓存     │
+          └──────────┬───────────────────────┬───────────────────────┬──────┘
+                     │                       │                       │
+                原生直接依赖            原生直接依赖            UniFFI 绑定
+                     ▼                       ▼                       ▼
+        ┌─────────────────────┐  ┌──────────────────────┐  ┌────────────────────┐
+        │    relay-server     │  │     host-windows     │  │    Android App     │
+        │  (Linux musl / VPS) │  │  (Windows Host + UI) │  │ (Client + RootHost)│
+        ├─────────────────────┤  ├──────────────────────┤  ├────────────────────┤
+        │ • 9444/UDP 双栈     │  │ • DXGI/WGC 采集      │  │ • MediaCodec 硬解  │
+        │ • Noise-IKpsk2 0RTT │  │ • GPU NV12 + MF 硬编 │  │ • 120Hz 本地光标   │
+        │ • 私有 STUN 反射    │  │ • 系统音频 (WASAPI)  │  │ • 液态玻璃触控 UI  │
+        │ • DIR: 在线目录     │  │ • 锁屏/Winlogon 捕获 │  │ • RootHostDaemon   │
+        │ • GeoIP APNIC 守卫  │  │ • GOP 安全队列       │  │ • AndroidHostSvc   │
+        │ • Paced TX & 回显   │  │ • 内置 WebCodecs 查看 │  │ • BootHostReceiver │
+        │ • 127.0.0.1:9445    │  │   (/ws/viewer)       │  │ • 平台徽章/竖屏锁  │
+        └─────────────────────┘  └──────────────────────┘  └────────────────────┘
 ```
 
 ---
 
-## 3. 网络拓扑：同时兼容“同节点短接”与“跨多国节点”
+## 3. 网络拓扑与连接建立
 
-中继服务器对外表现为标准 443 端口 HTTPS/WSS（及可选 QUIC UDP 443）服务，域名例如 `relay.yourdomain.com`。
-
-### 场景 A：双端恰好使用同一台日本 3x-ui VPS（零绕路短接）
+### 3.1 默认路径：单端口 `9444/UDP` Noise-IKpsk2 0-RTT
 ```text
-[Windows 电脑] ─▶ [热点机 mihomo (VLESS+REALITY)] ─┐
-                                                   ▼
-                                         [日本 VPS (3x-ui)]
-                                  路由命中 relay.yourdomain.com
-                                      └─▶ 直接短接到 127.0.0.1:9443 (relay-server)
-                                                   ▲
-[Android 手机] ─▶ [手机代理 (VLESS+REALITY)] ───────┘
+[Windows/Android Host] ──(UDP 9444, Noise-IKpsk2, <=1150B)──┐
+                                                             ▼
+                                                [relay-server (relay.example)]
+                                                 • IPv4 + [::] IPv6 双栈
+                                                 • APNIC GeoIP (auto/block_cn/...)
+                                                 • Keepalive Echo (45s/70s)
+                                                 • Paced TX (8 pkts / 1 ms)
+                                                             ▲
+[Android App / PC Viewer] ─(UDP 9444, Happy Eyeballs 120ms)─┘
 ```
-- 无需开放额外公网端口，两头流量抵达日本 VPS 后在内核回环内直接拼通。
+- **DNS 与选路**：使用 RFC 8305 Happy Eyeballs（IPv6 优先，IPv4 并发延迟 `120 ms`），进程内缓存可达地址 `5 min` 实现热连接真 0-RTT。
+- **NAT 漫游**：已建会话收到合法 AEAD `0x12` (`PKT_DATA`) 包后自动更新对端 `SocketAddr`，支持蜂窝/Wi-Fi 切换无感漫游。
+- **兼容路径**：仍支持历史 `9443/TCP` `RPT1` Raw TCP（含 `;rpt-ka=1` 保活协商）、`WSS` 与 `QUIC`（可通过 `rp-cfg://v1/` 或兼容配置接入）。
 
-### 场景 B：双端分别走不同国家代理节点（如 电脑=台湾节点、手机=美国节点）
-```text
-[Windows 电脑] ─▶ [热点机 mihomo] ─▶ [台湾节点] ──(公网 443 WSS)──┐
-                                                                 ▼
-                                                 [日本 VPS: Nginx/Caddy 443]
-                                                       └─▶ 127.0.0.1:9443 (relay-server)
-                                                                 ▲
-[Android 手机] ─▶ [手机代理] ──────▶ [美国节点] ──(公网 443 WSS)──┘
-```
-- 因为对外是标准 443 端口 WSS 流量，无论哪端切换任何代理协议或直连 Wi-Fi，日本 VPS 均可稳定桥接。
-
-### 场景 C：局域网自动直连
-- 握手阶段两端通过加密控制通道交换本地局域网 IP 与临时探测端口；若探测成功（RTT < 5ms），媒体通道自动无缝切到局域网直连（QUIC/TCP），完全不消耗 VPS 流量。
+### 3.2 直连升级（LAN & STUN/IPv6 P2P）
+- `relay-server` 在同一 `9444/UDP` 端口内响应私有 STUN 反射请求（`[0x00, 'R', 'P', 'S']`，12B，受 GeoIP 保护）。
+- 双端在加密控制通道交换局域网与反射候选地址（过滤 `198.18.0.0/15` 等 FakeIP/虚拟网卡），通过探测后无感切换至直连 `QUIC` 媒体路径，失败时保留中继不中断。
 
 ---
 
-## 4. Windows 被控端架构（防“屎山”模块化设计）
+## 4. `crates/host-windows` 架构
 
-### 4.1 进程与 UI 解耦
-- **`host-daemon`（无头后台核心）**：独立执行音视频采集、编码、传输、输入注入；不依赖任何 GUI 框架，后续可直接封装为 Windows Service 支持锁屏与 UAC 弹窗控制。
-- **`host-tray` / 本地 WebUI（极薄控制壳）**：仅通过本机 IPC/HTTP 读取状态与修改配置，UI 改动与崩溃完全不影响核心串流线程。
-
-### 4.2 单向数据流管线与 Trait 边界
-
-```text
-[DisplayManager] (虚拟屏管理 / 按手机分辨率自动切屏 / 熄屏隐私)
-       │
-       ▼
-[ScreenCapturer Trait]  ──(BoundedCh, cap=2)──▶  [VideoEncoder Trait]  ──(BoundedCh, cap=2)──▶  [FlowController]
-  ├─ DxgiCapturer (主力，零拷贝)                    ├─ NvencEncoder (NVIDIA)                       • 静止画面跳过
-  ├─ WgcCapturer  (Win10/11 兼容)                  ├─ QsvEncoder   (Intel)                        • 写阻塞背压监测
-  └─ MockCapturer (本地自动化测试彩条/时间戳源)      ├─ AmfEncoder   (AMD)                          • 动态调码率
-                                                   └─ OpenH264Fallback (兜底)                     • 拥塞主动弃帧+IDR
-                                                                                                         │
-                                                                                                         ▼
-[ControlDispatcher] (插件式指令分发，新增功能只注册新 Handler) ◀──────────(控制通道)──────────── [Transport Trait]
-  ├─ MouseKeyHandler    (SendInput 相对/绝对键鼠)                                                  ├─ WssTransport
-  ├─ TouchHandler       (InjectTouchInput 原生多点触控)                                            ├─ QuicTransport
-  ├─ UnicodeImeHandler  (KEYEVENTF_UNICODE 中文直接上屏)                                            └─ LanTransport
-  ├─ ClipboardHandler   (双向剪贴板同步)
-  ├─ CursorShapeWatcher (隐藏采集光标，增量推送光标形状给手机本地绘制)
-  └─ (未来插件：AudioHandler / FileTransferHandler / GamepadHandler)
-```
-
-**扩展性保证**：
-- 新增音频：独立 `AudioCapturer -> OpusEncoder` 写入 `Transport` 媒体通道，视频代码 0 改动。
-- 新增 macOS/Linux 被控端：只需实现 `ScreenCapturer`、`VideoEncoder`、`InputInjector` 三个 Trait，其余 70%+ 核心代码 100% 共享。
+- **多进程/入口**：
+  - `relay_host_app`：桌面整合入口（托盘 + 后台核心 + 内置 WebUI）。
+  - `host_daemon`：无头核心服务。
+  - `host_tray` / `host_cli`：托盘壳与命令行工具。
+- **核心模块**：
+  - **采集 (`capture/`)**：`dxgi.rs`（主力，零拷贝）、`wgc.rs`（Windows Graphics Capture 兼容）、`mock.rs`（自动化测试源）；锁屏/UAC 场景由 `winlogon_capture.rs` 处理。
+  - **编码与缩放 (`encode/`)**：`mf_h264.rs`（Media Foundation 硬编）、`gpu_nv12.rs`（`ID3D11VideoProcessor` GPU 缩放与 CSC）、`hw_probe.rs`（硬件能力探测）、`color.rs`。
+  - **音频 (`audio.rs` / `control/audio.rs`)**：已实现系统音频采集与编码发送，不再是远期规划。
+  - **管线与流控 (`pipeline.rs`, `flow.rs`)**：`push_gop_safe` 保证队列满载时优先丢弃中间 P 帧、为 IDR 腾退旧尾帧；`flow.rs` 驱动基于 excess-delay 的 `FlowTier` 码率/帧率自适应。
+  - **控制注入 (`control/`)**：`mouse_key.rs`, `touch.rs`, `unicode.rs`, `clipboard.rs`, `cursor.rs`。
+  - **预览图集与系统操作 (`preview.rs`, `preview_atlas.rs`, `system_ops.rs`, `autostart.rs`)**：双屏纵向预览图集（`832x1024`）、锁屏/重启/关机/解锁状态同步。
+  - **内置 PC WebCodecs 远程查看器 (`viewer.rs`, `webui.html`, `ipc.rs`)**：
+    - `GET /host/remote/hosts` 查询同中继下在线的 `windows` 与 `android` 被控端（标记 `is_self`）。
+    - `GET /ws/viewer` 通过 `127.0.0.1` WebSocket 桥接浏览器 WebCodecs 硬解渲染与键鼠/触控/剪贴板回传，实现免客户端浏览器远控 Android 或其他 PC。
 
 ---
 
-## 5. Android 主控端架构（对标 UU 远程 / 无界趣连手感）
+## 5. Android 客户端与内置 Root 被控端
 
-Android 端采用 **原生 Kotlin + Jetpack Compose**，核心聚焦在以下 4 个组件：
+位于 `android/app/src/main/java/com/remotedesktop/client/`：
 
-1. **核心桥接层 (`RustBridge`)**：由 `UniFFI` 自动生成 Kotlin 绑定，管理连接生命周期、双通道收发，零手写协议与加密代码。
-2. **低延迟硬解渲染层 (`MediaPipeline`)**：
-   - 使用 `MediaCodec` + `SurfaceView`，Android 11+ 开启 `KEY_LOW_LATENCY`，收到裸 NAL Unit 立即投递解码并按最低缓冲出帧。
-3. **本地 120Hz 光标覆盖层 (`LocalCursorOverlay`)**：
-   - 解决跨国高延迟（100~200ms）下“滑动鼠标粘滞/像在泥里划”的核心武器。
-   - 电脑端采集画面隐藏系统光标，仅推送光标样式图标（箭头/工字/手型）；手机端本地 120Hz 实时绘制光标，手指一动 0ms 响应。
-4. **触控手势状态机 (`TouchEngine`) + 悬浮交互 UI**：
-   - **触控板模式（默认办公）**：非线性速度加速曲线（慢移精准、快划飞跃）、单指点左键、双指点右键、双击按住拖拽、双指带惯性阻尼滚轮。
-   - **直点/多点触控模式**：支持画面坐标映射与 Windows 原生多点触控透传。
-   - **随时双指捏合缩放 + 视野拖拽**：GPU 端本地缩放视频画面，并自动对触控坐标做逆矩阵映射。
-   - **贴边半透明悬浮球**：快速切换模式、拉起手机中文输入法直接上屏、快捷组合键条（`Ctrl+C/V/Z`、`Alt+Tab`、`Win`、`Esc`、方向键）、画质/码率调节、虚拟屏与熄屏开关。
-
----
-
-## 6. 本地多 VPS 虚拟化仿真测试环境 (`sim-lab`)
-
-在部署到真实日本 VPS 之前，利用本机已有工具（Windows 本机 + WSL Linux + Android 模拟器 `Pixel_9_Pro` / `rd_test`）搭建完整的 **100% 本地仿真沙盒**：
-
-```text
-[本机 Windows Host] (支持真实 DXGI 抓屏 或 Mock 帧源避免套娃)
-       │
-       ▼
-[sim-net 虚拟出口代理 A] (模拟: 热点机 mihomo → 台湾节点, 如 RTT=45ms ±12ms, 0.5%丢包, 限速 10Mbps)
-       │
-       ▼
-[虚拟日本 VPS: relay-server] (可跑在本机或 WSL Linux 中，127.0.0.1:9443 WSS + 9444 QUIC)
-       ▲
-       │
-[sim-net 虚拟出口代理 B] (模拟: 手机代理 → 美国节点, 如 RTT=130ms ±20ms, 1%丢包, 限速 8Mbps)
-       ▲
-[Android 模拟器 (Pixel_9_Pro / rd_test，通过 10.0.2.2 接入)]
-```
-
-### 本地必测 5 大仿真场景
-1. **同在日本节点短接场景**：代理 A/B 均设为 `35ms ± 8ms`，验证低延迟丝滑操控与本地光标同步。
-2. **跨国多节点场景（台湾 ↔ 日本 ↔ 美国）**：高 RTT（~180ms）+ 轻微丢包，验证控制通道不被视频通道阻塞、本地光标跟手度。
-3. **蜂窝弱网劣化测试**：运行中动态将带宽压至 `2Mbps` 或注入 `3%` 丢包，验证发送端背压降码率 + 主动弃帧 + 快速 IDR 恢复，确认无延迟雪崩。
-4. **QUIC 阻断降级测试**：`sim-net` 拦截全部 UDP 包，验证客户端在 500ms 内自动无感降级到 `WSS` 双通道。
-5. **断网重连测试**：`sim-net` 强制掐断连接 3 秒后恢复，验证双端自动重建 Session 并恢复画面。
+1. **主控端 UI 与渲染**：
+   - Jetpack Compose + iOS 26 液态玻璃组件（`ui/liquid/`，`isOpticalLiquidGlassActive` 基于 API 33+ `RuntimeShader` 与真实 `LayerBackdrop` 自动降级，避免 `ColorBackdrop` 无效离屏模糊与 API 31–32 透明滑块）。
+   - `MediaPipeline`（`MediaCodec` 低延迟硬解）+ `LocalCursorOverlay`（120Hz 本地光标）+ 触控/手势/快捷栏。
+   - 主界面支持平台徽章（Windows / Android）、排除自身在线预览、竖屏锁定与 Android 快捷导航栏。
+2. **统一 APK 内置 Root 被控端 (`host/`)**：
+   - `HostProtocolCodec.kt`：与 Rust 共享协议对接的帧编解码。
+   - `RootHostDaemon.kt`：Root 权限守护进程（捕获/输入注入）。
+   - `AndroidHostService.kt`：前台保活服务与会话生命周期管理。
+   - `AndroidHostManager.kt` & `BootHostReceiver.kt`：启停管理与开机自启。
+   - 通过 `crates/core-client-ffi/src/host_controller.rs` (`AndroidHostController`) 注册至同一个 `9444/UDP` 中继目录（`platform = "android"`），可被另一台 Android 手机或 PC 浏览器 WebCodecs 查看器直接远控。
 
 ---
 
-## 7. 仓库目录规划（Monorepo）
+## 6. 仓库目录结构（实际 Crate 映射）
 
 ```text
-p2p投屏项目/
-├── Cargo.toml                 # Rust Workspace 根配置
+relay-desktop/
+├── Cargo.toml                     # Rust Workspace 根配置
 ├── docs/
-│   ├── ARCHITECTURE.md        # 本文档
-│   └── PROTOCOL.md            # 二进制协议、E2EE 握手与流控规范
+│   ├── ARCHITECTURE.md            # 本文档（v1.1.2）
+│   ├── PROTOCOL.md                # 协议与流控规范（v1.1.2）
+│   ├── RELAY_UPGRADE_RUNBOOK.md   # relay-server 升级与回滚手册（v1.1.2）
+│   └── PROTOCOL_RESEARCH_HIGH_RTT_PROXY.md  # v0.4.0 历史基线研究 + v1.1.2 演进表
 ├── crates/
-│   ├── core-proto/            # 协议帧头、控制消息枚举、E2EE 加密（全端唯一定义）
-│   ├── core-transport/        # Transport Trait + WSS 双通道 + QUIC + 自动选路
-│   ├── core-client/           # 通用客户端会话引擎（状态机/重连/ACK/解包）
-│   ├── core-client-ffi/       # UniFFI 导出层（一键生成 Kotlin / Swift 绑定）
-│   ├── relay-server/          # 中继服务端（Linux/Windows 单文件部署）
-│   ├── host-windows/          # Windows 被控端（capture/display/codec/flow/input）
-│   └── sim-net/               # 本地多 VPS 代理与弱网仿真器（延迟/抖动/丢包/限速）
-├── android/                   # 原生 Android App（Kotlin + Jetpack Compose）
-└── scripts/                   # 本地仿真一键启动脚本 / cargo-ndk 编译脚本 / VPS 部署脚本
+│   ├── core-proto/                # 20B 帧头、Noise-IKpsk2、RS-FEC 选择器、URI、E2EE、FlowTier
+│   ├── core-transport/            # Noise-UDP 0-RTT、RS-FEC、TX Pacing、LAN/STUN P2P、RPT1/WSS/QUIC
+│   ├── core-client/               # ClientSession、HostSession、Directory、VideoContinuityGuard、凭据迁移
+│   ├── core-client-ffi/           # UniFFI 导出层（SessionController & AndroidHostController）
+│   ├── relay-server/              # 单端口 9444/UDP 中继、STUN、DIR:、GeoIP、Paced TX、127.0.0.1:9445
+│   ├── host-windows/              # Windows 被控端 + 音视频硬编 + GOP 安全队列 + PC WebCodecs 查看器
+│   └── sim-net/                   # 双代理/高 RTT/丢包/抖动仿真与 benchmark
+├── android/                       # Android 主控端 + 内置 Root 被控端（Kotlin + Compose）
+└── scripts/                       # install-relay-vps.sh, deploy-relay-vps.sh, build-android-ffi.ps1, update-cn-geoip.py 等
 ```

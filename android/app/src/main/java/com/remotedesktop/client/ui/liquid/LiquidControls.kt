@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -49,14 +50,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastCoerceIn
 import androidx.compose.ui.util.fastFirstOrNull
 import com.kyant.capsule.ContinuousCapsule
-import com.kyant.capsule.ContinuousRoundedRectangle
 import com.remotedesktop.client.ui.theme.LocalEnableBlur
 import com.remotedesktop.client.ui.theme.LocalEnableLiquidGlass
 import com.remotedesktop.client.ui.theme.isInDarkTheme
 import top.yukonga.miuix.kmp.blur.Backdrop
 import top.yukonga.miuix.kmp.blur.blur
 import top.yukonga.miuix.kmp.blur.drawBackdrop
-import top.yukonga.miuix.kmp.shader.isRenderEffectSupported
+import top.yukonga.miuix.kmp.blur.isRuntimeShaderSupported
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.sign
@@ -71,9 +71,20 @@ fun asymptoticRubberBand(delta: Float, maxDisplacement: Float): Float {
     return maxDisplacement * (1f - 1f / (1f + a / (maxDisplacement * 1.95f))) * delta.sign
 }
 
+private fun Backdrop.isFlatColorBackdrop(): Boolean = when (this) {
+    is ColorBackdrop -> true
+    is TransformedBackdrop -> wrapped.isFlatColorBackdrop()
+    is CombinedBackdrop -> first.isFlatColorBackdrop() && second.isFlatColorBackdrop()
+    else -> false
+}
+
 @Composable
 internal fun isOpticalLiquidGlassActive(backdrop: Backdrop?): Boolean =
-    LocalEnableLiquidGlass.current && LocalEnableBlur.current && isRenderEffectSupported() && backdrop != null
+    LocalEnableLiquidGlass.current &&
+        LocalEnableBlur.current &&
+        isRuntimeShaderSupported() &&
+        backdrop != null &&
+        !backdrop.isFlatColorBackdrop()
 
 /**
  * Crystal-clear Apple iOS 26 Liquid Glass surface with optional juicy Q-elastic 2D boundary tugging:
@@ -102,12 +113,61 @@ fun LiquidGlassSurface(
     contentAlignment: Alignment = Alignment.Center,
     content: @Composable BoxScope.() -> Unit,
 ) {
+    LiquidGlassSurfaceImpl(
+        backdrop = backdrop,
+        modifier = modifier,
+        shape = shape,
+        tintColor = tintColor,
+        blurRadius = blurRadius,
+        refractionHeight = refractionHeight,
+        refractionAmount = refractionAmount,
+        chromaticAberration = chromaticAberration,
+        highlightAlpha = highlightAlpha,
+        shadowRadius = shadowRadius,
+        darkSurface = darkSurface,
+        interactive = interactive,
+        elasticDrag = elasticDrag,
+        elasticYieldDownward = elasticYieldDownward,
+        maxPullX = maxPullX,
+        maxPullY = maxPullY,
+        externalPullTension = null,
+        externalInteractiveHighlight = null,
+        attachInteractiveHighlightGesture = true,
+        contentAlignment = contentAlignment,
+        content = content,
+    )
+}
+
+@Composable
+private fun LiquidGlassSurfaceImpl(
+    backdrop: Backdrop?,
+    modifier: Modifier,
+    shape: androidx.compose.foundation.shape.CornerBasedShape,
+    tintColor: Color?,
+    blurRadius: Dp,
+    refractionHeight: Dp,
+    refractionAmount: Dp,
+    chromaticAberration: Float,
+    highlightAlpha: Float,
+    shadowRadius: Dp,
+    darkSurface: Boolean,
+    interactive: Boolean,
+    elasticDrag: Boolean,
+    elasticYieldDownward: Boolean,
+    maxPullX: Dp,
+    maxPullY: Dp,
+    externalPullTension: State<Float>?,
+    externalInteractiveHighlight: InteractiveHighlight?,
+    attachInteractiveHighlightGesture: Boolean,
+    contentAlignment: Alignment,
+    content: @Composable BoxScope.() -> Unit,
+) {
     val liquidEnabled = isOpticalLiquidGlassActive(backdrop)
     val styleGlass = LocalEnableLiquidGlass.current
     val resolvedTint = tintColor ?: if (darkSurface) {
         when {
             liquidEnabled -> Color(0xFF0A0D13).copy(alpha = 0.15f)
-            styleGlass -> Color(0xC21D273A)
+            styleGlass -> Color(0xD6141518)
             else -> MaterialTheme.colorScheme.surfaceContainer
         }
     } else {
@@ -128,7 +188,12 @@ fun LiquidGlassSurface(
     val animationScope = rememberCoroutineScope()
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
-    val interactiveHighlight = remember(animationScope) { InteractiveHighlight(animationScope) }
+    val needsInteractiveHighlight = liquidEnabled && (interactive || elasticDrag)
+    val interactiveHighlight = when {
+        externalInteractiveHighlight != null -> externalInteractiveHighlight
+        needsInteractiveHighlight -> remember(animationScope) { InteractiveHighlight(animationScope) }
+        else -> null
+    }
 
     var dragPressed by remember { mutableStateOf(false) }
     var targetRawPull by remember { mutableStateOf(Offset.Zero) }
@@ -151,13 +216,14 @@ fun LiquidGlassSurface(
         },
         label = "elasticSurfacePull",
     )
-    val pullTension by remember(maxPullXPx, maxPullYPx) {
+    val internalPullTension = remember(maxPullXPx, maxPullYPx) {
         derivedStateOf {
             val nx = if (maxPullXPx > 0f) abs(rubberOffset.x) / maxPullXPx else 0f
             val ny = if (maxPullYPx > 0f) abs(rubberOffset.y) / maxPullYPx else 0f
             hypot(nx, ny).coerceAtMost(1.35f)
         }
     }
+    val pullTensionState = externalPullTension ?: internalPullTension
     val elasticPressScale by animateFloatAsState(
         targetValue = if (elasticDrag && dragPressed) 1.06f else 1f,
         animationSpec = spring(dampingRatio = 0.40f, stiffness = 360f),
@@ -218,7 +284,9 @@ fun LiquidGlassSurface(
                                     y = (targetRawPull.y + delta.y * 1.25f).coerceIn(-360f, 360f),
                                 )
                                 targetRawPull = nextPull
-                                if (!tugTicked && hypot(nextPull.x / maxPullXPx, nextPull.y / maxPullYPx) > 1.3f) {
+                                if (!tugTicked && maxPullXPx > 0f && maxPullYPx > 0f &&
+                                    hypot(nextPull.x / maxPullXPx, nextPull.y / maxPullYPx) > 1.3f
+                                ) {
                                     tugTicked = true
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 }
@@ -248,6 +316,7 @@ fun LiquidGlassSurface(
                 backdrop = backdrop,
                 shape = { shape },
                 effects = {
+                    val tension = pullTensionState.value
                     val pad = maxOf((refractionAmount + 8.dp).toPx(), effectiveBlur.toPx() * 2f, 30.dp.toPx())
                     padding = maxOf(padding, pad)
                     vibrancy(brightness = 0f, contrast = 1.07f, saturation = 1.62f)
@@ -255,31 +324,40 @@ fun LiquidGlassSurface(
                         blur(effectiveBlur.toPx(), effectiveBlur.toPx())
                     }
                     lens(
-                        refractionHeight = (refractionHeight + 5.dp * pullTension).toPx(),
-                        refractionAmount = (refractionAmount + 8.dp * pullTension).toPx(),
+                        refractionHeight = (refractionHeight + 5.dp * tension).toPx(),
+                        refractionAmount = (refractionAmount + 8.dp * tension).toPx(),
                         depthEffect = true,
-                        chromaticAberration = chromaticAberration + 0.32f * pullTension,
+                        chromaticAberration = chromaticAberration + 0.32f * tension,
                     )
                 },
-                highlight = { highlight.value.copy(alpha = (highlightAlpha + 0.10f * pullTension).coerceAtMost(1f)) },
+                highlight = {
+                    highlight.value.copy(alpha = (highlightAlpha + 0.10f * pullTensionState.value).coerceAtMost(1f))
+                },
                 onDrawSurface = {
                     drawRect(resolvedTint)
                     drawRect(fresnelSheen)
                 },
             )
             .innerShadow(shape = shape) {
+                val tension = pullTensionState.value
                 InnerShadow(
-                    radius = 3.dp + 3.5.dp * pullTension,
+                    radius = 3.dp + 3.5.dp * tension,
                     color = Color.Black.copy(alpha = if (darkSurface) 0.20f else 0.08f),
-                    alpha = 0.45f + 0.48f * pullTension,
+                    alpha = 0.45f + 0.48f * tension,
                 )
             }
             .then(
-                if (interactive || elasticDrag) {
-                    interactiveHighlight.modifier.then(interactiveHighlight.gestureModifier)
+                if (interactiveHighlight != null) {
+                    Modifier
+                        .clip(shape)
+                        .then(interactiveHighlight.modifier)
+                        .then(
+                            if (attachInteractiveHighlightGesture) interactiveHighlight.gestureModifier
+                            else Modifier,
+                        )
                 } else {
                     Modifier
-                }
+                },
             )
     } else {
         val borderColor = if (darkSurface) {
@@ -327,6 +405,13 @@ fun LiquidGlassIconButton(
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
     val latestOnClick by rememberUpdatedState(onClick)
+    val animationScope = rememberCoroutineScope()
+    val liquidEnabled = isOpticalLiquidGlassActive(backdrop)
+    val interactiveHighlight = if (liquidEnabled) {
+        remember(animationScope) { InteractiveHighlight(animationScope) }
+    } else {
+        null
+    }
 
     var pressed by remember { mutableStateOf(false) }
     var targetRawPull by remember { mutableStateOf(Offset.Zero) }
@@ -348,7 +433,7 @@ fun LiquidGlassIconButton(
         },
         label = "glassButtonPull",
     )
-    val pullTension by remember(maxPullPx) {
+    val pullTensionState = remember(maxPullPx) {
         derivedStateOf {
             if (maxPullPx <= 0f) 0f
             else hypot(rubberOffset.x / maxPullPx, rubberOffset.y / maxPullPx).coerceAtMost(1.35f)
@@ -361,18 +446,26 @@ fun LiquidGlassIconButton(
         label = "glassButtonScale",
     )
 
-    LiquidGlassSurface(
+    LiquidGlassSurfaceImpl(
         backdrop = backdrop,
         shape = ContinuousCapsule,
         tintColor = tintColor,
         blurRadius = if (pressed) 1.4.dp else 2.8.dp,
-        refractionHeight = 14.dp + 4.dp * pullTension,
-        refractionAmount = 20.dp + 8.dp * pullTension,
-        chromaticAberration = (if (pressed) 0.42f else 0.18f) + 0.30f * pullTension,
+        refractionHeight = 14.dp,
+        refractionAmount = 20.dp,
+        chromaticAberration = if (pressed) 0.42f else 0.18f,
         highlightAlpha = if (pressed) 1.0f else 0.90f,
         shadowRadius = 10.dp,
         darkSurface = darkSurface,
         interactive = true,
+        elasticDrag = false,
+        elasticYieldDownward = false,
+        maxPullX = 22.dp,
+        maxPullY = 16.dp,
+        externalPullTension = pullTensionState,
+        externalInteractiveHighlight = interactiveHighlight,
+        attachInteractiveHighlightGesture = false,
+        contentAlignment = Alignment.Center,
         modifier = modifier
             .size(size)
             .graphicsLayer {
@@ -397,20 +490,22 @@ fun LiquidGlassIconButton(
                     true
                 }
             }
-            .pointerInput(Unit) {
+            .pointerInput(interactiveHighlight) {
                 var totalDelta = Offset.Zero
                 var tugTicked = false
                 inspectDragGestures(
                     consumeDrag = false,
-                    onDragStart = {
+                    onDragStart = { down ->
                         pressed = true
                         totalDelta = Offset.Zero
                         tugTicked = false
+                        interactiveHighlight?.onPress(down.position)
                     },
                     onDragEnd = {
                         val shouldClick = hypot(totalDelta.x, totalDelta.y) <= cancelRadiusPx
                         pressed = false
                         targetRawPull = Offset.Zero
+                        interactiveHighlight?.onRelease()
                         if (shouldClick) {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             latestOnClick()
@@ -419,8 +514,10 @@ fun LiquidGlassIconButton(
                     onDragCancel = {
                         pressed = false
                         targetRawPull = Offset.Zero
+                        interactiveHighlight?.onRelease()
                     },
-                ) { _, dragAmount ->
+                ) { change, dragAmount ->
+                    interactiveHighlight?.onMove(change.position)
                     totalDelta += dragAmount
                     if (dragAmount != Offset.Zero) {
                         val nextPull = Offset(
@@ -428,40 +525,15 @@ fun LiquidGlassIconButton(
                             y = (targetRawPull.y + dragAmount.y * 1.25f).coerceIn(-360f, 360f),
                         )
                         targetRawPull = nextPull
-                        if (!tugTicked && hypot(nextPull.x / maxPullPx, nextPull.y / maxPullPx) > 1.3f) {
+                        if (!tugTicked && maxPullPx > 0f &&
+                            hypot(nextPull.x / maxPullPx, nextPull.y / maxPullPx) > 1.3f
+                        ) {
                             tugTicked = true
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         }
                     }
                 }
             },
-        content = content,
-    )
-}
-
-@Composable
-fun LiquidGlassBadge(
-    backdrop: Backdrop?,
-    modifier: Modifier = Modifier,
-    darkSurface: Boolean = true,
-    tintColor: Color = Color(0xFF0A0D13).copy(alpha = 0.22f),
-    content: @Composable BoxScope.() -> Unit,
-) {
-    LiquidGlassSurface(
-        backdrop = backdrop,
-        shape = ContinuousRoundedRectangle(12.dp),
-        tintColor = tintColor,
-        blurRadius = 3.dp,
-        refractionHeight = 10.dp,
-        refractionAmount = 14.dp,
-        chromaticAberration = 0.18f,
-        highlightAlpha = 0.88f,
-        shadowRadius = 10.dp,
-        darkSurface = darkSurface,
-        elasticDrag = true,
-        maxPullX = 14.dp,
-        maxPullY = 10.dp,
-        modifier = modifier,
         content = content,
     )
 }

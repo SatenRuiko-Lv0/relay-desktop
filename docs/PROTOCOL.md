@@ -1,69 +1,107 @@
-# 通信协议与流控规范 (Protocol Specification v0.1)
+# 通信协议与流控规范 (Protocol Specification — v1.1.2)
 
-> 本协议专为**“跨代理双通道 TCP/WSS”与“直连 QUIC”双栈统一运行**而设计。核心理念：借鉴 `scrcpy` 的极简帧头实现零冗余传输、借鉴 `Signal/Noise` 思路实现中继不可见的端到端加密（E2EE）、借鉴 `WebRTC/Parsec` 实现针对 TCP 隧道的主动弃帧流控。
+> 本文档对应 **`relay-desktop` v1.1.2** 实际线格式与运行时策略，覆盖默认单端口 **`9444/UDP` `Noise-IKpsk2` 真 0-RTT 协议**、兼容 **`9443/TCP` `RPT1`/WSS/QUIC**、解耦配置 URI、E2EE 握手与身份钉扎、GF(256) RS-FEC + TX Pacing、以及 `VideoContinuityGuard` 与 excess-delay QoS。
 
 ---
 
 ## 1. 分层模型
 
 ```text
-+---------------------------------------------------------------+
-|  应用语义层：视频帧 / 音频帧 / 键鼠 / 触控 / 光标 / 剪贴板 / 流控 |
-+---------------------------------------------------------------+
-|  端到端加密层 (E2EE)：X25519 密钥协商 + ChaCha20-Poly1305 AEAD  |
-+---------------------------------------------------------------+
-|  逻辑双通道层：Channel 0 (Control 控制流) / Channel 1 (Media 媒体流) |
-+---------------------------------------------------------------+
-|  中继信令封装层 (仅 Relay 可见)：RoomID + Role + ChannelID      |
-+---------------------------------------------------------------+
-|  可插拔传输层 (Transport)：WSS (双连接) | QUIC (多流/Datagram) |
-+---------------------------------------------------------------+
++------------------------------------------------------------------------+
+| 应用层：视频/音频 / 键鼠 / 触控 / 光标 / 剪贴板 / 锁屏 / 监控列表 / 预览 |
++------------------------------------------------------------------------+
+| 端到端加密 (E2EE)：Ed25519 身份钉扎 + X25519 会话协商 +                |
+|   AES-256-GCM (优先硬件加速) 或 ChaCha20-Poly1305 AEAD                 |
++------------------------------------------------------------------------+
+| 统一内层帧：20 字节定长头 (Big-Endian) + Postcard 载荷 + 16B AEAD Tag   |
++------------------------------------------------------------------------+
+| 传输复用：                                                              |
+|   • 默认：Noise-IKpsk2 0-RTT (9444/UDP, <=1150B, Stream 0/1 + DGRAM)   |
+|   • 兼容：RPT1 Raw TCP / WSS / QUIC (9443/TCP + 9444/UDP)               |
+|   • 直连：LAN / RFC 5389+私有 STUN / IPv6 P2P QUIC 升级                 |
++------------------------------------------------------------------------+
 ```
 
-- **中继服务器（Relay）零信任原则**：Relay 仅解析最外层的“房间号 + 角色（Host/Client）+ 通道类型（Control/Media）+ 鉴权 Token”，所有内层载荷均为端到端密文，Relay 无法窥探画面或任何输入操作。
+**零信任原则**：`relay-server` 仅处理路由、鉴权、GeoIP 与中继转发；所有会话内层帧均为双端 E2EE 密文，中继无法解密画面或输入。
 
 ---
 
-## 2. 中继接入与房间配对握手（Relay Handshake）
+## 2. 配置与配对 URI 规范
 
-无论是 `WSS`（`wss://relay.yourdomain.com/v1/connect`）还是 `QUIC`，客户端建立连接后的**第 1 个消息**为明文（受外层 TLS 保护）中继注册包：
+| URI 前缀 | 含义 | 说明 |
+| :--- | :--- | :--- |
+| `rp-key://v1/` | **推荐**解耦中继密钥 | `base64url_nopad(server_noise_pub[32] || psk[32])`；与域名/端口彻底解耦，可自由修改 DNS 域名而无需重签。 |
+| `rp-udp://v1/` | 组合 Noise-UDP 地址 | `rp-udp://v1/<host:port>#<b64(S_pub||PSK)>`，默认端口 `9444`。 |
+| `rp-cfg://v1/` | 历史兼容中继配置 | `postcard` 序列化的端点配置（含旧版 TLS/TCP/WSS/QUIC 参数）。 |
+| `rp-pair://v1/` | 配对捆绑包 | 含设备配对所需元数据。 |
 
-```text
-+--------+----------+-----------+------------+-------------+
-| Magic  | Version  | Role (1B) | Channel(1B)| PayloadLen  |
-| 2B     | 1B (0x01)| 0=Host    | 0=Control  | 2B (u16 BE) |
-| "RP"   |          | 1=Client  | 1=Media    |             |
-+--------+----------+-----------+------------+-------------+
-| RelayRegisterPayload (Postcard/JSON 序列化):              |
-|  - room_id: String (设备唯一标识，如 16字节随机Hex)         |
-|  - relay_token: String (防止公开中继被白嫖的访问令牌)        |
-|  - conn_id: u64 (将同一会话的 Control 和 Media 两条流绑定)  |
-+----------------------------------------------------------+
-```
-
-- **配对逻辑**：
-  1. Windows Host 启动后先用 `Role=Host, Channel=Control` 挂起长连接待命（低功耗心跳），**无需提前建立媒体通道**。
-  2. Android Client 发起连接（`Role=Client, Channel=Control`），Relay 将双方 `Control` 流桥接，并通知 Host “有客户端接入”。
-  3. 双方完成 E2EE 握手并认证访问口令后，各自再建立 `Channel=Media` 连接（在 QUIC 下则是开启第 2 条双向 Stream），正式开始串流。
-  4. **单会话独占或踢下线策略**：新 Client 验证通过后自动顶掉旧会话，释放旧编码器资源。
+- **个人 VPS 自动登记**：使用公开标记 `VPSKEY` 时，密码学证明秘密严格通过 `HKDF-SHA256(salt="VPSKEY", ikm=relay_token, info="relay-desktop-vps-auto-enroll-v1")` 派生，仅知晓标记字符串无法绕过校验。
+- **凭据迁移（v1.1.1）**：Android `FileCredentialStore` 支持从 v1.0.0 `LegacyPersistedCredentialStateV1` 无损自动迁移，无需清除应用数据。
 
 ---
 
-## 3. 端到端加密握手（E2EE Handshake）
+## 3. 默认传输：单端口 `9444/UDP` `Noise-IKpsk2` 真 0-RTT
 
-双端 Control 通道打通后，立即执行 **2-RTT 轻量认证密钥交换**（防中间人攻击，即使中继被攻破也无法解密）：
+外层 UDP 报文硬上限 **`NOISE_UDP_MAX_PACKET_BYTES = 1150` 字节**，确保在 `mihomo TUN` + `VLESS XUDP` 链路下不分片。
 
-1. **Client → Host (`AuthHello`)**：发送临时公钥 $E_{c\_pub}$（X25519） + 32 字节随机挑战 `nonce_c` + 客户端能力列表（支持 HEVC/H.264/AV1、屏幕物理宽高、刷新率、DPI）。
-2. **Host → Client (`AuthChallenge`)**：
-   - 计算共享密钥 $K = \text{HKDF-SHA256}(\text{X25519}(E_{h\_priv}, E_{c\_pub}), \text{PreSharedPairingKey})$；
-   - 发送临时公钥 $E_{h\_pub}$ + 随机 `nonce_h` + 用会话密钥加密的认证标签 `MAC`。
-3. **Client → Host (`AuthConfirm`)**：校验 `MAC` 后回复确认加密包。此后 Control 与 Media 通道的所有帧统一使用 **ChaCha20-Poly1305** 加密（各自独立派生方向密钥 `k_h2c_ctrl`, `k_c2h_ctrl`, `k_h2c_media`, `k_c2h_media` + 单调递增 64-bit `nonce` 防重放）。
+### 3.1 外层包格式
+- **`0x10` (`PKT_INIT_0RTT`)**：
+  `type(1) | client_sid(4) | client_ephem_pub(32) | mac1(16) | AEAD(ts_ms(8) | flags(4) | early_payload<=960B)`
+  - 服务端在执行任何 X25519 DH 或状态分配之前，先对 `mac1` 做常量时间校验；未授权、畸形或重放报文直接 **0 字节静默丢弃**。
+  - 0-RTT 防重放：±`30s` 时间戳窗口 + `65s` 有界 `client_ephem_pub` 去重缓存（上限 `16,384` 条）。
+  - `early_payload` 可直接承载 `"DIR:"` JSON 目录 RPC 或 `"RP"` 会话注册，实现真 0-RTT 建连。
+- **`0x11` (`PKT_INIT_RESP`)**：
+  `type(1) | client_sid(4) | server_sid(4) | server_ephem_pub(32) | AEAD(server_ts_ms(8) | early_resp)`
+- **`0x12` (`PKT_DATA`)**：
+  `type(1) | remote_sid(4) | pkt_nonce(8) | AEAD(inner_type(1) | payload)`
+  - 使用 **`SlidingNonceWindow`**（256 包滑动窗口防重放）与按方向独立的 `ChaCha20-Poly1305` 会话密钥。
+  - 合法 AEAD 解密自动触发 **NAT 漫游**（更新对端 `SocketAddr`）。
+- **私有 STUN 反射（同端口复用）**：
+  请求 `[0x00, 'R', 'P', 'S']`（12B，受 GeoIP 管控），响应 `[0x01, 'R', 'P', 'S']` + `txid` + IPv4/IPv6 + port。
+
+### 3.2 内层复用类型（`inner_type`）
+| 值 | 常量 | 用途与关键参数 |
+| :--- | :--- | :--- |
+| `0x01` | `NOISE_INNER_REL_DATA` | 选择性 ACK 可靠流分片（最大 `1080B`）；`stream 0` = Control / `DIR:` 目录，`stream 1` = 可靠媒体头与 `>96 KiB` 关键帧（含 `reliable_barrier`，最长等待 `400 ms`）。 |
+| `0x02` | `NOISE_INNER_REL_ACK` | `stream_id(1) + cum_ack(4) + sack_bits(8) + rx_loss_permille(2)`；回传 **E2E 丢包率遥测（‰）** 驱动自适应 FEC。 |
+| `0x03` | `NOISE_INNER_MEDIA_DGRAM` | 低延迟媒体数据报（最大 `1100B`），承载 GF(256) RS-FEC 数据/校验分片。 |
+| `0x04` | `NOISE_INNER_KEEPALIVE` | 心跳保活（客户端每 `5s` 发送）；**v1.1.1 起服务端在会话与目录循环中均原样回显**，客户端空闲超时 **`45s`**，中继空闲超时 **`70s`**。 |
+| `0x05` | `NOISE_INNER_CLOSE` | 会话关闭/空闲退出前主动发送，通知对端快速回收状态。 |
+
+### 3.3 自适应 GF(256) RS-FEC 与 TX 突发 Pacing
+- **`FecMode`**：`Auto`（默认：干净链路 0% 冗余，实测丢包 > 0.5% 时自适应提升至 15%–25%）、`Always`、`Off`。
+- **TX Pacing**：
+  - 客户端 (`crates/core-transport/src/noise_udp.rs`)：`NOISE_TX_BURST_PKTS = 6`，间隔 `1 ms`，队列上限 `MAX_PACED_TX_PKTS = 1024`（满载优先丢弃不可靠数据报，保留可靠包）。
+  - 中继 (`crates/relay-server/src/noise_udp.rs`)：`RELAY_TX_BURST_PKTS = 8`，间隔 `1 ms`，队列上限 `MAX_RELAY_PACED_PKTS = 1024`。
 
 ---
 
-## 4. 核心二进制帧格式（Wire Framing）
+## 4. 兼容传输：`RPT1` Raw TCP（`9443/TCP`）与 WSS / `/v1/directory`
 
-所有经过 E2EE 加密的业务消息，均遵循统一的 **16 字节定长包头 + 变长载荷**（大端序 Big-Endian），保证零拷贝友好与极速解析：
+- **`RPT1` 协议魔数**（`crates/core-proto/src/relay.rs`）：
+  - `RPT1`：客户端/被控端首包魔数（与 TLS `0x16` 区分，同端口复用 Raw TCP 与 WSS）。
+  - `RPN1`：服务端挑战 + 反射公网 TCP 地址。
+  - `RPR1`：HMAC 认证注册包。
+  - `RR`：`RelayReply` 应答；`reason` 字段向后兼容附加 `;rpt-ka=1`（支持 0 长度 `[0, 0, 0, 0]` Control 保活探测吞并）与 `;peer_conn_id=<id>`。
+  - `RPS1`：36B 服务端互认证 HMAC 证明（`magic(4) + server_mac(32)`）。
+- **在线目录**：Noise-UDP 模式下复用 `stream 0` `DIR:` JSON RPC；兼容模式下使用 `/v1/directory`。平台字段 `platform` 支持 `"windows"` 与 `"android"`。
+
+---
+
+## 5. 端到端加密（E2EE）与身份钉扎
+
+1. **长期身份**：双端持有 **Ed25519** 身份密钥对并做设备 ID 钉扎校验（防中间人及中继伪造）。
+2. **2-RTT 会话密钥交换**：`AuthHello` (`0x08`) -> `AuthChallenge` (`0x09`) -> `AuthConfirm` (`0x0A`)（失败返回 `AuthReject` `0x0B`）。
+3. **密码套件协商**：
+   - 客户端若支持硬件加速，置位 `FLAG_AUTH_HELLO_AES256GCM (0x02)`。
+   - 被控端选中则置位 `FLAG_AUTH_CHALLENGE_AES256GCM (0x01)`，否则回退 `ChaCha20-Poly1305`。
+   - 方向密钥严格隔离（`Control` / `Media` × `H2C` / `C2H`），载荷反序列化启用 `serde_bounded` 防堆放大。
+
+---
+
+## 6. 核心二进制帧格式（Wire Framing）
+
+所有 E2EE 业务帧采用统一的 **20 字节定长包头**（大端序 Big-Endian）+ 变长载荷（密文末尾紧跟 **16 字节 AEAD Tag**）：
 
 ```text
  0                   1                   2                   3
@@ -77,69 +115,46 @@
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 |                      PayloadLength (4B u32)                   |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                  Encrypted Payload + 16B AEAD Tag             |
+|              Encrypted Payload + 16B AEAD Tag                 |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ```
-*(注：完整头为 20 字节固定对齐；AEAD 认证标签 16 字节紧跟密文末尾。)*
 
-### 4.1 `FrameType` 定义
+### 6.1 `FrameType` 注册表（与 `crates/core-proto/src/frame.rs` 一致）
 
-#### 媒体通道 (`Channel = Media`)
-| 值 | 名称 | 说明 |
-| :--- | :--- | :--- |
-| `0x01` | `VIDEO_CONFIG` | 视频解码配置包（H.264 SPS/PPS 或 H.265 VPS/SPS/PPS、宽、高、编码器 ID） |
-| `0x02` | `VIDEO_FRAME` | 单帧裸视频 NAL Unit（`Flags bit0=1` 表示 IDR 关键帧） |
-| `0x03` | `AUDIO_CONFIG` | Opus 音频配置（采样率 48kHz、声道数） |
-| `0x04` | `AUDIO_FRAME` | 单帧 10ms/20ms Opus 音频包 |
-
-#### 控制通道 (`Channel = Control`)
-| 值 | 名称 | 方向 | 说明 |
+| 值 | 名称 | 通道 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `0x10` | `PING` / `PONG` | 双向 | 精确 RTT 探测与保活心跳（每 2 秒一次） |
-| `0x11` | `MEDIA_ACK` | C → H | 媒体帧接收/解码反馈（`last_decoded_seq`, `decode_ms`, `recv_queue_depth`） |
-| `0x12` | `REQUEST_IDR` | C → H | 客户端请求立即插入关键帧（解码异常或弱网恢复后） |
-| `0x20` | `MOUSE_MOVE_REL` | C → H | 相对鼠标移动 `(dx: i16, dy: i16)`（触控板模式主力） |
-| `0x21` | `MOUSE_MOVE_ABS` | C → H | 绝对坐标移动 `(x_norm: u16, y_norm: u16)`（0~65535 归一化，直点模式） |
-| `0x22` | `MOUSE_BUTTON` | C → H | 鼠标按键 `(button: Left/Right/Mid/X1/X2, action: Down/Up)` |
-| `0x23` | `MOUSE_WHEEL` | C → H | 高精度平滑滚轮 `(delta_x: i16, delta_y: i16)` |
-| `0x24` | `TOUCH_EVENT` | C → H | 多点触控透传（支持最多 10 指的 `pointer_id`, `action`, `x_norm`, `y_norm`） |
-| `0x25` | `KEY_EVENT` | C → H | 物理扫描码按键 `(scancode: u16, modifiers: u8, action: Down/Up)` |
-| `0x26` | `UNICODE_TEXT` | C → H | UTF-8 文本直接注入（解决手机中文输入法直输电脑痛点） |
-| `0x30` | `CURSOR_STATE` | H → C | 光标位置同步 + 可见性 + `cursor_hash`（支持本地 120Hz 光标渲染） |
-| `0x31` | `CURSOR_IMAGE` | H → C | 光标图标 RGBA 位图 + 热点 `(hotspot_x, hotspot_y)`（仅在哈希未缓存时发送） |
-| `0x32` | `CLIPBOARD_SYNC` | 双向 | UTF-8 文本双向剪贴板同步（带防循环标记） |
-| `0x40` | `DISPLAY_CONFIG` | C → H | 请求切换目标分辨率、刷新率、是否启用虚拟屏、是否开启隐私熄屏 |
-| `0x41` | `QUALITY_CONFIG` | C → H | 用户手动设定画质偏好（目标码率上下限、编码格式 HEVC/H.264、帧率上限） |
-| `0x45` | `SYSTEM_ACTION` | C → H | 远程系统控制（锁屏 `LockScreen`、重启 `Restart`、关机 `Shutdown`、锁屏一键解锁 `UnlockScreen`、查询状态 `QueryLockState`） |
-| `0x46` | `HOST_LOCK_STATE` | H → C | 被控端锁屏状态、系统增强服务就绪状态及 UIPI 高权限窗口拦截提示 |
+| `0x01` | `VideoConfig` | Media | 视频解码配置（`Flags bit0=1` 表示双屏纵向图集 `832x1024`） |
+| `0x02` | `VideoFrame` | Media | 视频帧（`Flags bit0=1` 表示 IDR 关键帧） |
+| `0x03` | `AudioConfig` | Media | Opus 音频配置 |
+| `0x04` | `AudioFrame` | Media | Opus 音频帧（上限 `64 KiB`） |
+| `0x08`–`0x0D` | `AuthHello`/`Challenge`/`Confirm`/`Reject`/`PairRequest`/`PairResponse` | Control | 认证与配对握手（唯一允许在认证前明文/Mode A 出现的控制帧；`AuthHello bit0=1` 表示只读预览会话） |
+| `0x10` | `PingPong` | Control | RTT 探测（`Flags bit0=0 Ping, 1 Pong`） |
+| `0x11` | `MediaAck` | Control | 解码反馈（含接收与解码延迟指标） |
+| `0x12` | `RequestIdr` | Control | 关键帧请求（区分 `Initial` / `Recovery`） |
+| `0x13`–`0x15` | `LanCandidates` / `LanProbe` / `LanProbeAck` | Control/UDP | 直连候选与 UDP 探测 |
+| `0x20`–`0x26` | `MouseMoveRel` / `Abs` / `Button` / `Wheel` / `TouchEvent` / `KeyEvent` / `UnicodeText` | Control | 键鼠、多点触控（<=10指）与 UTF-8 文本注入 |
+| `0x30`–`0x32` | `CursorState` / `CursorImage` / `ClipboardSync` | Control | 120Hz 本地光标状态/位图与双向剪贴板 |
+| `0x40`–`0x47` | `DisplayConfig` / `QualityConfig` / `MonitorList` / `SwitchMonitor` / `RequestMonitors` / `SystemAction` / `HostLockState` / `SessionModeConfig` | Control | 显示、画质、多屏切换、系统控制、锁屏状态与会话模式 |
 
 ---
 
-## 5. 针对纯 TCP/WSS 跨国代理的“主动弃帧流控算法”
+## 7. v1.1.2 媒体连续性与流控（取代 v0.1 固定阈值模型）
 
-在 WSS（TCP）模式下，发送端必须防止**缓冲膨胀（Bufferbloat）**，核心状态机如下：
-
-1. **指标采集**（Windows Host 实时维护）：
-   - `in_flight_frames = last_sent_video_seq - last_decoded_video_seq`（在途未解码帧数）
-   - `send_stall_ms`（最近一次写入底层 Transport Socket 的等待耗时）
-   - `rtt_ms`（控制通道 Ping/Pong 滑动平均 RTT）
-2. **三段式决策**：
-   - **绿色（顺畅）**：`in_flight_frames <= 3` 且 `send_stall_ms < 15ms`
-     - 逐步缓慢探测回升码率（每次 +5%，直至用户设定的 `max_bitrate`）。
-   - **黄色（轻度拥塞）**：`in_flight_frames` 在 `4 ~ 7` 或 `send_stall_ms >= 20ms`
-     - 立即将编码器目标码率下调 **25%**（最低不低于 `min_bitrate`，例如 1.5 Mbps），不丢帧，画面略微变柔和但保持丝滑。
-   - **红色（严重拥塞 / 蜂窝信号瞬断）**：`in_flight_frames >= 8` 或 `send_stall_ms >= 80ms`
-     - **立刻启动主动弃帧**：跳过后续编码与发送（丢弃中间 P-Frame），码率降至安全低位；
-     - 待在途队列排空（`in_flight_frames <= 2`）后，强制编码器输出 **1 帧 IDR 关键帧**，瞬间追平实时画面。
+1. **Excess-Delay QoS (`crates/core-proto/src/flow.rs`)**：
+   - 基于相对基准 RTT 的排队超额延迟（excess delay）与发送停滞时间动态划分 `FlowTier`，避免高 RTT 但无拥塞的跨国链路误触发降帧（并在传输切换时重置基准防止漂移）。
+2. **`VideoContinuityGuard` (`crates/core-client/src/client_session.rs`)**：
+   - 维护期望 `vseq` 与有界乱序缓冲（`VIDEO_REORDER_WINDOW = 6` 帧，最大等待 `VIDEO_REORDER_HOLD = 45 ms`）。
+   - **硬性保证**：丢包造成的断序 P 帧绝不送入 `MediaCodec`，超时后立即进入 `awaiting_idr` 并触发带冷却窗口的 `RequestIdr`，彻底消除持续花屏。
+   - 切换传输层时清空乱序缓冲并强制等待新 IDR。
+3. **被控端 GOP 安全队列 (`crates/host-windows/src/pipeline.rs`)**：
+   - `push_gop_safe` 在发送队列满时绝不驱逐 IDR，优先丢弃新到达 P 帧或回收尾部 P 帧以保全关键帧完整送达。
+4. **自适应 IDR 冷却**：
+   - 区分初始化/切屏重建 IDR（立即放行）与弱网恢复 IDR（按 `EWMA RTT` 自适应冷却，避免单次抖动引发 IDR 风暴）。
 
 ---
 
-## 6. 传输层自动选路与回退策略（Auto Transport）
+## 8. 传输选路与自动降级
 
-客户端连接一台已配对设备时，支持 3 种模式配置：
-- **`Auto`（默认）**：
-  1. 若携带了局域网地址，先并行发起 `LAN` 探测（超时 150ms）；
-  2. 若走公网/中继，优先发起 `QUIC` 连接（超时 500ms）；
-  3. 若 `QUIC` 超时（常见于仅转发 TCP 的代理或屏蔽 UDP 的网络），**立刻无缝回退到 `WSS` 双通道**，并在本次网络环境下缓存偏好 10 分钟避免每次等待。
-- **`ForceWss`（代理专用模式）**：跳过所有 UDP/QUIC 探测，0ms 等待直接走 443 WSS 双通道（适合长期处于 `VLESS + REALITY` 代理环境）。
-- **`ForceQuic`（直连极速模式）**：强制走 QUIC，用于局域网或高速直连宽带。
+1. **默认路径**：采用 **`Noise-IKpsk2` 0-RTT (`9444/UDP`)**，配合 RFC 8305 Happy Eyeballs（IPv6 优先，IPv4 `120 ms` 并发）及 `5 min` 热地址缓存。
+2. **机会式直连升级**：会话建立后交换 LAN 与私有 STUN/IPv6 反射候选地址（过滤 `198.18.0.0/15` 虚拟网卡）；探测成功后切换至 P2P `QUIC` 媒体路径，断开则无感回落中继。
+3. **兼容模式**：针对旧版 `rp-cfg://v1/` 节点保留 `Auto` / `RawTcp` (`RPT1`) / `ForceWss` / `ForceQuic` 选择逻辑与独立路由缓存。

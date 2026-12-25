@@ -10,6 +10,7 @@ import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -24,9 +25,9 @@ import top.yukonga.miuix.kmp.blur.highlight.BloomStroke
 import top.yukonga.miuix.kmp.blur.highlight.Highlight
 import top.yukonga.miuix.kmp.blur.highlight.LightPosition
 import top.yukonga.miuix.kmp.blur.highlight.LightSource
+import top.yukonga.miuix.kmp.blur.isRuntimeShaderSupported
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import top.yukonga.miuix.kmp.blur.sensor.rememberDeviceTilt
-import top.yukonga.miuix.kmp.shader.isRenderEffectSupported
 import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -128,7 +129,7 @@ fun rememberGravityRotatedHighlight(
     base: Highlight = IosClearSpecular,
     extraDegrees: Float = -45f,
 ): State<Highlight> {
-    val baseStyle = base.style as BloomStroke
+    val baseStyle = base.style as? BloomStroke ?: return remember(base) { mutableStateOf(base) }
     val angle = LocalGravityAngle.current
     return remember(angle, base, extraDegrees) {
         derivedStateOf {
@@ -154,7 +155,7 @@ fun rememberSurfaceBackdrop(
     enableBlur: Boolean,
     fillColor: Color = MaterialTheme.colorScheme.surface,
 ): LayerBackdrop? {
-    if (!enableBlur || !isRenderEffectSupported()) return null
+    if (!enableBlur || !isRuntimeShaderSupported()) return null
     return rememberLayerBackdrop {
         drawRect(fillColor)
         drawContent()

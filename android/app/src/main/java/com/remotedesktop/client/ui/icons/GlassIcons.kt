@@ -33,7 +33,7 @@ object GlassIcons {
     // -------------------------------------------------------------------------
 
     /** Thin-bezel smartphone + home pill (SF Symbols: iphone) for Android hosts. */
-    val Smartphone: ImageVector by lazy {
+    val Smartphone: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("Smartphone") {
             path(
                 stroke = strokeBrush,
@@ -58,7 +58,7 @@ object GlassIcons {
     }
 
     /** Thin-bezel monitor + clean stand (SF Symbols: display). */
-    val Display: ImageVector by lazy {
+    val Display: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("Display") {
             path(
                 stroke = strokeBrush,
@@ -85,7 +85,7 @@ object GlassIcons {
     }
 
     /** Layered dual-monitor outline (SF Symbols: display.2) for `屏1/1` & `屏1/2`. */
-    val DisplayMulti: ImageVector by lazy {
+    val DisplayMulti: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("DisplayMulti") {
             path(
                 stroke = strokeBrush,
@@ -118,7 +118,7 @@ object GlassIcons {
     }
 
     /** SF Symbols clock.arrow.circlepath. */
-    val History: ImageVector by lazy {
+    val History: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("History") {
             path(
                 stroke = strokeBrush,
@@ -139,7 +139,7 @@ object GlassIcons {
     }
 
     /** Clean SF Symbols gearshape optically inset inside 24x24 to match Display & History. */
-    val Settings: ImageVector by lazy {
+    val Settings: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("Settings") {
             path(
                 stroke = strokeBrush,
@@ -208,7 +208,7 @@ object GlassIcons {
     }
 
     /** Sleek outlined key (SF Symbols: key). */
-    val Key: ImageVector by lazy {
+    val Key: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("Key") {
             path(
                 stroke = strokeBrush,
@@ -231,7 +231,7 @@ object GlassIcons {
     }
 
     /** Outlined clipboard with top clip (SF Symbols: doc.on.clipboard). */
-    val ClipboardPaste: ImageVector by lazy {
+    val ClipboardPaste: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("ClipboardPaste") {
             path(
                 stroke = strokeBrush,
@@ -268,7 +268,7 @@ object GlassIcons {
     }
 
     /** SF Symbols arrow.clockwise. */
-    val Refresh: ImageVector by lazy {
+    val Refresh: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("Refresh") {
             path(
                 stroke = strokeBrush,
@@ -286,7 +286,7 @@ object GlassIcons {
     }
 
     /** Clean outlined play triangle with soft rounded vertex balance (SF Symbols: play). */
-    val Play: ImageVector by lazy {
+    val Play: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("Play") {
             path(
                 stroke = strokeBrush,
@@ -306,7 +306,7 @@ object GlassIcons {
     }
 
     /** SF Symbols trash. */
-    val Trash: ImageVector by lazy {
+    val Trash: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("Trash") {
             path(
                 stroke = strokeBrush,
@@ -337,7 +337,7 @@ object GlassIcons {
     }
 
     /** SF Symbols xmark. */
-    val Close: ImageVector by lazy {
+    val Close: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("Close") {
             path(
                 stroke = strokeBrush,
@@ -353,7 +353,7 @@ object GlassIcons {
     }
 
     /** SF Symbols plus. */
-    val Plus: ImageVector by lazy {
+    val Plus: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("Plus") {
             path(
                 stroke = strokeBrush,
@@ -369,7 +369,7 @@ object GlassIcons {
     }
 
     /** SF Symbols checkmark. */
-    val Check: ImageVector by lazy {
+    val Check: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("Check") {
             path(
                 stroke = strokeBrush,
@@ -385,7 +385,7 @@ object GlassIcons {
     }
 
     /** SF Symbols checkmark.circle (airy outline circle + checkmark). */
-    val CheckCircle: ImageVector by lazy {
+    val CheckCircle: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("CheckCircle") {
             path(
                 stroke = strokeBrush,
@@ -405,7 +405,7 @@ object GlassIcons {
     }
 
     /** SF Symbols circle (airy outline ring). */
-    val CircleOutline: ImageVector by lazy {
+    val CircleOutline: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("CircleOutline") {
             path(
                 stroke = strokeBrush,
@@ -420,7 +420,7 @@ object GlassIcons {
         }
     }
 
-    val ChevronLeft: ImageVector by lazy {
+    val ChevronLeft: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("ChevronLeft") {
             path(
                 stroke = strokeBrush,
@@ -435,7 +435,7 @@ object GlassIcons {
         }
     }
 
-    val ChevronRight: ImageVector by lazy {
+    val ChevronRight: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("ChevronRight") {
             path(
                 stroke = strokeBrush,
@@ -451,7 +451,7 @@ object GlassIcons {
     }
 
     /** Airy outlined shield (SF Symbols: shield) for GeoIP firewall. */
-    val Shield: ImageVector by lazy {
+    val Shield: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("Shield") {
             path(
                 stroke = strokeBrush,
@@ -471,7 +471,7 @@ object GlassIcons {
     }
 
     /** Concentric signal arcs for P2P / Direct network path (SF Symbols: wifi / antenna). */
-    val NetworkDirect: ImageVector by lazy {
+    val NetworkDirect: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("NetworkDirect") {
             path(
                 stroke = strokeBrush,
@@ -493,7 +493,7 @@ object GlassIcons {
     }
 
     /** SF Symbols link. */
-    val Link: ImageVector by lazy {
+    val Link: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("Link") {
             path(
                 stroke = strokeBrush,
@@ -522,7 +522,7 @@ object GlassIcons {
     // -------------------------------------------------------------------------
 
     /** Crisp stroked droplet (SF Symbols: drop). */
-    val LiquidDrop: ImageVector by lazy {
+    val LiquidDrop: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("LiquidDrop") {
             path(
                 stroke = strokeBrush,
@@ -542,7 +542,7 @@ object GlassIcons {
     }
 
     /** Airy layered translucency rings for Blur setting. */
-    val BlurLayers: ImageVector by lazy {
+    val BlurLayers: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("BlurLayers") {
             path(
                 stroke = strokeBrush,
@@ -562,7 +562,7 @@ object GlassIcons {
     }
 
     /** Floating dock capsule icon. */
-    val FloatingDock: ImageVector by lazy {
+    val FloatingDock: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("FloatingDock") {
             path(
                 stroke = strokeBrush,
@@ -587,7 +587,7 @@ object GlassIcons {
     }
 
     /** SF Symbols sparkles. */
-    val Sparkles: ImageVector by lazy {
+    val Sparkles: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("Sparkles") {
             path(
                 stroke = strokeBrush,
@@ -618,7 +618,7 @@ object GlassIcons {
     }
 
     /** Clean rotated landscape frame + curved rotation arc. */
-    val ScreenRotate: ImageVector by lazy {
+    val ScreenRotate: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("ScreenRotate") {
             path(
                 stroke = strokeBrush,
@@ -648,7 +648,7 @@ object GlassIcons {
     }
 
     /** SF Symbols gauge (network telemetry). */
-    val Gauge: ImageVector by lazy {
+    val Gauge: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("Gauge") {
             path(
                 stroke = strokeBrush,
@@ -671,7 +671,7 @@ object GlassIcons {
     }
 
     /** Clean Apple Magic-Mouse-style rounded capsule outline with tiny vertical scroll pill inside. */
-    val Mouse: ImageVector by lazy {
+    val Mouse: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("Mouse") {
             path(
                 stroke = strokeBrush,
@@ -698,7 +698,7 @@ object GlassIcons {
     // -------------------------------------------------------------------------
 
     /** SF Symbols slider.horizontal.3 with hollow circular knobs for 操作. */
-    val Sliders: ImageVector by lazy {
+    val Sliders: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("Sliders") {
             path(
                 stroke = strokeBrush,
@@ -728,7 +728,7 @@ object GlassIcons {
     }
 
     /** Airy rounded keyboard outline with refined keycaps for 键盘. */
-    val Keyboard: ImageVector by lazy {
+    val Keyboard: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("Keyboard") {
             path(
                 stroke = strokeBrush,
@@ -770,7 +770,7 @@ object GlassIcons {
     }
 
     /** Sleek thin macwindow / show-desktop outline for 桌面. */
-    val Desktop: ImageVector by lazy {
+    val Desktop: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("Desktop") {
             path(
                 stroke = strokeBrush,
@@ -796,7 +796,7 @@ object GlassIcons {
     }
 
     /** SF Symbols square.grid.2x2 rounded squares for 窗口. */
-    val WindowsGrid: ImageVector by lazy {
+    val WindowsGrid: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("WindowsGrid") {
             path(
                 stroke = strokeBrush,
@@ -821,7 +821,7 @@ object GlassIcons {
     }
 
     /** Airy rounded padlock (SF Symbols: lock). */
-    val Lock: ImageVector by lazy {
+    val Lock: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("Lock") {
             path(
                 stroke = strokeBrush,
@@ -849,7 +849,7 @@ object GlassIcons {
     }
 
     /** Open padlock (SF Symbols: lock.open). */
-    val Unlock: ImageVector by lazy {
+    val Unlock: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("Unlock") {
             path(
                 stroke = strokeBrush,
@@ -876,7 +876,7 @@ object GlassIcons {
     }
 
     /** Thin counter-clockwise arrow (SF Symbols: arrow.counterclockwise). */
-    val Restart: ImageVector by lazy {
+    val Restart: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("Restart") {
             path(
                 stroke = strokeBrush,
@@ -894,7 +894,7 @@ object GlassIcons {
     }
 
     /** Thin SF power arc + vertical stem (SF Symbols: power). */
-    val Power: ImageVector by lazy {
+    val Power: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("Power") {
             path(
                 stroke = strokeBrush,
@@ -910,7 +910,7 @@ object GlassIcons {
     }
 
     /** SF Symbols doc.on.doc. */
-    val Copy: ImageVector by lazy {
+    val Copy: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("Copy") {
             path(
                 stroke = strokeBrush,
@@ -918,14 +918,15 @@ object GlassIcons {
                 strokeLineCap = StrokeCap.Round,
                 strokeLineJoin = StrokeJoin.Round,
             ) {
-                moveTo(9.5f, 9.5f)
+                moveTo(11.0f, 9.5f)
                 horizontalLineTo(17.5f)
                 curveTo(18.6f, 9.5f, 19.5f, 10.4f, 19.5f, 11.5f)
                 verticalLineTo(18.0f)
                 curveTo(19.5f, 19.1f, 18.6f, 20.0f, 17.5f, 20.0f)
                 horizontalLineTo(11.0f)
                 curveTo(9.9f, 20.0f, 9.0f, 19.1f, 9.0f, 18.0f)
-                verticalLineTo(10.0f)
+                verticalLineTo(11.5f)
+                curveTo(9.0f, 10.4f, 9.9f, 9.5f, 11.0f, 9.5f)
                 close()
                 moveTo(6.5f, 15.0f)
                 horizontalLineTo(6.0f)
@@ -940,7 +941,7 @@ object GlassIcons {
     }
 
     /** Clean thin scissors (SF Symbols: scissors). */
-    val Cut: ImageVector by lazy {
+    val Cut: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("Cut") {
             path(
                 stroke = strokeBrush,
@@ -965,7 +966,7 @@ object GlassIcons {
     }
 
     /** SF Symbols checkmark.square. */
-    val SelectAll: ImageVector by lazy {
+    val SelectAll: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("SelectAll") {
             path(
                 stroke = strokeBrush,
@@ -991,7 +992,7 @@ object GlassIcons {
     }
 
     /** SF Symbols arrow.uturn.backward. */
-    val Undo: ImageVector by lazy {
+    val Undo: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("Undo") {
             path(
                 stroke = strokeBrush,
@@ -1012,7 +1013,7 @@ object GlassIcons {
     }
 
     /** SF Symbols square.and.arrow.down for Save. */
-    val Save: ImageVector by lazy {
+    val Save: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("Save") {
             path(
                 stroke = strokeBrush,
@@ -1040,7 +1041,7 @@ object GlassIcons {
     }
 
     /** Heartbeat pulse inside rounded square for Task Manager. */
-    val Activity: ImageVector by lazy {
+    val Activity: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("Activity") {
             path(
                 stroke = strokeBrush,
@@ -1069,7 +1070,7 @@ object GlassIcons {
     }
 
     /** Clean corner viewfinder brackets (SF Symbols: viewfinder) for Screenshot. */
-    val Screenshot: ImageVector by lazy {
+    val Screenshot: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("Screenshot") {
             path(
                 stroke = strokeBrush,
@@ -1094,7 +1095,7 @@ object GlassIcons {
     }
 
     /** SF Symbols folder. */
-    val Folder: ImageVector by lazy {
+    val Folder: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("Folder") {
             path(
                 stroke = strokeBrush,
@@ -1118,7 +1119,7 @@ object GlassIcons {
     }
 
     /** SF Symbols return key. */
-    val ReturnKey: ImageVector by lazy {
+    val ReturnKey: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("ReturnKey") {
             path(
                 stroke = strokeBrush,
@@ -1138,7 +1139,7 @@ object GlassIcons {
     }
 
     /** Refined 2x3 spaced circular dots for Drag Handle. */
-    val DragHandle: ImageVector by lazy {
+    val DragHandle: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("DragHandle") {
             for (cx in listOf(9.0f, 15.0f)) {
                 for (cy in listOf(6.5f, 12.0f, 17.5f)) {
@@ -1154,7 +1155,7 @@ object GlassIcons {
     }
 
     /** Door + outward arrow (SF Symbols: rectangle.portrait.and.arrow.right). */
-    val Disconnect: ImageVector by lazy {
+    val Disconnect: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("Disconnect") {
             path(
                 stroke = strokeBrush,
@@ -1178,7 +1179,7 @@ object GlassIcons {
     }
 
     /** Magnifying glass with `+` (SF Symbols: plus.magnifyingglass). */
-    val Zoom: ImageVector by lazy {
+    val Zoom: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("Zoom") {
             path(
                 stroke = strokeBrush,
@@ -1199,7 +1200,7 @@ object GlassIcons {
         }
     }
 
-    val Eye: ImageVector by lazy {
+    val Eye: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("Eye") {
             path(
                 stroke = strokeBrush,
@@ -1221,7 +1222,7 @@ object GlassIcons {
         }
     }
 
-    val EyeSlash: ImageVector by lazy {
+    val EyeSlash: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("EyeSlash") {
             path(
                 stroke = strokeBrush,
@@ -1244,7 +1245,7 @@ object GlassIcons {
     }
 
     /** Crisp 4-way crosshair move arrows for radial virtual mouse wheel center. */
-    val MoveCrosshair: ImageVector by lazy {
+    val MoveCrosshair: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("MoveCrosshair") {
             path(
                 stroke = strokeBrush,
@@ -1262,7 +1263,7 @@ object GlassIcons {
         }
     }
 
-    val ArrowUp: ImageVector by lazy {
+    val ArrowUp: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("ArrowUp") {
             path(
                 stroke = strokeBrush,
@@ -1276,7 +1277,7 @@ object GlassIcons {
         }
     }
 
-    val ArrowDown: ImageVector by lazy {
+    val ArrowDown: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("ArrowDown") {
             path(
                 stroke = strokeBrush,
@@ -1290,7 +1291,7 @@ object GlassIcons {
         }
     }
 
-    val SendArrow: ImageVector by lazy {
+    val SendArrow: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("SendArrow") {
             path(
                 stroke = strokeBrush,
@@ -1310,7 +1311,7 @@ object GlassIcons {
     }
 
     /** Three clean horizontal dots (SF Symbols: ellipsis) for the left-side `更多` quick-actions pill. */
-    val MoreHoriz: ImageVector by lazy {
+    val MoreHoriz: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("MoreHoriz") {
             path(fill = strokeBrush) {
                 // Left dot (cx=5.8, cy=12, r=1.7)
@@ -1332,7 +1333,7 @@ object GlassIcons {
         }
     }
 
-    val KeyboardHide: ImageVector by lazy {
+    val KeyboardHide: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("KeyboardHide") {
             path(
                 stroke = strokeBrush,
@@ -1357,7 +1358,7 @@ object GlassIcons {
     }
 
     /** SF Symbols speaker.wave.2. */
-    val Volume: ImageVector by lazy {
+    val Volume: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("Volume") {
             path(
                 stroke = strokeBrush,
@@ -1384,7 +1385,7 @@ object GlassIcons {
     }
 
     /** SF Symbols speaker.slash. */
-    val VolumeMute: ImageVector by lazy {
+    val VolumeMute: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
         icon("VolumeMute") {
             path(
                 stroke = strokeBrush,

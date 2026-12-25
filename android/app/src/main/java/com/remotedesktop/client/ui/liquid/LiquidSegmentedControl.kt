@@ -7,9 +7,8 @@ import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -37,13 +36,11 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.dropShadow
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.shadow.Shadow
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -107,9 +104,9 @@ fun LiquidSegmentedControl(
     val trackRim = if (darkSurface) Color.White.copy(alpha = 0.14f) else Color.White.copy(alpha = 0.78f)
     val inactiveColor = MaterialTheme.colorScheme.onSurfaceVariant
 
-    val labelsBackdrop = rememberLayerBackdrop()
-    var totalWidthPx by remember { mutableFloatStateOf(0f) }
+    val labelsBackdrop = if (activeGlass) rememberLayerBackdrop() else null
     var slotWidthPx by remember { mutableFloatStateOf(0f) }
+    var totalWidthPx by remember { mutableFloatStateOf(0f) }
     var isDragging by remember { mutableStateOf(false) }
     var currentIndex by remember { mutableIntStateOf(selectedIndex.coerceIn(0, count - 1)) }
     var pendingTarget by remember { mutableFloatStateOf(currentIndex.toFloat()) }
@@ -229,7 +226,7 @@ fun LiquidSegmentedControl(
         dampedDragAnimation.valueRange = 0f..(count - 1).coerceAtLeast(1).toFloat()
     }
 
-    LaunchedEffect(selectedIndex) {
+    LaunchedEffect(selectedIndex, count) {
         val clampedIdx = selectedIndex.coerceIn(0, count - 1)
         if (currentIndex != clampedIdx) {
             currentIndex = clampedIdx
@@ -252,12 +249,15 @@ fun LiquidSegmentedControl(
     }
 
     val thumbHighlight = if (activeGlass) rememberGravityRotatedHighlight(IosClearSpecular, extraDegrees = 90f) else null
-    val combinedBackdrop = backdrop?.let { rememberCombinedBackdrop(it, labelsBackdrop) }
+    val combinedBackdrop = if (activeGlass && backdrop != null && labelsBackdrop != null) {
+        rememberCombinedBackdrop(backdrop, labelsBackdrop)
+    } else {
+        null
+    }
 
-    Box(
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
-            .height(IntrinsicSize.Min)
             .graphicsLayer {
                 val rx = rubberOffset.x
                 val ry = rubberOffset.y
@@ -277,14 +277,22 @@ fun LiquidSegmentedControl(
             .border(0.8.dp, trackRim, SegmentedTrackShape),
         contentAlignment = Alignment.CenterStart,
     ) {
-        if (slotWidthPx > 0f) {
-            val slotWidthDp = with(density) { slotWidthPx.toDp() }
+        val measuredTotalPx = constraints.maxWidth.toFloat().coerceAtLeast(0f)
+        val measuredInnerPx = (measuredTotalPx - with(density) { 7.dp.toPx() }).coerceAtLeast(0f)
+        val measuredSlotPx = (measuredInnerPx / count).coerceAtLeast(0f)
+        SideEffect {
+            totalWidthPx = measuredTotalPx
+            slotWidthPx = measuredSlotPx
+        }
+        val activeSlotPx = if (measuredSlotPx > 0f) measuredSlotPx else slotWidthPx
+        if (activeSlotPx > 0f) {
+            val slotWidthDp = with(density) { activeSlotPx.toDp() }
             if (activeGlass && combinedBackdrop != null && thumbHighlight != null) {
                 Box(
                     Modifier
                         .padding(horizontal = 3.5.dp)
                         .graphicsLayer {
-                            val progressOffset = dampedDragAnimation.value * slotWidthPx
+                            val progressOffset = dampedDragAnimation.value * activeSlotPx
                             val baseTx = if (isLtr) progressOffset else -progressOffset
                             translationX = baseTx + rubberOffset.x * 0.55f
                             translationY = rubberOffset.y * 0.55f
@@ -344,7 +352,7 @@ fun LiquidSegmentedControl(
                     Modifier
                         .padding(horizontal = 3.5.dp)
                         .graphicsLayer {
-                            val progressOffset = dampedDragAnimation.value * slotWidthPx
+                            val progressOffset = dampedDragAnimation.value * activeSlotPx
                             val baseTx = if (isLtr) progressOffset else -progressOffset
                             translationX = baseTx + rubberOffset.x * 0.45f
                             translationY = rubberOffset.y * 0.45f
@@ -372,7 +380,7 @@ fun LiquidSegmentedControl(
             }
         }
 
-        if (activeGlass) {
+        if (activeGlass && labelsBackdrop != null) {
             CompositionLocalProvider(LocalContentColor provides accentColor) {
                 Row(
                     Modifier
@@ -408,11 +416,6 @@ fun LiquidSegmentedControl(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .onGloballyPositioned { coords ->
-                    totalWidthPx = coords.size.width.toFloat()
-                    val innerW = (totalWidthPx - with(density) { 7.dp.toPx() }).coerceAtLeast(0f)
-                    slotWidthPx = (innerW / count).coerceAtLeast(0f)
-                }
                 .selectableGroup()
                 .then(dampedDragAnimation.modifier)
                 .padding(3.5.dp),

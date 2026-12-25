@@ -26,9 +26,9 @@ fun BackdropEffectScope.lens(
     }
 
     val sf = downscaleFactor.coerceAtLeast(1).toFloat()
-    val scaledRadii = scaledRoundedRectCornerRadii(sf) ?: return
+    val scaledRadii = fillScaledRoundedRectCornerRadii(sf) ?: return
 
-    val dispersionEnabled = chromaticAberration > 0f
+    val dispersionEnabled = chromaticAberration > 0.01f
     val shaderString =
         if (dispersionEnabled) ROUNDED_RECT_REFRACTION_WITH_DISPERSION_SHADER
         else ROUNDED_RECT_REFRACTION_SHADER
@@ -57,7 +57,11 @@ fun BackdropEffectScope.lens(
     }
 }
 
-private fun BackdropEffectScope.scaledRoundedRectCornerRadii(scaleFactor: Float): FloatArray? {
+private val cornerRadiiScratch: ThreadLocal<FloatArray> = object : ThreadLocal<FloatArray>() {
+    override fun initialValue(): FloatArray = FloatArray(4)
+}
+
+private fun BackdropEffectScope.fillScaledRoundedRectCornerRadii(scaleFactor: Float): FloatArray? {
     val cornerShape = shape as? CornerBasedShape ?: return null
     val sizePx = size
     val maxRadius = sizePx.minDimension / 2f
@@ -66,12 +70,12 @@ private fun BackdropEffectScope.scaledRoundedRectCornerRadii(scaleFactor: Float)
     val topRight = if (isLtr) cornerShape.topEnd.toPx(sizePx, this) else cornerShape.topStart.toPx(sizePx, this)
     val bottomRight = if (isLtr) cornerShape.bottomEnd.toPx(sizePx, this) else cornerShape.bottomStart.toPx(sizePx, this)
     val bottomLeft = if (isLtr) cornerShape.bottomStart.toPx(sizePx, this) else cornerShape.bottomEnd.toPx(sizePx, this)
-    return floatArrayOf(
-        topLeft.fastCoerceAtMost(maxRadius) / scaleFactor,
-        topRight.fastCoerceAtMost(maxRadius) / scaleFactor,
-        bottomRight.fastCoerceAtMost(maxRadius) / scaleFactor,
-        bottomLeft.fastCoerceAtMost(maxRadius) / scaleFactor,
-    )
+    val out = cornerRadiiScratch.get() ?: FloatArray(4).also { cornerRadiiScratch.set(it) }
+    out[0] = topLeft.fastCoerceAtMost(maxRadius) / scaleFactor
+    out[1] = topRight.fastCoerceAtMost(maxRadius) / scaleFactor
+    out[2] = bottomRight.fastCoerceAtMost(maxRadius) / scaleFactor
+    out[3] = bottomLeft.fastCoerceAtMost(maxRadius) / scaleFactor
+    return out
 }
 
 private const val ROUNDED_RECT_SDF = """
@@ -94,7 +98,7 @@ float sdRoundedRect(float2 coord, float2 halfSize, float radius) {
 
 float2 gradSdRoundedRect(float2 coord, float2 halfSize, float radius) {
     float2 cornerCoord = abs(coord) - (halfSize - float2(radius));
-    if (cornerCoord.x >= 0.0 || cornerCoord.y >= 0.0) {
+    if (cornerCoord.x > 0.0 || cornerCoord.y > 0.0) {
         return sign(coord) * normalize(max(cornerCoord, 0.0));
     } else {
         float gradX = step(cornerCoord.y, cornerCoord.x);

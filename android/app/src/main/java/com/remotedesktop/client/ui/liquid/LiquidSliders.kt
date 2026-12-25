@@ -56,11 +56,14 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.semantics.toggleableState
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.TextStyle
@@ -84,6 +87,43 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
+private val SliderThumbSheenDarkBrush = Brush.verticalGradient(
+    0f to Color.White,
+    0.42f to Color.White.copy(alpha = 0.22f),
+    1f to Color.White.copy(alpha = 0.64f),
+)
+private val SliderThumbSheenLightBrush = Brush.verticalGradient(
+    0f to Color.White,
+    0.42f to Color.White.copy(alpha = 0.20f),
+    1f to Color.White.copy(alpha = 0.65f),
+)
+private val ToggleThumbSheenDarkBrush = Brush.verticalGradient(
+    0f to Color.White,
+    0.44f to Color.White.copy(alpha = 0.23f),
+    1f to Color.White.copy(alpha = 0.60f),
+)
+private val ToggleThumbSheenLightBrush = Brush.verticalGradient(
+    0f to Color.White,
+    0.44f to Color.White.copy(alpha = 0.26f),
+    1f to Color.White.copy(alpha = 0.64f),
+)
+private val SteppedThumbSheenDarkBrush = Brush.verticalGradient(
+    0f to Color.White,
+    0.42f to Color.White.copy(alpha = 0.25f),
+    1f to Color.White.copy(alpha = 0.58f),
+)
+private val SteppedThumbSheenLightBrush = Brush.verticalGradient(
+    0f to Color.White,
+    0.42f to Color.White.copy(alpha = 0.24f),
+    1f to Color.White.copy(alpha = 0.61f),
+)
+private val FallbackSliderThumbBrush = Brush.verticalGradient(
+    listOf(Color.White.copy(alpha = 0.72f), Color.White.copy(alpha = 0.42f)),
+)
+private val FallbackLightThumbBrush = Brush.verticalGradient(
+    listOf(Color.White, Color(0xFFF1F5F9)),
+)
+
 /**
  * Authentic iOS 26 Fluid Liquid Glass Slider with Q-elastic boundary tugging and horizontal
  * scroll disambiguation so vertical scrolling inside drawers/lists never collides.
@@ -105,7 +145,7 @@ fun LiquidSlider(
     contentDescription: String? = null,
 ) {
     val liquidEnabled = isOpticalLiquidGlassActive(backdrop)
-    val trackBackdrop = rememberLayerBackdrop()
+    val trackBackdrop = if (liquidEnabled) rememberLayerBackdrop() else null
     val thumbShape = remember { ContinuousCapsule }
     val thumbHighlight = if (liquidEnabled) rememberGravityRotatedHighlight(IosClearSpecular, extraDegrees = 90f) else null
     val railHighlight = if (liquidEnabled) rememberGravityRotatedHighlight(IosLiquidSpecular, extraDegrees = -45f) else null
@@ -127,6 +167,20 @@ fun LiquidSlider(
             .semantics {
                 if (contentDescription != null) {
                     this.contentDescription = contentDescription
+                }
+                val coerced = latestValue.coerceIn(latestValueRange)
+                progressBarRangeInfo = ProgressBarRangeInfo(coerced, latestValueRange)
+                if (latestEnabled) {
+                    setProgress { target ->
+                        val next = target.coerceIn(latestValueRange)
+                        if (next == latestValue.coerceIn(latestValueRange)) {
+                            false
+                        } else {
+                            latestOnChange(next)
+                            latestOnFinished?.invoke(next)
+                            true
+                        }
+                    }
                 }
             },
         contentAlignment = Alignment.CenterStart,
@@ -320,7 +374,7 @@ fun LiquidSlider(
                         scaleX = 1f + abs(nx) * 0.095f
                         scaleY = 1f - abs(nx) * 0.18f + abs(ny) * 0.06f
                     }
-                    .then(if (liquidEnabled) Modifier.layerBackdrop(trackBackdrop) else Modifier),
+                    .then(if (liquidEnabled && trackBackdrop != null) Modifier.layerBackdrop(trackBackdrop) else Modifier),
                 contentAlignment = Alignment.CenterStart,
             ) {
                 Box(
@@ -339,7 +393,7 @@ fun LiquidSlider(
                                             refractionHeight = 4.dp.toPx(),
                                             refractionAmount = 7.dp.toPx(),
                                             depthEffect = true,
-                                            chromaticAberration = 0.08f + 0.16f * pullTension,
+                                            chromaticAberration = 0f,
                                         )
                                     },
                                     highlight = { railHighlight.value.copy(alpha = if (isDragging) 0.78f else 0.48f) },
@@ -376,16 +430,22 @@ fun LiquidSlider(
                 )
             }
 
-            val scaledTrackBackdrop = rememberTransformedBackdrop(trackBackdrop) { drawWrapped ->
-                val progress = dampedDragAnimation.pressProgress
-                val sx = lerp(0.90f, 1.0f, progress)
-                val sy = lerp(0.90f, 1.0f, progress)
-                scale(sx, sy) {
-                    drawWrapped()
+            val scaledTrackBackdrop = if (liquidEnabled && trackBackdrop != null) {
+                rememberTransformedBackdrop(trackBackdrop) { drawWrapped ->
+                    val progress = dampedDragAnimation.pressProgress
+                    val sx = lerp(0.90f, 1.0f, progress)
+                    val sy = lerp(0.90f, 1.0f, progress)
+                    scale(sx, sy) {
+                        drawWrapped()
+                    }
                 }
+            } else {
+                null
             }
-            val combinedThumbBackdrop = backdrop?.let {
-                rememberCombinedBackdrop(it, scaledTrackBackdrop)
+            val combinedThumbBackdrop = if (backdrop != null && scaledTrackBackdrop != null) {
+                rememberCombinedBackdrop(backdrop, scaledTrackBackdrop)
+            } else {
+                null
             }
 
             val thumbModifier = Modifier.graphicsLayer {
@@ -440,13 +500,9 @@ fun LiquidSlider(
                             },
                             onDrawSurface = {
                                 val p = dampedDragAnimation.pressProgress
-                                drawRect(
-                                    Brush.verticalGradient(
-                                        0f to Color.White.copy(alpha = lerp(if (darkSurface) 0.22f else 0.34f, 0.08f, p)),
-                                        0.42f to Color.White.copy(alpha = lerp(0.05f, 0.01f, p)),
-                                        1f to Color.White.copy(alpha = lerp(if (darkSurface) 0.14f else 0.22f, 0.05f, p)),
-                                    ),
-                                )
+                                val sheenBrush = if (darkSurface) SliderThumbSheenDarkBrush else SliderThumbSheenLightBrush
+                                val sheenAlpha = lerp(if (darkSurface) 0.22f else 0.34f, 0.08f, p)
+                                drawRect(brush = sheenBrush, alpha = sheenAlpha)
                             },
                         )
                         .innerShadow(shape = thumbShape) {
@@ -472,11 +528,7 @@ fun LiquidSlider(
                             shadow = Shadow(radius = 5.dp, color = Color.Black, alpha = 0.20f),
                         )
                         .clip(thumbShape)
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(Color.White.copy(alpha = 0.72f), Color.White.copy(alpha = 0.42f)),
-                            ),
-                        )
+                        .background(FallbackSliderThumbBrush)
                         .border(1.dp, fallbackBorder, thumbShape)
                         .size(36.dp, 22.dp),
                 )
@@ -581,13 +633,16 @@ fun LiquidToggle(
                 isHolding = false
                 if (!latestEnabled) return@DampedDragAnimation
                 val next = if (didDrag) fraction >= 0.5f else !latestChecked
-                if (next != latestChecked) {
+                val changed = next != latestChecked
+                if (changed) {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 }
                 fraction = if (next) 1f else 0f
                 didDrag = false
                 updateValue(fraction)
-                latestOnChange(next)
+                if (changed) {
+                    latestOnChange(next)
+                }
                 targetRawPull = Offset.Zero
             },
             onDragCancelled = {
@@ -626,15 +681,23 @@ fun LiquidToggle(
         }
     }
 
-    val trackBackdrop = rememberLayerBackdrop()
+    val trackBackdrop = if (liquidEnabled) rememberLayerBackdrop() else null
     val thumbHighlight = if (liquidEnabled) rememberGravityRotatedHighlight(IosClearSpecular, extraDegrees = 90f) else null
-    val scaledTrackBackdrop = rememberTransformedBackdrop(trackBackdrop) { drawWrapped ->
-        val progress = dampedDragAnimation.pressProgress
-        val sx = lerp(0.86f, 0.92f, progress)
-        val sy = lerp(0.86f, 0.92f, progress)
-        scale(sx, sy) { drawWrapped() }
+    val scaledTrackBackdrop = if (liquidEnabled && trackBackdrop != null) {
+        rememberTransformedBackdrop(trackBackdrop) { drawWrapped ->
+            val progress = dampedDragAnimation.pressProgress
+            val sx = lerp(0.86f, 0.92f, progress)
+            val sy = lerp(0.86f, 0.92f, progress)
+            scale(sx, sy) { drawWrapped() }
+        }
+    } else {
+        null
     }
-    val combinedBackdrop = backdrop?.let { rememberCombinedBackdrop(it, scaledTrackBackdrop) }
+    val combinedBackdrop = if (backdrop != null && scaledTrackBackdrop != null) {
+        rememberCombinedBackdrop(backdrop, scaledTrackBackdrop)
+    } else {
+        null
+    }
     val pillShape = remember { ContinuousCapsule }
 
     Box(
@@ -673,7 +736,7 @@ fun LiquidToggle(
                     scaleX = 1f + abs(nx) * 0.12f - abs(ny) * 0.05f
                     scaleY = 1f + abs(ny) * 0.10f - abs(nx) * 0.06f
                 }
-                .then(if (liquidEnabled) Modifier.layerBackdrop(trackBackdrop) else Modifier)
+                .then(if (liquidEnabled && trackBackdrop != null) Modifier.layerBackdrop(trackBackdrop) else Modifier)
                 .clip(pillShape)
                 .drawBehind {
                     drawRect(
@@ -743,13 +806,9 @@ fun LiquidToggle(
                         },
                         onDrawSurface = {
                             val p = dampedDragAnimation.pressProgress
-                            drawRect(
-                                Brush.verticalGradient(
-                                    0f to Color.White.copy(alpha = lerp(if (darkSurface) 0.30f else 0.44f, 0.10f, p)),
-                                    0.44f to Color.White.copy(alpha = lerp(if (darkSurface) 0.07f else 0.12f, 0.02f, p)),
-                                    1f to Color.White.copy(alpha = lerp(if (darkSurface) 0.18f else 0.28f, 0.06f, p)),
-                                ),
-                            )
+                            val sheenBrush = if (darkSurface) ToggleThumbSheenDarkBrush else ToggleThumbSheenLightBrush
+                            val sheenAlpha = lerp(if (darkSurface) 0.30f else 0.44f, 0.10f, p)
+                            drawRect(brush = sheenBrush, alpha = sheenAlpha)
                         },
                     )
                     .innerShadow(shape = pillShape) {
@@ -774,11 +833,7 @@ fun LiquidToggle(
                         shadow = Shadow(radius = 4.dp, color = Color.Black, alpha = 0.18f),
                     )
                     .clip(pillShape)
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(Color.White, Color(0xFFF1F5F9)),
-                        ),
-                    )
+                    .background(FallbackLightThumbBrush)
                     .border(0.9.dp, Color.White.copy(alpha = 0.90f), pillShape)
                     .size(30.dp, 24.dp),
             )
@@ -806,7 +861,7 @@ fun LiquidSteppedSlider(
 ) {
     if (steps.size < 2) return
     val liquidEnabled = isOpticalLiquidGlassActive(backdrop)
-    val trackBackdrop = rememberLayerBackdrop()
+    val trackBackdrop = if (liquidEnabled) rememberLayerBackdrop() else null
     val thumbShape = remember { ContinuousCapsule }
     val thumbHighlight = if (liquidEnabled) rememberGravityRotatedHighlight(IosClearSpecular, extraDegrees = 90f) else null
     val railHighlight = if (liquidEnabled) rememberGravityRotatedHighlight(IosLiquidSpecular, extraDegrees = -45f) else null
@@ -829,6 +884,9 @@ fun LiquidSteppedSlider(
     val trackPadH = if (compact) 10.dp else 13.dp
     val thumbWidthPx = with(density) { thumbWidthDp.toPx() }
     val edgeInsetPx = thumbWidthPx * 0.5f
+    val latestEdgeInsetPx by rememberUpdatedState(edgeInsetPx)
+    val sliderCenterYPx = with(density) { sliderBoxHeightDp.toPx() * 0.5f }
+    val latestSliderCenterYPx by rememberUpdatedState(sliderCenterYPx)
 
     Column(
         modifier = modifier
@@ -850,6 +908,7 @@ fun LiquidSteppedSlider(
             val animationScope = rememberCoroutineScope()
             var isDragging by remember { mutableStateOf(false) }
             var currentStepIndex by remember { mutableIntStateOf(selectedIndex) }
+            var lastEmittedStepIndex by remember { mutableIntStateOf(selectedIndex) }
             var wasAtBound by remember { mutableStateOf(false) }
 
             var targetRawPull by remember { mutableStateOf(Offset.Zero) }
@@ -891,7 +950,7 @@ fun LiquidSteppedSlider(
 
             fun rawStepAtX(x: Float): Float {
                 val maxIdx = latestSteps.lastIndex.coerceAtLeast(1).toFloat()
-                val rawRatio = ((x - edgeInsetPx) / latestSpanPx).coerceIn(0f, 1f)
+                val rawRatio = ((x - latestEdgeInsetPx) / latestSpanPx).coerceIn(0f, 1f)
                 val logicalRatio = if (latestIsLtr) rawRatio else 1f - rawRatio
                 return logicalRatio * maxIdx
             }
@@ -919,6 +978,7 @@ fun LiquidSteppedSlider(
                         val nearest = rawStepAtX(position.x).roundToInt().coerceIn(0, latestSteps.lastIndex)
                         if (nearest != currentStepIndex) {
                             currentStepIndex = nearest
+                            lastEmittedStepIndex = nearest
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             latestOnSelected(latestSteps[nearest])
                         }
@@ -932,8 +992,11 @@ fun LiquidSteppedSlider(
                         val nearest = raw.roundToInt().coerceIn(0, latestSteps.lastIndex)
                         if (nearest != currentStepIndex) {
                             currentStepIndex = nearest
+                            lastEmittedStepIndex = nearest
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             latestOnSelected(latestSteps[nearest])
+                        } else {
+                            lastEmittedStepIndex = currentStepIndex
                         }
                         updateValue(nearest.toFloat())
                     },
@@ -942,13 +1005,17 @@ fun LiquidSteppedSlider(
                         isDragging = false
                         val committed = currentStepIndex.coerceIn(0, latestSteps.lastIndex)
                         animateToValue(committed.toFloat())
-                        latestOnSelected(latestSteps[committed])
+                        if (committed != lastEmittedStepIndex) {
+                            lastEmittedStepIndex = committed
+                            latestOnSelected(latestSteps[committed])
+                        }
                         targetRawPull = Offset.Zero
                     },
                     onDragCancelled = {
                         isDragging = false
                         val restored = latestSelectedIndex.coerceIn(0, latestSteps.lastIndex)
                         currentStepIndex = restored
+                        lastEmittedStepIndex = restored
                         updateValue(restored.toFloat())
                         targetRawPull = Offset.Zero
                     },
@@ -958,18 +1025,20 @@ fun LiquidSteppedSlider(
                         val nearest = raw.roundToInt().coerceIn(0, latestSteps.lastIndex)
                         if (nearest != currentStepIndex) {
                             currentStepIndex = nearest
+                            lastEmittedStepIndex = nearest
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             latestOnSelected(latestSteps[nearest])
                         }
                         updateValue(applyDetentMagnet(raw))
 
+                        val inset = latestEdgeInsetPx
                         val overX = when {
-                            position.x < edgeInsetPx -> (position.x - edgeInsetPx) * 1.15f
-                            position.x > latestTotalWidthPx - edgeInsetPx ->
-                                (position.x - (latestTotalWidthPx - edgeInsetPx)) * 1.15f
+                            position.x < inset -> (position.x - inset) * 1.15f
+                            position.x > latestTotalWidthPx - inset ->
+                                (position.x - (latestTotalWidthPx - inset)) * 1.15f
                             else -> 0f
                         }
-                        val overY = (position.y - with(density) { 22.dp.toPx() }) * 0.65f
+                        val overY = (position.y - latestSliderCenterYPx) * 0.65f
                         val hitBound = overX != 0f
                         if (hitBound && !wasAtBound) {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -990,6 +1059,7 @@ fun LiquidSteppedSlider(
             LaunchedEffect(selectedIndex) {
                 if (!isDragging && selectedIndex != currentStepIndex) {
                     currentStepIndex = selectedIndex
+                    lastEmittedStepIndex = selectedIndex
                     dampedDragAnimation.animateToValue(selectedIndex.toFloat())
                 }
             }
@@ -1025,7 +1095,7 @@ fun LiquidSteppedSlider(
                             scaleX = 1f + abs(nx) * 0.06f
                             scaleY = 1f - abs(nx) * 0.10f + abs(ny) * 0.04f
                         }
-                        .then(if (liquidEnabled) Modifier.layerBackdrop(trackBackdrop) else Modifier),
+                        .then(if (liquidEnabled && trackBackdrop != null) Modifier.layerBackdrop(trackBackdrop) else Modifier),
                     contentAlignment = Alignment.CenterStart,
                 ) {
                     Box(
@@ -1045,7 +1115,7 @@ fun LiquidSteppedSlider(
                                                 refractionHeight = 3.5.dp.toPx(),
                                                 refractionAmount = 6.dp.toPx(),
                                                 depthEffect = true,
-                                                chromaticAberration = 0.08f + 0.14f * pullTension,
+                                                chromaticAberration = 0f,
                                             )
                                         },
                                         highlight = { railHighlight.value.copy(alpha = if (isDragging) 0.80f else 0.50f) },
@@ -1078,9 +1148,12 @@ fun LiquidSteppedSlider(
                         Box(
                             modifier = Modifier
                                 .graphicsLayer {
-                                    val logicalFraction = if (isLtr) fraction else 1f - fraction
-                                    val centerX = edgeInsetPx + logicalFraction * spanPx
-                                    translationX = centerX - dotSizePx * 0.5f
+                                    val centerOffset = edgeInsetPx + fraction * spanPx
+                                    translationX = if (isLtr) {
+                                        centerOffset - dotSizePx * 0.5f
+                                    } else {
+                                        -(centerOffset - dotSizePx * 0.5f)
+                                    }
                                 }
                                 .size(dotSizeDp)
                                 .clip(CircleShape)
@@ -1092,20 +1165,26 @@ fun LiquidSteppedSlider(
                     }
                 }
 
-                val scaledTrackBackdrop = rememberTransformedBackdrop(trackBackdrop) { drawWrapped ->
-                    val progress = dampedDragAnimation.pressProgress
-                    val sx = lerp(0.90f, 1.0f, progress)
-                    val sy = lerp(0.90f, 1.0f, progress)
-                    scale(sx, sy) { drawWrapped() }
+                val scaledTrackBackdrop = if (liquidEnabled && trackBackdrop != null) {
+                    rememberTransformedBackdrop(trackBackdrop) { drawWrapped ->
+                        val progress = dampedDragAnimation.pressProgress
+                        val sx = lerp(0.90f, 1.0f, progress)
+                        val sy = lerp(0.90f, 1.0f, progress)
+                        scale(sx, sy) { drawWrapped() }
+                    }
+                } else {
+                    null
                 }
-                val combinedThumbBackdrop = backdrop?.let {
-                    rememberCombinedBackdrop(it, scaledTrackBackdrop)
+                val combinedThumbBackdrop = if (backdrop != null && scaledTrackBackdrop != null) {
+                    rememberCombinedBackdrop(backdrop, scaledTrackBackdrop)
+                } else {
+                    null
                 }
 
                 val thumbModifier = Modifier.graphicsLayer {
                     val p = dampedDragAnimation.progress.coerceIn(0f, 1f)
-                    val logicalP = if (isLtr) p else 1f - p
-                    translationX = logicalP * spanPx + rubberOffset.x * 0.92f
+                    val baseTx = if (isLtr) p * spanPx else -p * spanPx
+                    translationX = baseTx + rubberOffset.x * 0.92f
                     translationY = rubberOffset.y * 0.70f
                 }
 
@@ -1153,13 +1232,9 @@ fun LiquidSteppedSlider(
                                 },
                                 onDrawSurface = {
                                     val p = dampedDragAnimation.pressProgress
-                                    drawRect(
-                                        Brush.verticalGradient(
-                                            0f to Color.White.copy(alpha = lerp(if (darkSurface) 0.24f else 0.36f, 0.08f, p)),
-                                            0.42f to Color.White.copy(alpha = lerp(0.06f, 0.01f, p)),
-                                            1f to Color.White.copy(alpha = lerp(if (darkSurface) 0.14f else 0.22f, 0.05f, p)),
-                                        ),
-                                    )
+                                    val sheenBrush = if (darkSurface) SteppedThumbSheenDarkBrush else SteppedThumbSheenLightBrush
+                                    val sheenAlpha = lerp(if (darkSurface) 0.24f else 0.36f, 0.08f, p)
+                                    drawRect(brush = sheenBrush, alpha = sheenAlpha)
                                 },
                             )
                             .innerShadow(shape = thumbShape) {
@@ -1185,11 +1260,7 @@ fun LiquidSteppedSlider(
                                 shadow = Shadow(radius = 5.dp, color = Color.Black, alpha = 0.20f),
                             )
                             .clip(thumbShape)
-                            .background(
-                                Brush.verticalGradient(
-                                    listOf(Color.White, Color(0xFFF1F5F9)),
-                                ),
-                            )
+                            .background(FallbackLightThumbBrush)
                             .border(1.dp, fallbackBorder, thumbShape)
                             .size(thumbWidthDp, thumbHeightDp),
                     )

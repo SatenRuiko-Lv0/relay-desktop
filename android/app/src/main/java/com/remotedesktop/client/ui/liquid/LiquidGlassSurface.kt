@@ -1,13 +1,11 @@
 package com.remotedesktop.client.ui.liquid
 
-import androidx.compose.animation.core.Spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
@@ -21,16 +19,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import com.kyant.capsule.ContinuousCapsule
 import com.kyant.capsule.ContinuousRoundedRectangle
-import com.remotedesktop.client.ui.theme.LocalEnableBlur
 import com.remotedesktop.client.ui.theme.LocalEnableLiquidGlass
 import com.remotedesktop.client.ui.theme.appleAccentColor
 import com.remotedesktop.client.ui.theme.isInDarkTheme
-import top.yukonga.miuix.kmp.blur.LayerBackdrop
-import top.yukonga.miuix.kmp.blur.blur
-import top.yukonga.miuix.kmp.blur.drawBackdrop
-import top.yukonga.miuix.kmp.shader.isRenderEffectSupported
 
 private val DefaultCardSquircle = ContinuousRoundedRectangle(22.dp)
 private val DefaultTileSquircle = ContinuousRoundedRectangle(15.dp)
@@ -49,25 +41,20 @@ private val RemoteFlatRimBrush = Brush.linearGradient(
     listOf(Color.White.copy(alpha = 0.14f), Color.White.copy(alpha = 0.14f)),
 )
 private val RemoteSpecularOverlayBrush = Brush.verticalGradient(
-    0f to Color.White.copy(alpha = 0.14f),
-    0.38f to Color.White.copy(alpha = 0.02f),
-    0.85f to Color.Transparent,
+    0f to Color.White.copy(alpha = 0.16f),
+    0.34f to Color.White.copy(alpha = 0.03f),
+    0.82f to Color.Transparent,
+    1f to Color.White.copy(alpha = 0.07f),
+)
+private val TileInnerSheenActiveBrush = Brush.verticalGradient(
+    0f to Color.White.copy(alpha = 0.16f),
+    0.42f to Color.Transparent,
     1f to Color.White.copy(alpha = 0.05f),
 )
-
-private val FallbackDarkRimBrush = Brush.linearGradient(
-    listOf(
-        Color.White.copy(alpha = 0.34f),
-        Color.White.copy(alpha = 0.10f),
-        Color.White.copy(alpha = 0.22f),
-    ),
-)
-private val FallbackLightRimBrush = Brush.linearGradient(
-    listOf(
-        Color.White,
-        Color(0xFFD4D4D8).copy(alpha = 0.65f),
-        Color.White,
-    ),
+private val TileInnerSheenInactiveBrush = Brush.verticalGradient(
+    0f to Color.White.copy(alpha = 0.09f),
+    0.42f to Color.Transparent,
+    1f to Color.White.copy(alpha = 0.02f),
 )
 
 /**
@@ -198,7 +185,7 @@ fun LiquidGlassCard(
     Box(
         modifier = modifier
             .shadow(
-                elevation = if (liquid) (if (isDark) 8.dp else 8.dp) else 2.dp,
+                elevation = if (liquid) 8.dp else 2.dp,
                 shape = shape,
                 ambientColor = if (isDark) Color.Black.copy(alpha = 0.50f) else Color(0xFF18181B).copy(alpha = 0.10f),
                 spotColor = if (isDark) Color.Black.copy(alpha = 0.60f) else Color(0xFF18181B).copy(alpha = 0.10f),
@@ -280,19 +267,6 @@ fun RemoteLiquidGlassSurface(
                     drawRect(brush = RemoteSpecularOverlayBrush)
                 }
             }
-            .then(
-                if (liquid) {
-                    Modifier.innerShadow(shape = shape) {
-                        InnerShadow(
-                            radius = 3.dp,
-                            color = Color.White.copy(alpha = 0.14f),
-                            alpha = 0.52f,
-                        )
-                    }
-                } else {
-                    Modifier
-                }
-            )
             .border(width = borderWidth, brush = rimBrush, shape = shape),
         content = content,
     )
@@ -365,23 +339,16 @@ fun RemoteGlassTileSurface(
             )
         }
     }
+    val innerSheenBrush = if (active) TileInnerSheenActiveBrush else TileInnerSheenInactiveBrush
     Box(
         modifier = modifier
             .clip(shape)
             .background(fillBrush)
-            .then(
+            .drawBehind {
                 if (liquid) {
-                    Modifier.innerShadow(shape = shape) {
-                        InnerShadow(
-                            radius = 2.5.dp,
-                            color = Color.White.copy(alpha = if (active) 0.20f else 0.10f),
-                            alpha = 0.46f,
-                        )
-                    }
-                } else {
-                    Modifier
+                    drawRect(brush = innerSheenBrush)
                 }
-            )
+            }
             .border(0.8.dp, rimBrush, shape),
         content = content,
     )
@@ -412,73 +379,4 @@ fun LiquidGlassSwitch(
         darkSurface = darkGlass,
         accentColor = accentColor,
     )
-}
-
-/**
- * True AGSL refractive Liquid Glass Floating Container backed by a sibling [LayerBackdrop]
- * (for MainShell floating bottom pill bar & floating overlays — NEVER nested inside its own backdrop!).
- */
-@Composable
-fun RefractiveGlassContainer(
-    backdrop: LayerBackdrop?,
-    shape: Shape = ContinuousCapsule,
-    isDark: Boolean = isInDarkTheme(),
-    blurRadiusDp: Dp = 20.dp,
-    refractionHeightDp: Dp = 14.dp,
-    refractionAmountDp: Dp = 18.dp,
-    modifier: Modifier = Modifier,
-    content: @Composable BoxScope.() -> Unit,
-) {
-    val liquid = LocalEnableLiquidGlass.current
-    val enableBlur = LocalEnableBlur.current
-    val realBackdrop = if (liquid && enableBlur && isRenderEffectSupported()) backdrop else null
-
-    if (realBackdrop != null) {
-        val gravityHighlightState = rememberGravityRotatedHighlight(IosClearSpecular)
-        val tint = if (isDark) Color(0x4D0D0E12) else Color(0x66FFFFFF)
-        Box(
-            modifier = modifier
-                .shadow(
-                    elevation = if (isDark) 14.dp else 12.dp,
-                    shape = shape,
-                    ambientColor = Color.Black.copy(alpha = if (isDark) 0.48f else 0.14f),
-                    spotColor = Color.Black.copy(alpha = if (isDark) 0.56f else 0.16f),
-                )
-                .drawBackdrop(
-                    backdrop = realBackdrop,
-                    shape = { shape },
-                    effects = {
-                        vibrancy(
-                            brightness = if (isDark) 0.02f else 0.04f,
-                            contrast = 1.04f,
-                            saturation = if (isDark) 1.38f else 1.28f,
-                        )
-                        val r = blurRadiusDp.toPx()
-                        blur(r, r)
-                        lens(
-                            refractionHeight = refractionHeightDp.toPx(),
-                            refractionAmount = refractionAmountDp.toPx(),
-                            depthEffect = true,
-                            chromaticAberration = 0.35f,
-                        )
-                    },
-                    highlight = { gravityHighlightState.value },
-                    onDrawSurface = { drawRect(tint) },
-                ),
-            content = content,
-        )
-    } else {
-        // High-craft fallback on Robolectric / API < 31 / blur disabled
-        val bg = if (isDark) Color(0xE8141518) else Color(0xF0FFFFFF)
-        val rim = if (isDark) FallbackDarkRimBrush else FallbackLightRimBrush
-        Surface(
-            modifier = modifier.border(1.dp, rim, shape),
-            shape = shape,
-            color = bg,
-            shadowElevation = if (isDark) 12.dp else 10.dp,
-            tonalElevation = 0.dp,
-        ) {
-            Box(content = content)
-        }
-    }
 }

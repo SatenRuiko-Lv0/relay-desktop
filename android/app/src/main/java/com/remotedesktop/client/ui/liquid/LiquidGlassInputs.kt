@@ -2,7 +2,7 @@ package com.remotedesktop.client.ui.liquid
 
 import android.view.WindowManager
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -10,8 +10,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.InteractionSource
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -40,26 +40,33 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEvent
 import androidx.compose.ui.input.pointer.PointerEventPass
-import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerId
+import androidx.compose.ui.layout.Measurable
+import androidx.compose.ui.layout.MeasureResult
+import androidx.compose.ui.layout.MeasureScope
+import androidx.compose.ui.node.LayoutModifierNode
+import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.node.PointerInputModifierNode
+import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -83,62 +90,164 @@ import com.remotedesktop.client.ui.theme.LocalEnableLiquidGlass
 import com.remotedesktop.client.ui.theme.appleAccentColor
 import com.remotedesktop.client.ui.theme.isInDarkTheme
 
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+
 private val GlassInputShape = ContinuousRoundedRectangle(14.dp)
 private val GlassDialogShape = ContinuousRoundedRectangle(28.dp)
+private val LiquidPressSpring = spring<Float>(dampingRatio = 0.46f, stiffness = 460f)
 
 /**
  * Cohesive Apple iOS 26 Q-elastic tactile press spring shared across buttons, pills, and cards.
- * When [interactionSource] is omitted, observes pointer down/up passively so `clickable` works untouched.
+ * Implemented as a lightweight [ModifierNodeElement] (zero `composed` overhead).
+ * When [interactionSource] is omitted, observes pointer down/up passively and cancels cleanly
+ * when a parent consumes scroll gestures or the pointer leaves bounds.
  */
 fun Modifier.liquidPressScale(
     enabled: Boolean = true,
     pressedScale: Float = 0.94f,
     interactionSource: InteractionSource? = null,
-): Modifier = composed {
-    if (!enabled) return@composed this
-    if (interactionSource != null) {
-        val pressed by interactionSource.collectIsPressedAsState()
-        val scale by animateFloatAsState(
-            targetValue = if (pressed) pressedScale else 1f,
-            animationSpec = spring(dampingRatio = 0.46f, stiffness = 460f),
-            label = "liquidPressScale",
-        )
-        this.graphicsLayer {
-            scaleX = scale
-            scaleY = scale
+): Modifier = if (!enabled) {
+    this
+} else {
+    this then LiquidPressScaleElement(pressedScale, interactionSource)
+}
+
+private class LiquidPressScaleElement(
+    val pressedScale: Float,
+    val interactionSource: InteractionSource?,
+) : ModifierNodeElement<LiquidPressScaleNode>() {
+    override fun create(): LiquidPressScaleNode = LiquidPressScaleNode(pressedScale, interactionSource)
+
+    override fun update(node: LiquidPressScaleNode) {
+        node.updateParams(pressedScale, interactionSource)
+    }
+
+    override fun InspectorInfo.inspectableProperties() {
+        name = "liquidPressScale"
+        properties["pressedScale"] = pressedScale
+        properties["interactionSource"] = interactionSource
+    }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is LiquidPressScaleElement) return false
+        return pressedScale == other.pressedScale && interactionSource == other.interactionSource
+    }
+
+    override fun hashCode(): Int = 31 * pressedScale.hashCode() + (interactionSource?.hashCode() ?: 0)
+}
+
+private class LiquidPressScaleNode(
+    private var pressedScale: Float,
+    private var interactionSource: InteractionSource?,
+) : Modifier.Node(), LayoutModifierNode, PointerInputModifierNode {
+
+    private val scaleAnim = Animatable(1f)
+    private var scaleJob: Job? = null
+    private var interactionJob: Job? = null
+    private var trackedPointerId: PointerId? = null
+    private var nodeSize: IntSize = IntSize.Zero
+    private var isPressed: Boolean = false
+
+    fun updateParams(newPressedScale: Float, newInteractionSource: InteractionSource?) {
+        val scaleChanged = pressedScale != newPressedScale
+        pressedScale = newPressedScale
+        if (interactionSource != newInteractionSource) {
+            interactionSource = newInteractionSource
+            trackedPointerId = null
+            setPressed(false)
+            restartInteractionCollector()
+        } else if (scaleChanged && isPressed) {
+            animateToPressed(true)
         }
-    } else {
-        var passivePressed by remember { mutableStateOf(false) }
-        val scale by animateFloatAsState(
-            targetValue = if (passivePressed) pressedScale else 1f,
-            animationSpec = spring(dampingRatio = 0.46f, stiffness = 460f),
-            label = "liquidPassivePressScale",
-        )
-        this
-            .pointerInput(enabled) {
-                awaitPointerEventScope {
-                    while (true) {
-                        val downEv = awaitPointerEvent(PointerEventPass.Initial)
-                        val down = downEv.changes.firstOrNull { it.pressed } ?: continue
-                        passivePressed = true
-                        try {
-                            while (true) {
-                                val ev = awaitPointerEvent(PointerEventPass.Initial)
-                                val tracked = ev.changes.firstOrNull { it.id == down.id }
-                                if (tracked == null || !tracked.pressed) {
-                                    break
-                                }
-                            }
-                        } finally {
-                            passivePressed = false
-                        }
-                    }
+    }
+
+    private fun setPressed(pressed: Boolean) {
+        if (isPressed == pressed) return
+        isPressed = pressed
+        animateToPressed(pressed)
+    }
+
+    private fun animateToPressed(pressed: Boolean) {
+        if (!isAttached) return
+        val target = if (pressed) pressedScale else 1f
+        scaleJob?.cancel()
+        scaleJob = coroutineScope.launch {
+            scaleAnim.animateTo(target, LiquidPressSpring)
+        }
+    }
+
+    private fun restartInteractionCollector() {
+        interactionJob?.cancel()
+        interactionJob = null
+        val source = interactionSource ?: return
+        if (!isAttached) return
+        interactionJob = coroutineScope.launch {
+            val activePresses = mutableSetOf<PressInteraction.Press>()
+            source.interactions.collect { interaction ->
+                when (interaction) {
+                    is PressInteraction.Press -> activePresses.add(interaction)
+                    is PressInteraction.Release -> activePresses.remove(interaction.press)
+                    is PressInteraction.Cancel -> activePresses.remove(interaction.press)
                 }
+                setPressed(activePresses.isNotEmpty())
             }
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
+        }
+    }
+
+    override fun onAttach() {
+        restartInteractionCollector()
+    }
+
+    override fun onDetach() {
+        interactionJob?.cancel()
+        interactionJob = null
+        scaleJob?.cancel()
+        scaleJob = null
+        trackedPointerId = null
+        isPressed = false
+    }
+
+    override fun MeasureScope.measure(measurable: Measurable, constraints: Constraints): MeasureResult {
+        val placeable = measurable.measure(constraints)
+        nodeSize = IntSize(placeable.width, placeable.height)
+        return layout(placeable.width, placeable.height) {
+            placeable.placeWithLayer(0, 0) {
+                val s = scaleAnim.value
+                scaleX = s
+                scaleY = s
             }
+        }
+    }
+
+    override fun onPointerEvent(
+        pointerEvent: PointerEvent,
+        pass: PointerEventPass,
+        bounds: IntSize,
+    ) {
+        if (interactionSource != null || pass != PointerEventPass.Initial) return
+        val trackedId = trackedPointerId
+        if (trackedId == null) {
+            val down = pointerEvent.changes.firstOrNull { it.pressed && !it.isConsumed } ?: return
+            trackedPointerId = down.id
+            setPressed(true)
+        } else {
+            val tracked = pointerEvent.changes.firstOrNull { it.id == trackedId }
+            val outOfBounds = tracked != null && (
+                tracked.position.x < 0f || tracked.position.x > bounds.width.toFloat() ||
+                    tracked.position.y < 0f || tracked.position.y > bounds.height.toFloat()
+                )
+            if (tracked == null || !tracked.pressed || tracked.isConsumed || outOfBounds) {
+                trackedPointerId = null
+                setPressed(false)
+            }
+        }
+    }
+
+    override fun onCancelPointerInput() {
+        trackedPointerId = null
+        setPressed(false)
     }
 }
 
@@ -251,6 +360,7 @@ fun LiquidGlassTextField(
                     innerTextField()
                 }
                 if (showClearButton && enabled && focused && value.isNotEmpty()) {
+                    val clearInteraction = remember { MutableInteractionSource() }
                     Box(
                         modifier = Modifier
                             .size(22.dp)
@@ -258,10 +368,10 @@ fun LiquidGlassTextField(
                             .background(
                                 if (darkSurface) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.08f),
                             )
-                            .liquidPressScale(pressedScale = 0.88f)
+                            .liquidPressScale(pressedScale = 0.88f, interactionSource = clearInteraction)
                             .semantics { contentDescription = "清空输入" }
                             .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
+                                interactionSource = clearInteraction,
                                 indication = null,
                             ) { onValueChange("") },
                         contentAlignment = Alignment.Center,
@@ -345,12 +455,17 @@ fun LiquidGlassDialog(
     ) {
         val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
         @Suppress("DEPRECATION")
-        SideEffect {
+        DisposableEffect(dialogWindow) {
             dialogWindow?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            onDispose {}
         }
-        val imeBottomPx = WindowInsets.ime.getBottom(LocalDensity.current)
+        val density = LocalDensity.current
+        val imeInsets = WindowInsets.ime
         val isCompactHeight = LocalConfiguration.current.screenHeightDp < 500
-        val alignTop = compactTopAligned || (isCompactHeight && imeBottomPx > 0)
+        val imeVisible by remember(density, imeInsets) {
+            derivedStateOf { imeInsets.getBottom(density) > 0 }
+        }
+        val alignTop = compactTopAligned || (isCompactHeight && imeVisible)
 
         Box(
             modifier = Modifier
@@ -385,19 +500,6 @@ fun LiquidGlassDialog(
                             drawRect(brush = sheenBrush)
                         }
                     }
-                    .then(
-                        if (liquid) {
-                            Modifier.innerShadow(shape = GlassDialogShape) {
-                                InnerShadow(
-                                    radius = 3.dp,
-                                    color = Color.White.copy(alpha = if (darkSurface) 0.14f else 0.35f),
-                                    alpha = 0.55f,
-                                )
-                            }
-                        } else {
-                            Modifier
-                        }
-                    )
                     .border(0.95.dp, rimBrush, GlassDialogShape)
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
@@ -487,20 +589,21 @@ fun LiquidGlassActionButton(
     val interactionSource = remember { MutableInteractionSource() }
     val bgColor = when {
         !enabled && darkSurface -> Color.White.copy(alpha = 0.04f)
-        !enabled -> Color.Black.copy(alpha = 0.03f)
+        !enabled -> Color.Black.copy(alpha = 0.04f)
         destructive -> Color(0xFFEF4444).copy(alpha = if (darkSurface) 0.22f else 0.14f)
         primary && darkSurface -> Color.White.copy(alpha = 0.20f)
-        primary -> Color.White.copy(alpha = 0.92f)
+        primary -> accentColor.copy(alpha = 0.14f)
         darkSurface -> Color.White.copy(alpha = 0.08f)
         else -> Color.Black.copy(alpha = 0.05f)
     }
     val rimColor = when {
-        !enabled -> Color.White.copy(alpha = 0.08f)
+        !enabled && darkSurface -> Color.White.copy(alpha = 0.08f)
+        !enabled -> Color.Black.copy(alpha = 0.10f)
         destructive -> Color(0xFFF87171).copy(alpha = 0.45f)
         primary && darkSurface -> Color.White.copy(alpha = 0.45f)
-        primary -> accentColor.copy(alpha = 0.28f)
+        primary -> accentColor.copy(alpha = 0.42f)
         darkSurface -> Color.White.copy(alpha = 0.16f)
-        else -> Color.Black.copy(alpha = 0.08f)
+        else -> Color.Black.copy(alpha = 0.10f)
     }
     val textColor = when {
         !enabled -> (if (darkSurface) Color.White else Color.Black).copy(alpha = 0.35f)

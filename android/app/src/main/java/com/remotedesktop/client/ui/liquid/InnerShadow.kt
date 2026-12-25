@@ -5,6 +5,7 @@ package com.remotedesktop.client.ui.liquid
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Color
@@ -26,6 +27,7 @@ import androidx.compose.ui.node.requireGraphicsContext
 import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpOffset
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import top.yukonga.miuix.kmp.shader.isRenderEffectSupported
 
@@ -56,6 +58,9 @@ private class InnerShadowElement(
     override fun create(): InnerShadowNode = InnerShadowNode(shape, shadow)
 
     override fun update(node: InnerShadowNode) {
+        if (node.shape != shape) {
+            node.invalidateGeometryCache()
+        }
         node.shape = shape
         node.shadow = shadow
         node.invalidateDraw()
@@ -86,7 +91,23 @@ private class InnerShadowNode(
     private var shadowLayer: GraphicsLayer? = null
     private val paint = Paint()
     private val clipPath = Path()
+    private var cachedOutline: Outline? = null
+    private var cachedSize: Size = Size.Unspecified
+    private var cachedLayoutDirection: LayoutDirection? = null
+    private var cachedShape: Shape? = null
     private var prevRadius = Float.NaN
+    private var prevOffsetX = Float.NaN
+    private var prevOffsetY = Float.NaN
+    private var prevColor = Color.Unspecified
+    private var layerDirty = true
+
+    fun invalidateGeometryCache() {
+        cachedOutline = null
+        cachedSize = Size.Unspecified
+        cachedLayoutDirection = null
+        cachedShape = null
+        layerDirty = true
+    }
 
     override fun ContentDrawScope.draw() {
         if (size.width <= 0f || size.height <= 0f) {
@@ -104,32 +125,57 @@ private class InnerShadowNode(
         val offsetX = current.offset.x.toPx()
         val offsetY = current.offset.y.toPx()
 
-        val outline = shape.createOutline(size, layoutDirection, this)
-        clipPath.reset()
-        when (outline) {
-            is Outline.Rectangle -> clipPath.addRect(outline.rect)
-            is Outline.Rounded -> clipPath.addRoundRect(outline.roundRect)
-            is Outline.Generic -> clipPath.addPath(outline.path)
+        val geometryChanged = cachedOutline == null ||
+            cachedSize != size ||
+            cachedLayoutDirection != layoutDirection ||
+            cachedShape != shape
+        val outline = if (geometryChanged) {
+            shape.createOutline(size, layoutDirection, this).also { created ->
+                clipPath.reset()
+                when (created) {
+                    is Outline.Rectangle -> clipPath.addRect(created.rect)
+                    is Outline.Rounded -> clipPath.addRoundRect(created.roundRect)
+                    is Outline.Generic -> clipPath.addPath(created.path)
+                }
+                cachedOutline = created
+                cachedSize = size
+                cachedLayoutDirection = layoutDirection
+                cachedShape = shape
+                layerDirty = true
+            }
+        } else {
+            cachedOutline!!
         }
 
-        paint.color = current.color
-        layer.alpha = current.alpha
-        layer.blendMode = current.blendMode
         if (prevRadius != radius) {
             layer.renderEffect = if (radius > 0f) BlurEffect(radius, radius, TileMode.Decal) else null
             prevRadius = radius
+            layerDirty = true
         }
+        val paramsChanged = prevOffsetX != offsetX ||
+            prevOffsetY != offsetY ||
+            prevColor != current.color
 
-        layer.record {
-            drawContext.canvas.let { canvas ->
-                canvas.save()
-                canvas.clipPath(clipPath)
-                canvas.drawOutline(outline, paint)
-                canvas.translate(offsetX, offsetY)
-                canvas.drawOutline(outline, ShadowMaskPaint)
-                canvas.translate(-offsetX, -offsetY)
-                canvas.restore()
+        layer.alpha = current.alpha
+        layer.blendMode = current.blendMode
+
+        if (layerDirty || paramsChanged) {
+            paint.color = current.color
+            layer.record {
+                drawContext.canvas.let { canvas ->
+                    canvas.save()
+                    canvas.clipPath(clipPath)
+                    canvas.drawOutline(outline, paint)
+                    canvas.translate(offsetX, offsetY)
+                    canvas.drawOutline(outline, ShadowMaskPaint)
+                    canvas.translate(-offsetX, -offsetY)
+                    canvas.restore()
+                }
             }
+            prevOffsetX = offsetX
+            prevOffsetY = offsetY
+            prevColor = current.color
+            layerDirty = false
         }
 
         drawContext.canvas.let { canvas ->
@@ -141,6 +187,11 @@ private class InnerShadowNode(
     }
 
     override fun onAttach() {
+        invalidateGeometryCache()
+        prevRadius = Float.NaN
+        prevOffsetX = Float.NaN
+        prevOffsetY = Float.NaN
+        prevColor = Color.Unspecified
         if (isRenderEffectSupported()) {
             shadowLayer = requireGraphicsContext().createGraphicsLayer().apply {
                 compositingStrategy = CompositingStrategy.Offscreen
@@ -149,7 +200,11 @@ private class InnerShadowNode(
     }
 
     override fun onDetach() {
+        invalidateGeometryCache()
         prevRadius = Float.NaN
+        prevOffsetX = Float.NaN
+        prevOffsetY = Float.NaN
+        prevColor = Color.Unspecified
         shadowLayer?.let { layer ->
             requireGraphicsContext().releaseGraphicsLayer(layer)
             shadowLayer = null

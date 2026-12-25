@@ -34,8 +34,18 @@ class CombinedBackdrop(
     override val isCoordinatesDependent: Boolean =
         first.isCoordinatesDependent || second.isCoordinatesDependent
 
-    override val offsetResidualX: Float get() = first.offsetResidualX
-    override val offsetResidualY: Float get() = first.offsetResidualY
+    override val offsetResidualX: Float
+        get() = if (!first.isCoordinatesDependent && second.isCoordinatesDependent) {
+            second.offsetResidualX
+        } else {
+            first.offsetResidualX
+        }
+    override val offsetResidualY: Float
+        get() = if (!first.isCoordinatesDependent && second.isCoordinatesDependent) {
+            second.offsetResidualY
+        } else {
+            first.offsetResidualY
+        }
 
     override fun DrawScope.drawBackdrop(
         density: Density,

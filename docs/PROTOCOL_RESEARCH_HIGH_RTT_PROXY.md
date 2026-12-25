@@ -1,5 +1,8 @@
 # High-RTT Dual-Proxy Screen-Casting Protocol Research & Architectural Mapping
 
+> [!NOTE]
+> **Historical Baseline (`v0.4.0` / commit `126d4b8`)**: Sections 1–4 below record the empirical dual-proxy research and line-number audit captured at `v0.4.0` (`126d4b8`) prior to the `v1.1.0`–`v1.1.2` `Noise-IKpsk2` 0-RTT UDP architecture. Code paths and line numbers inside Sections 1–4 reflect that `v0.4.0` snapshot, not current `HEAD`. See **Section 5** for how each bottleneck evolved through **`v1.1.2`**.
+
 > **Clean-Room Engineering Study (`MIT OR Apache-2.0`)**  
 > This document analyzes publicly documented protocol architectures and MIT/Apache-2.0 design patterns across mainstream screen-casting and remote-desktop systems. Zero GPL/AGPL code or implementation snippets are copied or adapted. All network examples use RFC 5737 / loopback / `relay.example` placeholders.
 
@@ -72,7 +75,7 @@ Under dual-proxy UDP forwarding (or QUIC-over-UDP-proxy), SoftBank-like wireless
 **Verified `relay-desktop` (`126d4b8`) Bottlenecks**:
 1. **STUN Socket Loss on Retry (`crates/core-transport/src/lan.rs:2748-2811`)**: `QuicDirectMedia::connect_with_socket` consumes `bound_std_sock`; on handshake failure (e.g., UDP spike), `winning_sock` is dropped rather than restored/re-bound, losing the STUN mapping. Also `lan_probe_timeout_ms = 2500` vs `150 ms` default mismatch and un-filtered virtual/FakeIP TUN adapters (`198.18.0.0/15`).
 2. **Un-smoothed `HostFlowBridge` RTT (`crates/host-windows/src/flow.rs:231`)**: `self.ewma_rtt_ms = rtt_ms` overwrites the field with raw instantaneous RTT instead of computing an outlier-resistant EWMA.
-3. **Raw HUD RTT (`android/.../FloatingOrbAndControls.kt:289, 720, 884, 1069`)**: Displays `stats.lastRttMs` directly instead of `stats.ewmaRttMs`.
+3. **Raw HUD RTT (`android/.../FloatingOrbAndControls.kt`, `v0.4.0` snapshot)**: Displayed `stats.lastRttMs` directly instead of `stats.ewmaRttMs` (file later refactored in subsequent releases; line numbers in this bullet are historical `126d4b8` references).
 
 **Design Choices Derived**:
 - Preserve/restore STUN sockets until P2P QUIC handshake succeeds, filter out non-routable `198.18.0.0/15` FakeIP/TUN interfaces during LAN candidate gathering, and require reliable median RTT probe confirmation.
@@ -161,3 +164,16 @@ Every architectural mitigation above maps directly to measurable improvements in
 - `idr_count` (eliminating 4–12x IDR storms per spike),
 - `static_screen_kbps` (steady-state near-zero overhead), and
 - `cold_handshake_success_rate` (eliminating 4 s timeout failures under 2.4–2.8 s FakeIP cold stalls).
+
+---
+
+## 5. Evolution Through `v1.1.2` (Current Architecture Mapping)
+
+| `v0.4.0` (`126d4b8`) Bottleneck | `v1.1.2` Resolution | Primary Implementation |
+|---|---|---|
+| Cold `RPT1` TCP handshake over FakeIP (`4 s` timeout, TLS/WSS fallback) | Replaced default path with single-port **`9444/UDP` `Noise-IKpsk2` true 0-RTT** (`<=1150B`, zero-cert, silent drop) + Happy Eyeballs (`120 ms` stagger) + `5 min` warm addr cache. Legacy `RPT1` keeps `8 s` timeout & `;rpt-ka=1`. | `crates/core-proto/src/noise_udp.rs`, `crates/core-transport/src/noise_udp.rs`, `crates/relay-server/src/noise_udp.rs` |
+| No-op standby keepalive behind FakeIP TUN | `relay-server` echoes `NOISE_INNER_KEEPALIVE` (`0x04`) in session & directory loops; client idle timeout raised to `45 s` (relay `70 s`) with graceful `NOISE_INNER_CLOSE` (`0x05`). | `crates/relay-server/src/noise_udp.rs`, `crates/core-transport/src/noise_udp.rs` |
+| 1.5–4.0% UDP reordering & loss corrupting video | Adaptive **GF(256) RS-FEC** (`FecMode::{Auto, Always, Off}`) + E2E `rx_loss_permille` telemetry + burst **TX pacing** (client `6 pkts/1 ms`, relay `8 pkts/1 ms`, `1024` cap). | `crates/core-transport/src/udp_fec.rs`, `crates/core-transport/src/noise_udp.rs`, `crates/relay-server/src/noise_udp.rs` |
+| Lost/out-of-order P-frames entering `MediaCodec` ("花屏") | Client **`VideoContinuityGuard`** (`VIDEO_REORDER_WINDOW = 6`, `45 ms` hold; drops broken chains & waits for IDR) + host **GOP-safe queues** (`push_gop_safe`). | `crates/core-client/src/client_session.rs`, `crates/host-windows/src/pipeline.rs` |
+| Fixed `in_flight` clamps starving clean high-RTT links | Excess-delay QoS (`FlowTier`) with transport-switch baseline reset and standing-queue anti-drift. | `crates/core-proto/src/flow.rs`, `crates/host-windows/src/flow.rs` |
+| Coupled relay URI & single-platform host | Decoupled **`rp-key://v1/`** + editable domain/port, GeoIP APNIC guard, **unified Android Root Host**, and built-in **PC WebCodecs Viewer** (`/host/remote/hosts`, `/ws/viewer`). | `crates/core-proto/src/pairing.rs`, `crates/relay-server/src/geo.rs`, `android/.../host/`, `crates/host-windows/src/viewer.rs` |

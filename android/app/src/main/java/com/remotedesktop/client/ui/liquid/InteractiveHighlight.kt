@@ -8,6 +8,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.VisibilityThreshold
 import androidx.compose.animation.core.spring
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
@@ -19,8 +20,21 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.util.fastCoerceIn
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.blur.isRuntimeShaderSupported
+
+private const val INTERACTIVE_HIGHLIGHT_AGSL = """
+layout(color) uniform half4 color;
+uniform float radius;
+uniform float2 position;
+
+half4 main(float2 coord) {
+    float dist = distance(coord, position);
+    float intensity = smoothstep(radius, radius * 0.5, dist);
+    return color * intensity;
+}
+"""
 
 class InteractiveHighlight(
     val animationScope: CoroutineScope,
@@ -32,30 +46,66 @@ class InteractiveHighlight(
     private val pressProgressAnimation = Animatable(0f, 0.001f)
     private val positionAnimation =
         Animatable(Offset.Zero, Offset.VectorConverter, Offset.VisibilityThreshold)
+    private val livePosition = mutableStateOf(Offset.Zero)
 
     private var startPosition = Offset.Zero
+    private var isPositionAnimating = false
+    private var pressJob: Job? = null
+    private var positionJob: Job? = null
 
-    private val shader: RuntimeShader? =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && isRuntimeShaderSupported()) {
-            runCatching {
-                RuntimeShader(
-                    """
-                    uniform float2 size;
-                    layout(color) uniform half4 color;
-                    uniform float radius;
-                    uniform float2 position;
+    private val shaderSupported: Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && isRuntimeShaderSupported()
+    private var shaderAttempted: Boolean = false
+    private var shader: RuntimeShader? = null
+    private var shaderBrush: ShaderBrush? = null
 
-                    half4 main(float2 coord) {
-                        float dist = distance(coord, position);
-                        float intensity = smoothstep(radius, radius * 0.5, dist);
-                        return color * intensity;
-                    }
-                    """.trimIndent(),
-                )
-            }.getOrNull()
-        } else {
-            null
+    private fun ensureShader(): RuntimeShader? {
+        if (shaderAttempted) return shader
+        shaderAttempted = true
+        if (shaderSupported) {
+            val compiled = runCatching { RuntimeShader(INTERACTIVE_HIGHLIGHT_AGSL) }.getOrNull()
+            shader = compiled
+            shaderBrush = compiled?.let(::ShaderBrush)
         }
+        return shader
+    }
+
+    internal fun onPress(downPosition: Offset) {
+        startPosition = downPosition
+        livePosition.value = downPosition
+        isPositionAnimating = false
+        positionJob?.cancel()
+        pressJob?.cancel()
+        pressJob = animationScope.launch {
+            pressProgressAnimation.animateTo(1f, pressProgressAnimationSpec)
+        }
+    }
+
+    internal fun onMove(currentPosition: Offset) {
+        if (!shaderSupported) return
+        isPositionAnimating = false
+        livePosition.value = currentPosition
+    }
+
+    internal fun onRelease() {
+        pressJob?.cancel()
+        pressJob = animationScope.launch {
+            pressProgressAnimation.animateTo(0f, pressProgressAnimationSpec)
+        }
+        if (shaderSupported) {
+            val from = livePosition.value
+            val to = startPosition
+            positionJob?.cancel()
+            if (from != to) {
+                isPositionAnimating = true
+                positionJob = animationScope.launch {
+                    positionAnimation.snapTo(from)
+                    positionAnimation.animateTo(to, positionAnimationSpec)
+                    isPositionAnimating = false
+                }
+            }
+        }
+    }
 
     val modifier: Modifier = Modifier.drawWithContent {
         val progress = pressProgressAnimation.value
@@ -64,20 +114,24 @@ class InteractiveHighlight(
                 color = Color.White.copy(alpha = 0.06f * progress),
                 blendMode = BlendMode.Plus,
             )
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && shader != null) {
-                val p = position(size, positionAnimation.value)
-                shader.setFloatUniform("size", size.width, size.height)
-                shader.setColorUniform("color", Color.White.copy(alpha = 0.14f * progress).toArgb())
-                shader.setFloatUniform("radius", (size.minDimension * 1.2f).coerceAtLeast(1f))
-                shader.setFloatUniform(
-                    "position",
-                    p.x.fastCoerceIn(0f, size.width),
-                    p.y.fastCoerceIn(0f, size.height),
-                )
-                drawRect(
-                    brush = ShaderBrush(shader),
-                    blendMode = BlendMode.Plus,
-                )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val activeShader = ensureShader()
+                val activeBrush = shaderBrush
+                if (activeShader != null && activeBrush != null) {
+                    val rawPos = if (isPositionAnimating) positionAnimation.value else livePosition.value
+                    val p = position(size, rawPos)
+                    activeShader.setColorUniform("color", Color.White.copy(alpha = 0.14f * progress).toArgb())
+                    activeShader.setFloatUniform("radius", (size.minDimension * 1.2f).coerceAtLeast(1f))
+                    activeShader.setFloatUniform(
+                        "position",
+                        p.x.fastCoerceIn(0f, size.width),
+                        p.y.fastCoerceIn(0f, size.height),
+                    )
+                    drawRect(
+                        brush = activeBrush,
+                        blendMode = BlendMode.Plus,
+                    )
+                }
             }
         }
         drawContent()
@@ -85,27 +139,11 @@ class InteractiveHighlight(
 
     val gestureModifier: Modifier = Modifier.pointerInput(animationScope) {
         inspectDragGestures(
-            onDragStart = { down ->
-                startPosition = down.position
-                animationScope.launch {
-                    launch { pressProgressAnimation.animateTo(1f, pressProgressAnimationSpec) }
-                    launch { positionAnimation.snapTo(startPosition) }
-                }
-            },
-            onDragEnd = {
-                animationScope.launch {
-                    launch { pressProgressAnimation.animateTo(0f, pressProgressAnimationSpec) }
-                    launch { positionAnimation.animateTo(startPosition, positionAnimationSpec) }
-                }
-            },
-            onDragCancel = {
-                animationScope.launch {
-                    launch { pressProgressAnimation.animateTo(0f, pressProgressAnimationSpec) }
-                    launch { positionAnimation.animateTo(startPosition, positionAnimationSpec) }
-                }
-            },
+            onDragStart = { down -> onPress(down.position) },
+            onDragEnd = { onRelease() },
+            onDragCancel = { onRelease() },
         ) { change, _ ->
-            animationScope.launch { positionAnimation.snapTo(change.position) }
+            onMove(change.position)
         }
     }
 }
